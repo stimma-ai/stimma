@@ -976,6 +976,8 @@ class Production:
                           role="shot", freeze_for=rest)
         self._check_keys(id, ov, d["_role"])
         self._sound(d, ov, self._gain(id, self.take(slot), level, volume_db), mute, d["_role"])
+        if until is not None:
+            d["until"] = True  # it makes up for what the shot before it gains or loses
         return self._place_main(d, transition, ov, label)
 
     def card(self, id, *, dur=None, last=None, color="#000000", transition=None, label=None, until=None):
@@ -1003,6 +1005,8 @@ class Production:
         nf = _bmax(1, self._fr(dur))
         d = {"id": id, "kind": "card", "color": color, "duration": self._sec(nf), "_nf": nf, "opacity": 1.0,
              "edited": edited, "base": base, "line": line, "ov": ov, "_role": "card"}
+        if until is not None:
+            d["until"] = True
         return self._place_main(d, transition, ov, label)
 
     def _span(self, items):

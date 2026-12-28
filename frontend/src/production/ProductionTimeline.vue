@@ -149,12 +149,12 @@
               ><b class="h-4 w-0.5 rounded-full" :class="gripShown(h) ? 'bg-accent-on' : 'bg-transparent'" /></i>
             </span>
 
-            <!-- The transition at each join: click to change it. -->
+            <!-- The transition at each join: click to change it, drag to move the cut. -->
             <button
               v-for="m in markers"
               :key="'join-' + m.id"
               type="button"
-              class="absolute bottom-1 flex h-[18px] w-[18px] -translate-x-1/2 items-center justify-center rounded border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-7 coarse:w-7"
+              class="absolute bottom-1 flex h-[18px] w-[18px] -translate-x-1/2 items-center justify-center rounded border touch-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-7 coarse:w-7"
               :class="joinSelected(m.id) ? 'border-selection bg-selection text-accent-on' : ['border-edge-strong bg-surface hover:bg-surface-hover hover:text-content', m.kind === 'cut' ? 'text-content-muted' : 'text-content']"
               :style="{ left: m.at + 'px', zIndex: 220 }"
               :title="m.title"
@@ -162,7 +162,8 @@
               :aria-pressed="joinSelected(m.id)"
               :data-join="m.id"
               :data-kind="m.kind"
-              @click.stop="pick(byId[m.id], 'transition')"
+              @pointerdown="onJoinDown($event, m.id)"
+              @click.stop="onJoinClick(m.id)"
             >
               <svg viewBox="0 0 10 10" class="h-2.5 w-2.5" aria-hidden="true"><path :d="JOIN_SHAPES[m.kind]" fill="currentColor" /></svg>
             </button>
@@ -267,8 +268,8 @@ import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, packRows, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
-  isBed, sourceTime, transitionOf, type Layout, type Side, type SlidePlan, type TrimPlan,
+  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
+  isBed, sourceTime, transitionOf, type Layout, type RollPlan, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
 import { fetchBeats, fetchPeaks, framesUrl } from './api'
@@ -496,7 +497,7 @@ function pick(it: TimelineItem | undefined, focus: 'transition' | null = null) {
 
 // ---- dragging: trims and moves --------------------------------------------------------
 
-interface TrimDrag { kind: 'trim'; id: string; side: Side; plan: TrimPlan; layout: Layout }
+interface TrimDrag { kind: 'trim'; id: string; side: Side; plan: TrimPlan; layout: Layout; roll?: boolean }
 interface MoveDrag { kind: 'move'; id: string; dt: number; order: string[] | null; index: number; layout: Layout }
 interface SlideDrag { kind: 'slide'; id: string; plan: SlidePlan; layout: Layout }
 const drag = shallowRef<TrimDrag | MoveDrag | SlideDrag | null>(null)
@@ -578,6 +579,47 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
     const f = 1 / doc.fps
     editor.seek(side === 'end' ? Math.max(at.start, at.start + at.duration - f) : at.start)
   })
+}
+
+/** Drag a join: the cut moves, the shots around it make up for it, and the rest of the video stays where it is. */
+function onJoinDown(e: PointerEvent, id: string) {
+  if (e.button !== 0) return
+  const main = rows.value.main
+  const i = main.findIndex(m => m.id === id)
+  const doc = state.timeline
+  const el = scrollerRef.value
+  if (i < 1 || !doc || !el) return
+  e.stopPropagation()
+  const [out, into] = [main[i - 1], main[i]]
+  const x0 = e.clientX + el.scrollLeft
+  let roll: RollPlan | null = null
+  listen(e.currentTarget as HTMLElement, e.pointerId, ev => {
+    const dx = ev.clientX + el.scrollLeft - x0
+    if (!drag.value && Math.abs(dx) < 4) return
+    if (!drag.value) editor.player.value?.pause()
+    const dt = snapped(into.start + dx / pps.value, [state.t, ...beatStops.value]) - into.start
+    roll = planRoll(out, into, dt, doc.fps)
+    const durations = { [out.id]: roll.out.duration, [into.id]: roll.into ? roll.into.duration : into.duration - roll.moved }
+    drag.value = { kind: 'trim', id: out.id, side: 'end', plan: roll.out, layout: previewLayout(doc, { durations }), roll: true }
+    showEdge(out, 'end', roll.out)
+  }, () => {
+    const d = drag.value
+    endDrag()
+    if (!d) return
+    swallowClick()
+    const plan = roll
+    if (!plan || Math.abs(plan.moved) < 0.5 / doc.fps) return
+    editor.edit(e2 => [[out, plan.out], [into, plan.into]].reduce((next, pair) => {
+      const [it, trim] = pair as [TimelineItem, TrimPlan | null]
+      return Object.entries(trim?.edits || {}).reduce((n, [key, value]) =>
+        (key === 'freeze' && !value && !(it as VisualItem).freeze ? n : setOverride(n, it.id, key as OverrideKey, value as any)), next)
+    }, e2))
+    editor.seek(into.start + plan.moved)
+  })
+}
+function onJoinClick(id: string) {
+  if (suppressClick) { suppressClick = false; return }
+  pick(byId.value[id], 'transition')
 }
 
 /** `t`, or the first of `stops` close to it on the strip. The playhead comes first; beats catch where they are far enough apart. */
@@ -1002,6 +1044,11 @@ const readout = computed(() => {
   const it = byId.value[d.id]
   if (!it) return null
   const change = d.plan.duration - it.duration
+  if (d.roll) {
+    const at = d.layout.at[d.id]
+    const cut = at.start + at.duration
+    return { text: `Cut at ${formatClock(cut, true)}`, style: { left: `${x(cut) + 14}px`, zIndex: '240' } }
+  }
   const sign = change > 0 ? '+' : change < 0 ? '−' : ''
   let text = `${formatSeconds(d.plan.duration)} (${sign}${formatSeconds(Math.abs(change))})`
   if (d.plan.freeze > 0) text += ` · last frame held ${formatSeconds(d.plan.freeze)}`

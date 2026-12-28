@@ -449,6 +449,28 @@ export function planTrim(item: TimelineItem, side: Side, dt: number, fps: number
   }
 }
 
+/** A cut moved by `dt`: what one shot gains the other loses, and everything else stays where it is. */
+export interface RollPlan { moved: number; out: TrimPlan; into: TrimPlan | null }
+export function planRoll(out: TimelineItem, into: TimelineItem, dt: number, fps: number): RollPlan {
+  const held = (it: TimelineItem) => Math.max(0, Number((it as VisualItem).freeze) || 0)
+  // How far one end goes without holding a frame that was not held before.
+  const reach = (it: TimelineItem, side: Side, d: number) => {
+    const plan = planTrim(it, side, d, fps)
+    const by = plan.duration - it.duration
+    return side === 'end' ? by - Math.max(0, plan.freeze - held(it)) : -by
+  }
+  let moved = reach(out, 'end', dt)
+  if ((into as VisualItem).until) return { moved, out: planTrim(out, 'end', moved, fps), into: null }
+  const start = reach(into, 'start', moved)
+  if (moved < 0 && start > moved + 1e-6) {
+    // It is used from its first frame on: it makes up for it at its end, so that the next cut stays.
+    moved = 0 - reach(into, 'end', -moved)
+    return { moved, out: planTrim(out, 'end', moved, fps), into: planTrim(into, 'end', -moved, fps) }
+  }
+  moved = start
+  return { moved, out: planTrim(out, 'end', moved, fps), into: planTrim(into, 'start', moved, fps) }
+}
+
 /** Sounds and words: what can be slid along the video, and pulled at either end. */
 export function canSlide(item: TimelineItem): boolean {
   return item.kind === 'audio' || item.kind === 'text'

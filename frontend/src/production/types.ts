@@ -120,6 +120,8 @@ interface ItemBase {
 }
 
 export interface VisualItem extends ItemBase {
+  /** It ends at a time of the video, whatever comes before it. */
+  until?: boolean
   kind: 'clip' | 'still'
   slot: string
   take: string

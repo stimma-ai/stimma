@@ -1746,10 +1746,19 @@ const agentChatId = computed(() => chat.value?.id === chatId.value && !props.emb
   && !chat.value?.flow_id && !chat.value?.generation_settings?.mcp_origin ? chatId.value : null)
 const { agents, parent: agentParent, panelId: agentPanelId, stopping: stoppingAgents, stop: stopAgentTask } = useChatAgents(agentChatId)
 const items = ref([])
+// False while a transcript loads: its newest artifact opens then, and one that was asked for after it.
+let transcriptLoaded = false
 // Artifact stage: standalone chats only (see props.embedded guard in template
 // and sendMessage). Instantiated unconditionally — cheap when there's no
 // artifact in the chat — so embedded usage never has to special-case it.
-const artifactStage = useArtifactStage(chatId, items, { publishPin: !narrow.value })
+const artifactStage = useArtifactStage(chatId, items, {
+  publishPin: !narrow.value,
+  hold: (assetId) => {
+    if (narrow.value || !videoEditorOnScreen.value) return false
+    if (transcriptLoaded) addToast('There is something new to look at', 'info', 8000, { label: 'Open', onClick: () => void artifactStage.openOnAsset(assetId) })
+    return true
+  },
+})
 // Small in the dock there's no stage; the chat's pinned revision (if the full
 // view is on an older one) is what chips show as current and what a
 // follow-up edits.
@@ -2245,7 +2254,6 @@ function expandToFull(intent = null) {
   router.push({ name: 'chat', params: { id: chatId.value } })
 }
 // Opened full size from the dock at an artifact: show it.
-let transcriptLoaded = false
 function applyStageIntent() {
   if (props.docked || props.agentPanel || chatId.value == null) return
   const intent = takeStageIntent(chatId.value)
@@ -7480,6 +7488,7 @@ watch(() => route.params.id, (newId) => {
     // Update chatId - subscriptions and liveState queue follow per-chat automatically
     chatId.value = parsed
     loading.value = true
+    transcriptLoaded = false
     items.value = []
     // The composer follows this chat's saved draft; other drafts stay intact.
     // Reset agent state for new chat.
@@ -7493,6 +7502,8 @@ watch(() => route.params.id, (newId) => {
       // Sync agent status for the new chat
       syncAgentStatus()
       checkPendingMedia()
+      transcriptLoaded = true
+      applyStageIntent()
     })
   }
 })

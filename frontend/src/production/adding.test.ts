@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
-import { beatTimes, canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import { beatTimes, canSlide, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
 
 const clip = (over: Partial<VisualItem> = {}): VisualItem => ({
@@ -264,4 +264,16 @@ test('another clip goes only into the part it was put in', () => {
   const e = swapClip(d, clip({ id: 'a-2' }), 77)(emptyEdits())
   const own = e.overrides['a-2'].slot as string
   assert.deepEqual([e.clips?.[own], e.takes[own], e.takes.stalls], [[3, 77], 't2', undefined])
+})
+
+test('a cut moves by itself', () => {
+  const a = clip({ id: 'a', start: 0, src_in: 0, src_out: 2, duration: 2 }), b = clip({ id: 'b', start: 2, src_in: 1, src_out: 4 })
+  const later = planRoll(a, b, 0.5, 24)
+  assert.deepEqual([later.moved, later.out.duration, later.into!.duration, later.into!.edits.in_delta], [0.5, 2.5, 2.5, 0.5])
+  // From its first frame on, it lasts longer at its end instead: the cut after it stays.
+  const whole = planRoll(a, { ...b, src_in: 0, src_out: 3 }, -0.5, 24)
+  assert.deepEqual([whole.moved, whole.out.duration, whole.into!.duration, whole.into!.edits.out_delta], [-0.5, 1.5, 3.5, 0.5])
+  assert.equal(planRoll(a, { ...b, until: true }, 0.5, 24).into, null)
+  // No further than the clip goes.
+  assert.equal(planRoll(a, { ...b, src_in: 0, src_out: 5, duration: 5 }, -0.5, 24).moved, 0)
 })
