@@ -4273,7 +4273,7 @@ const ridingControls = computed(() => {
 
 /** A part of the open video goes into the next message, with words for it when none are written yet. */
 function referVideoItem({ ask, ...reference }) {
-  useFlowReferences(chatId).add(reference)
+  if (reference.refKey) useFlowReferences(chatId).add(reference)
   if (ask && !messageInput.value.trim()) messageInput.value = ask
   // On a phone the message is on another screen.
   if (isCompact.value) artifactStage.close()

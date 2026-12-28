@@ -145,7 +145,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   saved: [result: SavedVersion]
-  refer: [reference: ReturnType<typeof referenceFor> & { ask?: string }]
+  /** A part of the video for the next message, a ready request, or both. */
+  refer: [reference: Partial<ReturnType<typeof referenceFor>> & { ask?: string }]
   /** Back to the conversation. */
   chat: []
 }>()
@@ -377,6 +378,7 @@ const addActions = computed(() => [
   { id: 'title', label: 'Title', action: () => editor.addWords('title') },
   { id: 'caption', label: 'Caption', action: () => editor.addWords('caption') },
   { id: 'end', label: editor.state.timeline?.end_fade ? 'No fade at the end' : 'Fade out at the end', action: () => { editor.setEndFade(editor.state.timeline?.end_fade ? 0 : 1); editor.goTo(Math.max(0, (state.timeline?.duration || 0) - 1)) } },
+  { id: 'ask-music', label: 'Ask for music', action: () => emit('refer', { ask: 'Make some music that fits this video and put it under it.' }) },
   { id: 'sound', label: 'Music or sound…', action: () => pickClips('audio', ids => editor.addSound(ids[0])) },
 ])
 // New words are typed at once.
