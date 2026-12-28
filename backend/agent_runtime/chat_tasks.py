@@ -77,6 +77,21 @@ async def begin(session, chat, item, *, requester_id=None, requested_model=None)
     return task
 
 
+async def retry(session, chat):
+    """Retry the failed brief for the same requester, preserving its failure record."""
+    previous = await session.scalar(select(ChatTask).where(
+        ChatTask.chat_id == chat.id, ChatTask.deleted_at.is_(None)).order_by(ChatTask.id.desc()).limit(1))
+    if not previous or previous.status != "failed":
+        return False
+    task = ChatTask(chat_id=chat.id, requester_id=previous.requester_id, start_item_id=previous.start_item_id,
+                    requested_model=chat.model_slug, model_slug=chat.model_slug)
+    session.add(task)
+    await session.flush()
+    session.add(inputs.new(chat.id, "continuation", f"agent-retry-{task.id}",
+                           {"text": "Please respond to the conversation above."}))
+    return True
+
+
 def describe(task):
     return {
         "task_id": task.id, "child_chat_id": task.chat_id, "requester_id": task.requester_id,
@@ -236,6 +251,11 @@ async def _finish(session, chat, task, status, result, *, wake=True, recovering=
     if not await _transition(session, task, status=status, finished_at=datetime.utcnow(),
                              result=json.dumps(result), pause_id=None):
         return
+    if not wake:
+        # A cancelling tool gets the result directly. A waiting agent still
+        # needs a turn. Read only after claiming the write, in this transaction.
+        requester = await current(session, task.requester_id)
+        wake = requester is not None and requester.status == "waiting_for_children"
     await _announce(session, chat, task, wake=wake, recovering=recovering)
     return True
 
@@ -260,10 +280,28 @@ async def permission_card(session_maker, chat_id, card_id=None):
                 await changed(chat, task)
 
 
-async def _settle(session, chat, task, *, error=None, recovering=False):
+async def _has_work(session, chat_id):
     from agent.v2 import background
 
-    pending = await inputs.queued(session, chat.id)
+    return bool(await session.scalar(active().where(ChatTask.requester_id == chat_id).limit(1)) or
+                background.list_runs(chat_id, include_finished=False))
+
+
+async def background_stopped(session, chat_id, row):
+    """A stopped generation saves its receipt without waking the chat that ran it."""
+    task = await current(session, chat_id)
+    if not task or task.status != "waiting_for_children":
+        return
+    # This receipt stays in the transcript. Don't leave a queued turn that
+    # would keep the next cancellation waiting or fire on a server restart.
+    row.state = "dropped"
+    if await _has_work(session, chat_id) or any(r.id != row.id for r in await inputs.queued(session, chat_id)):
+        return
+    await _finish(session, await session.get(Chat, chat_id), task, "cancelled",
+                  {"summary": "The user stopped background work."})
+
+
+async def _settle(session, chat, task, *, error=None, recovering=False):
     pause = await admission.open_pause(session, chat.id)
     if pause is not None:
         if task.pause_id == pause.id:
@@ -280,15 +318,21 @@ async def _settle(session, chat, task, *, error=None, recovering=False):
     if error:
         await _finish(session, chat, task, "failed", {"summary": error}, recovering=recovering)
         return
-    if pending:
-        return
-    if (await session.scalar(active().where(ChatTask.requester_id == chat.id).limit(1)) or
-            background.list_runs(chat.id, include_finished=False)):
+    if await _has_work(session, chat.id):
+        if await inputs.queued(session, chat.id):
+            return
         if not await _transition(session, task, status="waiting_for_children"):
             return
+        # A cancellation can win the write after the first lookup. In that
+        # case there is no later completion to wake us. Recheck under the
+        # same SQLite write transaction used for the wait transition.
+        if await _has_work(session, chat.id):
+            await session.commit()
+            if not recovering:
+                await changed(chat, task)
+            return
+    if await inputs.queued(session, chat.id):
         await session.commit()
-        if not recovering:
-            await changed(chat, task)
         return
     result = await result_for(session, task)
     if recovering:
@@ -316,21 +360,16 @@ async def turn_over(actor, turn):
                     await _settle(session, chat, task, error=error.message if error else None)
 
 
-async def declined(chat):
-    if chat.parent_chat_id:
-        async with _db().async_session_maker() as session:
-            task = await current(session, chat.id)
-            if task:
-                await _finish(session, chat, task, "cancelled", {"summary": "Permission declined."})
-
-
-async def removed_pause(session, chat_id, pause_id):
+async def removed_pause(session, chat_id, pause_id, reason="The pending request was deleted."):
+    from . import chats
     if pause_id is None:
         return
     task = await current(session, chat_id)
-    if task and task.pause_id == pause_id:
-        chat = await session.get(Chat, chat_id)
-        await _finish(session, chat, task, "cancelled", {"summary": "The pending request was deleted."})
+    if task and task.pause_id in (None, pause_id):
+        await chats.actor(chat_id).stop(keep_generating=False, assignment_id=task.id,
+                                        cancel_reason=reason, stop_marker=False)
+        return True
+    return False
 
 
 async def stop_before_clear(session, chat_id):
@@ -408,7 +447,7 @@ async def cancel(task_id: int, requester_id: int, *, keep_generating=False):
         return describe(task)
 
 
-async def claim_cancel(chat_id: int, task_id: int):
+async def claim_cancel(chat_id: int, task_id: int, reason=None):
     """Under the child's queue lock, before Stop, so a late cancel can't hit a new turn."""
     from agent.v2.timers import end_timers, note_stop
     from agent.v2.tool_permission_gate import close_chat_requests
@@ -418,11 +457,7 @@ async def claim_cancel(chat_id: int, task_id: int):
         if task is None or task.id != task_id:
             return False
         chat = await session.get(Chat, chat_id)
-        # A parent using task_cancel gets the result directly. If a person stops
-        # the last child of a waiting agent, it needs a turn to finish its own job.
-        requester = await current(session, task.requester_id)
-        wake = requester is not None and requester.status == "waiting_for_children"
-        if not await _finish(session, chat, task, "cancelled", {"summary": "Cancelled."}, wake=wake):
+        if not await _finish(session, chat, task, "cancelled", {"summary": reason or "Cancelled."}, wake=bool(reason)):
             return False
         note_stop(chat_id)
         close_chat_requests(chat_id)

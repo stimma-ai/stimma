@@ -949,12 +949,12 @@ class ChatActor:
         return turn, was_running, not_run, fenced, queue_items
 
     async def stop(self, *, keep_generating: bool, stop_marker: bool = True,
-                   assignment_id: Optional[int] = None) -> bool:
+                   assignment_id: Optional[int] = None, cancel_reason: Optional[str] = None) -> bool:
         from core.profile_context import ProfileScope
 
         with ProfileScope(self.profile_id):
             async with self._queue_lock:
-                if assignment_id is not None and not await chat_tasks.claim_cancel(self.chat_id, assignment_id):
+                if assignment_id is not None and not await chat_tasks.claim_cancel(self.chat_id, assignment_id, cancel_reason):
                     return False  # A late cancel must never interrupt a subsequent assignment.
                 self._stop_seq += 1
                 turn, was_running, not_run, fenced, queue_items = await self._stop_locked(

@@ -3553,6 +3553,8 @@ async def retry_after_error(
             break
         deleted_ids.append(item.id)
         await session.delete(item)
+    from agent_runtime import chat_tasks, chats as runtime_chats
+    retry_assignment = deleted_ids and chat.parent_chat_id and await chat_tasks.retry(session, chat)
     if deleted_ids:
         await session.commit()
         for item_id in deleted_ids:
@@ -3560,6 +3562,10 @@ async def retry_after_error(
                 "chat_id": chat_id,
                 "item_id": item_id,
             })
+
+    if retry_assignment:
+        runtime_chats.signal(chat.id)
+        return {"success": True}
 
     from core.profile_context import get_current_profile
     asyncio.create_task(

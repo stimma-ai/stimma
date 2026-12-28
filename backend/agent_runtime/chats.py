@@ -108,6 +108,8 @@ async def deliver_notification(chat_id: int, note: dict, ws_manager, *, wake: bo
         item, row = add_notification(session, chat_id, note)
         await session.flush()
         row.source_item_id = item.id
+        if not wake and (note.get("task") or {}).get("stopped"):
+            await chat_tasks.background_stopped(session, chat_id, row)
         await session.commit()
         await session.refresh(item)
     if ws_manager is not None:
@@ -225,8 +227,7 @@ async def answer(session, ws_manager, chat, pause, request_item_id: Optional[int
     starts = await record(session, ws_manager, chat, pause, request_item_id, response)
     if starts:
         signal(chat.id)
-    else:
-        await chat_tasks.declined(chat)
+    elif not chat.parent_chat_id or not await chat_tasks.removed_pause(session, chat.id, pause.id, "Permission declined."):
         await ws_manager.broadcast("agent_stopped", {"chat_id": chat.id, "reason": "completed"})
 
 

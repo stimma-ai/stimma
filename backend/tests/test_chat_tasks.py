@@ -1,4 +1,5 @@
 """Persistent agents use actual profile databases, queue rows, routes and tools."""
+import asyncio
 import json
 
 import pytest
@@ -343,14 +344,15 @@ async def test_cancel_from_waiting_agents_panel_wakes_only_that_agent(db_session
         assert first.status == "completed" and signals == [child.id, parent.id]
 
 
-@pytest.mark.parametrize("action", ["delete", "range", "clear"])
+@pytest.mark.parametrize("action", ["delete", "range", "clear", "decline"])
 async def test_removing_an_open_request_ends_its_assignment(db_session, client, signals, action):
     async with db_session() as session:
         root = await make(session)
         child, task = await delegate(session, root)
+        leaf, subtask = await delegate(session, child)
         await session.execute(update(RuntimeInput).where(RuntimeInput.chat_id == child.id).values(state="consumed"))
-        pause = RuntimePause(chat_id=child.id, kind="ask_user", tool_name="ask_user", tool_use_id="q",
-                             args_json='{"question":"Which palette?"}', args_hash="h")
+        pause = RuntimePause(chat_id=child.id, kind="permission", tool_name="bash", tool_use_id="q",
+                             args_json='{"command":"uname -s"}', args_hash="h")
         card = ChatItem(chat_id=child.id, item_type="hitl_request", item_metadata='{"tool_call_id":"q"}')
         session.add_all([pause, card])
         await session.commit()
@@ -360,11 +362,17 @@ async def test_removing_an_open_request_ends_its_assignment(db_session, client, 
             response = await client.delete(f"/api/chats/items/{card.id}")
         elif action == "range":
             response = await client.post(f"/api/chats/{child.id}/items/{card.id}/delete-from-here")
+        elif action == "decline":
+            response = await client.post(f"/api/chats/{child.id}/human-response",
+                                         json={"request_item_id": card.id, "approved": False, "scope": "once"})
         else:
             response = await client.post(f"/api/chats/{child.id}/clear")
         assert response.status_code == 200
         await session.refresh(task)
         assert task.status == "cancelled"
+        await session.refresh(subtask)
+        assert subtask.status == "cancelled" and chats.actor(leaf.id).stopped
+        assert not await notices(session, child)
         assert [r.state for r in await notices(session, root)] == ["dropped", "queued"]
 
 
@@ -383,7 +391,6 @@ async def test_recovery_does_not_report_progress_as_a_final_result(db_session, s
 
 
 async def test_permission_inside_code_wakes_requester_and_closes_on_stop(db_session, signals, monkeypatch):
-    import asyncio
     from agent.v2 import tool_permission_gate as gate
 
     async def ask(*args):
@@ -408,3 +415,79 @@ async def test_permission_inside_code_wakes_requester_and_closes_on_stop(db_sess
         finally:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_cancel_during_wait_transition_does_not_strand_parent(db_session, signals, monkeypatch):
+    async with db_session() as session:
+        root = await make(session)
+        child, task = await delegate(session, root)
+        _, nested = await delegate(session, child)
+        transition = tasks._transition
+
+        async def race(db, row, **values):
+            if row.id == task.id and values.get("status") == "waiting_for_children":
+                assert (await tasks.cancel(nested.id, child.id))["status"] == "cancelled"
+            return await transition(db, row, **values)
+
+        monkeypatch.setattr(tasks, "_transition", race)
+        await finish(session, child, "Working on it.")
+        await session.refresh(nested)
+        assert nested.status == "cancelled"
+        assert task.finished_at or any(r.state == "queued" for r in await notices(session, child))
+
+
+async def test_retry_of_failed_revision_keeps_requester(db_session, client, signals, monkeypatch):
+    async with db_session() as session:
+        root, peer = await make(session), await make(session)
+        child, _ = await delegate(session, root)
+        await finish(session, child, "First.")
+        await tools.send(child.id, "Revise", session=session, chat_id=peer.id)
+        previous = await tasks.current(session, child.id)
+        await session.execute(update(RuntimeInput).where(RuntimeInput.chat_id == child.id).values(state="consumed"))
+        session.add(ChatItem(chat_id=child.id, item_type="error", message_text="Interrupted"))
+        await tasks._settle(session, child, previous, error="Interrupted")
+        called = asyncio.Event()
+        monkeypatch.setattr(ChatActor, "signal", lambda self: called.set())
+        assert (await client.post(f"/api/chats/{child.id}/retry")).status_code == 200
+        await asyncio.wait_for(called.wait(), 2)
+        retry = await tasks.current(session, child.id)
+        assert retry and retry.requester_id == peer.id and retry.id != previous.id
+        await finish(session, child, "Revised.")
+        assert len(await notices(session, peer)) == 2 and len(await notices(session, root)) == 1
+        assert previous.status == "failed" and json.loads(retry.result)["summary"] == "Revised."
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_stop_last_background_run_settles_assignment(db_session, client, signals, count):
+    from agent.v2 import background, service
+
+    async with db_session() as session:
+        root = await make(session)
+        child, task = await delegate(session, root)
+        finished = asyncio.Queue()
+
+        async def receipt(run, output):
+            await service._on_background_finished(run, output)
+            finished.put_nowait(run.id)
+
+        runs = [background.detach(
+            child.id, background.ForegroundRun(control=background.RunControl(session_maker=db_session), label="Generating"),
+            asyncio.create_task(asyncio.Event().wait()), reason="long", wake=True, on_finished=receipt,
+        ) for _ in range(count)]
+        try:
+            await finish(session, child, "Generating.")
+            signals.clear()
+            for run in runs:
+                await session.refresh(task)
+                assert task.status == "waiting_for_children" and not signals
+                assert (await client.post(f"/api/chats/{child.id}/background/{run.id}/cancel")).status_code == 200
+                assert run.control.stop_requested and not run.wake
+                run.task.cancel()
+                assert await asyncio.wait_for(finished.get(), 3) == run.id
+        finally:
+            for run in runs:
+                run.task.cancel()
+        await session.refresh(task)
+        assert task.status == "cancelled" and signals == [root.id]
+        assert len(await notices(session, root)) == 1
+        assert not await tasks.inputs.queued(session, child.id)
