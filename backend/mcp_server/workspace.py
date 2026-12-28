@@ -10,13 +10,24 @@ from sqlalchemy import select
 from database import Asset, AssetRevision, MediaItem
 from .access import access, McpError
 from .operations import Binding, present
-from utils.schema_media import map_media_leaves
+from utils.schema_media import map_media_leaves, media_kinds
 from core.logging import get_logger
 
 log = get_logger(__name__)
 
 query_binding = Binding("assets", "browse_assets", "asset")
 lineage_binding = Binding("media_files", "get_media_lineage_tree", "media")
+
+
+async def live_project_id(caller, ref, session):
+    from project_service import is_live_project
+
+    if ref is None:
+        return None
+    project_id = int(access.resolve(caller, ref, "project"))
+    if not await is_live_project(session, project_id):
+        raise McpError("not_found", "Project is unavailable.")
+    return project_id
 
 
 async def refresh_custom_tools():
@@ -50,6 +61,7 @@ def tool_version(descriptor):
             {
                 "parameters": descriptor.parameter_schema,
                 "output": descriptor.output_schema,
+                "tasks": task_types(descriptor),
                 "definition": (descriptor.metadata or {}).get("definition_version"),
             },
             sort_keys=True,
@@ -57,21 +69,28 @@ def tool_version(descriptor):
     ).hexdigest()
 
 
-async def tools_search(caller, query, task_type, offset, session):
+def task_types(tool):
+    types = getattr(tool, "task_types", None)
+    primary = getattr(tool, "task_type", None)
+    return list(types) if types else [primary] if primary else []
+
+
+async def tools_search(caller, query, task_type, offset, session, *, project_ref=None):
     from providers.registry import ProviderRegistry
     from agent.v2.permissions import get_stp_permission_decision
 
     await ProviderRegistry().wait_for_discovery()
     from database import Chat
 
+    chat = Chat(project_id=await live_project_id(caller, project_ref, session))
     await refresh_custom_tools()
     matches = []
     for tool_id, provider, tool in ProviderRegistry().list_all_tools():
-        if query.lower() not in (tool.name + " " + (tool.description or "")).lower():
+        if query.lower() not in (tool_id + " " + tool.name + " " + (tool.description or "")).lower():
             continue
-        if task_type and task_type not in (tool.task_types or [tool.task_type]):
+        if task_type and task_type not in task_types(tool):
             continue
-        if await get_stp_permission_decision(tool_id, Chat(), session) == "deny":
+        if await get_stp_permission_decision(tool_id, chat, session) == "deny":
             continue
         matches.append(
             {
@@ -79,7 +98,7 @@ async def tools_search(caller, query, task_type, offset, session):
                 "tool_id": tool_id,
                 "name": tool.name,
                 "description": tool.description,
-                "task_types": tool.task_types,
+                "task_types": task_types(tool),
                 "provider": provider.provider_name,
                 "status": provider.status.value,
             }
@@ -93,7 +112,7 @@ async def tools_search(caller, query, task_type, offset, session):
 
 
 async def tools_inspect(caller, ref, *, fields=None, refresh=False, include_options=False):
-    _, provider, tool = await tool_descriptor(caller, ref)
+    tool_id, provider, tool = await tool_descriptor(caller, ref)
     if refresh:
         from providers.registry import ProviderRegistry
         await ProviderRegistry().refresh_tools(provider.provider_id, force_refresh=True)
@@ -115,50 +134,79 @@ async def tools_inspect(caller, ref, *, fields=None, refresh=False, include_opti
         schema = compact(schema)
     return {
         "tool_ref": ref,
+        "tool_id": tool_id,
+        "task_types": task_types(tool),
         "name": tool.name,
         "description": tool.description,
         "schema_version": tool_version(tool),
         "parameter_schema": schema,
         "output_schema": tool.output_schema,
         "status": provider.status.value,
-        "media_inputs": "For media inputs use media:<opaque-reference> returned by Stimma, never a server path.",
+        "media_inputs": "For pickers, file inputs and x-media fields (including keyframes), use an asset, revision or media ref from Stimma. Inputs are pinned when the job is accepted.",
     }
 
 
-async def tool_parameters(caller, descriptor, parameters, session):
+def media_input(prop):
+    return any(media_kinds(node) or "x-accept-media" in node or node.get("format") == "file-path"
+               for node in (prop, prop.get("items") or {}))
+
+
+def previous_input(descriptor, field, reference):
+    prop = descriptor.parameter_schema.get("properties", {}).get(field, {})
+    if not media_input(prop):
+        raise McpError("invalid_arguments", "Previous output must bind to a declared media parameter.")
+    return [reference] if prop.get("type") == "array" else reference
+
+
+async def tool_parameters(caller, descriptor, parameters, session, *, pin=False, from_previous=None):
     # Provider schemas retain their own types, so validate what the assistant
     # sent (refs are strings) before media fields are swapped for what the
     # executor wants. Only fields the schema marks as media inputs resolve
     # refs; arbitrary paths or URLs are never accepted.
     import jsonschema
 
-    jsonschema.validate(parameters, descriptor.parameter_schema)
+    props = descriptor.parameter_schema.get("properties") or {}
+    # The SDK also understands internal arguments and nested call wrappers.
+    # Only the advertised provider parameters belong at this boundary.
+    if any(key not in props or key.startswith("_") or key == "params_from"
+           or (key in ("inputs", "parameters") and isinstance(value, dict))
+           for key, value in parameters.items()):
+        raise McpError("invalid_arguments", "Use only parameters declared by tools_inspect.")
+    check = parameters
+    if from_previous:
+        if from_previous in parameters:
+            raise McpError("invalid_arguments", "Omit the parameter supplied by input_from_previous.")
+        check = {**parameters, from_previous: previous_input(descriptor, from_previous, "media:previous")}
+    jsonschema.validate(check, descriptor.parameter_schema)
+
+    async def resolve(ref, prop, path):
+        media = await media_row(caller, ref, session)
+        if pin:
+            return access.ref(caller, "media", media.id)
+        if media_kinds(prop) or media_kinds(prop.get("items")):
+            # Scalar file pickers can require a string. The queue resolves
+            # both integer and digit-string library IDs, retaining lineage.
+            if len(path) == 1 and prop.get("type") == "string":
+                return str(media.id)
+            return media.id
+        return str(media.file_path)
+
     result = dict(parameters)
-    for name, schema in (descriptor.parameter_schema.get("properties") or {}).items():
-        if name not in result:
+    for name, prop in props.items():
+        if result.get(name) is None or not media_input(prop):
             continue
-        picker = schema.get("x-control") == "image_picker"
-        if "x-accept-media" not in schema and not picker:
+        if prop.get("x-media") is not None or (prop.get("items") or {}).get("x-media") is not None:
             continue
         many = isinstance(result[name], list)
         values = result[name] if many else [result[name]]
-        resolved = []
-        for ref in values:
-            media = await media_row(caller, ref, session)
-            # Image pickers take library media ids (exact lineage); other
-            # media fields take the file path the provider reads.
-            resolved.append(media.id if picker else str(media.file_path))
+        resolved = [await resolve(ref, prop, (name,)) for ref in values]
         result[name] = resolved if many else resolved[0]
-
-    # Media nested in structured params (`x-media` leaves, e.g. keyframes[].media)
-    # resolve to library ids, like image pickers, so lineage stays exact.
-    async def resolve_leaf(ref, _leaf, _path):
-        return (await media_row(caller, ref, session)).id
-
-    return await map_media_leaves(result, descriptor.parameter_schema, resolve_leaf)
+    return await map_media_leaves(result, descriptor.parameter_schema, resolve)
 
 
 async def media_row(caller, reference, session, *, preview_only=False):
+    if not isinstance(reference, str):
+        raise McpError("invalid_arguments", "Use a signed asset, revision or media reference.")
     kind = reference.split(":", 1)[0]
     ephemeral_run = None
     if kind == "context_media" and preview_only:
@@ -169,15 +217,17 @@ async def media_row(caller, reference, session, *, preview_only=False):
         asset = await session.get(
             Asset, int(access.resolve(caller, reference, "asset"))
         )
-        if not asset or asset.deleted_at:
+        if not asset or asset.deleted_at or asset.state != "active":
             raise McpError("not_found", "Asset is unavailable.")
         revision = await session.get(AssetRevision, asset.current_revision_id)
+        if not revision or revision.deleted_at:
+            raise McpError("not_found", "Revision is unavailable.")
         identifier = revision.primary_media_id
     elif kind == "revision":
         revision = await session.get(
             AssetRevision, int(access.resolve(caller, reference, "revision"))
         )
-        if not revision:
+        if not revision or revision.deleted_at:
             raise McpError("not_found", "Revision is unavailable.")
         identifier = revision.primary_media_id
     else:
@@ -195,6 +245,7 @@ async def media_row(caller, reference, session, *, preview_only=False):
 
 async def preview(caller, reference, session):
     from mcp.types import ImageContent, TextContent
+    from utils.query_builder import VIDEO_FORMATS
 
     row = await media_row(caller, reference, session, preview_only=True)
     path = Path(row.file_path)
@@ -203,7 +254,16 @@ async def preview(caller, reference, session):
             "preview_unavailable",
             "No inline preview for this format; download it with media_export.",
         )
-    if row.file_format.lower() in ("png", "jpg", "jpeg", "webp", "gif", "bmp"):
+    video = row.file_format.lower() in VIDEO_FORMATS
+    if video:
+        from fastapi import HTTPException
+        from productions.routes import frames_sprite
+
+        try:
+            path = Path((await frames_sprite(row.id, count=6, height=96, session=session)).path)
+        except HTTPException as exc:
+            raise McpError("preview_unavailable", "Could not read video frames. Use media_export for the clip.") from exc
+    if video or row.file_format.lower() in ("png", "jpg", "jpeg", "webp", "gif", "bmp"):
         from PIL import Image, ImageOps
 
         with Image.open(path) as source:
@@ -218,13 +278,15 @@ async def preview(caller, reference, session):
                 mimeType="image/jpeg",
             )
         ]
+    if row.file_format.lower() in ("stimmaset.json", "stimmagrid.json"):
+        from .documents import inspect
+
+        return await inspect(caller, {"ref": reference}, session)
     if row.file_format.lower() in (
         "svg",
         "md",
         "txt",
         "json",
-        "stimmaset.json",
-        "stimmagrid.json",
     ):
         if path.stat().st_size > 128 * 1024:
             raise McpError(
@@ -252,9 +314,75 @@ async def assets_get(caller, references, session):
     }
 
 
-async def catalog(caller, kind, offset, session):
+def saved_view(caller, row):
+    """Turn the desktop's browse filters into replayable assets_query arguments."""
+    view = row.to_dict()
+    filters = view.pop("filters")
+    args = {"sort_by": view["sort_by"]}
+    for name, key in {
+        "promptQuery": "prompt_query", "similarToText": "similar_to_text", "isImported": "is_imported",
+        "isUnused": "is_unused", "createdAfter": "created_after", "createdBefore": "created_before",
+        "showExpiring": "show_expiring", "excludeExpiring": "exclude_expiring",
+    }.items():
+        if filters.get(name) not in (None, ""):
+            args[key] = filters[name]
+    for name, key in {
+        "mediaTypes": "media_types", "excludedMediaTypes": "excluded_media_types",
+        "resolutions": "resolutions", "excludedResolutions": "excluded_resolutions",
+        "selectedTools": "tool_ids", "excludedTools": "excluded_tool_ids",
+    }.items():
+        if filters.get(name):
+            args[key] = ",".join(map(str, filters[name]))
+    if row.project_id is not None:
+        args["project_id"] = row.project_id
+    else:
+        membership = filters.get("projectMembership")
+        if membership in ("any", "none"):
+            args["has_project"] = membership == "any"
+        # Like SavedViewPage, keep project assets in views that predate this flag.
+        if not (filters.get("includeProjects", True) or filters.get("selectedProjects") or membership == "any"):
+            args["scope"] = "unfiled"
+    for prefix, excluded in (("selected", ""), ("excluded", "excluded_")):
+        for group, field in (("Tags", "tag_ids"), ("Markers", "marker_ids"), ("Projects", "project_ids")):
+            if group == "Projects" and row.project_id is not None:
+                continue
+            ids = filters.get(prefix + group)
+            if ids:
+                args[excluded + field] = ids
+        folders = filters.get(prefix + "Folders")
+        if folders:
+            args[excluded + "source_refs"] = [
+                access.ref(caller, "source", hashlib.sha256(path.encode()).hexdigest()) for path in folders
+            ]
+    if filters.get("madeWith"):
+        args["element_ids"] = filters["madeWith"]
+    for name, key in (("similarTo", "similar_to"), ("similarFaceTo", "similar_face_to")):
+        ids = filters.get(name)
+        if ids:
+            args[key] = [access.ref(caller, "media", mid) for mid in (ids if isinstance(ids, list) else [ids])]
+    return {**view, "filters": args}
+
+
+async def catalog(caller, kind, offset, session, *, project_ref=None, query=None):
     from database import Marker, Tag, SavedView
     from config import get_settings
+
+    if project_ref is not None and kind not in ("elements", "saved_views", "implicit_markers"):
+        raise McpError("invalid_arguments", "Only elements, saved views and implicit markers accept project_ref.")
+    if query is not None and kind != "elements":
+        raise McpError("invalid_arguments", "Only elements accept a catalog query.")
+    project_id = await live_project_id(caller, project_ref, session)
+    if kind == "elements":
+        from elements.bundle import list_elements
+
+        items = await list_elements(session, query=query, project_id=project_id, limit=offset + 101)
+        return {"items": present(caller, items[offset:offset + 100]),
+                "next_offset": offset + 100 if len(items) > offset + 100 else None}
+    if kind == "implicit_markers":
+        from routes.assets import get_available_implicit_markers
+
+        markers = await get_available_implicit_markers(state="active", project_id=project_id, session=session)
+        return {"items": present(caller, markers["markers"][offset:], "marker")}
 
     if kind == "sources":
         profile = get_settings().get_profile(caller.profile_id)
@@ -280,26 +408,19 @@ async def catalog(caller, kind, offset, session):
             ]
         }
     if kind == "formats":
+        from upload_service import UploadService
+        from utils.query_builder import VIDEO_FORMATS
+        from productions.switch import productions_enabled
+
+        from .server import content_variants, variants_by
+
+        enabled = await productions_enabled(session)
         return {
-            "upload": [
-                "png",
-                "jpg",
-                "jpeg",
-                "webp",
-                "gif",
-                "svg",
-                "mp4",
-                "webm",
-                "mov",
-                "avi",
-                "mkv",
-                "mp3",
-                "wav",
-                "flac",
-                "aac",
-                "m4a",
-                "ogg",
+            "productions_enabled": enabled,
+            "content_update": [
+                name for name in variants_by(content_variants, "format") if enabled or name != "video"
             ],
+            "upload": sorted(ext.lstrip(".") for ext in UploadService.ALLOWED_EXTENSIONS),
             "download": ["original", "bundle"],
             "preview": [
                 "png",
@@ -311,17 +432,23 @@ async def catalog(caller, kind, offset, session):
                 "md",
                 "txt",
                 "json",
+                "bmp",
+                "stimmaset.json",
+                "stimmagrid.json",
+                *sorted(VIDEO_FORMATS),
             ],
         }
     model = {"markers": Marker, "tags": Tag, "saved_views": SavedView}[kind]
     query = select(model)
     if kind == "saved_views":
         query = query.where(SavedView.deleted_at.is_(None))
+        if project_id is not None:
+            query = query.where(SavedView.project_id == project_id)
     rows = list((await session.scalars(query.order_by(model.id).offset(offset).limit(100))).all())
     return {
         "items": present(
             caller,
-            [row.to_dict() for row in rows],
+            [saved_view(caller, row) if kind == "saved_views" else row.to_dict() for row in rows],
             {"markers": "marker", "tags": "tag", "saved_views": "view"}[kind],
         ),
         "next_offset": offset + 100 if len(rows) == 100 else None,
@@ -366,6 +493,7 @@ async def execute_tools(caller, args, session, chat, job):
             "tool_ref": args["tool_ref"],
             "schema_version": args["schema_version"],
             "parameters": p,
+            "task_type": args.get("task_type"),
             "prompt_handling": prompt_handling,
         }
         for p in (args.get("batch") or [args["parameters"]])
@@ -396,20 +524,26 @@ async def execute_tools(caller, args, session, chat, job):
                     "missing_input", "The previous step did not produce media."
                 )
             field = step["input_from_previous"]
-            schema = descriptor.parameter_schema.get("properties", {}).get(field, {})
-            if "x-accept-media" not in schema:
-                raise McpError(
-                    "invalid_arguments",
-                    "Previous output must bind to a declared media parameter.",
-                )
-            raw[field] = [previous] if schema.get("type") == "array" else previous
+            raw[field] = previous_input(descriptor, field, previous)
+        previous = None
         parameters = await tool_parameters(caller, descriptor, raw, session)
         parameters.update(step.get("prompt_handling") or {})
         try:
-            output = await sdk._dispatch_tool(tool_id, _params_dict=parameters)
+            mode = {"_task_type": step["task_type"]} if step.get("task_type") else {}
+            output = await sdk._dispatch_tool(tool_id, _params_dict=parameters, **mode)
             if isinstance(output, ToolResult):
                 result = output
-                saved = await sdk.library.save(output)
+                if args.get("target_asset_ref") and index == len(steps) - 1:
+                    from .content import save_generated_revision
+
+                    saved = await save_generated_revision(caller, args, session, sdk, result)
+                else:
+                    saved = await sdk.library.save(output)
+                    if saved.get("asset_id"):
+                        saved["revision_id"] = await session.scalar(select(AssetRevision.id).where(
+                            AssetRevision.primary_media_id == saved["media_id"],
+                            AssetRevision.asset_id == saved["asset_id"],
+                        ))
                 previous = access.ref(caller, "media", saved["media_id"])
                 output = present(caller, saved, "asset")
                 # What was sent when it differs from what was written, and with vary,

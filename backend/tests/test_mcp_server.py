@@ -192,15 +192,17 @@ async def mcp_app(test_app):
         await session.commit()
     test_app.include_router(router)
     test_app.mount("/mcp", Gateway())
-    ready, stop = asyncio.Event(), asyncio.Event()
+    ready, stop = asyncio.get_running_loop().create_future(), asyncio.Event()
 
     async def owner():
         async with lifespan():
-            ready.set()
+            ready.set_result(None)
             await stop.wait()
 
     task = asyncio.create_task(owner())
-    await ready.wait()
+    await asyncio.wait((ready, task), return_when=asyncio.FIRST_COMPLETED)
+    if task.done():
+        await task  # Surface startup failures instead of waiting forever.
     yield test_app
     stop.set()
     await task
@@ -971,6 +973,7 @@ async def test_tool_permission_ask_is_allow_over_mcp_and_deny_holds(mcp_http, mo
 
 async def test_surface_is_the_product_surface(mcp_app):
     """Creative documents are available through content families alongside generation."""
+    import jsonschema
     from mcp_server.server import catalog
 
     offered = catalog()
@@ -981,11 +984,12 @@ async def test_surface_is_the_product_surface(mcp_app):
         assert gone not in offered, gone
     actions = lambda n: {v["properties"]["action"]["const"] for v in offered[n].inputSchema["oneOf"]}
     assert actions("collections_update") == {"create", "update", "trash", "restore", "section_create", "section_update", "section_delete", "section_reorder", "add", "remove", "move"}
-    assert actions("chats_update") == {"update", "trash"}
+    assert actions("chats_update") == {"update", "trash", "restore"}
     assert actions("projects_update") == {"create", "update"}
     assert "markers" in actions("assets_update") and "promote" not in actions("assets_update")
     for tool in offered.values():
         assert "profile_locked" not in tool.description
+        jsonschema.validators.validator_for(tool.inputSchema).check_schema(tool.inputSchema)
     assert len(offered) <= 30
 
 
@@ -1369,6 +1373,10 @@ async def test_request_key_errors_follow_selected_action_and_hide_large_enums(mc
     assert 'const "update"' not in missing['message']
     missing_content = body(await rpc(mcp_http, 'content_update', {'format': 'markdown', 'text': 'hello'}))
     assert 'request_key' in missing_content['message']
+    bad = body(await rpc(mcp_http, "content_get", {"action": "unknown"}))
+    assert all(key in bad["message"] for key in ("inspect", "revisions", "print_help", "video_check"))
+    bad = body(await rpc(mcp_http, "content_update", {"format": "unknown"}))
+    assert all(key in bad["message"] for key in ("video", "print", "element", "sheet", "markdown"))
     try:
         jsonschema.validate('bad', {'enum': [f'model-{i}' for i in range(10000)]})
     except jsonschema.ValidationError as exc:
@@ -1388,6 +1396,7 @@ async def test_creative_containers_roundtrip_and_revision_guards(mcp_http):
         content = body(await rpc(mcp_http, 'content_get', {'ref': refs['asset_ref']}))
         assert len(content['members']) == 4, content
         assert all(member['ref'] == image['asset_ref'] for member in content['members'])
+        assert body(await rpc(mcp_http, "media_read", {"ref": refs["asset_ref"]})) == content
         revised = await save(format=kind, members=[image['asset_ref']] * 4, title='Revised',
                              target_asset_ref=refs['asset_ref'], expected_current_revision=refs['revision_ref'], **extras)
         assert revised['state'] == 'succeeded', revised
@@ -1397,6 +1406,10 @@ async def test_creative_containers_roundtrip_and_revision_guards(mcp_http):
         assert stale['result']['code'] == 'revision_conflict', stale
         versions = body(await rpc(mcp_http, 'content_get', {'action': 'revisions', 'ref': refs['asset_ref']}))
         assert len(versions['revisions']) == 2
+        restored = await save(format="restore", target_asset_ref=refs["asset_ref"],
+                              expected_current_revision=revised["result"]["revision_ref"], revision_ref=refs["revision_ref"])
+        current = body(await rpc(mcp_http, "content_get", {"ref": restored["result"]["asset_ref"]}))
+        assert current["members"] == content["members"]
     invalid = await save(format='grid', members=[image['asset_ref']], title='Wrong size',
                          row_headers=['a', 'b'], col_headers=['1'])
     assert invalid['state'] == 'failed' and 'Expected 2' in invalid['result']['message'], invalid

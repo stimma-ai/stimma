@@ -1,5 +1,6 @@
 """Saved-image transforms and structured-document writes, with revision guards."""
 
+from copy import deepcopy
 from pathlib import Path
 import json
 import uuid
@@ -10,21 +11,151 @@ from .access import access, McpError
 from .workspace import media_row
 
 
+async def prepare_job(caller, args, session):
+    """Capture exact inputs before returning a receipt, leaving the request fingerprint untouched."""
+    payload = deepcopy(args)
+    kind = payload["format"]
+
+    async def pinned(ref):
+        return access.ref(caller, "media", (await media_row(caller, ref, session)).id)
+
+    if "target_asset_ref" in payload:
+        access.resolve(caller, payload["target_asset_ref"], "asset")
+        if not payload.get("expected_current_revision"):
+            raise McpError("invalid_arguments", "Revising an Asset requires expected_current_revision.")
+        access.resolve(caller, payload["expected_current_revision"], "revision")
+        if kind == "video" or (kind == "print" and "program" not in payload):
+            payload.setdefault("source_ref", payload["expected_current_revision"])
+    elif "expected_current_revision" in payload:
+        raise McpError("invalid_arguments", "Supply target_asset_ref with expected_current_revision.")
+    for field in ("source_ref", "tile_ref"):
+        if field in payload:
+            payload[field] = await pinned(payload[field])
+    if "source_refs" in payload:
+        payload["source_refs"] = [await pinned(ref) for ref in payload["source_refs"]]
+    for entry in payload.get("files", []):
+        if "source_ref" in entry:
+            entry["source_ref"] = await pinned(entry["source_ref"])
+    if kind in ("set", "grid"):
+        payload["members"] = [await pinned(ref) for ref in payload["members"]]
+    elif kind == "package":
+        for member in payload.get("members", []):
+            member["ref"] = await pinned(member["ref"])
+    elif kind == "sprite":
+        from sprite_document import DOCUMENT_REF_FIELDS, ANIMATION_REF_FIELDS
+
+        document = payload["document"]
+        for obj, fields in [(document, DOCUMENT_REF_FIELDS)] + [
+            (entry, ANIMATION_REF_FIELDS) for entry in document["animations"]
+        ]:
+            for field in fields:
+                if field in obj:
+                    obj[field]["ref"] = await pinned(obj[field]["ref"])
+    elif kind == "print":
+        from .prints import pin_props
+
+        await pin_props(caller, payload, session)
+    elif kind == "video":
+        from .video import entries, require_enabled
+
+        await require_enabled(session)
+        for slot in payload.get("slots", {}).values():
+            for entry in entries(slot):
+                entry["ref"] = await pinned(entry["ref"])
+    elif kind == "join_video":
+        for entry in payload["segments"]:
+            entry["ref"] = await pinned(entry["ref"])
+        payload["source_refs"] = [entry["ref"] for entry in payload["segments"]]
+    elif kind == "sheet":
+        from .sheets import prepare
+
+        await prepare(caller, payload, session)
+    elif kind == "element":
+        for entry in payload.get("media_menu", []):
+            if entry["ref"].startswith("asset:"):
+                await media_row(caller, entry["ref"], session)
+            else:
+                entry["ref"] = await pinned(entry["ref"])
+    return payload
+
+
+async def revision_target(caller, args, session):
+    asset_id = int(access.resolve(caller, args["target_asset_ref"], "asset"))
+    expected = int(access.resolve(caller, args["expected_current_revision"], "revision"))
+    asset = await session.get(Asset, asset_id, populate_existing=True)
+    if not asset or asset.deleted_at or asset.state != "active" or asset.current_revision_id != expected:
+        raise McpError("revision_conflict", "The Asset changed. Inspect its current revision before retrying.")
+    return asset
+
+
+async def save_generated_revision(caller, args, session, sdk, result):
+    """Save the final tool result once, preserving it if the target moved during generation."""
+    from asset_association_service import attach_asset_to_project
+    from asset_service import create_asset_from_media, infer_asset_type, commit_revision
+
+    saved = await sdk.library._save_payload(result, materialize_asset=False)
+    await session.commit()
+    await session.execute(text("BEGIN IMMEDIATE"))
+    media = await session.get(MediaItem, saved["media_id"])
+    target = await session.get(Asset, int(access.resolve(caller, args["target_asset_ref"], "asset")), populate_existing=True)
+    expected = int(access.resolve(caller, args["expected_current_revision"], "revision"))
+    # Tool View retains a result even if it can no longer advance its input.
+    create = (not target or target.deleted_at is not None or target.state != "active"
+              or target.current_revision_id != expected or target.asset_type != infer_asset_type(media))
+    if create:
+        target = await create_asset_from_media(session, media_id=media.id, origin_type="generation_job")
+        revision = await session.get(AssetRevision, target.current_revision_id)
+        saved["warning"] = "The target changed or has a different type. The result was saved as a new asset."
+    else:
+        revision = await commit_revision(session, asset_id=target.id, media_id=media.id,
+                                         parent_revision_id=expected, note=args.get("note"))
+    if sdk.project_id is not None:
+        await attach_asset_to_project(session, sdk.project_id, target.id)
+    await session.commit()
+    await publish(caller, target.id, revision.id, media.id, sdk.project_id, create)
+    return {**saved, "asset_id": target.id, "revision_id": revision.id}
+
+
 async def update(caller, args, session, chat):
     from agent.v2.workspace import get_workspace_dir
     from agent.v2.tools.library import save_workspace_file
     from asset_service import commit_revision, create_asset_from_media, infer_asset_type
 
     if args['format'] == 'restore':
-        return await restore(caller, args, session)
+        return await restore(caller, args, session, chat.project_id)
+    target = await revision_target(caller, args, session) if args.get("target_asset_ref") else None
     folder = get_workspace_dir(chat.id, chat.project_id)
     folder.mkdir(parents=True, exist_ok=True)
     built_media = None
+    video_draft = None
+    details = {}
     source = None
     if args.get("source_ref"):
         source = await media_row(caller, args["source_ref"], session)
     passthrough = args["format"] == "file" or (args["format"] == "image" and not args["transforms"])
-    if args['format'] in ('set', 'grid', 'package', 'sprite', 'export'):
+    if args["format"] == "element":
+        from .elements import save_element
+
+        return await save_element(caller, args, session, chat, folder, target)
+    if args["format"] == "print":
+        from .documents import sdk_for
+        from .prints import render
+
+        built_media, details = await render(caller, args, session, sdk_for(session, chat, folder), source)
+    elif args["format"] == "sheet":
+        from .sheets import save_sheet
+
+        built_media, details = await save_sheet(caller, args, session, chat, target)
+    elif args["format"] in ("video", "join_video"):
+        from .documents import sdk_for
+        from .video import render, join
+
+        sdk = sdk_for(session, chat, folder)
+        if args["format"] == "video":
+            built_media, details, video_draft = await render(caller, args, session, sdk)
+        else:
+            path, details = await join(caller, args, session, sdk)
+    elif args['format'] in ('set', 'grid', 'package', 'sprite', 'export'):
         from .documents import build
         try:
             built_media, path = await build(caller, args, session, chat, folder)
@@ -165,29 +296,24 @@ async def update(caller, args, session, chat):
             session.add(MediaLineage(media_id=media.id, source_media_id=mid, source_order=index, task_type="edit", relationship_type="derived"))
         await propagate_tool_lineage(session, media.id, source_ids, own_tool_id=media.tool_id)
         result = {"media_id": media.id}
-    from container_service import infer_structured_member_specs, populate_container_revision_members
+    from container_service import CONTAINER_TYPES, infer_structured_member_specs, populate_container_revision_members
     created_media = await session.get(MediaItem, result['media_id'])
-    is_container = created_media.file_format in ('stimmaset.json', 'stimmagrid.json', 'stimmapackage', 'stimmasprite.json')
+    is_container = infer_asset_type(created_media) in CONTAINER_TYPES
     if args.get("target_asset_ref"):
-        asset_id = int(access.resolve(caller, args["target_asset_ref"], "asset"))
-        expected = int(
-            access.resolve(caller, args["expected_current_revision"], "revision")
-        )
-        asset = await session.get(Asset, asset_id, populate_existing=True)
-        if not asset or asset.deleted_at or asset.current_revision_id != expected:
-            raise McpError(
-                "revision_conflict",
-                "The Asset changed. The new content has not replaced its current revision.",
-            )
+        asset = await revision_target(caller, args, session)
         if asset.asset_type != infer_asset_type(created_media):
             raise McpError("invalid_arguments", "A revision must retain the Asset type; create a new Asset for a different type.")
         revision = await commit_revision(
             session,
             asset_id=asset.id,
             media_id=result["media_id"],
-            parent_revision_id=expected,
+            parent_revision_id=asset.current_revision_id,
             note=note or "Edited by a connected assistant",
         )
+        if video_draft is not None:
+            from .video import clear_rendered_draft
+
+            await clear_rendered_draft(session, asset.id, video_draft)
     else:
         asset = await create_asset_from_media(
             session, media_id=result["media_id"], title=args.get("title") or (json.loads(created_media.raw_metadata or "{}").get("title") if is_container else None), origin_type="mcp_edit"
@@ -212,47 +338,44 @@ async def update(caller, args, session, chat):
         )):
             owner.deleted_at = datetime.utcnow()
     await session.commit()
+    refs = await publish(caller, asset.id, revision.id, result["media_id"], chat.project_id, not args.get("target_asset_ref"))
+    return {**refs, **details}
+
+
+async def publish(caller, asset_id, revision_id, media_id, project_id, created):
     from utils.websocket import ws_manager
 
     await ws_manager.broadcast(
-        "asset_current_revision_changed" if args.get("target_asset_ref") else "asset_created",
-        {"asset_id": asset.id, "revision_id": revision.id, "media_id": result["media_id"]},
+        "asset_created" if created else "asset_current_revision_changed",
+        {"asset_id": asset_id, "revision_id": revision_id, "media_id": media_id},
     )
-    if chat.project_id is not None and not args.get("target_asset_ref"):
+    if project_id is not None:
         from project_service import broadcast_project_assets_changed
 
         await broadcast_project_assets_changed(
-            chat.project_id, asset_ids=[asset.id], media_ids=[result["media_id"]], action="added",
+            project_id, asset_ids=[asset_id], media_ids=[media_id], action="added",
         )
     return {
-        "asset_ref": access.ref(caller, "asset", asset.id),
-        "revision_ref": access.ref(caller, "revision", revision.id),
-        "media_ref": access.ref(caller, "media", result["media_id"]),
+        "asset_ref": access.ref(caller, "asset", asset_id),
+        "revision_ref": access.ref(caller, "revision", revision_id),
+        "media_ref": access.ref(caller, "media", media_id),
     }
 
 
-async def restore(caller, args, session):
+async def restore(caller, args, session, project_id):
     from asset_service import restore_revision_as_latest
-    from container_service import infer_structured_member_specs, populate_container_revision_members
-    from utils.websocket import ws_manager
-
-    asset_id = int(access.resolve(caller, args['target_asset_ref'], 'asset'))
-    expected = int(access.resolve(caller, args['expected_current_revision'], 'revision'))
     source_id = int(access.resolve(caller, args['revision_ref'], 'revision'))
     await session.commit()
     await session.execute(text('BEGIN IMMEDIATE'))
-    asset = await session.get(Asset, asset_id, populate_existing=True)
+    asset = await revision_target(caller, args, session)
+    asset_id = asset.id
     source = await session.get(AssetRevision, source_id)
-    if not asset or asset.deleted_at or asset.current_revision_id != expected:
-        raise McpError('revision_conflict', 'The Asset changed; inspect its current revision.')
     if not source or source.deleted_at or source.asset_id != asset_id:
         raise McpError('invalid_arguments', 'The revision must belong to this Asset.')
     revision = await restore_revision_as_latest(session, asset_id=asset_id, revision_id=source_id)
-    media = await session.get(MediaItem, revision.primary_media_id)
-    if asset.asset_type in ('set', 'grid', 'sprite', 'package'):
-        await populate_container_revision_members(session, container_asset_id=asset_id,
-            revision_id=revision.id, members=await infer_structured_member_specs(session, container_media=media))
+    if project_id is not None:
+        from asset_association_service import attach_asset_to_project
+
+        await attach_asset_to_project(session, project_id, asset_id)
     await session.commit()
-    await ws_manager.broadcast('asset_current_revision_changed', {'asset_id': asset_id, 'revision_id': revision.id, 'media_id': media.id})
-    return {'asset_ref': access.ref(caller, 'asset', asset_id), 'revision_ref': access.ref(caller, 'revision', revision.id),
-            'media_ref': access.ref(caller, 'media', media.id)}
+    return await publish(caller, asset_id, revision.id, revision.primary_media_id, project_id, False)

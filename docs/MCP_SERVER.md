@@ -39,10 +39,11 @@ The surface groups creative capabilities into a few tool families. External agen
 | `jobs_get`, `jobs_cancel`, `jobs_retry`, `interaction_respond` | Progress, cancellation, retries and answering permission or choice questions |
 | `agent_start`, `agent_continue` | Delegate creative work to Stimma's agent in a chat the connection created; such chats are tagged and shown as MCP-driven in the app |
 | `assets_query`, `assets_get`, `lineage_get`, `media_read`, `media_export` | Search, details with download links, provenance, inline previews, downloads |
-| `assets_update` | trash, restore, markers, tags, clear_expiration, add_to_project, remove_from_project |
-| `content_get`, `content_update` | Inspect, create and revise files, images, SVG, Markdown, layouts, sets, grids, sprites and packages; discover recipes, render/export documents, browse and restore revisions |
-| `catalog_get`, `projects_get`, `projects_update`, `collections_get`, `collections_update` | Markers, tags and sources; projects (create, update); collections with sections (create, update, trash, restore, section_create, section_update, section_delete, section_reorder, add, remove, move) |
-| `chats_get`, `chats_update` | List, read metadata, rename and trash chats. No chat contents, no messages into chats |
+| `assets_update` | Trash, restore, change markers and tags, clear expiration or change project membership individually or in bulk |
+| `content_get`, `content_update` | Inspect, create and revise editable videos, Prints, Elements, contact sheets, files, images, SVG, Markdown, layouts, sets, grids, sprites and packages. Check timelines, join clips, discover recipes, export files and restore versions |
+| `catalog_get` | Markers, tags, sources, skills, supported formats, saved views and Elements |
+| `projects_get`, `projects_update`, `collections_get`, `collections_update` | Project context and activity, asset membership, collections and sections |
+| `chats_get`, `chats_update` | Read chat metadata, rename, move, trash and restore chats |
 
 Deliberately not offered: Flow control, custom-tool authoring, arbitrary chat contents and forking, saved-view editing, presets, contextual media, entity search, stable selections, facets, permanent deletion, public sharing and shared-selection snapshots. Those are inside-Stimma activities. Existing permitted tools remain discoverable, including installed user tools; `catalog_get` can list saved views.
 
@@ -52,7 +53,30 @@ Deliberately not offered: Flow control, custom-tool authoring, arbitrary chat co
 
 Choose `tools_run` for a known operation and parameters; choose `agent_start` when Stimma should select tools and creatively iterate. The external assistant can supply business context from other connected systems in its brief.
 
-For library discovery, scope to a known project or inspect a collection first. `similar_to_text` searches visual appearance, `prompt_query` matches generation instructions. Tags, markers and collection sections can record explicit approval; visual similarity and recency cannot establish approval. Use `media_read` to inspect a shortlist.
+## Projects and library discovery
+
+Use `projects_get` with `action: "list"` for names and counts, `detail` for context, or
+`activity` for running work. Create a project with `projects_update`, then use its
+`project_ref` to update `memory`, `additional_instructions` or model choices. Pass the
+same ref to `tools_search` to see the tools allowed in that project, and to
+`tools_run`, `content_update` or `agent_start` to put work there.
+
+- `assets_query` and `chats_get` accept a `project_ref` or `scope: "unfiled"` for the
+  top level. Omitting both searches across projects. Use `chats_update` with
+  `action: "update"` and `project_ref` to move an idle chat, or set the ref to
+  `null` to move it out of a project.
+- `projects_get` and `collections_get` with `action: "for_asset"` and `asset_ref`
+  show membership. Inspect a collection's sections and use the returned asset
+  refs directly. `assets_update` with `remove_many_from_project` takes
+  `project_ref` and `asset_refs` and keeps the assets in the library.
+- `catalog_get` accepts `project_ref` for `elements`, `implicit_markers` and
+  `saved_views`. Pass a saved view's `filters` object to `assets_query`. Implicit
+  markers such as edited and expiring are computed by Stimma and are read-only.
+- Use `prompt_query` for generation instructions, `similar_to_text` for appearance,
+  and `similar_to` or `similar_face_to` with one to three asset, revision or media
+  refs for visual matches. Use `element_refs` for work made with specific Elements.
+  Check a shortlist with `media_read`. Tags, markers and collection sections can
+  record explicit approval. Similarity and recency cannot establish approval.
 
 There is no separate MCP budget, cumulative spend allocation or renewal protocol. Existing agent/runtime safeguards, tool permissions and cancellation remain in effect.
 
@@ -69,6 +93,71 @@ Work whose backend execution disappears is marked interrupted when recovered. Un
 Delegated results contain `outputs` (exact Asset, revision and Media refs explicitly shown as final), `summary` (the agent's closing message, including reported limitations), and `shortfalls` (reported errors and a missing-output-count notice when applicable). Intermediate displays are excluded. A later final revision of the same asset supersedes its earlier final display within the turn. A follow-up starts a new result for that turn. These receipts report work; they do not verify creative quality or approve deliverables. `succeeded` means execution ended.
 
 Poll `jobs_get` with `after` set to the previous `next_cursor` for incremental events. Stop polling at `succeeded`, `failed`, `cancelled`, `interrupted` or `control_changed`; respond to `input_required` using `interaction_respond`.
+
+Copy `job_ref`, `controller_version` and the current `interaction.interaction_ref`
+into `interaction_respond`. For a question, send `response.answer` or a zero-based
+`response.choice_indices` list with one index per question in order. For a tool
+permission, relay the user's decision as `response.approved`. It applies once.
+After a delegated turn completes, `agent_continue` can supply new `references`
+with a `ref`, `role` and `note`, including a reusable Element.
+
+## Video
+
+Use `media_read` to preview six frames from a clip and `media_export` for the
+original. To concatenate matching clips, call `content_update` with
+`format: "join_video"` and ordered `segments`. Each segment takes a `ref` and
+optional frame counts `trim_head`, `trim_tail` and `overlap`. The last field
+skips duplicate frames at the start of a continuation.
+
+When `workspace_get` reports `productions_enabled`, a video can also keep an
+editable program, named takes, titles, sound and timeline controls alongside its
+rendered MP4. `content_get` with `action: "video_help"` returns the program API.
+Check an edit without rendering by calling `content_get` with an object like this
+and replacing the placeholder with a clip's signed ref.
+
+```json
+{
+  "action": "video_check",
+  "program": "@production(width=1280, height=720, fps=24)\ndef build(p):\n    p.shot(\"opening\", \"wide\")",
+  "slots": {"wide": [{"ref": "<media_ref>", "label": "Day", "marks": {"door": 0.5}}]}
+}
+```
+
+Review the timeline and warnings. Replace `action` with `"format": "video"`, add
+`request_key` and call `content_update`. Poll `jobs_get` for the rendered asset.
+Inspect it with `content_get` and `ref` to retrieve the program, takes, saved
+edits, any desktop draft and the effective timeline.
+
+For the next cut, use `source_ref` to check or copy that version. To save a
+revision, pass `target_asset_ref` and `expected_current_revision`. They supply the
+base automatically. Omitted program and slots carry over. New takes append to
+each slot unless wrapped in `{"replace": [...]}`. Use `choose: {"wide": "t2"}`
+or a zero-based index. `edits.params` changes controls, `edits.order` sets the main
+track order and `edits.overrides` applies changes by item ID. For example,
+`{"opening": {"speed": 1.25, "mute": true}}` speeds up and mutes the opening shot.
+Trims and marks use seconds. Current drafts carry forward, while inspecting an
+older version shows that version's own edits.
+
+## Prints, Elements and contact sheets
+
+- For an editable Print, get `action: "print_help"` from `content_get` for a
+  Doodla example. Supply a drawing operation or `fonts` as `topic` for details.
+  Save with `format: "print"`, `program`, `props` and optional `palettes`.
+  Image controls take `{"ref": "<media_ref>"}` or a list of those objects.
+  Inspect the result for the source, control schema, dimensions and pins.
+  To re-render, supply a source or a guarded revision and only the changed
+  controls. Replaying image editor adjustments requires a connected app window.
+- Use `format: "element"` with `title`, `kind`, `description`, `instructions`,
+  `tags`, `loras` and `media_menu` as needed. Each menu entry has a stable `key`
+  and a `ref`. An asset ref follows later revisions. A media or revision ref
+  embeds the exact version. Choose a `cover_member_key` and put companion files
+  under `files/`. A revision preserves omitted fields and replaces the menu
+  when supplied. Inspect an Element for its outputs, or an output for `made_with`.
+- Use `format: "sheet"` with contact-sheet `html` and stable component IDs.
+  Put signed refs in kit attributes such as
+  `<stimma-media id="hero" ref="<media_ref>"></stimma-media>`.
+  Inspect the sheet to read its HTML, answers and comments without consuming
+  feedback. Reuse component IDs across versions to keep review anchors attached.
 
 ## Creative documents and retries
 
@@ -96,6 +185,8 @@ reported against the requested action or format, before accepting any work.
   the server resolves content hashes and retains exact media through container membership.
 - `format: "export"`: `source_ref` and `output_format` export layouts (HTML/PNG),
   packages (HTML/PDF/PNG preview), SVG (PNG), or sprites (the export-dialog targets).
+  For layouts and physical Prints, `print-pdf` supports `bleed` in inches and
+  `crop_marks`. For unedited physical Prints choose `dpi` of 300 or 600.
   Results are retained media with a download link, not additional library assets.
   `media_export` downloads original media or a complete bundle ZIP.
 
@@ -103,6 +194,15 @@ To revise a library asset, include `target_asset_ref` and `expected_current_revi
 A stale guard returns `revision_conflict`. `content_get` with `action: "revisions"`
 lists saved states; `content_update` with `format: "restore"`, `revision_ref` and the
 same guard creates a new current revision without deleting history.
+
+For generation, inspect `task_types` and the parameter schema. Use `task_type`
+to pick a mode. Pass signed references in image, mask, video, audio and file
+pickers and nested `x-media` fields such as keyframes. Stimma resolves the exact
+input versions when it accepts the job. A `chain` step can name the media
+parameter it takes from the preceding step in `input_from_previous`. To save
+the final result of a single run or chain as a new version, supply the same
+revision guard as for content edits. If another edit lands while the tool runs,
+Stimma saves the result as a separate asset and returns a warning.
 
 `tools_run` accepts either `parameters` or `batch`. Every batch entry is a complete
 parameter object, not a patch over `parameters`. Batches run sequentially, up to 200
@@ -121,7 +221,7 @@ promise that a model file will remain available while an external process change
 
 ## Transfers
 
-`workspace_get` returns an `upload_url`, a signed link bound to the connection. POST the file body with an `X-Filename` header. A normal upload creates an asset immediately. For external edits or composites, add `X-Stimma-Stage: true`: the upload is retained provisionally, returns a `media_ref`, and creates no intermediate library asset.
+`workspace_get` returns an `upload_url`, a signed link bound to the connection. POST the file body with an `X-Filename` header. A normal upload creates an asset immediately. Optionally set `X-Stimma-Project-Ref` to the destination project ref. For external edits or composites, add `X-Stimma-Stage: true` to retain the upload provisionally and receive a `media_ref`. Set `project_ref` when saving a staged upload.
 
 Staged uploads also accept loose supporting files such as fonts, JSON, PDFs and archives for package members or layout files. These bytes are retained without creating an unsupported standalone library Asset.
 
@@ -129,7 +229,7 @@ Save that upload using `content_update` with `format: "file"` and `source_ref` f
 
 Uploads enter the existing upload and Asset services and never select a server destination directory. Downloads are plain `GET` links: asset details and media objects carry `download_url`, and `media_export` returns one on demand from any result's `media_ref`. The link is bound to the connection and its current unlock grant, expires after four hours (also shown as a UTC `expires` query parameter) and stops working after relocking. No key or headers are needed. Download files into the external project before integrating them: these links are temporary transfers, not permanent hosting URLs. Links use the origin of the connection: the desktop relay or the direct MCP listener. Directory media is delivered as a complete ZIP bundle, with symlinks rejected. Downloads support byte ranges and include a SHA-256 checksum header.
 
-Inline image previews are bounded to 1024 pixels on the longest edge. Small SVG, Markdown, text and JSON documents can be returned as text. Other formats use original-file delivery.
+Inline images and video frame strips are bounded to 1024 pixels on the longest edge. Small SVG, Markdown, text and JSON documents can be returned as text. Sets and grids return their structured members. Other formats use original-file delivery.
 
 ## Validation
 
@@ -141,4 +241,4 @@ tools/stimma test backend
 tools/stimma test acceptance
 ```
 
-`backend/tests/test_mcp_server.py` covers native MCP discovery, staged uploads and downloads, credential and profile boundaries, idle expiry, PIN redaction, atomic retries, interrupted jobs, external-edit lineage, saved-edit conflicts, labeled batch recovery, delegated output receipts and desktop takeover. The acceptance lane exercises the existing application with fake providers in an isolated sandbox.
+The backend MCP tests cover the protocol, transfers, profile and credential boundaries, receipts, retries and desktop takeover. `test_mcp_creative.py` exercises project workflows, video rendering, editable documents and agent interactions over HTTP. `test_mcp_generation.py` exercises the queue with the app's test provider, including chained video and concurrent revisions.

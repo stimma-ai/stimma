@@ -12,6 +12,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Tool, ToolAnnotations, TextContent, CallToolResult
 from starlette.requests import Request
+from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 from core.logging import get_logger
 from core.profile_context import ProfileScope
@@ -30,7 +31,7 @@ server = Server(
     version=get_app_version(),
     instructions="This server is one Stimma profile: its media library, generation tools, projects, collections and chats. "
     "Use tools_search, tools_inspect and tools_run when you know the operation; use agent_start when you want Stimma to choose tools and creatively iterate from a brief. "
-    "Use content_update to create or revise sets, grids, packages, layouts and documents; content_get inspects them and discovers package recipes. "
+    "Use content_update to create and revise editable videos, prints, contact sheets, Elements, sets, grids, sprites, packages, layouts and documents. Use content_get to inspect them, check video timelines or discover recipes and drawing operations. "
     "For writes, generate request_key yourself (any unique string, e.g. a UUID), at the top level. Reuse it only for identical retries. "
     "tools_run, agent_start and content_update return a job. Poll jobs_get until a terminal state; never resubmit to check progress. "
     "If jobs_get reports input_required, the job is waiting on you: answer with interaction_respond (relay permission questions to the user). "
@@ -39,13 +40,7 @@ server = Server(
     "To save an external edit, POST to upload_url with X-Stimma-Stage: true, then content_update with format file, source_ref for the uploaded bytes and source_refs for the library inputs you used."
     + ACCESS_HELP,
 )
-manager = StreamableHTTPSessionManager(
-    server,
-    json_response=True,
-    stateless=True,
-    security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-)
-# The gateway below validates Origin before every request, including file transfer.
+manager: StreamableHTTPSessionManager
 
 
 def obj(properties, required=()):
@@ -70,7 +65,7 @@ KEY = string(
     minLength=1,
     maxLength=128,
 )
-REF = string("Opaque reference returned by Stimma, e.g. asset:…, media:…, job:…. Copy it exactly; never invent one.")
+REF = string("Opaque reference returned by Stimma, e.g. asset:…, media:…, job:…. Copy it exactly; never invent one.", minLength=1)
 TOOLS = {
     "workspace_get": (
         "Show which profile this connection is bound to and whether it needs a PIN (requires_pin). Also returns upload_url, a link for putting a local file into the library with a plain POST. Cheap; call it first.",
@@ -93,12 +88,14 @@ TOOLS = {
         False,
     ),
     "catalog_get": (
-        "List this profile's markers, tags, sources, skills, formats or saved views.",
+        "List markers, tags, sources, skills, formats, saved views or reusable Elements. Scope elements, saved_views and read-only implicit_markers by project_ref. Pass a saved view's filters to assets_query. Use content_get to inspect an Element.",
         obj(
             {
                 "kind": {
                     "enum": [
                         "markers",
+                        "implicit_markers",
+                        "elements",
                         "tags",
                         "sources",
                         "skills",
@@ -107,17 +104,20 @@ TOOLS = {
                     ]
                 },
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "project_ref": REF,
+                "query": string("Search Element names, kinds, descriptions and tags.", maxLength=500),
             },
             ["kind"],
         ),
         False,
     ),
     "tools_search": (
-        "Find generation tools available in this profile (text-to-image, image-to-image, video, audio…) by name or task type. Returns tool_refs for tools_inspect and tools_run.",
+        "Find generation tools by name or task type. Supply project_ref to apply that project's tool permissions. Use returned tool_refs in tools_inspect and tools_run.",
         obj(
             {
                 "query": string(),
                 "task_type": string(),
+                "project_ref": REF,
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
             }
         ),
@@ -129,7 +129,7 @@ TOOLS = {
         False,
     ),
     "tools_run": (
-        "Run one generation tool with explicit parameters. Returns a job: poll jobs_get until succeeded or failed. If the state is input_required (usually a permission question), answer it with interaction_respond or the job will wait forever. Results carry the new asset and media refs.",
+        "Run a generation tool. Use task_type to select a mode for multi-task tools. A single run or chain can save its last output as a new version with target_asset_ref and expected_current_revision. If the target changes during generation, the result is kept as a new asset. Poll jobs_get and answer input_required with interaction_respond.",
         obj(
             {
                 "tool_ref": REF,
@@ -156,7 +156,7 @@ TOOLS = {
         True,
     ),
     "agent_continue": (
-        "Send a follow-up message to a chat started by agent_start, once its current turn has finished.",
+        "Continue a delegated chat after the turn finishes. Add references for this turn, including new media or an Element.",
         obj(
             {
                 "job_ref": REF,
@@ -182,7 +182,7 @@ TOOLS = {
         True,
     ),
     "interaction_respond": (
-        "Answer the question a job is waiting on (the interaction in jobs_get). For a permission request, ask the user and relay their decision as approved true/false. For a choice, give choice_indices. For a free-text question, give answer. Copy job_ref, controller_version and interaction_ref from the latest jobs_get.",
+        "Answer the interaction in jobs_get. For a permission request, ask the user and relay approved true/false. For a question give answer text or zero-based choice_indices (one per question in order). Copy job_ref, controller_version and interaction_ref from the latest jobs_get.",
         obj(
             {
                 "job_ref": REF,
@@ -193,7 +193,7 @@ TOOLS = {
                     {
                         "approved": {"type": "boolean", "description": "For permission questions: the user's decision."},
                         "answer": string("For free-text questions.", maxLength=32000),
-                        "choice_indices": array({"type": "integer", "minimum": 0}),
+                        "choice_indices": {**array({"type": "integer", "minimum": 0}), "minItems": 1},
                     }
                 ),
                 "request_key": KEY,
@@ -209,7 +209,7 @@ TOOLS = {
         True,
     ),
     "media_read": (
-        "Look at media inline: an image preview (up to 1024px) or a small text document. For the full-resolution file use media_export.",
+        "Look at an image, an evenly spaced strip of video frames or a small text document inline. For the full-resolution file use media_export.",
         obj({"ref": REF}, ["ref"]),
         False,
     ),
@@ -252,6 +252,7 @@ TOOLS["agent_start"][1]["properties"].update(
         },
     }
 )
+TOOLS["agent_continue"][1]["properties"]["references"] = TOOLS["agent_start"][1]["properties"]["references"]
 TOOLS["tools_options"] = (
     "Search the allowed values of a tool parameter that has many options (models, LoRAs, presets…).",
     obj(
@@ -380,22 +381,90 @@ content_variants.append(obj({**content_common, "format": {"const": "sprite"}, "d
         "base_image": sprite_ref, "base_image_nobg": sprite_ref, "portrait": sprite_ref, "animations": array(sprite_animation)},
     "required": ["type", "version", "title", "anchor", "animations"]}}, ["format", "document", "request_key"]))
 content_variants.append(obj({**content_common, "format": {"const": "export"},
-    "output_format": {"enum": ["html", "pdf", "png", "atlas-hash", "atlas-array", "godot", "unity", "unreal", "gamemaker", "rpgmaker", "defold", "libgdx", "cocos2d", "frames", "grid-sheet", "strips", "stills", "gif", "webp", "apng", "mp4"]},
+    "output_format": {"enum": ["html", "pdf", "print-pdf", "png", "atlas-hash", "atlas-array", "godot", "unity", "unreal", "gamemaker", "rpgmaker", "defold", "libgdx", "cocos2d", "frames", "grid-sheet", "strips", "stills", "gif", "webp", "apng", "mp4"]},
     "options": obj({"animations": array(string()), "directions": array(string()),
         "trim": {"type": "boolean"}, "padding": {"type": "integer", "minimum": 0, "maximum": 64},
         "extrude": {"type": "integer", "minimum": 0, "maximum": 64}, "scale": {"type": "integer", "minimum": 1, "maximum": 8},
         "power_of_two": {"type": "boolean"}, "max_sheet_size": {"type": "integer", "minimum": 1, "maximum": 16384},
         "background": string(), "image_format": {"enum": ["png", "jpg", "webp"]}, "walk": string(),
         "sizes": array({"type": "integer", "minimum": 1, "maximum": 4096}, 20)}),
-    "dpi": {"type": "number", "minimum": 10, "maximum": 384},
+    "dpi": {"type": "number", "minimum": 10, "maximum": 1200,
+            "description": "10–384 for layout PNG. Use 300 or 600 for print-pdf from a physical print, omit for layouts and edited prints."},
+    "bleed": {"type": "number", "minimum": 0, "description": "Bleed in inches for print-pdf."},
+    "crop_marks": {"type": "boolean", "description": "Include crop marks in print-pdf."},
     "width": {"type": "integer", "minimum": 240, "maximum": 2560},
 }, ["format", "source_ref", "output_format", "request_key"]))
+take = obj({"ref": REF, "label": string(maxLength=200),
+            "marks": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}}}, ["ref"])
+takes = {**array(take, 100), "minItems": 1}
+video_fields = {
+    "program": string("A @production program. Omit to keep the source video's program.", minLength=1, maxLength=128000),
+    "slots": {"type": "object", "maxProperties": 100, "propertyNames": {"minLength": 1, "maxLength": 200},
+              "description": "Map slot names to lists of takes to append, or {replace: [...]} to replace a slot's takes.",
+              "additionalProperties": {"oneOf": [takes, obj({"replace": takes}, ["replace"])]}},
+    "choose": {"type": "object", "additionalProperties": {"type": ["integer", "string"]},
+               "description": "Slot name to take id (t1, t2, ...) or zero-based index, -1 for the last take."},
+    "edits": obj({"params": {"type": "object"}, "overrides": {"type": "object", "additionalProperties": {"type": ["object", "null"]}},
+                  "takes": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
+                  "order": {**array(string(), 5000), "type": ["array", "null"]}}),
+}
+revision_fields = {k: content_common[k] for k in ("target_asset_ref", "expected_current_revision", "project_ref", "request_key", "note")}
+revision_fields["title"] = string(maxLength=200)
+print_edge = {"type": "integer", "minimum": 1, "maximum": 16384}
+content_variants.append(obj({
+    **revision_fields, "format": {"const": "print"}, "source_ref": REF,
+    "program": string("Source of one @dd.program. Omit to re-render a saved print.", minLength=1, maxLength=512000),
+    "props": {"type": "object", "description": "Named controls. For an image use {ref: SIGNED_REF}, or a list of those for an image list."},
+    "palettes": array(obj({"name": string(maxLength=40), "colors": {"type": "object", "additionalProperties": string()}},
+                          ["name", "colors"]), 12),
+    "seed": {"type": "integer"}, "t": {"type": "number"},
+    "width": print_edge, "height": print_edge, "long_edge": print_edge, "dpi": {"type": "number", "exclusiveMinimum": 0},
+}, ["format", "request_key"]))
+content_variants.append(obj({**revision_fields, "format": {"const": "video"},
+                             "source_ref": REF, **video_fields}, ["format", "request_key"]))
+frame_count = {"type": "integer", "minimum": 0}
+content_variants.append(obj({**revision_fields, "format": {"const": "join_video"},
+    "segments": {**array(obj({"ref": REF, "trim_head": frame_count, "trim_tail": frame_count,
+                              "overlap": frame_count}, ["ref"]), 100), "minItems": 1,
+                 "description": "Ordered matching clips. Cuts and duplicate frames to skip at the head (overlap) are integer frame counts."}},
+    ["format", "segments", "request_key"]))
+element_member = obj({
+    "key": string("Stable name like face-front.", maxLength=64),
+    "ref": string("An asset ref follows revisions. A media or revision ref embeds exact media."),
+    "title": string(maxLength=500), "labels": array(string(maxLength=200)),
+    "status": {"enum": ["canonical", "candidate", "rejected"]}, "conditional": {"type": "boolean"},
+    "usage_hint": string(maxLength=4000), "provenance": string(maxLength=4000),
+}, ["key", "ref"])
+element_lora = obj({"key": string(maxLength=64), "fingerprint": string(), "display_name": string(),
+                    "default_weight": {"type": "number"}, "trigger": string(), "usage_hint": string()}, ["key"])
+content_variants.append(obj({
+    **revision_fields, "format": {"const": "element"}, "kind": string(maxLength=200),
+    "description": string(maxLength=4000), "tags": array(string(maxLength=200)),
+    "instructions": string(maxLength=128000), "cover_member_key": {"type": ["string", "null"]},
+    "media_menu": {**array(element_member), "description": "Complete ordered menu of reference media. Omit to preserve it."},
+    "loras": array(element_lora),
+    "files": {**array(file_entry, 100), "description": "Companion files with names below files/, e.g. files/guide.txt."},
+    "remove_files": array(string(maxLength=200), 100),
+}, ["format", "request_key"]))
+content_variants.append(obj({
+    **revision_fields, "format": {"const": "sheet"},
+    "html": string("Contact sheet HTML with stable element ids. Use <stimma-media id=\"hero\" ref=\"SIGNED_REF\">, <stimma-compare a=\"...\" b=\"...\">, sections and review controls.", maxLength=2097152),
+}, ["format", "html", "request_key"]))
 TOOLS["content_get"] = (
-    "Inspect editable sets, labeled grids, package manifests/covers, layouts and documents. action recipes lists package recipe schemas and guidance; action revisions lists saved versions. Member refs can be passed back to content_update to edit or extend a container.",
-    {"type": "object", "oneOf": [obj({"action": {"const": "recipes"}}, ["action"]),
-                                      obj({"action": {"enum": ["inspect", "revisions"]}, "ref": REF}, ["ref"])]}, False)
+    "Read an Element's instructions, media and outputs, a contact sheet's HTML and review, or a print's source and controls. Use print_help for drawing operations. "
+    "Inspect editable videos, sets, labeled grids, package manifests/covers, layouts and documents. Use video_help for the program API, video_check to check a timeline without rendering, recipes for package recipe schemas, revisions for saved versions.",
+    {"type": "object", "oneOf": [
+        obj({"action": {"const": "recipes"}}, ["action"]),
+        obj({"action": {"const": "print_help"}, "topic": string(maxLength=200)}, ["action"]),
+        obj({"action": {"const": "video_help"}}, ["action"]),
+        obj({"action": {"const": "video_check"}, "source_ref": REF, **video_fields}, ["action"]),
+        obj({"action": {"enum": ["inspect", "revisions"]}, "ref": REF}, ["ref"]),
+    ]}, False)
 
 TOOLS["content_update"] = (
+    "Use print for an editable drawing, and export with output_format print-pdf for a press-ready PDF from a physical print or layout. "
+    "Use element for reusable library ingredients with instructions, media and companion files. Use sheet for a reviewable contact sheet. "
+    "When workspace_get reports productions_enabled, use video to render an editable MP4 from a program and named takes, or adjust edits on a saved video. See content_get video_help and video_check first. Use join_video for frame-accurate trims and concatenation. "
     "Save content as an asset or revision. Use format file and source_ref to save uploaded image/video/audio/SVG media without re-encoding (SVG retains normal sanitization). Stage an upload with X-Stimma-Stage: true to avoid an intermediate library asset. source_refs names the original library inputs used in an external edit or composite; note explains the change. Sets and grids take ordered member refs and grid headers. Sprites accept a document with opaque ref fields for source/animation media. Packages take members, recipe runs, files and an authored HTML cover; source_ref opens an existing package for edits. Layout files accept text or source_ref for binary assets. Format export renders layouts/packages or exports portable HTML/PDF. Format image applies resize/crop/rotate/flip transforms. SVG/Markdown/layout accept text. To revise, pass target_asset_ref and its expected_current_revision; otherwise create a new asset. Format restore restores revision_ref with target_asset_ref and expected_current_revision. Layout source_ref preserves existing files while files replaces/adds and remove_files removes named files. Always give a note.",
     {"type": "object", "oneOf": content_variants},
     True,
@@ -417,6 +486,10 @@ def _prompt_handling_properties():
 TOOLS["tools_run"][1]["properties"].update(
     {
         **_prompt_handling_properties(),
+        "task_type": string("One of the tool's advertised task_types."),
+        "target_asset_ref": REF,
+        "expected_current_revision": REF,
+        "note": content_common["note"],
         "batch": {**array({"type": "object"}, 200), "minItems": 1, "description": "Each item is a complete parameter object, not a patch. Omit parameters when using batch. Items execute sequentially; jobs_get returns completed outputs and counts while running."},
         "title": string("Name shown on the job chat.", maxLength=200),
         "batch_labels": {**array(string("Your label for this batch item, e.g. France.", maxLength=200), 200), "description": "Optional labels in the same order and number as batch. Returned on successes, failures and retries; labels are never sent to the generation tool."},
@@ -425,6 +498,7 @@ TOOLS["tools_run"][1]["properties"].update(
                 {
                     "tool_ref": REF,
                     "schema_version": string(),
+                    "task_type": string(),
                     "parameters": {"type": "object"},
                     "input_from_previous": string(
                         "Media parameter receiving the previous step’s saved output."
@@ -481,7 +555,7 @@ def catalog():
             result.append(
                 Tool(
                     name=name,
-                    description=description + (" Generate a top-level request_key yourself; reuse it only for identical retries." if "request_key" in json.dumps(schema) else ""),
+                    description=description,
                     inputSchema=binding.schema(),
                     annotations=ToolAnnotations(readOnlyHint=True),
                 )
@@ -495,6 +569,16 @@ async def list_tools():
     return list(catalog().values())
 
 
+def variants_by(variants, discriminator):
+    result = {}
+    for variant in variants:
+        field = variant.get("properties", {}).get(discriminator, {})
+        for option in field.get("enum", [field.get("const")]):
+            if isinstance(option, str):
+                result[option] = variant
+    return result
+
+
 def coerce_scalars(value, schema):
     """Read "1" as 1 and "true" as true where the schema wants a number or bool.
 
@@ -505,9 +589,11 @@ def coerce_scalars(value, schema):
     """
     if not isinstance(schema, dict):
         return value
-    if isinstance(value, dict) and isinstance(schema.get("properties"), dict):
+    if isinstance(value, dict):
+        schema = selected_schema(schema, value)
+        props = schema.get("properties", {})
         return {
-            key: coerce_scalars(item, schema["properties"].get(key))
+            key: coerce_scalars(item, props.get(key, schema.get("additionalProperties")))
             for key, item in value.items()
         }
     if isinstance(value, list) and "items" in schema:
@@ -535,12 +621,11 @@ def selected_schema(schema, arguments):
     """Validate the requested branch, never an unrelated action's best-match error."""
     if isinstance(arguments, dict):
         for discriminator in ("action", "format"):
-            if discriminator not in arguments:
+            if not isinstance(arguments.get(discriminator), str):
                 continue
-            for variant in schema.get("oneOf", []):
-                field = variant.get("properties", {}).get(discriminator, {})
-                if arguments[discriminator] in field.get("enum", [field.get("const")]):
-                    return {**variant, **({"$defs": schema["$defs"]} if "$defs" in schema else {})}
+            variant = variants_by(schema.get("oneOf", []), discriminator).get(arguments[discriminator])
+            if variant:
+                return {**variant, **({"$defs": schema["$defs"]} if "$defs" in schema else {})}
     return schema
 
 
@@ -566,6 +651,12 @@ async def dispatch(caller, name, arguments):
         if not status["locked"]:
             result["upload_url"] = upload_link(caller)
             result["how_to_upload"] = HOW_TO_UPLOAD
+            from productions.switch import productions_enabled
+
+            db = get_database_registry().get_database(caller.profile_id)
+            with ProfileScope(caller.profile_id):
+                async with db.async_session_maker() as session:
+                    result["productions_enabled"] = await productions_enabled(session)
         return result
     access.require(caller, activity=name != "jobs_get")
     db = get_database_registry().get_database(caller.profile_id)
@@ -589,6 +680,7 @@ async def dispatch(caller, name, arguments):
                 args["controller_version"],
                 args["request_key"],
                 message=args.get("message"),
+                references=args.get("references"),
                 interaction_ref=args.get("interaction_ref"),
                 response=response,
             )
@@ -614,7 +706,8 @@ async def dispatch(caller, name, arguments):
                 return await workspace.assets_get(caller, args["refs"], session)
             if name == "catalog_get":
                 return await workspace.catalog(
-                    caller, args["kind"], args.get("offset", 0), session
+                    caller, args["kind"], args.get("offset", 0), session,
+                    project_ref=args.get("project_ref"), query=args.get("query"),
                 )
             if name == "tools_search":
                 return await workspace.tools_search(
@@ -623,6 +716,7 @@ async def dispatch(caller, name, arguments):
                     args.get("task_type"),
                     args.get("offset", 0),
                     session,
+                    project_ref=args.get("project_ref"),
                 )
             if name == "tools_options":
                 tool_id, _, _ = await workspace.tool_descriptor(
@@ -691,22 +785,16 @@ def schema_problem(exc):
         # known, what is wrong inside that one variant. Dumping every variant
         # is not an error message.
         variants = exc.validator_value
-        actions = {
-            v.get("properties", {}).get("action", {}).get("const"): v for v in variants
-        }
-        actions.pop(None, None)
-        chosen = exc.instance.get("action") if isinstance(exc.instance, dict) else None
-        if actions and chosen not in actions:
-            return f"{where}: unknown action; use one of {', '.join(actions)}."
-        if chosen in actions:
-            resolver = jsonschema.validators.validator_for(exc.schema)
-            inner = resolver(
-                {**actions[chosen], "$defs": exc.schema.get("$defs", {})}
-            )
-            first = next(iter(inner.iter_errors(exc.instance)), None)
-            if first is not None:
-                first.absolute_path.extendleft(reversed(list(exc.absolute_path)))
-                return f"action {chosen}: " + schema_problem(first)
+        for key in ("action", "format"):
+            branches = variants_by(variants, key)
+            if not branches:
+                continue
+            chosen = exc.instance.get(key) if isinstance(exc.instance, dict) else None
+            if not isinstance(chosen, str) or chosen not in branches:
+                return f"{where}: unknown {key}. Use one of {', '.join(branches)}."
+            for error in exc.context:
+                if error.schema_path and variants[error.schema_path[0]] is branches[chosen]:
+                    return schema_problem(error)
         return f"{where}: must match one of the {len(variants)} accepted shapes."
     if exc.validator == "enum":
         return f"{where}: value is not an allowed option ({len(exc.validator_value)} options). Use tools_options to find a current value."
@@ -731,6 +819,15 @@ async def call_tool(name, arguments):
         )
     except McpError as exc:
         result = {"code": exc.code, "message": exc.message}
+    except HTTPException as exc:
+        # Route details can include internal ids, filenames and submitted values.
+        code, message = {
+            403: ("forbidden", "This operation is unavailable in the current profile."),
+            404: ("not_found", "The requested item is unavailable."),
+            409: ("conflict", "The item changed or is busy. Inspect its current state and retry."),
+        }.get(exc.status_code, ("operation_failed", "Stimma could not complete this operation.") if exc.status_code >= 500
+              else ("invalid_arguments", "Stimma could not apply the request. Check its arguments."))
+        result = {"code": code, "message": message}
     except jsonschema.ValidationError as exc:
         # The repr contains the rejected input, including PINs. Never log it.
         result = {
@@ -839,6 +936,15 @@ class Gateway:
 async def lifespan():
     import asyncio
 
+    # The SDK only supports one run per manager, including on an app restart.
+    # Gateway validates Origin before every request, including file transfer.
+    global manager
+    manager = StreamableHTTPSessionManager(
+        server,
+        json_response=True,
+        stateless=True,
+        security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
     async with manager.run():
         watcher = asyncio.create_task(jobs.watch_revocations())
         try:
@@ -849,6 +955,4 @@ async def lifespan():
     tasks = list(jobs._tasks.values())
     for task in tasks:
         task.cancel()
-    import asyncio
-
     await asyncio.gather(*tasks, return_exceptions=True)

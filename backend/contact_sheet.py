@@ -154,7 +154,9 @@ class NormalizedSheet:
     warnings: list[str] = field(default_factory=list)
 
 
-async def normalize_sheet_html(html: str, resolve_ref: RefResolver) -> NormalizedSheet:
+async def normalize_sheet_html(
+    html: str, resolve_ref: RefResolver, *, format_ref: Callable[[int], str] = canonical_ref,
+) -> NormalizedSheet:
     """Canonicalize refs and ids, and lint what the agent wrote.
 
     ``resolve_ref`` turns whatever the agent wrote in a ref attribute into a
@@ -253,7 +255,7 @@ async def normalize_sheet_html(html: str, resolve_ref: RefResolver) -> Normalize
                 media_id = resolved[value.strip()]
                 if media_id not in media_ids:
                     media_ids.append(media_id)
-                value = canonical_ref(media_id)
+                value = format_ref(media_id)
             if name == "id":
                 has_id = True
                 if tag in ANCHORED_TAGS:
