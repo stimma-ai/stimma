@@ -1852,7 +1852,8 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
 
     kind = scoped.kind_of(chat)
     sys_prompt = await system_prompt(db_session, chat)
-    tool_names = chat_tool_names(scope, profile_id=actor.profile_id, chat_id=actor.chat_id)
+    from ..chat_tasks import hidden
+    tool_names = chat_tool_names(scope, hidden(chat), profile_id=actor.profile_id, chat_id=actor.chat_id)
     needs_mcp = kind is None or bool(tool_names)
     if getattr(chat, "scope_kind", None) is None:
         await actor_module._prepare_workspace(workspace, chat)
@@ -1860,7 +1861,7 @@ async def attach(actor, db_session, chat, route, prior: list) -> bool:
     async def _start_acp(resume_id: Optional[str], use_fork: bool):
         tok, gr = grants.issue_chat(
             profile_id=actor.profile_id, chat_id=actor.chat_id, workspace_dir=workspace,
-            tool_scope=scope, generation=actor.generation, model_slug=route.model_slug,
+            tool_scope=scope, generation=actor.generation, model_slug=route.model_slug, hidden=hidden(chat),
         )
         sp = SessionSpec(
             program=str(located.path), declared_env=declared, cwd=workspace,

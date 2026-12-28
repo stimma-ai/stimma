@@ -850,7 +850,7 @@ class PydanticSession:
                 from ..hosts import NOT_OFFERED
 
                 # finish ends a turn here, as it did in Stimma's own loop (harnesses end turns on their own).
-                hidden = NOT_OFFERED - {repair.FINISH}
+                hidden = (NOT_OFFERED - {repair.FINISH}) | getattr(self.grant, "hidden", frozenset())
                 self._schemas = [s for s in get_tools_schema(self.tool_scope)
                                  if s["function"]["name"] not in hidden]
                 self._read_only = set(READ_ONLY)
@@ -1380,8 +1380,10 @@ async def attach(actor, db_session, chat, route) -> bool:
              and current.tool_scope == scope and grants.is_live(actor.grant) and not actor.tools_lost)
     if not reuse:
         await actor.close()
+        from ..chat_tasks import hidden
         _token, grant = grants.issue_chat(profile_id=actor.profile_id, chat_id=actor.chat_id, workspace_dir=workspace,
-                                          tool_scope=scope, generation=actor.generation, model_slug=route.model_slug)
+                                          tool_scope=scope, generation=actor.generation, model_slug=route.model_slug,
+                                          hidden=hidden(chat))
         current = PydanticSession(profile_id=actor.profile_id, chat_id=actor.chat_id, grant=grant, route=route,
                                   tool_scope=scope)
         if kind is not None:

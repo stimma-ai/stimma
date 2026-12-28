@@ -53,7 +53,7 @@ async def _serialize_project(project: Project, session: AsyncSession) -> Project
         select(func.count()).select_from(Chat).where(
             Chat.project_id == project.id,
             Chat.deleted_at.is_(None),
-            Chat.scope_kind.is_(None),  # scoped chats (the tool screen's assistant) aren't the user's chats
+            Chat.scope_kind.is_(None), Chat.parent_chat_id.is_(None),  # scoped chats (the tool screen's assistant) aren't the user's chats
         )
     )
     collection_count = await session.scalar(
@@ -94,7 +94,7 @@ async def list_projects(session: AsyncSession = Depends(get_db_session)):
     # one query multiplies their rows before COUNT(DISTINCT) can collapse them.
     chat_count = (
         select(func.count(Chat.id))
-        .where(Chat.project_id == Project.id, Chat.deleted_at.is_(None), Chat.scope_kind.is_(None))
+        .where(Chat.project_id == Project.id, Chat.deleted_at.is_(None), Chat.scope_kind.is_(None), Chat.parent_chat_id.is_(None))
         .correlate(Project)
         .scalar_subquery()
     )

@@ -116,6 +116,12 @@
           class="absolute right-0 mt-1 w-44 bg-surface border border-edge rounded-lg shadow-xl z-menu py-1"
         >
           <button
+            v-if="!mcpDriven" @click="showMenu = false; $emit('copy-reference')"
+            class="w-full px-3 py-1.5 text-left text-xs text-content-secondary hover:bg-surface-raised transition-colors flex items-center gap-2"
+          >
+            <AtSymbolIcon class="size-3.5" />Copy chat reference
+          </button>
+          <button
             @click="handleFork"
             class="w-full px-3 py-1.5 text-left text-xs text-content-secondary hover:bg-surface-raised transition-colors flex items-center gap-2"
           >
@@ -178,7 +184,7 @@ import PageHeader from '../ui/PageHeader.vue'
 import IconButton from '../ui/IconButton.vue'
 import OverflowButton from '../ui/OverflowButton.vue'
 import Button from '../ui/Button.vue'
-import { ArrowsPointingInIcon, ArrowUturnLeftIcon, BugAntIcon, FolderOpenIcon } from '@heroicons/vue/24/outline'
+import { AtSymbolIcon, ArrowsPointingInIcon, ArrowUturnLeftIcon, BugAntIcon, FolderOpenIcon } from '@heroicons/vue/24/outline'
 import { ref, nextTick } from 'vue'
 import { useLightDismiss } from '../../composables/useLightDismiss'
 import { devModeRef } from '../../appConfig'
@@ -211,6 +217,7 @@ const emit = defineEmits<{
   (e: 'copy-raw-messages'): void
   (e: 'rename', name: string): void
   (e: 'open-small'): void
+  (e: 'copy-reference'): void
 }>()
 
 // Open workspace folder in Finder

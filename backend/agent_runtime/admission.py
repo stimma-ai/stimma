@@ -85,7 +85,7 @@ async def open_pause(session, chat_id: int):
     )).scalar_one_or_none()
 
 
-async def close_deleted(session, chat_id: int, items: list) -> None:
+async def close_deleted(session, chat_id: int, items: list) -> Optional[int]:
     """The chat's open pause ends when its card is among ``items``, which are being deleted."""
     pause = await open_pause(session, chat_id)
     if pause is None:
@@ -98,7 +98,7 @@ async def close_deleted(session, chat_id: int, items: list) -> None:
                 continue
             if isinstance(card, dict) and card.get("tool_call_id") == pause.tool_use_id:
                 pause.resolve()
-                return
+                return pause.id
 
 
 async def _ask_card(session, chat, tool_use_id: str, args: dict, workspace_dir: Optional[str]) -> dict:

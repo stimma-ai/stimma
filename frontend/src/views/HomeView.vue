@@ -78,7 +78,8 @@
                 :rows="1"
                 :disabled="submitting"
                 :agent-unavailable="agentModelUnavailable"
-                                @update:attachments="inputAttachments = $event"
+                agent-mentions
+                @update:attachments="inputAttachments = $event"
                 @submit="submitMessage"
               >
                 <template #context-header>

@@ -13,7 +13,7 @@ from typing import Optional
 
 from core.logging import get_logger
 
-from . import inputs
+from . import chat_tasks, inputs
 from .routing import is_runtime_chat
 
 log = get_logger(__name__)
@@ -226,6 +226,7 @@ async def answer(session, ws_manager, chat, pause, request_item_id: Optional[int
     if starts:
         signal(chat.id)
     else:
+        await chat_tasks.declined(chat)
         await ws_manager.broadcast("agent_stopped", {"chat_id": chat.id, "reason": "completed"})
 
 
@@ -240,12 +241,16 @@ async def end_actors(chat_ids: list[int], profile_id: Optional[str] = None) -> l
     """
     from .actor import actors
 
+    from core.profile_context import ProfileScope
     profile_id = profile_id or _profile()
     running = []
     for chat_id in chat_ids:
         try:
-            if not await actors.forget(profile_id, chat_id):
-                running.append(chat_id)
+            with ProfileScope(profile_id):
+                if await actors.forget(profile_id, chat_id):
+                    await chat_tasks.stopped(chat_id)
+                else:
+                    running.append(chat_id)
         except Exception:  # noqa: BLE001 - reported as still running: the deletion waits
             log.exception("couldn't end a deleted chat's actor")
             running.append(chat_id)
@@ -273,6 +278,7 @@ async def forget_chats(session, chat_ids: list[int], profile_id: Optional[str] =
     from .sessions import remove_chat_transcripts
 
     profile_id = profile_id or _profile()
+    await chat_tasks.forget(session, chat_ids)
     for chat_id in chat_ids:
         try:
             grants.revoke_chat(profile_id, chat_id, include_ephemeral=True)

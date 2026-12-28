@@ -19,6 +19,7 @@ from ..prompts import get_system_prompt
 from ..conversation import replayable_provider_state, replayable_tool_calls, response_reserve
 from ..llm_options import agent_llm_options
 
+from agent_runtime.delegation import TASK_HIDDEN as _EXCLUDED_TOOLS
 from core.logging import get_logger
 from database import Chat, ChatItem, LLMTrace
 from utils.websocket import WebSocketManager
@@ -29,9 +30,6 @@ log = get_logger(__name__)
 # Plans whose own agent runs delegated tasks (agent_runtime.delegation); Stimma's loop never runs on them.
 PLAN_KINDS = frozenset({"claude", "antigravity"})
 
-# Tools excluded from subagent — no recursion, no user interaction, no display
-# (show is excluded so the parent agent controls what gets displayed)
-_EXCLUDED_TOOLS = {"delegate", "ask_user", "show"}
 
 
 def _get_delegate_tools_schema() -> list[dict]:

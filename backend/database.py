@@ -1668,6 +1668,9 @@ class Chat(Base):
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow, index=True)
     deleted_at = Column(DateTime, nullable=True, index=True)  # Soft delete
 
+    # A delegated chat survives any number of assignments. A fork is independent.
+    parent_chat_id = Column(Integer, ForeignKey("chats.id", ondelete="SET NULL"), nullable=True, index=True)
+
     # Forking support
     original_chatitem_id = Column(Integer, nullable=True)  # FK to chat_items.id
     project_id = Column(Integer, ForeignKey('projects.id', ondelete='SET NULL'), nullable=True, index=True)
@@ -1723,6 +1726,7 @@ class Chat(Base):
             "updated_at": self.updated_at.isoformat(),
             "deleted_at": self.deleted_at.isoformat() if self.deleted_at else None,
             "original_chatitem_id": self.original_chatitem_id,
+            "parent_chat_id": self.parent_chat_id,
             "project_id": self.project_id,
             "flow_id": self.flow_id,
             "throttle": self.throttle,
@@ -1732,6 +1736,31 @@ class Chat(Base):
             "model_slug": self.model_slug,
             "reasoning_effort": self.reasoning_effort,
         }
+
+
+class ChatTask(Base):
+    """One assignment in a child chat, spanning turns, pauses and further delegation."""
+    __tablename__ = "chat_tasks"
+
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey("chats.id", ondelete="CASCADE"), nullable=False, index=True)
+    # A peer can send a follow-up to a finished child. Only the requester needs the reply.
+    requester_id = Column(Integer, ForeignKey("chats.id", ondelete="CASCADE"), nullable=False, index=True)
+    start_item_id = Column(Integer, nullable=False)
+    status = Column(String, nullable=False, default="working")
+    requested_model = Column(String, nullable=True)
+    model_slug = Column(String, nullable=True)
+    pause_id = Column(Integer, nullable=True)
+    result = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)
+    deleted_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("uq_chat_active_task", "chat_id", unique=True,
+              sqlite_where=text("finished_at IS NULL AND deleted_at IS NULL")),
+        {"sqlite_autoincrement": True},
+    )
 
 
 class ChatItem(Base):

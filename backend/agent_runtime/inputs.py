@@ -344,3 +344,12 @@ def payload(row) -> dict:
     except (TypeError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+async def drop_agent_inputs(session, chat_id: int):
+    """Stop discards undelivered agent work. A later human message mustn't replay it."""
+    from database import RuntimeInput
+    await session.execute(update(RuntimeInput).where(
+        RuntimeInput.chat_id == chat_id, RuntimeInput.state == "held",
+        or_(RuntimeInput.input_uid.startswith("assignment-"), RuntimeInput.input_uid.startswith("agent-"))
+    ).values(state="dropped"))
