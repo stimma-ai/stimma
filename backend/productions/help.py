@@ -315,6 +315,20 @@ options), write the program, check it, save it, show it.
   print(r)
   stimma.show(r, role="final", artifact=True, title="Night market")
 
+From clips somebody gives you (a trip, a party, a day at work): look at them all
+once, pick the best two or three seconds of each from the frames and from when
+something is heard, and cut. Look closer only at a clip where the moment is
+unclear. Their own sound is part of it:
+
+  best = [("cake", 1.0, 3.2), ("laugh", 0.4, 3.0), ...]   # slot, from, to
+  for slot, a, b in best:
+      s = p.shot(slot, slot, src=(a, b), level=-18 if slot == "laugh" else -28)
+  p.text("hello", "Happy birthday, Leo!", over=first_shot, style="title")
+  p.music("music", "music", under=-34, quiet_over=[laugh_shot])
+
+Clips of another shape fill the frame, cut around the faces in them; fit="fit"
+shows one whole.
+
 With a narrator, make the voice lines together with the clips, and let each shot
 last as long as its line:
 
