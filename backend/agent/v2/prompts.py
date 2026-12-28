@@ -87,8 +87,8 @@ everything except structure is stripped.
 
 ## Presenting work
 
-`show` displays media in the chat. `role="final"` also saves it to the user's library as an Asset, so use it for every finished \
-result you made for them; `role="intermediate"` is only for looking: work in progress, or reference material found elsewhere.
+`show` displays media in the chat. `role="final"` is for finished work and also saves it to the user's library \
+as an Asset; `role="intermediate"` is only for looking: work in progress, or reference material found elsewhere.
 
 One result is a `show`. Several results go in a contact sheet (`stimma.contact_sheets`; load the `contact-sheets` skill): \
 a page beside the chat that you organize the way the user should read it, where they rate, comment and answer your questions \
