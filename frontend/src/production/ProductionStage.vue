@@ -105,7 +105,7 @@
 // Editing, the strip runs under the picture and the selected part's
 // properties are one line over it, or a panel beside the picture: open from
 // the start where the picture leaves that room empty, else when asked for.
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import ActionMenu from '../components/ActionMenu.vue'
 import { ChatBubbleLeftEllipsisIcon, ChevronDownIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import Button from '../components/ui/Button.vue'
@@ -163,12 +163,16 @@ provideEditor(editor)
 const state = editor.state
 const session = editor.session
 onMounted(() => { void editor.load() })
-onBeforeUnmount(() => editor.dispose())
+// After the fields in it are gone: they hand over what was still being typed.
+onUnmounted(() => editor.dispose())
 
 // ---- watching and editing ---------------------------------------------------------------
 // Editing happens in the chat: everything around the video stays as it is.
 
 watch(() => session.editing, on => { videoEditorOnScreen.value = on }, { immediate: true })
+// A page that is left stays alive behind the next one.
+onActivated(() => { videoEditorOnScreen.value = session.editing })
+onDeactivated(() => { videoEditorOnScreen.value = false })
 onBeforeUnmount(() => { videoEditorOnScreen.value = false })
 function setEditing(on: boolean) {
   group.value = null
@@ -262,6 +266,8 @@ const group = ref<PanelGroup | null>(null)
 const barRef = ref<HTMLElement | null>(null)
 const popRef = ref<HTMLElement | null>(null)
 const popStyle = ref<Record<string, string>>({})
+/** The value in the bar the group was opened from. */
+let popAt: HTMLElement | null = null
 function openGroup(next: PanelGroup | null, at?: HTMLElement | null) {
   // With a keyboard over half the screen there is no room for words to float: the panel has them.
   if (next === 'text' && isCompact.value) {
@@ -270,14 +276,21 @@ function openGroup(next: PanelGroup | null, at?: HTMLElement | null) {
     return
   }
   group.value = next
+  popAt = at || null
+  placeGroup()
+}
+function placeGroup() {
+  const next = group.value
   const root = rootRef.value?.getBoundingClientRect()
   const bar = barRef.value?.getBoundingClientRect()
   if (!next || !root || !bar) return
   // A clip's whole length wants more room than a slider.
   const width = Math.min(next === 'timing' ? 420 : 288, root.width - 16)
-  const left = Math.max(8, Math.min(root.width - width - 8, (at || barRef.value!).getBoundingClientRect().left - root.left))
+  const left = Math.max(8, Math.min(root.width - width - 8, (popAt?.isConnected ? popAt : barRef.value!).getBoundingClientRect().left - root.left))
   popStyle.value = { width: `${width}px`, left: `${left}px`, bottom: `${root.bottom - bar.top + 6}px` }
 }
+// A keyboard coming up moves the bar; the group stays right over it.
+watch(() => [box.width, box.height], () => { if (group.value) void nextTick(placeGroup) })
 useLightDismiss({
   isOpen: () => !!group.value,
   inside: () => [popRef.value, barRef.value],

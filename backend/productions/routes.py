@@ -503,7 +503,8 @@ async def save_revision(media_id: int, body: RevisionRequest, session: AsyncSess
         if media is None:
             raise RuntimeError(f"Media item {new_media_id} not found after upload")
         await _record(session, media=media, stored=stored, edits=edits, timeline=timeline, source_media_id=media_id)
-        await B.delete_draft(session, asset_id)
+        if not (body.as_new_asset and body.edits is None):
+            await B.delete_draft(session, asset_id)  # a plain copy leaves unsaved changes where they are
 
     media = await session.get(MediaItem, new_media_id)
     done = await _commit_version(

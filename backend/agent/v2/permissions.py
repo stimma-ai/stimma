@@ -322,6 +322,10 @@ def _split_safe_segments(command: str) -> list[list[str]] | None:
     return segments
 
 
+# How sort orders and compares, the last with its value joined on: -rn, -k2,2nr, -t,
+_SORT_OPTION = re.compile(r"-[bdfghiMnRrVcCmsuz]*(?:k[0-9.,bdfghiMnRrV]*|t.?)?")
+
+
 def _is_safe_command_segment(tokens: list[str]) -> bool:
     if not tokens:
         return False
@@ -339,8 +343,10 @@ def _is_safe_command_segment(tokens: list[str]) -> bool:
     if executable == "find" and any(token in _MUTATING_FIND_ACTIONS for token in tokens[1:]):
         return False
 
-    # sort's long options include one that runs a program.
-    if executable == "sort" and any(token.startswith("--") for token in tokens[1:]):
+    # sort can run a program (a long option) and write a file (-o, also joined to its path).
+    if executable == "sort" and any(
+        token.startswith("-") and len(token) > 1 and not _SORT_OPTION.fullmatch(token) for token in tokens[1:]
+    ):
         return False
 
     # cd with no argument goes to $HOME, and `cd -` goes to the previous directory —

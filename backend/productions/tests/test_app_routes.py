@@ -404,6 +404,21 @@ async def test_changes_can_be_saved_as_a_video_of_their_own(client, db_session, 
 
 
 @pytest.mark.asyncio
+async def test_a_copy_leaves_the_video_and_its_unsaved_changes_alone(client, db_session, tmp_path, productions_routes, fake_render):
+    async with db_session() as session:
+        media_id, asset_id, _, _ = await make_video(session, tmp_path, name="copied")
+        await session.commit()
+    edits = {"overrides": {"b": {"hidden": True}}}
+    await client.put(f"/api/productions/assets/{asset_id}/draft", json={"edits": edits})
+    made = [(await client.post(f"/api/productions/media/{media_id}/revision", json={"as_new_asset": True})).json() for _ in range(2)]
+    assert len({asset_id, *(m["asset_id"] for m in made)}) == 3
+    async with db_session() as session:
+        assert (await B.get_draft(session, asset_id))["overrides"] == edits["overrides"]
+    live = (await client.post(f"/api/productions/media/{made[1]['media_id']}/timeline", json={})).json()["timeline"]
+    assert "b" in _items(live)
+
+
+@pytest.mark.asyncio
 async def test_loudness_of_clips(client, db_session, tmp_path, productions_routes):
     async with db_session() as session:
         tone = (await clip_media(session, tmp_path, "loud-tone")).id

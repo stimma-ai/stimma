@@ -452,7 +452,8 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
             # In the transaction that saves the tool_result item: the receipt
             # and the chat's history never disagree, even across a crash.
             receipt, state, bg_id = _settle(name, result, grant.chat_id)
-            if state != "detached":
+            # A helper works in the same chat, but the report is for the agent that started the work.
+            if state != "detached" and not grant.child and not grant.ephemeral and not _subagent_call(tool_use_id):
                 receipt = await _with_finished_tasks(session, receipt, grant.chat_id)
             stored = receipt
             if name == "view_image":

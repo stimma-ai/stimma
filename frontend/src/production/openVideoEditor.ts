@@ -89,6 +89,16 @@ export function openVideoEditor(mediaId: number | string | null | undefined, hos
   })
 }
 
+/** The same video again as one of its own, open in the editor; the original stays as it is. */
+export function copyVideo(mediaId: number | string | null | undefined, host: VideoEditHost | null = null) {
+  if (mediaId == null) return
+  return run('Making a copy…', "Couldn't copy the video.", async () => {
+    const { data } = await axios.post(`${getApiBase()}/productions/media/${mediaId}/revision`, { as_new_asset: true, note: 'A copy', chat_id: host?.chatId() ?? null })
+    openInEditor(Number(data.asset_id))
+    if (!host || !host.show(Number(data.asset_id))) await openChat(Number(data.media_id))
+  })
+}
+
 /** One video from several clips and pictures, in their order, open in the editor. */
 export function makeVideoFrom(mediaIds: number[], host: VideoEditHost | null = null) {
   if (!mediaIds.length) return

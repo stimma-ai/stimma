@@ -56,8 +56,12 @@ export interface AddedItem {
   label?: string
   /** Shots and cards: the item it follows; null puts it first. */
   after?: string | null
-  /** The later piece of a shot that was split. */
+  /** The later piece of a shot or sound that was split. */
   piece_of?: string
+  /** Such a piece of a sound: the take it was cut from, where that ended then, and where its start would lie. */
+  take?: string
+  was_out?: number
+  anchor?: number
   slot?: string
   src?: [number, number]
   dur?: number

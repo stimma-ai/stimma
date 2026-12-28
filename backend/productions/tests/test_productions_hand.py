@@ -616,3 +616,53 @@ async def test_dark_words_have_a_light_glow():
     it = items(await run(src=src))
     assert it["d"].get("lit") is True and "lit" not in it["w"]
     assert "lit" not in items(await run(src=src, rules=2))["d"]
+
+
+async def test_the_pieces_of_a_split_sound_stay_together():
+    """A line over 10-14 s cut at 12 s: `anchor` is where its recording began, `was_out` where it ended."""
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        p.shot("b", "b", src=(0, 4))
+        c = p.shot("c", "c", src=(0, 5))
+        p.audio("line", "m", at=c.start + 0.5, src=(1, 5))
+        p.audio("fixed", "m", at=8.5, src=(1, 5))
+    """
+    piece = {"kind": "audio", "slot": "m", "at": 10.5, "src": [3, 5], "take": "m1", "was_out": 5.0, "anchor": 7.5}
+    cut = {"out_delta": -2.0, "trim_take": "m1"}
+    edits = {"overrides": {"line": cut, "fixed": cut},
+             "added": {"line-2": {**piece, "piece_of": "line"}, "fixed-2": {**piece, "piece_of": "fixed"},
+                       "line-3": {**piece, "piece_of": "line-2", "at": 11.5, "src": [4, 5]}}}
+    edits["overrides"]["line-2"] = {"out_delta": -1.0, "trim_take": "m1"}
+
+    def spans(tl):
+        return {k: (v["start"], v["start"] + v["duration"]) for k, v in items(tl).items() if v["kind"] == "audio"}
+
+    assert spans(await run(edits, program(body))) == {
+        "line": (8.5, 10.5), "line-2": (10.5, 11.5), "line-3": (11.5, 12.5), "fixed": (8.5, 10.5), "fixed-2": (10.5, 12.5)}
+    shorter = {**edits, "overrides": {**edits["overrides"], "a": {"out_delta": -2.0, "trim_take": "a1"}}}
+    assert spans(await run(shorter, program(body))) == {
+        "line": (6.5, 8.5), "line-2": (8.5, 9.5), "line-3": (9.5, 10.5), "fixed": (6.5, 8.5), "fixed-2": (8.5, 10.5)}
+    # Moving the first by hand moves only that one.
+    moved = {**edits, "overrides": {**edits["overrides"], "line": {**cut, "shift": -0.5}}}
+    assert (spans(await run(moved, program(body)))["line"][0], spans(await run(moved, program(body)))["line-2"][0]) == (8.0, 10.5)
+
+
+async def test_split_music_keeps_its_cut_and_can_be_kept_from_going_down():
+    body = """
+        a = p.shot("a", "x")
+        b = p.shot("b", "x")
+        p.audio("v", "say", at=b.start + 1, level=-16)
+        p.music("music", "m", label="Bossa")
+    """
+    whole = items(await voiced(body))["music"]
+    out = whole["src_out"]
+    edits = {"overrides": {"music": {"out_delta": 2.0 - out, "trim_take": "t1"}},
+             "added": {"music-2": {"kind": "audio", "slot": "m", "at": 2.0, "src": [2.0, out], "piece_of": "music",
+                                   "take": whole["take"], "was_out": out, "anchor": 0.0}}}
+    edits["overrides"]["music"]["trim_take"] = whole["take"]
+    for more in ({}, {"b": {"out_delta": -3.0, "trim_take": items(await voiced(body))["b"]["take"]}}):
+        tl = items(await voiced(body, {**edits, "overrides": {**edits["overrides"], **more}}))
+        assert round(tl["music"]["start"] + tl["music"]["duration"], 2) == tl["music-2"]["start"] == 2.0
+    assert whole["envelope"]
+    off = items(await voiced(body, {"overrides": {"music": {"duck": 0}}}))["music"]
+    assert off["envelope"] == [] and "duck" in off["edited"]

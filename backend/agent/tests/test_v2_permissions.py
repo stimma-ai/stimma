@@ -84,6 +84,7 @@ class _FakeSettings:
         '&& curl -sL -o "b.jpg" "https://example.com/b.jpg?h=82f92a78&itok=x_" && ls -la',
         # Text filters over what was found.
         "find .stimma/tools -maxdepth 2 -type f | sort | uniq",
+        "ls | sort -rn -k2,2nr -t, | sort -k 2 -u",
         "which ffmpeg",
     ],
 )
@@ -151,6 +152,11 @@ def test_bash_safe_workspace_commands_are_auto_approved(command):
         # The one option of sort that runs a program.
         "sort --compress-program=./x.sh a.txt",
         "sort /etc/passwd",
+        # It writes a file with -o, joined to its path or among other options.
+        "sort -o/tmp/x a.txt",
+        "sort -uo/tmp/x a.txt",
+        "sort -o x.txt a.txt",
+        "sort -T/tmp a.txt",
     ],
 )
 def test_bash_safe_workspace_auto_approval_rejects_risky_commands(command):

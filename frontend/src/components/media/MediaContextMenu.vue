@@ -175,6 +175,15 @@
           <PencilIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
           <span>Edit</span>
         </button>
+        <button
+          v-if="isVideo && canEditVideos && !isMultiple"
+          @click="handleCopyVideo"
+          class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
+          data-testid="menu-copy-video"
+        >
+          <DocumentDuplicateIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
+          <span>Make a copy</span>
+        </button>
 
         <template v-if="isElement && !isMultiple">
         <button @click="runElementAction('refineInChat')" class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2">
@@ -1071,7 +1080,7 @@ import TagPickerPopover from '../TagPickerPopover.vue'
 import ProjectPickerSubmenu from '../ProjectPickerSubmenu.vue'
 import ExportModal from '../ExportModal.vue'
 import NativeShareDialog from '../NativeShareDialog.vue'
-import { ChevronDownIcon, ArchiveBoxIcon, CheckCircleIcon, ArrowDownOnSquareStackIcon, ArrowDownTrayIcon, ArrowPathRoundedSquareIcon, ArrowUpTrayIcon, ArrowUturnLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronRightIcon, FilmIcon, FaceSmileIcon, LinkIcon, MagnifyingGlassIcon, PaperAirplaneIcon, PencilIcon, PhotoIcon, PlusIcon, PrinterIcon, ShareIcon, Square3Stack3DIcon, Squares2X2Icon, TagIcon, TrashIcon, ViewColumnsIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
+import { ChevronDownIcon, ArchiveBoxIcon, CheckCircleIcon, ArrowDownOnSquareStackIcon, ArrowDownTrayIcon, ArrowPathRoundedSquareIcon, ArrowUpTrayIcon, ArrowUturnLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronRightIcon, DocumentDuplicateIcon, FilmIcon, FaceSmileIcon, LinkIcon, MagnifyingGlassIcon, PaperAirplaneIcon, PencilIcon, PhotoIcon, PlusIcon, PrinterIcon, ShareIcon, Square3Stack3DIcon, Squares2X2Icon, TagIcon, TrashIcon, ViewColumnsIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
 import { useShareDialog } from '../../composables/useShareDialog'
 import { desktop } from '../../desktop'
 import { supportsNativeShare } from '../../utils/nativeShare'
@@ -1092,7 +1101,7 @@ import { announceProjectAssetsChanged, applyMembershipChange, canRemoveFromProje
 import { useWorkspaceTabs, toolInstanceRoute, toolTabRoute, type WorkspaceTab } from '../../composables/useWorkspaceTabs'
 import { useViewport } from '../../composables/useViewport'
 import { openImageEditor } from '../../imageEditor/stack/openImageEditor'
-import { canBeOneVideo, canEditVideos, makeVideoFrom, openVideoEditor, useVideoEditHost } from '../../production/openVideoEditor'
+import { canBeOneVideo, canEditVideos, copyVideo, makeVideoFrom, openVideoEditor, useVideoEditHost } from '../../production/openVideoEditor'
 import { usePrint } from '../../composables/usePrint'
 import { useTelemetry } from '../../composables/useTelemetry'
 import { assetIdOf, hasAssetIdentity, mediaIdOf } from '../../utils/assetIdentity'
@@ -2320,6 +2329,12 @@ function runElementAction(action: 'refineInChat' | 'rename' | 'setCover' | 'show
   const mediaId = contextMenu.state.value.mediaId
   contextMenu.hide()
   if (mediaId) elementActions[action](mediaId)
+}
+
+function handleCopyVideo() {
+  const mediaId = contextMenu.state.value.mediaId
+  contextMenu.hide()
+  void copyVideo(mediaId, videoEditHost)
 }
 
 function handleMakeVideo() {

@@ -144,6 +144,11 @@ test('one look goes to every caption, and only to captions', () => {
   d.tracks.push({ id: 'text', kind: 'text', items: [like, words({ id: 'b', font_size: 74, size: 2 }), words({ id: 't', style: 'title' }), words({ ...like, id: 'c' })] })
   assert.deepEqual(unlikeTexts(d, like).map(t => t.id), ['b'])
   assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { b: { look: 'box', color: '#FFE14D', size: 1, position: [0.5, 0.2] } })
+  // A number the program put in the corner gets the look and stays there, at its size.
+  const number = words({ id: 'n', font_size: 74, size: 2, placed: [0.05, 0.8], base: { position: [0.05, 0.8] } as any })
+  d.tracks.pop()
+  d.tracks.push({ id: 'text', kind: 'text', items: [like, number] })
+  assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { n: { look: 'box', color: '#FFE14D' } })
 })
 
 test('a sound is copied right behind itself', () => {
@@ -189,7 +194,7 @@ test('the pauses of a talking shot are left out, and the words over it stay whol
 test('a new recording of a voice is played whole, whatever part of the old one was used', () => {
   const voice = { ...music, base: { src_in: 0.5, src_out: 4.5 } }
   const e = replaceSound({ ...doc([clip()], [voice]), slots: { m: { kind: 'audio', chosen: 't1', takes: [{ id: 't1', media_id: 9 }] } } }, voice, 50, 2.5)(emptyEdits())
-  assert.deepEqual([e.takes, e.clips, e.overrides.music], [{ m: 't2' }, { m: [50] }, { in_delta: -0.5, out_delta: -2, trim_take: 't2' }])
+  assert.deepEqual([e.takes, e.clips, e.overrides.music], [{ m: 't2' }, { m: [50] }, { in_delta: -0.5, out_delta: 0, shift: 0.5, trim_take: 't2' }])
 })
 
 test('a new sound comes in at a level that suits it', () => {
@@ -206,5 +211,8 @@ test('a selected sound is what is split, and both halves stay in place', () => {
   const { id, change } = splitSound({ ...music, fade_out: 1, gain_db: -8 }, 3)
   const e = change(emptyEdits())
   assert.deepEqual(e.overrides.music, { out_delta: -2, trim_take: 't1', fade_out: 0 })
-  assert.deepEqual(e.added?.[id], { kind: 'audio', slot: 'm', at: 3, src: [2.5, 4.5], label: 'music', gain_db: -8, fade_out: 1 })
+  assert.deepEqual(e.added?.[id], { kind: 'audio', slot: 'm', at: 3, src: [2.5, 4.5], label: 'music', piece_of: 'music', take: 't1', was_out: 4.5, anchor: 0.5, gain_db: -8, fade_out: 1 })
+  // The rest of music that goes down under speech does so too.
+  const low = splitSound({ ...music, envelope: [{ t: 1, db: 0 }, { t: 2, db: -10 }] }, 3)
+  assert.equal(low.change(emptyEdits()).overrides[low.id]?.duck, -10)
 })

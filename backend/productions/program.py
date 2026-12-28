@@ -326,6 +326,12 @@ class Production:
             self._w, self._h = shape[0] - shape[0] % 2, shape[1] - shape[1] % 2
         self._hand_order = edits.get("order")
         self._added = dict(edits.get("added") or {})
+        # Sounds split by hand: id -> (take, where the part of the take it plays ended when it was split).
+        # A trim is kept against the program's end, and that of music moves with the video's.
+        self._split_out = {}
+        for a in self._added.values():
+            if isinstance(a, dict) and a.get("kind") == "audio" and isinstance(a.get("piece_of"), str) and a.get("was_out") is not None:
+                self._split_out.setdefault(a["piece_of"], (a.get("take"), _ov_num(a, "was_out")))
         self._after = {}  # main-track items added by hand: id -> the item each follows, or None
         self._program_end = None  # where the program's own main track ended, in frames
         self._fonts = list(fonts) if fonts else None
@@ -1040,6 +1046,8 @@ class Production:
                 edited.append("text")
             else:
                 self._warnings.append(f"'{id}': the hand-edited text is not a string and was set aside")
+        # What the program gave it, by which words of one kind are told apart: a step's number from its caption.
+        base["position"] = list(position) if position is not None else None
         mult = 1.0
         if "size" in ov and ov["size"] is not None:
             if isinstance(ov["size"], bool) or not isinstance(ov["size"], (int, float)) or not math.isfinite(ov["size"]):
@@ -1136,6 +1144,9 @@ class Production:
             di = _ov_num(ov, "in_delta") if "in_delta" in ov else 0.0
             do = _ov_num(ov, "out_delta") if "out_delta" in ov else 0.0
             if di or do:
+                split_take, split_out = self._split_out.get(id, (None, 0.0))
+                if split_take == take.id:
+                    b = split_out
                 na = _bmin(_bmax(a + di, 0.0), take.duration)
                 nb = _bmin(_bmax(b + do, na), take.duration)
                 # Trimming the head keeps the sound in place on the timeline: it starts later.
@@ -1248,6 +1259,9 @@ class Production:
         for d in self._items["audio"]:
             down = _ov_num(d["ov"], "duck")
             if not down:
+                if d["ov"].get("duck") is not None and d["envelope"]:
+                    d["envelope"] = []  # turned off by hand
+                    d["edited"].append("duck")
                 continue
             spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
                       if i is not d and i["slot"] != d["slot"] and i["duration"] >= 0.6
@@ -1416,6 +1430,8 @@ class Production:
                        gain_db=_ov_num(a, "gain_db"), fade_in=_ov_num(a, "fade_in"), fade_out=_ov_num(a, "fade_out"),
                        label=a.get("label"))
             self._decl[-1]["_fixed"] = True
+            if isinstance(a.get("piece_of"), str) and a.get("anchor") is not None:
+                self._decl[-1]["_piece"] = (a["piece_of"], _ov_num(a, "anchor"))
         else:
             raise ProgramError(f"it is of an unknown kind ({kind!r})")
 
@@ -1546,6 +1562,36 @@ class Production:
         self._items["V1"] = shown
         return seq, changed
 
+    def _pieces(self):
+        """The later piece of a split sound goes along when the shots move the sound it was cut from."""
+        by_id = {d["id"]: d for d in self._decl}
+        shown = {d["id"] for d in self._items["audio"]}
+        done = set()
+
+        def place(d):
+            if "_piece" not in d or d["id"] in done:
+                return
+            done.add(d["id"])
+            source, anchor = d["_piece"]
+            of = by_id.get(source)
+            if of is None or of["kind"] != "audio":
+                return
+            place(of)
+            if source not in shown:
+                if of["ov"].get("hidden") is not True:
+                    shown.discard(d["id"])  # it went with its shot, and so does the rest of it
+                return
+            # Where the start of the recording would lie, without what was moved by hand.
+            now = of["_sf"] / self._F - of["src_in"] - _ov_num(of["ov"], "shift")
+            shift = self._fr(_bmax(0.0, d["_sf"] / self._F + now - anchor)) - d["_sf"]
+            if shift:
+                d["_sf"] += shift
+                d["start"] = self._sec(d["_sf"])
+
+        for d in list(self._items["audio"]):
+            place(d)
+        self._items["audio"] = [d for d in self._items["audio"] if d["id"] in shown]
+
     def _cut(self, d, frames):
         d["_nf"] = frames
         d["duration"] = self._sec(frames)
@@ -1608,6 +1654,7 @@ class Production:
                      "media_id": self.take(m["slot"]).media_id} for m in self._music if m["hidden"]]
         seq, _ = self._relayout()
         hand = [m["id"] for m in seq] != natural
+        self._pieces()
         self._ending()
         self._time_text()
         self._text_fades()
