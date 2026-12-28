@@ -110,7 +110,9 @@ Adding to a plain clip
 More takes for a shot
   r = await stimma.video.save("video.py", base=42, slots={"stalls": [new1, new2]})
   appends the new takes to that slot (t3, t4, ...) and keeps the old ones, so
-  the person can compare them. To swap a slot's takes out entirely, pass
+  the person can compare them. The video goes on playing the take it had: when
+  the new one is the change they asked for, choose it with
+  choose={"stalls": "t3"}. To swap a slot's takes out entirely, pass
   {"stalls": {"replace": [new1]}}.
 
 What the person can change by hand

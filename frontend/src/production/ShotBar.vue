@@ -22,6 +22,8 @@
           :title="take.label || `Take ${n + 1}`"
           :data-take="take.id"
           @click="editor.pickTake(it.id, take.id)"
+          @pointerenter="it.kind !== 'audio' && editor.peekAt(take, $event)"
+          @pointerleave="editor.peekAt(null)"
         >
           <MediaImage v-if="it.kind !== 'audio'" :media-id="take.media_id" :file-hash="take.media_hash" :thumbnail-size="128" :enable-context-menu="false" :draggable="false" container-class="w-full h-full" img-class="object-cover" />
           <span class="absolute bottom-0 right-0 bg-matte/80 px-1 font-mono text-[10px] leading-4 text-content">{{ n + 1 }}</span>

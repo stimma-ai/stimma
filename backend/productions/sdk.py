@@ -150,6 +150,12 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
                 part += ", not used"
             parts.append(part)
         lines.append("Slots: " + "; ".join(parts))
+    for name, ids in (summary.get("not_playing") or {}).items():
+        lines.append(
+            f"The new take {', '.join(ids)} of slot '{name}' is there to switch to, but the video plays "
+            f"{(slots.get(name) or {}).get('chosen') or 'another'}. If it is the change the person asked for, save again with "
+            f"choose={{{name!r}: {ids[-1]!r}}}; if it is an option for them, say so."
+        )
     removed = summary.get("removed")
     if removed:
         lines.append(
@@ -556,9 +562,13 @@ class StimmaVideoAPI:
 
         return dict(await asyncio.gather(*(one(m) for m in lengths)))
 
-    async def _heard_summary(self, timeline: dict[str, Any]) -> dict[str, Any]:
-        """The summary with how each part sounds; measuring never stops a check or a save."""
+    async def _heard_summary(self, timeline: dict[str, Any], fresh: dict[str, list[str]] | None = None) -> dict[str, Any]:
+        """The summary with how each part sounds, and the new takes nothing plays; measuring never stops a check or a save."""
         summary = self._summary(timeline)
+        chosen = {name: (info or {}).get("chosen") for name, info in (summary.get("slots") or {}).items()}
+        waiting = {name: ids for name, ids in (fresh or {}).items() if ids and chosen.get(name) not in ids}
+        if waiting:
+            summary["not_playing"] = waiting
         try:
             add_sound(summary, timeline, await self._measured(timeline))
         except Exception:
@@ -662,7 +672,10 @@ class StimmaVideoAPI:
                 had_draft=draft is not None,
                 rules=stored.get("rules"),
             )
+        before = {name: set(B.take_ids(state["slots"], name)) for name in slots or {}}
         state["slots"] = await self._apply_slots(state["slots"], slots)
+        state["fresh"] = {name: [t for t in B.take_ids(state["slots"], name) if t not in had]
+                          for name, had in before.items() if had}
         state["slots"] = await B.with_hand_clips(session, state["slots"], state["edits"])
         B.drop_stale_take_choices(state["edits"], state["slots"])
         self._apply_choose(state["edits"], state["slots"], choose)
@@ -705,7 +718,7 @@ class StimmaVideoAPI:
         async with self._db_lock:
             state = await self._prepare(slots=slots, base=base, choose=choose)
         timeline = await self._run(source, filename, state["slots"], state["edits"], state["rules"])
-        return VideoCheck(await self._heard_summary(timeline))
+        return VideoCheck(await self._heard_summary(timeline, state.get("fresh")))
 
     async def save(
         self,
@@ -764,6 +777,10 @@ class StimmaVideoAPI:
         }
 
         async def _attach(db_session, media_item: MediaItem) -> None:
+            # The library shows its length and shape at once, not after it was looked at.
+            media_item.width = media_item.width or int(facts.get("width") or timeline.get("width") or 0)
+            media_item.height = media_item.height or int(facts.get("height") or timeline.get("height") or 0)
+            media_item.duration = media_item.duration or facts.get("duration") or timeline.get("duration")
             await B.attach_production_source(
                 db_session, media=media_item, profile_id=get_current_profile(),
                 program_source=source, filename=filename, meta=meta,
@@ -800,7 +817,7 @@ class StimmaVideoAPI:
         finally:
             close_confined_root(root_fd)
 
-        summary = await self._heard_summary(timeline)
+        summary = await self._heard_summary(timeline, state.get("fresh"))
         if whole and whole.get("lufs") is not None:
             summary["sound"] = f"The whole video sounds at {whole['lufs']:.0f} LUFS, peak {whole['peak'] or 0:.0f} dB."
         elif whole:

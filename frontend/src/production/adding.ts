@@ -6,6 +6,35 @@ import { setAdded, setOverride } from './edits.ts'
 import { MIN_LENGTH, frameFloor, itemLabel, rowsOf } from './timeline.ts'
 import type { AddedItem, AudioItem, CardItem, Edits, Override, Rect, TextItem, Timeline, TimelineItem, VisualItem } from './types'
 
+/** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
+export function splitSoundTime(doc: Timeline | null | undefined, item: AudioItem, t: number): number | null {
+  if (!doc) return null
+  const at = frameFloor(t, doc.fps)
+  return at - item.start >= LEAST - 1e-6 && item.start + item.duration - at >= LEAST - 1e-6 ? at : null
+}
+
+/** Cut a sound in two at `at`: it ends there, and a new one plays the rest from there on. */
+export function splitSound(item: AudioItem, at: number): { id: string; change: Change } {
+  const id = newId(item.id.replace(/-[a-z0-9]{5}$/, ''))
+  const before = at - item.start
+  const ov = item.ov || {}
+  const mine = !ov.trim_take || ov.trim_take === item.take
+  const base = item.base as { src_out?: number } | null | undefined
+  const spec: AddedItem = { kind: 'audio', slot: item.slot, at: r6(at), src: [r6(item.src_in + before), r6(item.src_out)], label: itemLabel(item) }
+  if (item.gain_db) spec.gain_db = item.gain_db
+  if (item.fade_out) spec.fade_out = item.fade_out
+  return {
+    id,
+    change: e => {
+      const cut = item.src_in + before
+      let next = setOverride(e, item.id, 'out_delta', r6(mine ? (Number(ov.out_delta) || 0) + cut - item.src_out : cut - Number(base?.src_out ?? item.src_out)))
+      next = setOverride(next, item.id, 'trim_take', item.take)
+      if (item.fade_out) next = setOverride(next, item.id, 'fade_out', 0)
+      return withItem(next, id, spec, ov.duck ? { duck: ov.duck } : {})
+    },
+  }
+}
+
 /** The least a part is cut down to by a key. */
 export const LEAST = 0.2
 

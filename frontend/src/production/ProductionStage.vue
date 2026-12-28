@@ -96,6 +96,7 @@
     <ActionMenu v-if="saveMenu" :x="saveMenu.x" :y="saveMenu.y" :actions="saveActions" @close="saveMenu = null" />
     <ActionMenu v-if="adding" :x="adding.x" :y="adding.y" :actions="addActions" @close="adding = null" />
     <ClipPicker ref="pickerRef" :media-id="mediaId" />
+    <TakePeek />
   </div>
 </template>
 
@@ -123,6 +124,7 @@ import SelectionPanel from './SelectionPanel.vue'
 import PanelHead from './PanelHead.vue'
 import ShotBar from './ShotBar.vue'
 import ClipPicker from './ClipPicker.vue'
+import TakePeek from './TakePeek.vue'
 import WholeVideo from './WholeVideo.vue'
 import { panelChoice, rememberPanel } from './panelChoice'
 import { sessionFor, sessionKey } from './session'
@@ -340,12 +342,13 @@ const menuActions = computed(() => {
   const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => editor.duplicate(id) }
   const tighten = it.kind === 'audio' || (it.kind === 'clip' && it.has_audio && !it.hold && !it.mute)
     ? [{ id: 'tighten', label: 'Take out the pauses', action: () => takeOutPauses(id) }] : []
-  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...trims, ...tighten, ...(it.track === 'V2' ? [] : [twin]), ...swap, { id: 'divider' }, remove]
+  const cut = { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() }
+  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [twin]), ...swap, { id: 'divider' }, remove]
   return [
     refer,
     ...retake,
     { id: 'divider' },
-    { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() },
+    cut,
     ...trims,
     ...tighten,
     ...(it.kind === 'clip' && !it.hold ? [{ id: 'cuts', label: 'Split at its cuts', action: () => splitAtItsCuts(id) }] : []),

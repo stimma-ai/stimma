@@ -57,7 +57,7 @@ DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
-                 "fade_in", "fade_out", "shift", "look", "color", "font")
+                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
                   "trim_take", "freeze", "speed", "hidden"},
@@ -70,7 +70,7 @@ _APPLIES = {
     "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
                 "color", "font"},
-    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift"},
+    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck"},
 }
 _KIND_NAMES = {
     "shot_clip": "a shot of a clip", "shot_hold": "a held frame", "shot_still": "a shot of a still",
@@ -100,6 +100,8 @@ MIN_TEXT = 0.2
 VOICE_AIR = 0.6
 SLOWEST = 0.8
 MUSIC_LAP = 0.8
+# A shot whose own sound comes out louder than this (LUFS) is taken for somebody speaking.
+SPEAKING = -26.0
 # Limits of the hand edits that take a number.
 MAX_FREEZE = 10.0
 SPEED_RANGE = (0.25, 4.0)
@@ -1191,16 +1193,7 @@ class Production:
             a, b = take.heard or (0.0, take.duration)
             spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"] if i["duration"] >= 0.6]
             spoken += [(i["start"], i["start"] + i["duration"]) for i in self._items["V1"] if i["id"] in m["over"]]
-            quiet = []
-            for s, e in sorted(spoken):
-                if quiet and s - quiet[-1][1] < 1.2:  # no pumping between lines
-                    quiet[-1][1] = _bmax(quiet[-1][1], e)
-                else:
-                    quiet.append([s, e])
-            down = _bmin(0.0, m["under"] - m["level"])
-            env = []
-            for s, e in quiet if down else []:
-                env += [(s - 0.3, 0.0), (s, down), (e, down), (e + 0.5, 0.0)]
+            env = _dips(spoken, _bmin(0.0, m["under"] - m["level"]))
             step = _bmax(1.0, (b - a) - MUSIC_LAP)
             t, n = m["at"], 1
             pieces = []
@@ -1221,6 +1214,24 @@ class Production:
                 d = self._items["audio"][-1]
                 if d["ov"].get("hidden") is True:
                     self._items["audio"].pop()
+
+    def _duck(self):
+        """Sounds the person set to go down while somebody speaks: under voice lines, and shots that are loud themselves."""
+        for d in self._items["audio"]:
+            down = _ov_num(d["ov"], "duck")
+            if not down:
+                continue
+            spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
+                      if i is not d and i["slot"] != d["slot"] and i["duration"] >= 0.6
+                      and not _ov_num(i["ov"], "duck") and (i.get("media_duration") or 0) < 20]
+            for i in self._items["V1"]:
+                if i["kind"] != "clip" or i.get("mute") or i["hold"] or not i.get("has_audio"):
+                    continue
+                lufs = self.take(i["slot"]).lufs
+                if lufs is not None and lufs + (i.get("volume_db") or 0.0) > SPEAKING:
+                    spoken.append((i["start"], i["start"] + i["duration"] - (i.get("freeze") or 0.0)))
+            d["envelope"] = [{"t": _r(t), "db": _r(db, 2)} for t, db in _dips(spoken, _bmax(-40.0, _bmin(down, 0.0))) if t >= 0]
+            d["edited"].append("duck")
 
     def fade_out(self, seconds=1.0):
         """Fade the picture and the sound out at the end of the video."""
@@ -1574,6 +1585,7 @@ class Production:
         frames = _bmax([self._cursor] + ends)
         duration = self._sec(frames)
         self._lay_music(frames)
+        self._duck()
         for a in self._items["audio"]:
             if a["_sf"] + a["_nf"] > frames and self._rules >= 2 and a["_sf"] < frames:
                 self._cut(a, frames - a["_sf"])
@@ -1625,6 +1637,20 @@ class Production:
             "orphans": orphans,
             "warnings": self._warnings,
         }
+
+
+def _dips(spoken, down):
+    """Envelope points that go down by `down` dB while something is heard, without pumping between lines."""
+    quiet = []
+    for s, e in sorted(spoken):
+        if quiet and s - quiet[-1][1] < 1.2:
+            quiet[-1][1] = _bmax(quiet[-1][1], e)
+        else:
+            quiet.append([s, e])
+    points = []
+    for s, e in quiet if down else []:
+        points += [(s - 0.3, 0.0), (s, down), (e, down), (e + 0.5, 0.0)]
+    return points
 
 
 def _ov_num(ov, key):

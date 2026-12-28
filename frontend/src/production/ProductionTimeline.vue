@@ -192,6 +192,10 @@
               <svg v-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/50' : 'text-accent/60'" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
                 <path :d="wave(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" />
               </svg>
+              <!-- How far down it goes, where: under a voice, for one. -->
+              <svg v-if="levelLine(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on' : 'text-content'" :viewBox="`0 0 ${levelLine(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-level>
+                <path :d="levelLine(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" vector-effect="non-scaling-stroke" />
+              </svg>
               <span class="relative flex h-full items-center gap-1.5 px-2 text-[11px] font-medium">
                 <span class="truncate">{{ label(it) }}</span>
                 <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />
@@ -895,6 +899,16 @@ function wave(it: TimelineItem): { w: number; d: string } | null {
     parts.push(`M${px} ${14 - h}V${14 + h}`)
   }
   return { w, d: parts.join('') }
+}
+
+/** The line of a sound's level along it, when it changes: at the top at full, near the bottom at 24 dB down. */
+function levelLine(it: TimelineItem): { w: number; d: string } | null {
+  if (it.kind !== 'audio' || !it.envelope?.some(p => p.db < -0.5)) return null
+  const at = place(it)
+  const w = Math.max(1, Math.round(at.duration * pps.value))
+  const y = (db: number) => (3 + Math.min(1, -db / 24) * 20).toFixed(1)
+  const pts = it.envelope.map(p => ({ x: (p.t - it.start) * pps.value, y: y(p.db) }))
+  return { w, d: `M-2 ${pts[0].y}${pts.map(p => `L${p.x.toFixed(1)} ${p.y}`).join('')}L${w + 2} ${pts[pts.length - 1].y}` }
 }
 
 /** Where two close edges part their handles: at the selected shot's own edge, else halfway. */

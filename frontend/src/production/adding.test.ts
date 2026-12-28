@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
+import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
 import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
@@ -193,4 +193,13 @@ test('a new sound comes in at a level that suits it', () => {
   assert.equal(settledGain(doc([clip()], [song]), song, -12), -8)
   assert.equal(settledGain(doc([clip()], [song, line]), song, -12), -18)
   assert.equal(settledGain(doc([clip()], [song, line]), line, -22), 6)
+})
+
+test('a selected sound is what is split, and both halves stay in place', () => {
+  assert.equal(splitSoundTime(doc([clip()], [music]), music, 3), 3)
+  assert.equal(splitSoundTime(doc([clip()], [music]), music, 1.1), null)
+  const { id, change } = splitSound({ ...music, fade_out: 1, gain_db: -8 }, 3)
+  const e = change(emptyEdits())
+  assert.deepEqual(e.overrides.music, { out_delta: -2, trim_take: 't1', fade_out: 0 })
+  assert.deepEqual(e.added?.[id], { kind: 'audio', slot: 'm', at: 3, src: [2.5, 4.5], label: 'music', gain_db: -8, fade_out: 1 })
 })

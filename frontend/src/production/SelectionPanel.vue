@@ -44,6 +44,8 @@
               :data-take="take.id"
               :title="take.label || `Take ${n + 1}`"
               @click="pickTake(take.id)"
+              @pointerenter="slot.kind !== 'audio' && editor.peekAt(take, $event)"
+              @pointerleave="editor.peekAt(null)"
             >
               <div v-if="slot.kind !== 'audio'" class="relative aspect-video overflow-hidden rounded-media bg-matte">
                 <MediaImage :media-id="take.media_id" :file-hash="take.media_hash" :thumbnail-size="256" :enable-context-menu="false" :draggable="false" container-class="w-full h-full" img-class="object-cover" />
@@ -120,6 +122,9 @@
             <ClipWindow v-if="!many && (it.media_duration || 0) > it.duration + 0.3" :item="it" class="py-1.5" />
             <InspectorRow label="Fade in" :value="round2(it.fade_in || 0)" :max="maxFade" :format="formatSeconds" :changed="hasKey('fade_in')" @update="setKey('fade_in', round2($event))" @reset="undoChange(['fade_in'])" />
             <InspectorRow label="Fade out" :value="round2(it.fade_out || 0)" :max="maxFade" :format="formatSeconds" :changed="hasKey('fade_out')" @update="setKey('fade_out', round2($event))" @reset="undoChange(['fade_out'])" />
+            <InspectorRow v-if="speechBeside" label="Lower under speech" :changed="hasKey('duck')" data-testid="production-duck" @reset="undoChange(['duck'])">
+              <Toggle :model-value="ducked" label="Lower under speech" @update:model-value="setKey('duck', $event ? -12 : 0)" />
+            </InspectorRow>
             <Button v-if="!many && repeatsToEnd(state.timeline, it)" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-repeat" @click="editor.repeatToEnd(it.id)">Repeat to the end of the video</Button>
           </template>
         </div>
@@ -261,6 +266,15 @@ const volume = computed(() => {
   return i.kind === 'audio' ? i.gain_db || 0 : (i.kind === 'clip' ? i.volume_db || 0 : 0)
 })
 const muted = computed(() => it.value?.kind === 'clip' && !!it.value.mute)
+/** The music goes down while somebody speaks: set by hand, or made that way. */
+const ducked = computed(() => it.value?.kind === 'audio' && (it.value.ov?.duck != null ? it.value.ov.duck < 0 : it.value.envelope.some(p => p.db < -1)))
+/** Something to go down for: a long sound with shorter ones, or shots with sound, beside it. */
+const speechBeside = computed(() => {
+  const i = it.value
+  if (i?.kind !== 'audio' || (i.media_duration || 0) < 8) return false
+  const rows = rowsOf(state.timeline)
+  return ducked.value || rows.audio.some(a => a.slot !== i.slot && (a.media_duration || 0) < 20) || rows.main.some(hasClipSound)
+})
 const maxFade = computed(() => round2(Math.max(0.05, Math.min(10, (it.value?.duration || 1) / 2))))
 const textSize = computed(() => {
   const i = it.value

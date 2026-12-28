@@ -563,3 +563,18 @@ async def test_what_is_written_at_a_fixed_time_stays_with_its_shot():
     # A shot cut shorter than where its line started keeps the start of it.
     short = items(await run({"overrides": {"b": {"out_delta": -3.8, "trim_take": "b1"}}}, program(body)))
     assert short["fixed"]["start"] < short["b"]["start"] + short["b"]["duration"]
+
+
+async def test_music_goes_down_under_speech_by_hand():
+    body = """
+        a = p.shot("a", "x", volume_db=12)
+        b = p.shot("b", "x", mute=True)
+        c = p.shot("c", "x", mute=True)
+        p.audio("v", "say", at=c.start, src=(0, 2))
+        p.audio("bed", "m", at=0)
+    """
+    it = items(await voiced(body, {"overrides": {"bed": {"duck": -12}}}))
+    # Under the shot that is loud itself (-30 + 12 LUFS); the voice line comes after the music ended.
+    assert [(e["t"], e["db"]) for e in it["bed"]["envelope"]][:3] == [(0.0, -12.0), (4.0, -12.0), (4.5, 0.0)]
+    assert "duck" in it["bed"]["edited"]
+    assert items(await voiced(body))["bed"]["envelope"] == []

@@ -264,3 +264,10 @@ def test_a_voice_that_skips_words_or_is_cut_off_shows():
     summary = {"items": [{"id": "say", "track": "audio"}]}
     add_sound(summary, timeline, {7: {"lufs": -18.0, "peak": -3.0, "from": 0.0, "to": 2.7}})
     assert summary["items"][0]["sound"] == "sound -18 LUFS, 7 words in 1.2 s, cut off: it goes on for 1.5 s more"
+
+
+def test_a_new_take_that_nothing_plays_is_said():
+    from productions.sdk import format_summary
+
+    said = "\n".join(format_summary({"slots": {"quiz": {"chosen": "t1", "takes": 2}}, "not_playing": {"quiz": ["t2"]}}))
+    assert "new take t2 of slot 'quiz'" in said and "choose={'quiz': 't2'}" in said

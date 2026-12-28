@@ -44,6 +44,8 @@ export interface Override {
   fade?: number | null
   fade_in?: number | null
   fade_out?: number | null
+  /** Sound: dB it goes down by while somebody speaks. */
+  duck?: number | null
   /** Sound and text placed in time: seconds later (or earlier). */
   shift?: number | null
 }

@@ -8,7 +8,7 @@
         <ArrowUturnRightIcon class="h-icon-nav w-icon-nav" />
       </IconButton>
       <span class="mx-1.5 h-4 w-px bg-edge-subtle" />
-      <Button variant="ghost" size="sm" class="gap-1.5" title="Cut the shot in two at the playhead (S)" :disabled="editor.splitAt.value == null" data-testid="production-split" @click="editor.split()">
+      <Button variant="ghost" size="sm" class="gap-1.5" title="Cut what is selected in two at the playhead (S)" :disabled="editor.splitAt.value == null" data-testid="production-split" @click="editor.split()">
         <ScissorsIcon class="h-icon-inline w-icon-inline" /><span :class="narrow ? 'sr-only' : ''">Split</span>
       </Button>
       <Button variant="ghost" size="sm" class="gap-1.5" title="Add clips, words or sound" data-testid="production-add" @click.stop="emit('add', $event.currentTarget as HTMLElement)">

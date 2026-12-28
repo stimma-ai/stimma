@@ -604,6 +604,7 @@ const CHANGE_GROUPS: ChangeGroup[] = [
   { name: 'fade', label: 'Fade', keys: ['fade', 'fade_in', 'fade_out'] },
   { name: 'volume', label: 'Volume', keys: ['gain_db', 'volume_db'] },
   { name: 'mute', label: 'Muted', keys: ['mute'] },
+  { name: 'duck', label: 'Lower under speech', keys: ['duck'] },
   { name: 'moved', label: 'Place in time', keys: ['shift'] },
 ]
 

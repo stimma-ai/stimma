@@ -5,7 +5,7 @@
 // playhead, the selection and the steps live in the video's session, so they
 // outlast this editor.
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
-import type { AudioItem, CardItem, Edits, OverrideKey, Timeline, TimelineItem, VisualItem } from './types'
+import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
 import { allItems, frameFloor, holdsTime, itemEnd, moveTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
@@ -47,6 +47,11 @@ export function createProductionEditor(opts: EditorOptions) {
     volume: 1,
   })
   const player = shallowRef<Player | null>(null)
+  /** The take under the pointer, and where its small picture is. */
+  const peek = shallowRef<{ take: Take; at: DOMRect } | null>(null)
+  function peekAt(take: Take | null, e?: PointerEvent) {
+    peek.value = take && e?.pointerType === 'mouse' ? { take, at: (e.currentTarget as HTMLElement).getBoundingClientRect() } : null
+  }
 
   const items = computed(() => allItems(state.timeline))
   const selectedItem = computed<TimelineItem | null>(() => items.value.find(i => i.id === state.selected) || null)
@@ -356,11 +361,26 @@ export function createProductionEditor(opts: EditorOptions) {
       || (shotAt(state.timeline, state.t) as VisualItem | CardItem | null)
   }
   /** Where the shot under the playhead would be cut; null when the playhead is too near an end of it. */
-  const splitAt = computed(() => adding.splitTime(state.timeline, shotAtPlayhead(), state.t))
+  const splitAt = computed(() => {
+    // What is selected is what is cut: a sound, or else the shot. Words are not.
+    const it = selectedItem.value
+    if (it?.kind === 'audio') return adding.splitSoundTime(state.timeline, it, state.t)
+    if (it?.kind === 'text') return null
+    return adding.splitTime(state.timeline, shotAtPlayhead(), state.t)
+  })
 
   /** Cut the shot under the playhead in two there. */
   function split() {
     const doc = state.timeline
+    const sound = selectedItem.value
+    if (doc && sound?.kind === 'audio') {
+      if (splitAt.value == null) return
+      player.value?.pause()
+      const made = adding.splitSound(sound, splitAt.value)
+      arriving = { id: made.id, focus: null }
+      edit(made.change)
+      return
+    }
     const it = shotAtPlayhead() as VisualItem | CardItem | null
     if (!doc || !it || splitAt.value == null) return
     player.value?.pause()
@@ -656,7 +676,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   return {
-    state, session, player, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
+    state, session, player, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
