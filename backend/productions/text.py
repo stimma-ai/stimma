@@ -59,6 +59,8 @@ def text_key(item: dict, width: int, height: int) -> str:
     }
     if (item.get("look") or "shadow") != "shadow":
         spec["look"] = item["look"]
+    if item.get("lit"):
+        spec["lit"] = True
     return hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
 
 
@@ -283,7 +285,7 @@ def render_text_image(item: dict, width: int, height: int):
     elif look == "box":
         stroke, edge = 0, None
     else:
-        stroke, edge = max(1, round(size * 0.035)), (0, 0, 0, 120)
+        stroke, edge = max(1, round(size * 0.035)), (255, 255, 255, 90) if item.get("lit") else (0, 0, 0, 120)
     text_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(text_layer)
     if look == "box":
@@ -311,6 +313,6 @@ def render_text_image(item: dict, width: int, height: int):
     if look != "shadow":
         return text_layer
     shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(max(1.0, size * 0.08)))
-    shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    shadow.putalpha(shadow_layer)
+    shadow = Image.new("RGBA", (width, height), (255, 255, 255, 0) if item.get("lit") else (0, 0, 0, 0))
+    shadow.putalpha(shadow_layer.point(lambda v: v // 2) if item.get("lit") else shadow_layer)
     return Image.alpha_composite(shadow, text_layer)

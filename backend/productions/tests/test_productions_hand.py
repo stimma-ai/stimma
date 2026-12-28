@@ -609,3 +609,10 @@ async def test_music_in_stretches_stays_put_when_shots_are_reordered():
     """
     it = items(await run({"order": ["a", "c", "b"]}, program(body)))
     assert (it["line"]["start"], it["one"]["start"], it["two"]["start"]) == (8.5, 0.0, 6.5)
+
+
+async def test_dark_words_have_a_light_glow():
+    src = program('a = p.shot("a", "a")\np.text("d", "Hi", over=a, color="#222222")\np.text("w", "Hi", over=a)')
+    it = items(await run(src=src))
+    assert it["d"].get("lit") is True and "lit" not in it["w"]
+    assert "lit" not in items(await run(src=src, rules=2))["d"]

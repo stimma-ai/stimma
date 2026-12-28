@@ -221,6 +221,11 @@ export function addClips(mediaIds: readonly number[], after: string | null): { i
 
 /** Size of each kind of words before it is changed, as a fraction of the frame height. */
 const TEXT_SIZE: Record<string, number> = { title: 0.085, caption: 0.052, label: 0.036 }
+/** The size words of a kind start at, in output pixels, as the server counts it: against the short side once the shape was changed. */
+function textBase(doc: Timeline, style: string): number {
+  const [w, h] = doc.shape || [doc.width, doc.height]
+  return Math.max(8, Math.round(TEXT_SIZE[style] * h)) * (Math.min(doc.width, doc.height) / Math.min(w, h))
+}
 const LOOK_DEFAULT = { look: 'shadow', color: '#FFFFFF', font: 'LiberationSans-Bold' } as const
 const looks = (t: TextItem) => ({ look: t.look || LOOK_DEFAULT.look, color: (t.color || LOOK_DEFAULT.color).toUpperCase(), font: t.font || LOOK_DEFAULT.font })
 /** Where words were put, by the program or by hand; null for the usual place of their kind. */
@@ -262,7 +267,7 @@ export function addWords(doc: Timeline, over: string, style: 'title' | 'caption'
   const at = rowsOf(doc).main.find(m => m.id === over)?.start ?? 0
   const kin = (rowsOf(doc).text as TextItem[]).filter(t => (t.style || 'caption') === style)
   const like = kin.filter(t => t.start <= at + 1e-6).pop() || kin[0]
-  const ov = like ? lookOf(like, Math.max(8, Math.round(TEXT_SIZE[style] * doc.height)), { ...LOOK_DEFAULT, size: 1, place: null }) : {}
+  const ov = like ? lookOf(like, textBase(doc, style), { ...LOOK_DEFAULT, size: 1, place: null }) : {}
   return { id, change: e => withItem(e, id, { kind: 'text', style, over, text }, ov) }
 }
 
@@ -274,7 +279,7 @@ export function duplicateText(doc: Timeline, item: TextItem): { id: string; chan
   if (!over) return null
   const style = item.style === 'title' || item.style === 'label' ? item.style : 'caption'
   const id = newId(style)
-  const ov = lookOf(item, Math.max(8, Math.round(TEXT_SIZE[style] * doc.height)), { ...LOOK_DEFAULT, size: 1, place: null })
+  const ov = lookOf(item, textBase(doc, style), { ...LOOK_DEFAULT, size: 1, place: null })
   return { id, change: e => withItem(e, id, { kind: 'text', style, over: over.id, text: item.text }, ov) }
 }
 

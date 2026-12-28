@@ -86,7 +86,7 @@ _KIND_NAMES = {
 #   3  sound that adds up to more than full scale is held just under it instead of clipping; a trimmed shot
 #      that plays its take whole keeps its length on a take of another length; sound and words written
 #      at a fixed time stay with the shot they start in when a shot is trimmed; a picture that fills
-#      another shape is cut around the faces in it; music in several stretches stays put when shots move
+#      another shape is cut around the faces in it; dark words have a light glow for a shadow; music in several stretches stays put when shots move
 RULES = 3
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
@@ -1089,6 +1089,8 @@ class Production:
              "placed": position, "look": look, "font": font, "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)), "over": over_ids,
              "fade_in": 0.0, "fade_out": 0.0, "_fade": fade, "_at": at, "_sf": sf, "_nf": _bmax(0, ef - sf),
              "edited": edited, "base": base, "line": line, "ov": ov}
+        if self._rules >= 3 and look == "shadow" and _is_dark(color):
+            d["lit"] = True  # a dark shadow under dark words only smears them
         self._items["text"].append(d)
         self._decl.append(d)
         return Item(d)
@@ -1665,6 +1667,11 @@ class Production:
             "orphans": orphans,
             "warnings": self._warnings,
         }
+
+
+def _is_dark(color):
+    r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.299 * r + 0.587 * g + 0.114 * b < 110
 
 
 def _dips(spoken, down):

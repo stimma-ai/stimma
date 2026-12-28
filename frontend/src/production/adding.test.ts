@@ -129,6 +129,11 @@ test('new words are drawn like the ones of their kind before them', () => {
   // Nothing to say where they look the way their kind does by itself.
   const plain = addWords(doc([clip()]), 'stalls', 'caption')
   assert.equal(plain.change(emptyEdits()).overrides[plain.id], undefined)
+  // In a video turned tall, sizes count against the short side.
+  const tall = { ...d, width: 720, height: 1280, shape: [1280, 720] as [number, number] }
+  tall.tracks = tall.tracks.map(t => (t.id === 'text' ? { ...t, items: [words({ font_size: 74, size: 2 })] } : t))
+  const there = addWords(tall, 'end', 'caption')
+  assert.deepEqual(there.change(emptyEdits()).overrides[there.id], { size: 2 })
   const copy = duplicateText(d, words({ look: 'box' }))!
   assert.deepEqual(copy.change(emptyEdits()).added?.[copy.id], { kind: 'text', style: 'caption', over: 'end', text: 'Fresh fish' })
 })

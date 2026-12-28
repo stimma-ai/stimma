@@ -430,6 +430,17 @@ async def tighten_voice(media_id: int, start: float = 0.0, end: Optional[float] 
     return {"media_id": int(made.id), "before": round(before, 2), "after": round(after, 2)}
 
 
+async def _copy_title(session: AsyncSession, title: str) -> str:
+    """"Reel copy", then "Reel copy 2", never "Reel copy copy"."""
+    from database import Asset
+
+    stem = re.sub(r" copy( \d+)?$", "", title)
+    taken = set(await session.scalars(select(Asset.title).where(
+        Asset.title.startswith(f"{stem} copy", autoescape=True), Asset.deleted_at.is_(None))))
+    names = [f"{stem} copy", *(f"{stem} copy {n}" for n in range(2, len(taken) + 3))]
+    return next(name for name in names if name not in taken)
+
+
 async def _upload_mp4(data: bytes, source_item: MediaItem | None, title: str | None = None) -> int:
     from upload_service import UploadError, UploadService
 
@@ -509,7 +520,7 @@ async def save_revision(media_id: int, body: RevisionRequest, session: AsyncSess
         before_commit=record,
     )
     if body.as_new_asset and source_asset.title and not done.target_asset.title:
-        done.target_asset.title = f"{source_asset.title} copy"
+        done.target_asset.title = await _copy_title(session, source_asset.title)
         await session.commit()
         await session.refresh(done.committed)
     response = await _announce_version(done, media_id=new_media_id, as_new_asset=body.as_new_asset, chat_id=body.chat_id)
