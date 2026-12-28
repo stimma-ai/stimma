@@ -612,6 +612,8 @@ test('a slider in the panel edits, and undo works right after it', { timeout: 60
   const vb = await volume.boundingBox()
   await page.mouse.click(vb.x + vb.width * 0.25, vb.y + vb.height / 2)
   await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db < -20).toBe(true)
+  // The slider follows once the video is laid out again.
+  await expect.poll(async () => Number(await volume.inputValue())).toBeLessThan(0.4)
   const at = await timeNow(page)
   await page.keyboard.press('ArrowRight')
   assert.equal(await timeNow(page), at)
