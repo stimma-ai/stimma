@@ -433,10 +433,21 @@ async def test_generate_forever_discards_the_pool_when_the_level_changes(tool, f
 
 
 async def test_generate_forever_discards_the_pool_when_the_image_model_changes(tool, forever_queue, monkeypatch, profile):
+    import routes.prompt_enhancement as pe
+
+    improve = pe.improve_prompt
+
+    async def improve_for_model(request, session):
+        response = await improve(request, session)
+        # Fresh draws can repeat the same words. Mark which model improved them.
+        return pe.ImprovePromptResponse(improved_prompt=f"{response.improved_prompt}, for {request.model}")
+
+    monkeypatch.setattr(pe, "improve_prompt", improve_for_model)
     await _read(monkeypatch, profile)
     await _submit(forever=True)
     await _settle(forever_queue)
-    old = {h["sent"] for h in forever_queue._prompt_warm_ready["gen-1"]}
+    old = forever_queue._prompt_warm_ready["gen-1"]
+    assert len(old) == 2 and all(h["sent"].endswith(", for m") for h in old)
     signature = forever_queue._prompt_warm_intent["gen-1"]["signature"]
     asked = len(tool)
 
@@ -445,10 +456,11 @@ async def test_generate_forever_discards_the_pool_when_the_image_model_changes(t
         "schema_props": {}, "mode": "prose", "program_supported": True, "enhance": {}})
     out = await _submit(forever=True)
     assert forever_queue._prompt_warm_intent["gen-1"]["signature"] != signature
-    assert out["prompt"] not in old and len(tool) > asked
+    assert out["prompt"].endswith(", for another image model")
     assert tool[asked].model == "another image model"
     await _settle(forever_queue)
-    assert not {h["sent"] for h in forever_queue._prompt_warm_ready["gen-1"]} & old
+    pool = forever_queue._prompt_warm_ready["gen-1"]
+    assert len(pool) == 2 and all(h["sent"].endswith(", for another image model") for h in pool)
 
 
 async def test_the_improve_signature_covers_what_the_improved_text_depends_on(monkeypatch):

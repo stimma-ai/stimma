@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import { expect, test } from '../helpers/testbed';
-import { openPromptToolById, promptInput, toolRunButton, waitForGeneratedMedia, TEST_T2I_TOOL_ID } from '../helpers/app';
+import { openPromptToolById, promptInput, toolRunButton, TEST_T2I_TOOL_ID } from '../helpers/app';
 
 const ORIGINAL = 'a fox in a snowy forest at dawn';
 
@@ -8,6 +8,18 @@ const ORIGINAL = 'a fox in a snowy forest at dawn';
 async function openAgent(page: Page) {
   const capsule = page.getByRole('button', { name: 'Ask for a change' });
   if (await capsule.isVisible()) await capsule.click();
+}
+
+async function runAndOpenRemix(page: Page) {
+  const [submitted] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/generate/submit'
+      && response.request().method() === 'POST'),
+    toolRunButton(page).click(),
+  ]);
+  expect(submitted.ok()).toBe(true);
+  const { job_id: jobId } = await submitted.json();
+  await expect(page.getByRole('img', { name: `Generated image ${jobId}`, exact: true })).toBeVisible({ timeout: 30000 });
+  await page.getByTitle("Remix: load this image's settings", { exact: true }).click();
 }
 
 // The assistant's conversation is the tab's chat on the server. These tests
@@ -52,9 +64,7 @@ test.describe('tool agent after a remix', () => {
     // Fluent writes the prompt by default, so the run renders something other than what was typed.
     expect(messages()[0].body.state_context.prompt_options.mode).toBe('vary');
 
-    await toolRunButton(page).click();
-    await waitForGeneratedMedia(page, {});
-    await page.locator('button[title^="Remix: load this image"]').first().click({ force: true });
+    await runAndOpenRemix(page);
     await page.getByRole('button', { name: 'Use Exact Prompt' }).click();
     await expect(promptInput(page)).not.toHaveText(ORIGINAL);
     const rendered = await promptInput(page).innerText();
@@ -81,9 +91,7 @@ test.describe('tool agent after a remix', () => {
     await openPromptToolById(page, TEST_T2I_TOOL_ID);
     await promptInput(page).fill(ORIGINAL);
     await expect(promptInput(page)).toHaveText(ORIGINAL);
-    await toolRunButton(page).click();
-    await waitForGeneratedMedia(page, {});
-    await page.locator('button[title^="Remix: load this image"]').first().click({ force: true });
+    await runAndOpenRemix(page);
     await expect(page.getByRole('button', { name: 'Use Exact Prompt' })).toBeVisible();
 
     const agentInput = page.locator('#agent-dock textarea').last();
