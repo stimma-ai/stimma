@@ -188,6 +188,7 @@ async def test_chatgpt_streams_to_the_public_endpoint_with_the_plan_body(monkeyp
 
 async def test_chatgpt_401_before_any_text_refreshes_the_token_once(monkeypatch):
     fresh = _token("acct_new")
+    old = _token("acct_old")
     seen = _transport(monkeypatch, [(401, b"{}"), (200, _sse(_delta("ok"), _completed("ok")))])
     refreshes = []
 
@@ -196,9 +197,9 @@ async def test_chatgpt_401_before_any_text_refreshes_the_token_once(monkeypatch)
         return fresh
 
     monkeypatch.setattr(chatgpt_auth, "get_access_token", refresh)
-    assert await _stream(api_key=_token("acct_old"), provider_kind="chatgpt") == ["ok"]
+    assert await _stream(api_key=old, provider_kind="chatgpt") == ["ok"]
     assert refreshes == [True]
-    assert [r.headers["Authorization"] for r in seen] == [f"Bearer {_token('acct_old')}", f"Bearer {fresh}"]
+    assert [r.headers["Authorization"] for r in seen] == [f"Bearer {old}", f"Bearer {fresh}"]
 
 
 async def test_chatgpt_a_second_401_tells_the_user_to_sign_in(monkeypatch):
