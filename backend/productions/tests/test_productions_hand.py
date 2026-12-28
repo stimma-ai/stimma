@@ -392,7 +392,7 @@ async def test_a_video_saved_under_older_rules_keeps_them():
     edits = {"overrides": {"a": {"out_delta": -1.0, "trim_take": "a1"}}, "takes": {"a": "a2"}}
     old, new = await run(edits, rules=1), await run(edits)
     assert (old["rules"], items(old)["a"]["duration"]) == (1, 2.0) and any("set aside" in w for w in old["warnings"])
-    assert (new["rules"], items(new)["a"]["duration"]) == (2, 1.0)
+    assert (new["rules"], items(new)["a"]["duration"]) == (3, 1.0)
 
 
 async def test_words_never_show_through_each_other_at_a_dissolve():

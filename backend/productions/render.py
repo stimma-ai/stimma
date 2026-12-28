@@ -532,10 +532,17 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
     if sounds:
         ins = "[silence]" + "".join(f"[{s}]" for s in sounds)
         g.chains.append(f"{ins}amix=inputs={len(sounds) + 1}:duration=first:normalize=0:dropout_transition=0,"
-                        f"atrim=end={_f(D)}[aout]")
+                        f"{_ceiling(timeline)}atrim=end={_f(D)}[aout]")
     else:
         g.chains.append("[silence]anull[aout]")
     return g
+
+
+def _ceiling(timeline: dict) -> str:
+    """Voice, music and clips together can pass full scale; from rules 3 the peaks are held at -1 dB."""
+    if int(timeline.get("rules") or 1) < 3:
+        return ""
+    return "alimiter=limit=0.891:attack=2:release=60:level=false:latency=true,"
 
 
 async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path, out_path: Path,

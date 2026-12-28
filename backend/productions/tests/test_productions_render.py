@@ -233,6 +233,13 @@ async def test_sound_follows_the_timeline(media, tmp_path):
     assert _peak_db(out, 7.2, 7.9) < -24
 
 
+async def test_sounds_that_add_up_do_not_clip(media, tmp_path):
+    body = ("    p.shot('a', 'red', mute=True)\n"
+            "    p.audio('m', 'tone', at=0, src=(0, 3), gain_db=14)\n    p.audio('n', 'tone', at=0, src=(0, 3), gain_db=16)\n")
+    _, _, out = await _render(media, tmp_path, body)
+    assert -2.5 < _peak_db(out, 0.5, 2.5) < -0.2
+
+
 async def test_hand_edits_change_the_render(media, tmp_path):
     body = "    p.shot('a', 'red')\n    p.shot('b', 'halves')\n"
     _, _, out = await _render(media, tmp_path, body, edits={"overrides": {"a": {"mute": True, "dur_delta": -2.0},

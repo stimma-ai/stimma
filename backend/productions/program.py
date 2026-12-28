@@ -83,7 +83,8 @@ _KIND_NAMES = {
 #   1  a trim made on another take is set aside; a sound moves with a shot only when it lies inside it
 #   2  a shot keeps its length when another take is chosen; a sound moves with the shot it starts in and
 #      ends with the video; words change over halfway through a dissolve instead of showing through each other
-RULES = 2
+#   3  sound that adds up to more than full scale is held just under it instead of clipping
+RULES = 3
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
 # The hand edit of the video as a whole, kept beside the knobs: seconds it fades to black at its end.
