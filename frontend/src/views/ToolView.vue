@@ -3201,7 +3201,12 @@ function resolveForeverConcurrency(setting: number | null | undefined): number {
   if (setting === FOREVER_CONCURRENCY_AUTO) return providerMaxConcurrent.value ?? 2
   return setting ?? 1
 }
-const foreverConcurrency = computed(() => resolveForeverConcurrency(uiState.value.generateForeverConcurrency))
+// The cap a running forever session registered with; the grid, warm pool and
+// re-registrations keep it even if the provider's limit arrives or changes later.
+const foreverRunConcurrency = ref<number | null>(null)
+const foreverConcurrency = computed(() =>
+  (uiState.value.generateForeverMode ? foreverRunConcurrency.value : null)
+  ?? resolveForeverConcurrency(uiState.value.generateForeverConcurrency))
 
 watch(
   () => uiState.value.generateForeverMode ? foreverConcurrency.value : null,
@@ -6629,6 +6634,7 @@ async function startForeverMode(concurrency: number) {
   if (uiState.value.generateForeverMode) {
     await stopForeverMode()
   }
+  foreverRunConcurrency.value = concurrency
   clearForeverLimitToast()
   foreverModeSessionId.value++
   uiState.value.generateForeverMode = true
@@ -8583,6 +8589,8 @@ onMounted(async () => {
       try {
         const providerTool = await getProviderTool(tool.value.full_tool_id)
         tool.value = buildToolWithState(providerTool, tool.value.state || {})
+        // A reconnect can change the provider's limit, which Auto follows.
+        void refreshProviderMaxConcurrent()
       } catch (e) {
         // Tool may no longer exist
         console.warn('Failed to refresh tool availability:', e)
