@@ -17,14 +17,16 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
-import os
 import mmap
-import socket
-import subprocess
+import multiprocessing
+import os
 import re
 import shutil
+import socket
 import sqlite3
+import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -228,44 +230,77 @@ class ReplacementPlan:
         self.ignore_case = ignore_case
         self._ordered = ordered
         self._pattern = re.compile("|".join(f"({re.escape(rule.old)})" for rule in ordered), flags)
+        self._literals = tuple(rule.old for rule in ordered)
+        self._lower_literals = tuple(rule.old.lower() for rule in ordered)
+        self._folded_literals = tuple(rule.old.casefold() for rule in ordered)
         self._has_json_escapable = any(
             any(ch in '\\"/\b\f\n\r\t' for ch in rule.old) for rule in ordered
         )
         self._has_non_ascii = any(not rule.old.isascii() for rule in ordered)
         byte_needles: list[bytes] = []
         seen_needles: set[bytes] = set()
-        escaped_needles: list[bytes] = []
+        lower_byte_needles: list[bytes] = []
+        seen_lower_needles: set[bytes] = set()
+        text_byte_needles: list[bytes] = []
+        seen_text_needles: set[bytes] = set()
+        lower_text_byte_needles: list[bytes] = []
+        seen_lower_text_needles: set[bytes] = set()
+        lower_escaped_bytes: list[bytes] = []
         seen_escaped: set[bytes] = set()
+        u_escapes: set[str] = set()
         for rule in ordered:
             utf8 = rule.old.encode("utf-8")
+            text_candidates = [utf8]
             candidates = [
                 utf8,
                 rule.old.encode("utf-16-le"),
                 rule.old.encode("utf-16-be"),
             ]
             try:
-                candidates.append(rule.old.encode("latin-1"))
+                latin1 = rule.old.encode("latin-1")
+                candidates.append(latin1)
+                if latin1 != utf8:
+                    text_candidates.append(latin1)
             except UnicodeEncodeError:
                 pass
+            for needle in text_candidates:
+                if needle not in seen_text_needles:
+                    seen_text_needles.add(needle)
+                    text_byte_needles.append(needle)
+                low_needle = needle.lower()
+                if low_needle not in seen_lower_text_needles:
+                    seen_lower_text_needles.add(low_needle)
+                    lower_text_byte_needles.append(low_needle)
             for needle in candidates:
                 if needle not in seen_needles:
                     seen_needles.add(needle)
                     byte_needles.append(needle)
+                low_needle = needle.lower()
+                if low_needle not in seen_lower_needles:
+                    seen_lower_needles.add(low_needle)
+                    lower_byte_needles.append(low_needle)
             escaped = json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii")
-            if escaped != utf8 and escaped not in seen_escaped:
-                seen_escaped.add(escaped)
-                escaped_needles.append(escaped)
+            if escaped != utf8:
+                low_escaped = escaped.lower()
+                if low_escaped not in seen_escaped:
+                    seen_escaped.add(low_escaped)
+                    lower_escaped_bytes.append(low_escaped)
+            for ch in rule.old:
+                variants = (ch, ch.lower(), ch.upper()) if ignore_case else (ch,)
+                for variant in variants:
+                    if len(variant) == 1 and ord(variant) <= 0xFFFF:
+                        u_escapes.add(f"\\u{ord(variant):04x}")
+                    else:
+                        u_escapes.add(json.dumps(variant, ensure_ascii=True)[1:-1].lower())
         self._byte_needles = tuple(byte_needles)
-        self._byte_pattern = (
-            re.compile(b"|".join(re.escape(n) for n in byte_needles), re.IGNORECASE)
-            if ignore_case
-            else None
-        )
-        self._json_escaped_pattern = (
-            re.compile(b"|".join(re.escape(n) for n in escaped_needles), re.IGNORECASE)
-            if escaped_needles
-            else None
-        )
+        self._lower_byte_needles = tuple(lower_byte_needles)
+        self._text_byte_needles = tuple(text_byte_needles)
+        self._lower_text_byte_needles = tuple(lower_text_byte_needles)
+        self._lower_json_escaped_bytes = tuple(lower_escaped_bytes)
+        self._rule_u_escapes = tuple(sorted(u_escapes))
+        self._rule_u_escapes_bytes = tuple(s.encode("ascii") for s in self._rule_u_escapes)
+        self._rule_u_prefixes = tuple(sorted({s[:4] for s in self._rule_u_escapes}))
+        self._rule_u_prefixes_bytes = tuple(s.encode("ascii") for s in self._rule_u_prefixes)
 
     def replace(self, value: str) -> tuple[str, Counter[str]]:
         counts: Counter[str] = Counter()
@@ -280,34 +315,100 @@ class ReplacementPlan:
         return self.replace(value)[1]
 
     def has_match(self, value: str) -> bool:
+        if not self.ignore_case:
+            return any(needle in value for needle in self._literals)
+        if not self._has_non_ascii and value.isascii():
+            low = value.lower()
+            return any(needle in low for needle in self._lower_literals)
+        folded = value.casefold()
+        if not any(needle in folded for needle in self._folded_literals):
+            return False
         return self._pattern.search(value) is not None
 
     def may_match_text(self, value: str) -> bool:
-        if self._pattern.search(value) is not None:
+        if not self.ignore_case:
+            if any(needle in value for needle in self._literals):
+                return True
+            if "\\" not in value:
+                return False
+            if self._has_json_escapable:
+                return True
+            if "\\u" not in value:
+                return False
+            low = value.lower()
+            return (
+                any(prefix in low for prefix in self._rule_u_prefixes)
+                and any(esc in low for esc in self._rule_u_escapes)
+            )
+        if not self._has_non_ascii and value.isascii():
+            low = value.lower()
+            if any(needle in low for needle in self._lower_literals):
+                return True
+            if "\\" not in value:
+                return False
+            if self._has_json_escapable:
+                return True
+            if "\\u" not in value:
+                return False
+            return (
+                any(prefix in low for prefix in self._rule_u_prefixes)
+                and any(esc in low for esc in self._rule_u_escapes)
+            )
+        if self.has_match(value):
             return True
+        if "\\" not in value:
+            return False
         if self._has_json_escapable:
-            return "\\" in value
-        return "\\u" in value
+            return True
+        if "\\u" not in value:
+            return False
+        low = value.lower()
+        return (
+            any(prefix in low for prefix in self._rule_u_prefixes)
+            and any(esc in low for esc in self._rule_u_escapes)
+        )
 
     def bytes_may_match(self, data: bytes | mmap.mmap, *, is_text: bool = False) -> bool:
-        if self._byte_pattern is not None:
-            if self._byte_pattern.search(data) is not None:
+        if not self.ignore_case:
+            needles = self._text_byte_needles if is_text else self._byte_needles
+            if any(data.find(needle) >= 0 for needle in needles):
                 return True
-        elif any(data.find(needle) >= 0 for needle in self._byte_needles):
+            if self._lower_json_escaped_bytes and data.find(b"\\") >= 0:
+                low = bytes(data).lower()
+                if any(low.find(needle) >= 0 for needle in self._lower_json_escaped_bytes):
+                    return True
+            if is_text:
+                if self._has_json_escapable and data.find(b"\\") >= 0:
+                    return True
+                if data.find(b"\\u") >= 0:
+                    low = bytes(data).lower()
+                    if (
+                        any(low.find(prefix) >= 0 for prefix in self._rule_u_prefixes_bytes)
+                        and any(low.find(esc) >= 0 for esc in self._rule_u_escapes_bytes)
+                    ):
+                        return True
+            return False
+
+        raw = bytes(data) if isinstance(data, mmap.mmap) else data
+        low = raw.lower()
+        needles = self._lower_text_byte_needles if is_text else self._lower_byte_needles
+        if any(low.find(needle) >= 0 for needle in needles):
             return True
-        if (
-            self._json_escaped_pattern is not None
-            and self._json_escaped_pattern.search(data) is not None
-        ):
-            return True
+        if self._lower_json_escaped_bytes and low.find(b"\\") >= 0:
+            if any(low.find(needle) >= 0 for needle in self._lower_json_escaped_bytes):
+                return True
         if is_text:
-            if data.find(b"\\u") >= 0:
+            if self._has_json_escapable and low.find(b"\\") >= 0:
                 return True
-            if self._has_json_escapable and data.find(b"\\") >= 0:
+            if (
+                raw.find(b"\\u") >= 0
+                and any(low.find(prefix) >= 0 for prefix in self._rule_u_prefixes_bytes)
+                and any(low.find(esc) >= 0 for esc in self._rule_u_escapes_bytes)
+            ):
                 return True
-        if self.ignore_case and self._has_non_ascii:
-            raw = bytes(data) if isinstance(data, mmap.mmap) else data
-            for encoding in ("utf-8", "latin-1", "utf-16-be", "utf-16-le"):
+        if self._has_non_ascii:
+            encodings = ("utf-8", "latin-1") if is_text else ("utf-8", "latin-1", "utf-16-be", "utf-16-le")
+            for encoding in encodings:
                 if self.has_match(raw.decode(encoding, errors="ignore")):
                     return True
         return False
@@ -1184,7 +1285,7 @@ def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
             values = 0
             for (value,) in connection.execute(sql):
                 decoded = _database_value_text(value)
-                if decoded is None:
+                if decoded is None or not plan.may_match_text(decoded[0]):
                     continue
                 count = sum(_rewrite_column_text(table_name, column_name, decoded[0], plan)[1].values())
                 if count:
@@ -1337,7 +1438,7 @@ def scan_database_connection(connection: sqlite3.Connection, plan: ReplacementPl
             f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter}"
         ):
             decoded = _database_value_text(value)
-            if decoded is None:
+            if decoded is None or not plan.may_match_text(decoded[0]):
                 continue
             count = sum(_rewrite_column_text(table_name, column_name, decoded[0], plan)[1].values())
             if count:
@@ -1724,7 +1825,7 @@ def _scan_png_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan
                 raise RewriteError("Truncated PNG payload")
             payload = body[:length]
             expected_crc = struct.unpack(">I", body[length:])[0]
-            actual_crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
+            actual_crc = zlib.crc32(payload, zlib.crc32(chunk_type)) & 0xFFFFFFFF
             if expected_crc != actual_crc:
                 raise RewriteError(f"PNG chunk {chunk_type!r} has an invalid CRC")
             total += _scan_png_chunk(chunk_type, payload, plan)
@@ -1964,6 +2065,33 @@ def _merge_report(target: ScanReport, source: ScanReport) -> None:
     target.errors.extend(source.errors)
 
 
+_WORKER_PLAN: ReplacementPlan | None = None
+_FILE_SCAN_BATCH_SIZE = 64
+
+
+def _init_scan_worker(rules: tuple[Rule, ...], ignore_case: bool) -> None:
+    global _WORKER_PLAN
+    _WORKER_PLAN = ReplacementPlan(rules, ignore_case=ignore_case)
+
+
+def _scan_file_batch(
+    paths: list[str],
+) -> tuple[int, str, list[tuple[str, int, int]], list[str]]:
+    plan = _WORKER_PLAN
+    assert plan is not None
+    locations: list[tuple[str, int, int]] = []
+    errors: list[str] = []
+    last_name = ""
+    for raw in paths:
+        path = Path(raw)
+        last_name = path.name
+        report = scan_managed_payload(path, plan)
+        for item in report.locations:
+            locations.append((item.location, item.occurrences, item.values))
+        errors.extend(report.errors)
+    return len(paths), last_name, locations, errors
+
+
 def _scan_job(job: ScanJob, plan: ReplacementPlan) -> tuple[str, ScanReport]:
     if job.surface == "database":
         return job.surface, scan_database(job.path, plan)
@@ -1982,46 +2110,123 @@ def _parallel_scan_jobs(
     """Run a bounded set of read-only scan jobs and merge on the main thread."""
     if not jobs:
         return
-    pending: dict[concurrent.futures.Future, ScanJob] = {}
-    job_iterator = iter(jobs)
-    max_pending = max(workers, workers * 4)
+    db_jobs = [job for job in jobs if job.surface == "database"]
+    file_jobs = [job for job in jobs if job.surface != "database"]
+    use_process_pool = (
+        workers > 1
+        and len(file_jobs) >= _FILE_SCAN_BATCH_SIZE
+        and scan_managed_payload is _DEFAULT_SCAN_MANAGED_PAYLOAD
+    )
+    if not use_process_pool:
+        pending: dict[concurrent.futures.Future, ScanJob] = {}
+        job_iterator = iter(jobs)
+        max_pending = max(workers, workers * 4)
 
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=workers,
-        thread_name_prefix="prompt-rewrite-scan",
-    ) as executor:
-        for _ in range(min(max_pending, len(jobs))):
-            job = next(job_iterator)
-            pending[executor.submit(_scan_job, job, plan)] = job
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="prompt-rewrite-scan",
+        ) as executor:
+            for _ in range(min(max_pending, len(jobs))):
+                job = next(job_iterator)
+                pending[executor.submit(_scan_job, job, plan)] = job
 
-        while pending:
+            while pending:
+                done, _not_done = concurrent.futures.wait(
+                    pending,
+                    timeout=1,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                if not done:
+                    progress.update(
+                        task_id,
+                        description=f"Scanning: {len(pending)} active/queued jobs remain",
+                    )
+                    continue
+                for future in done:
+                    job = pending.pop(future)
+                    surface, report = future.result()
+                    target = (
+                        summary.database_report
+                        if surface == "database"
+                        else summary.file_report
+                    )
+                    _merge_report(target, report)
+                    progress.update(task_id, description=job.description)
+                    progress.advance(task_id)
+                    try:
+                        next_job = next(job_iterator)
+                    except StopIteration:
+                        continue
+                    pending[executor.submit(_scan_job, next_job, plan)] = next_job
+        return
+
+    proc_workers = min(workers, os.cpu_count() or 4)
+    batch_size = max(1, min(_FILE_SCAN_BATCH_SIZE, len(file_jobs) // (proc_workers * 4) or 1))
+    batches = [
+        [str(job.path) for job in file_jobs[i:i + batch_size]]
+        for i in range(0, len(file_jobs), batch_size)
+    ]
+    batch_iter = iter(batches)
+    max_pending_batches = max(proc_workers, proc_workers * 4)
+    start_method = (
+        "forkserver"
+        if "forkserver" in multiprocessing.get_all_start_methods()
+        else "spawn"
+    )
+    mp_context = multiprocessing.get_context(start_method)
+
+    with (
+        concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, min(workers, len(db_jobs) or 1)),
+            thread_name_prefix="prompt-rewrite-db-scan",
+        ) as db_executor,
+        concurrent.futures.ProcessPoolExecutor(
+            max_workers=proc_workers,
+            mp_context=mp_context,
+            initializer=_init_scan_worker,
+            initargs=(plan.rules, plan.ignore_case),
+        ) as file_executor,
+    ):
+        db_pending: dict[concurrent.futures.Future, ScanJob] = {
+            db_executor.submit(_scan_job, job, plan): job for job in db_jobs
+        }
+        file_pending: set[concurrent.futures.Future] = set()
+        for _ in range(min(max_pending_batches, len(batches))):
+            file_pending.add(file_executor.submit(_scan_file_batch, next(batch_iter)))
+
+        while db_pending or file_pending:
+            all_pending = set(db_pending) | file_pending
             done, _not_done = concurrent.futures.wait(
-                pending,
+                all_pending,
                 timeout=1,
                 return_when=concurrent.futures.FIRST_COMPLETED,
             )
             if not done:
                 progress.update(
                     task_id,
-                    description=f"Scanning: {len(pending)} active/queued jobs remain",
+                    description=f"Scanning: {len(all_pending)} active/queued jobs remain",
                 )
                 continue
             for future in done:
-                job = pending.pop(future)
-                surface, report = future.result()
-                target = (
-                    summary.database_report
-                    if surface == "database"
-                    else summary.file_report
-                )
-                _merge_report(target, report)
-                progress.update(task_id, description=job.description)
-                progress.advance(task_id)
-                try:
-                    next_job = next(job_iterator)
-                except StopIteration:
-                    continue
-                pending[executor.submit(_scan_job, next_job, plan)] = next_job
+                if future in db_pending:
+                    job = db_pending.pop(future)
+                    _surface, report = future.result()
+                    _merge_report(summary.database_report, report)
+                    progress.update(task_id, description=job.description)
+                    progress.advance(task_id)
+                else:
+                    file_pending.remove(future)
+                    count, last_name, locations, errors = future.result()
+                    for loc, occ, vals in locations:
+                        summary.file_report.add(loc, occ, vals)
+                    summary.file_report.errors.extend(errors)
+                    progress.update(task_id, description=f"Scanning {last_name}")
+                    progress.advance(task_id, advance=count)
+                    try:
+                        next_batch = next(batch_iter)
+                    except StopIteration:
+                        continue
+                    file_pending.add(file_executor.submit(_scan_file_batch, next_batch))
 
 
 def fts_tables(connection: sqlite3.Connection) -> list[str]:
@@ -2075,29 +2280,46 @@ def library_search_hit(connection: sqlite3.Connection, term: str) -> bool:
 
 def raw_match(path: Path, plan: ReplacementPlan) -> bool:
     """Look for literal text in opaque payloads without reading them into memory."""
-    flags = re.IGNORECASE if plan.ignore_case else 0
-    if not path.stat().st_size:
+    file_size = path.stat().st_size
+    if not file_size:
         return False
-    times = _file_times_ns(path)
+    needles = set()
+    for rule in plan.rules:
+        needles.add(rule.old.encode("utf-8"))
+        needles.add(rule.old.encode("utf-16-le"))
+        needles.add(rule.old.encode("utf-16-be"))
+        needles.add(json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii"))
+    if plan.ignore_case:
+        lower_needles = tuple({needle.lower() for needle in needles})
+        overlap = max(len(needle) for needle in lower_needles)
+    else:
+        exact_needles = tuple(needles)
+        overlap = max(len(needle) for needle in exact_needles)
+
+    chunk_size = 4 * 1024 * 1024
+    fd, _size, times = _open_scan_fd(path)
     try:
-        with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            for rule in plan.rules:
-                encoded = {
-                    rule.old.encode("utf-8"),
-                    rule.old.encode("utf-16-le"),
-                    rule.old.encode("utf-16-be"),
-                    json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii"),
-                }
-                if any(raw_contains(data, needle, flags) for needle in encoded):
+        tail = b""
+        offset = 0
+        while offset < file_size:
+            chunk = _pread_exact(fd, min(chunk_size, file_size - offset), offset)
+            if not chunk:
+                break
+            offset += len(chunk)
+            window = tail + chunk
+            if plan.ignore_case:
+                low = window.lower()
+                if any(low.find(needle) >= 0 for needle in lower_needles):
                     return True
+            else:
+                if any(window.find(needle) >= 0 for needle in exact_needles):
+                    return True
+            tail = window[-overlap:] if overlap > 1 else b""
         return False
     finally:
-        if _file_times_ns(path)[0] != times[0]:
+        os.close(fd)
+        if times is not None and _file_times_ns(path)[0] != times[0]:
             _restore_file_times(path, times)
-
-
-def raw_contains(data: bytes | mmap.mmap, needle: bytes, flags: int) -> bool:
-    return bool(re.search(re.escape(needle), data, flags)) if flags else data.find(needle) >= 0
 
 
 def object_key(digest: str) -> str:
@@ -2360,14 +2582,18 @@ def inspect_or_stage_file(path: Path, plan: ReplacementPlan, destination: Path |
 
 def scan_managed_payload(path: Path, plan: ReplacementPlan) -> ScanReport:
     report = ScanReport()
-    if path.is_symlink():
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
         raise RewriteError(f"Symlink inside managed payload {path.name}")
-    if path.is_file():
+    if stat.S_ISREG(st.st_mode):
         report.add(str(path), inspect_or_stage_file(path, plan))
         return report
     for member in payload_members(path):
         report.add(str(path), inspect_or_stage_file(member, plan))
     return report
+
+
+_DEFAULT_SCAN_MANAGED_PAYLOAD = scan_managed_payload
 
 
 def compat_paths(connection: sqlite3.Connection, database: Path, storage_id: int, data_dir: Path) -> list[Path]:

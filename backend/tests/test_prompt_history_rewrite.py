@@ -1209,3 +1209,72 @@ def test_real_directory_compat_path_rejected_before_mutating_database(managed_in
         assert conn.execute(
             "SELECT extracted_prompt FROM media_items WHERE id=?", (src_media_id,)
         ).fetchone() == ("secretphrase",)
+
+
+def test_png_scan_skips_json_parse_for_unrelated_unicode_escapes(tmp_path, monkeypatch):
+    png_path = tmp_path / "emdash.png"
+    workflow_json = json.dumps(
+        {"1": {"text": "cinematic — lighting’s glow… 😀", "path": "C:\\Users\\demo"}},
+        ensure_ascii=True,
+    )
+    assert "\\u2014" in workflow_json
+    info = PngInfo()
+    info.add_text("workflow", workflow_json)
+    info.add_itxt("stimma", workflow_json, zip=True)
+    Image.new("RGB", (4, 4), (1, 2, 3)).save(png_path, pnginfo=info)
+
+    monkeypatch.setattr(
+        prompt_history_rewrite.json,
+        "loads",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not parse JSON for unrelated \\u escapes")),
+    )
+    for ignore_case in (False, True):
+        plan = ReplacementPlan([Rule("nomatchterm", "clean"), Rule("otherterm", "safe")], ignore_case=ignore_case)
+        assert not plan.may_match_text(workflow_json)
+        assert prompt_history_rewrite.inspect_or_stage_file(png_path, plan) == 0
+
+
+def test_unicode_escape_and_case_insensitive_fast_match_accuracy(tmp_path):
+    png_path = tmp_path / "unicode_hits.png"
+    info = PngInfo()
+    info.add_text("workflow", '{"text":"\\u0043at and Jos\\u00c9 and \\u2014"}')
+    Image.new("RGB", (2, 2), (5, 6, 7)).save(png_path, pnginfo=info)
+
+    assert prompt_history_rewrite.inspect_or_stage_file(
+        png_path, ReplacementPlan([Rule("cat", "dog")], ignore_case=True)
+    ) == 1
+    assert prompt_history_rewrite.inspect_or_stage_file(
+        png_path, ReplacementPlan([Rule("josé", "clean")], ignore_case=True)
+    ) == 1
+    assert prompt_history_rewrite.inspect_or_stage_file(
+        png_path, ReplacementPlan([Rule("—", "-")], ignore_case=True)
+    ) == 1
+    # Unicode casefold edge case: 'ß' must not false-positive for ASCII 'ss' under re.IGNORECASE.
+    plan_ss = ReplacementPlan([Rule("ss", "zz")], ignore_case=True)
+    assert not plan_ss.has_match("straße")
+
+
+def test_parallel_scan_uses_process_pool_for_large_managed_libraries(managed_install, tmp_path):
+    data, db = managed_install
+    hit_bytes_a = _make_png(tmp_path / "hit_a.png", "SecretTerm alpha")
+    hit_bytes_b = _make_png(tmp_path / "hit_b.png", "secretterm beta")
+
+    # Seed 68 distinct non-matching managed PNGs + 2 matching ones (>= 64 triggers ProcessPoolExecutor).
+    for idx in range(68):
+        img = tmp_path / f"clean_{idx}.png"
+        payload = _make_png(img, f"studio lighting — portrait #{idx}")
+        add_library_item(db, payload, "png", f"studio lighting — portrait #{idx}")
+    add_library_item(db, hit_bytes_a, "png", "SecretTerm alpha")
+    add_library_item(db, hit_bytes_b, "png", "secretterm beta")
+
+    plan = ReplacementPlan([Rule("secretterm", "cleanterm")], ignore_case=True)
+    summary = run_rewrite(data, plan, apply=False, workers=4, console=_quiet_console())
+    assert summary.file_report.occurrences == 10
+    assert len(summary.file_report.locations) == 2
+    assert summary.database_report.occurrences == 4
+
+    # Verify RewriteError propagates cleanly across worker processes.
+    corrupt_path = Path(summary.file_report.locations[0].location)
+    corrupt_path.write_bytes(prompt_history_rewrite.PNG_HEADER + b"\x00\x00\x00\x01tEXt")
+    with pytest.raises(RewriteError, match="Truncated PNG"):
+        run_rewrite(data, plan, apply=False, workers=4, console=_quiet_console())
