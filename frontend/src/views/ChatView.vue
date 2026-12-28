@@ -1630,7 +1630,7 @@ import ElementChatChip from '../components/elements/ElementChatChip.vue'
 import ElementAttachmentTile from '../components/elements/ElementAttachmentTile.vue'
 import { fileUrl, type WorkspaceFile } from '../utils/fileRefs'
 import ArtifactStage from '../components/chat/ArtifactStage.vue'
-import { withVideoSelection } from '../production/session'
+import { videoEditorOnScreen, withVideoSelection } from '../production/session'
 import { canEditVideos, provideVideoEditHost } from '../production/openVideoEditor'
 import ProductionRefTray from '../production/ProductionRefTray.vue'
 import ArtifactVersionChip from '../components/chat/ArtifactVersionChip.vue'
@@ -5034,8 +5034,13 @@ function dockWindowSeen() {
 watch(dockNeedsYou, (needs, was) => {
   if (!props.docked || !needs || was || loading.value || chatId.value == null) return
   if (chatOnScreen() === chatId.value) return
-  chatDock.open(chatId.value)
+  openInDock(chatId.value, 'info')
 })
+/** Its window opens by itself, except over a video being edited: there it says so and waits to be opened. */
+function openInDock(id, tone = 'success') {
+  if (!videoEditorOnScreen.value) return chatDock.open(id)
+  addToast(`${chat.value?.name || 'A chat'} · ${dockPresence.value.status}`, tone, 8000, { label: 'Open', onClick: () => chatDock.open(id) })
+}
 watch(dockBusy, (busy, wasBusy) => {
   if (!props.docked || busy || !wasBusy || chatId.value == null) return
   if (dockNeedsYou.value || chatOnScreen() === chatId.value) return
@@ -5048,7 +5053,7 @@ watch(dockBusy, (busy, wasBusy) => {
       onMedia: (mediaId) => mediaDetailsModal.open(mediaId),
     })
   } else if (turnEndedWithReply(items.value)) {
-    chatDock.open(id)
+    openInDock(id)
   }
 })
 // Seen in the dock: the sidebar's dot for this chat clears too.

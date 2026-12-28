@@ -2,7 +2,7 @@
 // survives the editor being built again: the chat view mounts a new stage
 // across a width breakpoint, and a saved version moves the stage to new media.
 // Keyed by the video's asset, so every version of it shares one session.
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 import { emptyHistory, type History } from './history'
 import type { Edits, Timeline } from './types'
 
@@ -28,6 +28,9 @@ export interface EditorSession {
   /** A version just saved, with the timeline it was saved from: on screen while its own loads. */
   handoff: { media: number; timeline: Timeline } | null
 }
+
+/** A video is being edited on screen: nothing else opens over its timeline by itself. */
+export const videoEditorOnScreen = ref(false)
 
 const sessions = new Map<string, EditorSession>()
 

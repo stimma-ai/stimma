@@ -127,7 +127,7 @@ import ClipPicker from './ClipPicker.vue'
 import TakePeek from './TakePeek.vue'
 import WholeVideo from './WholeVideo.vue'
 import { panelChoice, rememberPanel } from './panelChoice'
-import { sessionFor, sessionKey } from './session'
+import { sessionFor, sessionKey, videoEditorOnScreen } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans } from './edits'
 import { cutsInside } from './adding'
@@ -168,6 +168,8 @@ onBeforeUnmount(() => editor.dispose())
 // ---- watching and editing ---------------------------------------------------------------
 // Editing happens in the chat: everything around the video stays as it is.
 
+watch(() => session.editing, on => { videoEditorOnScreen.value = on }, { immediate: true })
+onBeforeUnmount(() => { videoEditorOnScreen.value = false })
 function setEditing(on: boolean) {
   group.value = null
   session.editing = on
