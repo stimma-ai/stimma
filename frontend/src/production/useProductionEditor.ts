@@ -5,9 +5,9 @@
 // playhead, the selection and the steps live in the video's session, so they
 // outlast this editor.
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
-import type { CardItem, Edits, Timeline, TimelineItem, VisualItem } from './types'
-import { END_FADE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, itemEnd, moveTo, nextCut, orderEdit, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf } from './timeline'
+import type { AudioItem, CardItem, Edits, OverrideKey, Timeline, TimelineItem, VisualItem } from './types'
+import { END_FADE, SHAPE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
+import { allItems, frameFloor, holdsTime, itemEnd, moveTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -118,10 +118,13 @@ export function createProductionEditor(opts: EditorOptions) {
       p.setTimeline(doc)
       if (!p.playing) p.seek(state.t)
     }
-    if (arriving && allItems(doc).some(i => i.id === arriving!.id)) {
-      select(arriving.id)
-      if (arriving.focus) state.typing = arriving.id
+    const arrived = arriving && allItems(doc).find(i => i.id === arriving!.id)
+    if (arriving && arrived) {
+      const { focus, then } = arriving
       arriving = null
+      select(arrived.id)
+      if (focus) state.typing = arrived.id
+      then?.(arrived)
     }
     const from = replay
     replay = null
@@ -229,6 +232,7 @@ export function createProductionEditor(opts: EditorOptions) {
     }
     if (p[0] === 't') return doc.slots?.[p[1]]?.chosen ?? null
     if (p[0] === 'p' && p[1] === END_FADE) return doc.end_fade || null
+    if (p[0] === 'p' && p[1] === SHAPE) return doc.shape && (doc.shape[0] !== doc.width || doc.shape[1] !== doc.height) ? [doc.width, doc.height] : null
     if (p[0] === 'p') return doc.params.find(x => x.name === p[1])?.value ?? null
     if (p[0] === 'added' || p[0] === 'clips') return null
     return doc.order?.hand ? rowsOf(doc).main.map(m => m.id) : null
@@ -319,11 +323,11 @@ export function createProductionEditor(opts: EditorOptions) {
   // ---- adding ----------------------------------------------------------------------------
 
   /** Apply a change that makes a new item, and select it once the timeline has it. */
-  function editAndSelect(change: adding.Change, id: string, focus: 'words' | null = null) {
-    arriving = { id, focus }
-    edit(change, { reveal: id })
+  function editAndSelect(change: adding.Change, id: string, focus: 'words' | null = null, then?: (it: TimelineItem) => void) {
+    arriving = { id, focus, then }
+    edit(change, { reveal: id, group: `add:${id}` })
   }
-  let arriving: { id: string; focus: 'words' | null } | null = null
+  let arriving: { id: string; focus: 'words' | null; then?: (it: TimelineItem) => void } | null = null
 
   const shotAtPlayhead = () => {
     const it = selectedItem.value
@@ -356,10 +360,45 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function duplicate(id: string) {
     const doc = state.timeline
-    const it = rowsOf(doc).main.find(m => m.id === id)
+    const it = allItems(doc).find(m => m.id === id)
     if (!doc || !it) return
-    const made = adding.duplicate(doc, it)
-    editAndSelect(made.change, made.id)
+    const made = it.kind === 'text' ? adding.duplicateText(doc, it)
+      : it.kind === 'audio' ? adding.duplicateSound(doc, it)
+      : rowsOf(doc).main.some(m => m.id === id) ? adding.duplicate(doc, it as VisualItem | CardItem) : null
+    if (made) editAndSelect(made.change, made.id)
+  }
+
+  /** Which ends of the selected part could come to the playhead: it has to stand well inside. */
+  const trimmable = computed(() => {
+    const it = selectedItem.value
+    if (!it || !state.timeline || it.track === 'V2') return false
+    const least = Math.min(adding.LEAST, it.duration / 2)
+    return state.t - it.start >= least - 1e-6 && itemEnd(it) - state.t >= least - 1e-6
+  })
+
+  /** Bring one end of the selected part to the playhead. */
+  function trimToPlayhead(side: Side) {
+    const it = selectedItem.value
+    const doc = state.timeline
+    if (!it || !doc || !trimmable.value) return
+    player.value?.pause()
+    const at = frameFloor(state.t, doc.fps)
+    const dt = side === 'start' ? at - it.start : at - itemEnd(it)
+    const onMain = rowsOf(doc).main.some(m => m.id === it.id)
+    const edits = onMain ? planTrim(it, side, dt, doc.fps).edits
+      : it.kind === 'text' ? planTextTrim(it, side, dt, doc.fps, doc.duration).edits
+      : planSoundTrim(it as AudioItem, side, dt, doc.fps).edits
+    const ov = (it.ov || {}) as Record<string, unknown>
+    edit(e => Object.entries(edits).reduce((next, [key, value]) =>
+      (key === 'freeze' && !value && ov.freeze == null ? next : setOverride(next, it.id, key as OverrideKey, value as any)), e))
+    // Where the picture under the playhead now is.
+    if (onMain) seek(side === 'start' ? it.start : Math.max(it.start, at - 1 / doc.fps))
+  }
+
+  /** Give every other text of the same kind this one's look. */
+  function matchTexts(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (state.timeline && it?.kind === 'text') edit(adding.matchTexts(state.timeline, it))
   }
 
   /** Put clips and pictures into the video, behind the shot at the playhead unless told where. */
@@ -373,14 +412,17 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function addWords(style: 'title' | 'caption') {
     const over = shotAtPlayhead()
-    if (!over) return
-    const made = adding.addWords(over.id, style)
+    if (!over || !state.timeline) return
+    const made = adding.addWords(state.timeline, over.id, style)
     editAndSelect(made.change, made.id, 'words')
   }
 
   function addSound(mediaId: number) {
     const made = adding.addSound(mediaId, state.t >= (state.timeline?.duration || 0) - 0.1 ? 0 : frameFloor(state.t, state.timeline?.fps || 24))
-    editAndSelect(made.change, made.id)
+    // Music that the end of the video cuts off fades out there, rather than stopping dead.
+    editAndSelect(made.change, made.id, null, it => {
+      if (it.kind === 'audio' && (it.media_duration || 0) > it.src_out + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, it.duration / 3)), { group: `add:${it.id}` })
+    })
   }
 
   /** Seconds the video fades to black at its end; 0 for none. */
@@ -523,7 +565,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, items, selectedItem, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

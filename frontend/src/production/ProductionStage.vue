@@ -89,7 +89,7 @@
       :style="popStyle"
       data-testid="production-pop"
     >
-      <SelectionPanel :title="title" :only="group" />
+      <SelectionPanel :title="title" :only="group" :no-words="box.width >= 460" />
     </div>
 
     <ActionMenu v-if="menu" :x="menu.x" :y="menu.y" :actions="menuActions" @close="menu = null" />
@@ -300,14 +300,20 @@ const menuActions = computed(() => {
   const ask = (label: string, text: string) => ({ id: 'ask', label, action: () => { emit('refer', { ...referenceFor(it, props.title), ask: text }) } })
   const retake = it.kind === 'clip' && !it.hold ? [ask('Ask for another take', 'Make another take of this shot, and keep the ones it has.')]
     : it.kind === 'audio' ? [ask('Ask for another take', 'Make another take of this sound, and keep the ones it has.')] : []
-  if (at < 0) return [refer, ...retake, ...swap, { id: 'divider' }, remove]
+  const trims = it.track === 'V2' ? [] : [
+    { id: 'trim-start', label: 'Trim start to the playhead', shortcut: 'Q', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('start') },
+    { id: 'trim-end', label: 'Trim end to the playhead', shortcut: 'W', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('end') },
+  ]
+  const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => editor.duplicate(id) }
+  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...trims, ...(it.track === 'V2' ? [] : [twin]), ...swap, { id: 'divider' }, remove]
   return [
     refer,
     ...retake,
     { id: 'divider' },
     { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() },
+    ...trims,
     ...(it.kind === 'clip' && !it.hold ? [{ id: 'cuts', label: 'Split at its cuts', action: () => splitAtItsCuts(id) }] : []),
-    { id: 'duplicate', label: 'Duplicate', action: () => editor.duplicate(id) },
+    twin,
     ...swap,
     { id: 'after', label: 'Add clips after this…', action: () => pickClips('image', ids => editor.addClips(ids, id)) },
     { id: 'divider' },
@@ -343,7 +349,7 @@ watch(() => state.typing, async (id) => {
   if (!id) return
   state.typing = null
   await nextTick()
-  if (panel.value === 'closed') openGroup('text', barRef.value?.querySelector<HTMLElement>('[data-group="text"]'))
+  if (panel.value === 'closed' && box.width < 460) openGroup('text', barRef.value?.querySelector<HTMLElement>('[data-group="text"]'))
   await nextTick()
   focusWords()
 })
@@ -430,6 +436,7 @@ function onKeydown(e: KeyboardEvent) {
   if (mod) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
+    else if (key === 'd' && state.selected) { take(); editor.duplicate(state.selected) }
     return
   }
   if (!doc) return
@@ -457,6 +464,8 @@ function onKeydown(e: KeyboardEvent) {
       if (!id) return
       take(); editor.remove(id); break
     }
+    case 'q': if (session.editing) { take(); editor.trimToPlayhead('start') } break
+    case 'w': if (session.editing) { take(); editor.trimToPlayhead('end') } break
     case 's': if (session.editing) { take(); editor.split() } break
   }
 }

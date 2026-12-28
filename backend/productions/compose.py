@@ -13,10 +13,15 @@ STILL_SECONDS = 3.0
 MAX_CLIPS = 200
 
 
+def _shape(take: dict[str, Any]) -> str:
+    ratio = take["width"] / take["height"]
+    return "wide" if ratio > 1.1 else "tall" if ratio < 0.9 else "square"
+
+
 async def compose_bundle(session: AsyncSession, media_ids: list[int]) -> dict[str, Any]:
     """The stored form of a video that plays ``media_ids`` one after another.
 
-    The frame is the first clip's (a still's when there is no clip). Raises ``ValueError`` when one of
+    The frame is the shape most clips have (stills count when there is no clip). Raises ``ValueError`` when one of
     them is neither a clip nor a still.
     """
     ids = list(dict.fromkeys(int(i) for i in media_ids))
@@ -35,7 +40,10 @@ async def compose_bundle(session: AsyncSession, media_ids: list[int]) -> dict[st
         slots[name] = {"kind": take["kind"], "takes": [take]}
         lines.append(f'    p.shot("{name}", "{name}"' + (f", dur={STILL_SECONDS:g})" if take["kind"] == "still" else ")"))
     takes = [s["takes"][0] for s in slots.values()]
-    lead = next((t for t in takes if t["kind"] == "clip"), takes[0])
+    # The shape most of the clips have; the first of those sets the size.
+    clips = [t for t in takes if t["kind"] == "clip"] or takes
+    shapes = [_shape(t) for t in clips]
+    lead = clips[shapes.index(max(shapes, key=shapes.count))]
     meta = B.clip_frame(lead)
     return {
         "filename": "video.py",

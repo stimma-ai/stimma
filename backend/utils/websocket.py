@@ -1272,6 +1272,9 @@ class WebSocketManager:
         from project_activity import ACTIVITY_TRIGGER_EVENTS, schedule_project_activity_broadcast
         if event in ACTIVITY_TRIGGER_EVENTS:
             schedule_project_activity_broadcast(data.get("profile_id"))
+        from agent_runtime.waiting import changes_waiting, schedule_broadcast
+        if changes_waiting(event, data):
+            schedule_broadcast(data.get("profile_id"))
 
         # Serialize once; every client's queue shares the same frame (or the
         # same shared variant of it).

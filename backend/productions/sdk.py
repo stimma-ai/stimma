@@ -95,6 +95,10 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
         head.append(f"{summary['fps']:g} fps" if isinstance(summary["fps"], (int, float)) else f"{summary['fps']} fps")
     if head:
         lines.append("Timeline: " + ", ".join(head))
+    if summary.get("made_size"):
+        w, h = summary["made_size"]
+        lines.append(f"The person gave the video this shape by hand. The program goes on working in {w}x{h}; what it places "
+                     "is fitted to the new shape by itself, so leave its size as it is.")
     for item in summary.get("items") or []:
         if not isinstance(item, dict):
             continue

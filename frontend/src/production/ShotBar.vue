@@ -5,7 +5,7 @@
       <span class="flex h-8 w-8 flex-none items-center justify-center rounded-md bg-selection text-accent-on">
         <component :is="kind.icon" class="h-icon-nav w-icon-nav" />
       </span>
-      <div class="min-w-0 max-w-[9rem]" :class="narrow ? 'flex-1' : 'flex-none'">
+      <div v-if="it.kind !== 'text' || narrow" class="min-w-0 max-w-[9rem]" :class="narrow ? 'flex-1' : 'flex-none'">
         <div class="truncate text-[13px] font-semibold leading-tight text-content" :title="itemLabel(it)" data-testid="production-bar-name">{{ itemLabel(it) }}</div>
         <div class="truncate text-[11px] text-content-tertiary">{{ kind.name }}</div>
       </div>
@@ -27,6 +27,9 @@
           <span class="absolute bottom-0 right-0 bg-matte/80 px-1 font-mono text-[10px] leading-4 text-content">{{ n + 1 }}</span>
         </button>
       </div>
+
+      <!-- Words are typed here, in reach of the picture they are on. -->
+      <WordsField v-if="it.kind === 'text' && !narrow" :item="it" inline class="flex-[2_1_10rem]" />
 
       <!-- As many as there is room for; the rest are in the panel. -->
       <div class="flex h-8 min-w-0 flex-1 flex-wrap gap-1.5 overflow-hidden coarse:h-11">
@@ -53,6 +56,7 @@ import OverflowButton from '../components/ui/OverflowButton.vue'
 import { MediaImage } from '../components/media'
 import { formatDb, formatSeconds, isFixedLength, itemChanges, itemLabel, rowsOf, transitionOf } from './timeline'
 import { kindOf } from './kind'
+import WordsField from './WordsField.vue'
 import { useEditor } from './useProductionEditor'
 import type { PanelGroup, VisualItem } from './types'
 
@@ -76,6 +80,7 @@ const slot = computed(() => (it.value && 'slot' in it.value ? editor.state.timel
 const takes = computed(() => slot.value?.takes || [])
 const chosen = computed(() => slot.value?.chosen)
 
+const LOOKS: Record<string, string> = { shadow: 'Plain', box: 'Box', outline: 'Outline' }
 const KINDS: Record<string, string> = { cut: 'Cut', dissolve: 'Dissolve', wipe: 'Wipe', dip: 'Dip' }
 const values = computed(() => {
   const i = it.value
@@ -84,7 +89,9 @@ const values = computed(() => {
   const at = main.findIndex(m => m.id === i.id)
   const changed = new Set(itemChanges(i).map(c => c.name))
   const out: Array<{ group: PanelGroup; label: string; value: string; changed: boolean }> = []
-  if (i.kind === 'text') out.push({ group: 'text', label: 'Words', value: i.text.replace(/\s+/g, ' '), changed: ['text', 'size', 'fade', 'position'].some(n => changed.has(n)) }, { group: 'text', label: 'Length', value: formatSeconds(i.duration), changed: changed.has('start') || changed.has('end') })
+  if (i.kind === 'text') out.push(props.narrow
+    ? { group: 'text', label: 'Words', value: i.text.replace(/\s+/g, ' '), changed: ['text', 'look', 'size', 'fade', 'position'].some(n => changed.has(n)) }
+    : { group: 'text', label: 'Look', value: LOOKS[i.look || 'shadow'], changed: ['look', 'size', 'fade', 'position'].some(n => changed.has(n)) }, { group: 'text', label: 'Length', value: formatSeconds(i.duration), changed: changed.has('start') || changed.has('end') })
   if (at >= 0) {
     out.push({ group: 'timing', label: 'Length', value: formatSeconds(i.duration), changed: ['start', 'end', 'length'].some(n => changed.has(n)) })
     if (at > 0) out.push({ group: 'transition', label: 'Transition', value: KINDS[transitionOf(i).kind], changed: changed.has('transition') })

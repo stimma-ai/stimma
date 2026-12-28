@@ -87,6 +87,14 @@ def waiting_for_permission(chat_id: int) -> bool:
     return any(key.startswith(prefix) and not future.done() for key, future in _PENDING.items())
 
 
+def chats_waiting_in_code() -> list[int]:
+    """The current profile's chats with code parked on a card."""
+    from core.profile_context import get_current_profile
+    prefix = f"{get_current_profile()}:"
+    return sorted({int(key[len(prefix):].split(":", 1)[0]) for key, future in _PENDING.items()
+                   if key.startswith(prefix) and not future.done()})
+
+
 async def _notify_requester(session_maker, chat_id, card_id=None):
     from agent_runtime import chat_tasks
     try:
@@ -123,6 +131,9 @@ def resolve_pending_permission(request_id: str, result: dict) -> bool:
     if fut is None or fut.done():
         return False
     fut.set_result(result)
+    # The answer was announced before this released the call.
+    from agent_runtime.waiting import schedule_broadcast
+    schedule_broadcast()
     return True
 
 

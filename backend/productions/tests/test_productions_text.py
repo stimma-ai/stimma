@@ -79,3 +79,18 @@ def test_long_multiline_and_non_latin_text_render(tmp_path):
     multi = Image.open(text_image_path(tmp_path, tl["tracks"][0]["items"][1]["image"]["key"]))
     top, bottom = multi.getchannel("A").getbbox()[1::2]
     assert bottom - top > 24 * 2.5  # three lines tall
+
+
+def test_looks_change_the_picture_and_only_when_asked_for():
+    from productions.text import render_text_image
+
+    plain = text_item(text="Hi")
+    assert text_key(plain, 640, 360) == text_key({**plain, "look": "shadow"}, 640, 360)  # saved videos keep their pictures
+    assert text_key(plain, 640, 360) != text_key({**plain, "look": "box"}, 640, 360)
+    box = render_text_image({**plain, "look": "box", "color": "#FFFFFF"}, 640, 360)
+    dark = render_text_image({**plain, "look": "box", "color": "#000000"}, 640, 360)
+    x0, y0, x1, y1 = box.getbbox()
+    edge = (x0 + 1, (y0 + y1) // 2)
+    assert box.getpixel(edge) == (12, 12, 14, 255) and dark.getpixel(edge) == (255, 255, 255, 255)
+    outline = render_text_image({**plain, "look": "outline"}, 640, 360)
+    assert outline.getbbox()[0] < render_text_image({**plain, "look": "shadow"}, 640, 360).getbbox()[0] + 6

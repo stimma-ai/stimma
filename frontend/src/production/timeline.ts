@@ -544,6 +544,13 @@ export function orderEdit(doc: Timeline, ids: string[], drafted: boolean): strin
 
 // ---- the strip -----------------------------------------------------------------------
 
+/** The size with this shape that keeps the short side of a `w` × `h` video, in even pixels. */
+export function shapeSize(w: number, h: number, ratio: number): [number, number] {
+  const short = Math.min(w, h)
+  const even = (v: number) => Math.round(v / 2) * 2
+  return ratio >= 1 ? [even(short * ratio), even(short)] : [even(short), even(short / ratio)]
+}
+
 /** Ruler spacing in seconds for a given zoom: labels at least ~56px apart. */
 export function rulerStep(pps: number): number {
   for (const step of [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300]) if (step * pps >= 56) return step
@@ -568,6 +575,7 @@ const CHANGE_GROUPS: ChangeGroup[] = [
   { name: 'framing', label: 'Framing', keys: ['frame', 'crop'] },
   { name: 'transition', label: 'Transition', keys: ['transition'] },
   { name: 'text', label: 'Words', keys: ['text'] },
+  { name: 'look', label: 'Look', keys: ['look', 'color', 'font'] },
   { name: 'size', label: 'Size', keys: ['size'] },
   { name: 'position', label: 'Place', keys: ['position'] },
   { name: 'fade', label: 'Fade', keys: ['fade', 'fade_in', 'fade_out'] },

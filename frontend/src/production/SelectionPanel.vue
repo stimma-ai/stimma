@@ -55,22 +55,19 @@
 
         <!-- Text -->
         <div v-if="shows('text') && it.kind === 'text'" class="space-y-1" data-testid="production-text">
-          <div :class="HEAD">
-            <label for="production-words">Words</label>
-            <ResetButton :shown="hasChange('text')" what="Words" @reset="undo('text')" />
-          </div>
-          <textarea
-            id="production-words"
-            v-model="words"
-            rows="3"
-            class="w-full resize-y rounded-md bg-field px-2.5 py-2 text-sm text-content placeholder:text-content-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-            data-testid="production-words"
-            @input="onWords"
-          />
+          <template v-if="!noWords">
+            <div :class="HEAD">
+              <span>Words</span>
+              <ResetButton :shown="hasChange('text')" what="Words" @reset="undo('text')" />
+            </div>
+            <WordsField :item="it" />
+          </template>
+          <TextLook :item="it" class="pb-1" :class="noWords ? '' : 'pt-2'" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
           <InspectorRow label="Size" ratio :value="textSize" :min="0.4" :max="3" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="undo('size')" />
           <InspectorRow label="Fade" :value="textFade" :min="0" :max="2" :step="0.05" :format="formatSeconds" :changed="hasChange('fade')" @update="setKey('fade', round2($event))" @reset="undo('fade')" />
           <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
+          <Button v-if="alike" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-match" @click="editor.matchTexts(it.id)">{{ alike }}</Button>
         </div>
 
         <!-- Timing -->
@@ -133,6 +130,8 @@ import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import Toggle from '../components/ui/Toggle.vue'
 import { MediaImage } from '../components/media'
 import InspectorRow from './InspectorRow.vue'
+import WordsField from './WordsField.vue'
+import TextLook from './TextLook.vue'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import type { Framing, Override, OverrideKey, PanelGroup, Transition, VisualItem } from './types'
@@ -141,12 +140,15 @@ import {
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
+import { unlikeTexts } from './adding'
 import { useEditor } from './useProductionEditor'
 
 const props = defineProps<{
   title?: string | null
   /** Just one group, without the name: what a value in the bar opens. */
   only?: PanelGroup | null
+  /** The words are typed elsewhere. */
+  noWords?: boolean
 }>()
 const shows = (group: PanelGroup) => !props.only || props.only === group
 const emit = defineEmits<{
@@ -238,6 +240,12 @@ const textSize = computed(() => {
   // The size in effect is a multiplier; a larger number is a size in pixels from before there was one.
   const hand = i.ov?.size
   return round2(hand ?? (i.size != null && i.size <= 3 ? i.size : 1))
+})
+/** Offered while other words of the same kind look different. */
+const alike = computed(() => {
+  const i = it.value
+  if (!i || i.kind !== 'text' || !unlikeTexts(state.timeline, i).length) return ''
+  return `Make all ${i.style === 'title' ? 'titles' : i.style === 'label' ? 'labels' : 'captions'} look like this`
 })
 const textFade = computed(() => {
   const i = it.value
@@ -347,34 +355,6 @@ watch(() => [state.focus, it.value?.id] as const, async ([focus]) => {
   await nextTick()
   rootRef.value?.querySelector('[data-testid="production-transition"]')?.scrollIntoView({ block: 'nearest' })
 })
-
-// ---- words ---------------------------------------------------------------------------
-
-const words = ref('')
-let wordsTimer: ReturnType<typeof setTimeout> | null = null
-let applyWords: (() => void) | null = null
-function flushWords() {
-  if (wordsTimer) clearTimeout(wordsTimer)
-  wordsTimer = null
-  const apply = applyWords
-  applyWords = null
-  apply?.()
-}
-watch(() => it.value?.id, flushWords)
-watch(() => [it.value?.id, it.value?.kind === 'text' ? it.value.text : null] as const, () => {
-  // Typing in progress keeps its own words until they are applied.
-  if (it.value?.kind === 'text' && !wordsTimer) words.value = it.value.text
-}, { immediate: true })
-function onWords() {
-  const i = it.value
-  if (!i || i.kind !== 'text') return
-  const value = words.value
-  const program = typeof i.base?.text === 'string' ? i.base.text : null
-  applyWords = () => editor.edit(e => setOverride(e, i.id, 'text', value === program ? undefined : value), { group: `${i.id}:text` })
-  if (wordsTimer) clearTimeout(wordsTimer)
-  wordsTimer = setTimeout(flushWords, 300)
-}
-onBeforeUnmount(flushWords)
 
 // ---- refer in chat -------------------------------------------------------------------
 

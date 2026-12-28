@@ -57,6 +57,8 @@ def text_key(item: dict, width: int, height: int) -> str:
         "align": item.get("align") or "center", "position": item.get("position"),
         "font": item.get("font") or DEFAULT_FONT,
     }
+    if (item.get("look") or "shadow") != "shadow":
+        spec["look"] = item["look"]
     return hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
 
 
@@ -252,16 +254,40 @@ def layout_box(item: dict, width: int, height: int) -> dict:
     return {"x": round(left, 2), "y": round(top, 2), "w": round(block_w, 2), "h": round(block_h, 2)}
 
 
+def _draw_boxes(draw, lines, widths, left, top, block_w, size, align, back) -> None:
+    """A box behind each line, as wide as its words; boxes of neighboring lines touch."""
+    pad_x, pad_y = size * 0.34, size * 0.1
+    line_h = size * LINE_HEIGHT
+    for i, lw in enumerate(widths):
+        if not lines[i].strip():
+            continue
+        x = left if align == "left" else left + block_w - lw if align == "right" else left + (block_w - lw) / 2
+        y = top + i * line_h
+        draw.rounded_rectangle((round(x - pad_x), round(y - pad_y), round(x + lw + pad_x), round(y + line_h + pad_y)),
+                               radius=round(size * 0.22), fill=back + (255,))
+
+
 def render_text_image(item: dict, width: int, height: int):
     """A transparent frame-sized RGBA picture of one text item."""
     from PIL import Image, ImageDraw, ImageFilter
 
     lines, widths, left, top, block_w, block_h, size, name, align = _layout(item, width, height)
     line_h = size * LINE_HEIGHT
-    fill = _rgb(item.get("color") or "#FFFFFF") + (255,)
-    stroke = max(1, round(size * 0.035))
+    rgb = _rgb(item.get("color") or "#FFFFFF")
+    fill = rgb + (255,)
+    look = item.get("look") or "shadow"
+    # What sets the words off: dark behind light ones, light behind dark ones.
+    back = (12, 12, 14) if 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] > 110 else (255, 255, 255)
+    if look == "outline":
+        stroke, edge = max(2, round(size * 0.11)), back + (255,)
+    elif look == "box":
+        stroke, edge = 0, None
+    else:
+        stroke, edge = max(1, round(size * 0.035)), (0, 0, 0, 120)
     text_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(text_layer)
+    if look == "box":
+        _draw_boxes(draw, lines, widths, left, top, block_w, size, align, back)
     # Shadow: the same glyphs in black, blurred and nudged down.
     shadow_layer = Image.new("L", (width, height), 0)
     sdraw = ImageDraw.Draw(shadow_layer)
@@ -279,9 +305,11 @@ def render_text_image(item: dict, width: int, height: int):
         for fname, run in _runs(line, name, size):
             font = _font(fname, size)
             draw.text((x, y), run, font=font, fill=fill, anchor="ls", stroke_width=stroke,
-                      stroke_fill=(0, 0, 0, 120))
+                      stroke_fill=edge)
             sdraw.text((x, y + offset), run, font=font, fill=170, anchor="ls", stroke_width=stroke)
             x += font.getlength(run)
+    if look != "shadow":
+        return text_layer
     shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(max(1.0, size * 0.08)))
     shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     shadow.putalpha(shadow_layer)

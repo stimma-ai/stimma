@@ -3,6 +3,8 @@
   <section class="space-y-3" data-testid="production-whole">
     <div class="text-sm font-semibold text-content">Whole video</div>
     <div class="columns-[15rem] gap-x-10 [&>*]:mb-4 [&>*]:break-inside-avoid">
+      <ShapeControl />
+
       <ControlsPanel />
 
       <InspectorRow label="Fade out at end" :value="endFade" :min="0" :max="3" :step="0.1" :format="formatSeconds" :changed="editor.state.draft.params['@end_fade'] !== undefined" data-testid="production-end-fade" @update="editor.setEndFade($event)" @reset="editor.edit(e => setParam(e, END_FADE, undefined))" />
@@ -43,6 +45,7 @@ import Button from '../components/ui/Button.vue'
 import Spinner from '../components/ui/Spinner.vue'
 import { MediaImage } from '../components/media'
 import ControlsPanel from './ControlsPanel.vue'
+import ShapeControl from './ShapeControl.vue'
 import { fetchProgram } from './api'
 import InspectorRow from './InspectorRow.vue'
 import { END_FADE, setParam } from './edits'

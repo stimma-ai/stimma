@@ -36,6 +36,10 @@ export interface Override {
   size?: number | null
   /** Text: its center, as fractions of the frame. */
   position?: [number, number] | null
+  /** Text: what sets it off from the picture, its color and its font. */
+  look?: 'shadow' | 'box' | 'outline' | null
+  color?: string | null
+  font?: string | null
   /** Text: seconds of fade in and out. */
   fade?: number | null
   fade_in?: number | null
@@ -152,7 +156,14 @@ export interface TextItem extends ItemBase {
   fade_in?: number
   fade_out?: number
   size?: number
+  /** The size in output pixels, after `size`. */
+  font_size?: number
+  /** Where its words landed; `placed` is where they were put, null for the style's own place. */
   position?: [number, number] | null
+  placed?: [number, number] | null
+  look?: 'shadow' | 'box' | 'outline'
+  color?: string
+  font?: string
 }
 
 export interface AudioItem extends ItemBase {
@@ -219,6 +230,8 @@ export interface Timeline {
   order?: { program: string[]; hand: boolean } | null
   /** Seconds it fades to black at its end. */
   end_fade?: number
+  /** The size it was made at, before another shape was picked by hand. */
+  shape?: [number, number]
   /** The layout rules this video was saved under. */
   rules?: number
   /** An ordinary clip, not put together here yet. */

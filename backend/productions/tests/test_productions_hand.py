@@ -442,3 +442,32 @@ async def test_what_was_added_stays_put_whatever_the_order_it_is_stored_in():
     edits = {"added": added, "overrides": {"b": {"out_delta": -1.0, "trim_take": "b1"}}}
     it = items(await run(edits))
     assert it["aa"]["duration"] < it["tb"]["duration"]
+
+
+# ---- shape and looks ------------------------------------------------------------------------
+
+async def test_another_shape_by_hand_fits_what_the_program_placed():
+    tl = await run({"params": {"@shape": [720, 1280]}})
+    assert (tl["width"], tl["height"], tl["shape"]) == (720, 1280, [1280, 720])
+    it = items(tl)
+    assert it["a"]["area"] == {"x": 0.0, "y": 0.0, "w": 720.0, "h": 1280.0}
+    # A picture in the top left quarter-width corner stays there.
+    assert it["pip"]["area"] == {"x": 0.0, "y": 0.0, "w": 180.0, "h": 320.0}
+    # Words keep their size against the short side, which did not change.
+    plain = items(await run())
+    assert it["tb"]["font_size"] == plain["tb"]["font_size"]
+    assert not tl["warnings"]
+    said = "\n".join(format_summary(summarize_timeline(tl)))
+    assert "720x1280" in said and "shape by hand" in said and "1280x720" in said
+    bad = await run({"params": {"@shape": [1, "x"]}})
+    assert (bad["width"], bad["height"]) == (1280, 720)
+
+
+async def test_look_color_and_font_by_hand():
+    tl = await run({"overrides": {"tb": {"look": "box", "color": "#ffe14d", "font": "Bangers-Regular"},
+                                  "cap": {"look": "neon", "font": "Nope"}}})
+    it = items(tl)
+    assert (it["tb"]["look"], it["tb"]["color"].upper(), it["tb"]["font"]) == ("box", "#FFE14D", "Bangers-Regular")
+    assert it["cap"]["look"] == "shadow" and len(tl["warnings"]) == 2
+    src = program('a = p.shot("a", "a")\np.text("t", "Hi", over=a, look="outline")')
+    assert items(await run(src=src))["t"]["look"] == "outline"

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addClips, addSound, addWords, cutsInside, duplicate, split, splitAtCuts, splitTime, swapClip } from './adding.ts'
+import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, matchTexts, split, splitAtCuts, splitTime, swapClip, unlikeTexts } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
 import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
-import type { AudioItem, Timeline, VisualItem } from './types'
+import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
 
 const clip = (over: Partial<VisualItem> = {}): VisualItem => ({
   id: 'stalls', kind: 'clip', track: 'V1', label: 'Stalls', slot: 'stalls', take: 't1', media_id: 3, start: 2, duration: 3, src_in: 1, src_out: 4,
@@ -54,7 +54,7 @@ test('clips go in one behind the other; words and sound are added; a clip is swa
   const e = made.change(emptyEdits())
   assert.deepEqual(made.ids.map(id => e.added?.[id]?.after), ['stalls', made.ids[0]])
   assert.deepEqual(made.ids.map(id => e.clips?.[id]), [[21], [22]])
-  const w = addWords('stalls', 'title')
+  const w = addWords(d, 'stalls', 'title')
   assert.equal(w.change(emptyEdits()).added?.[w.id]?.over, 'stalls')
   const s = addSound(9, 1.5)
   assert.deepEqual([s.change(emptyEdits()).added?.[s.id]?.at, s.change(emptyEdits()).clips?.[s.id]], [1.5, [9]])
@@ -114,4 +114,34 @@ test('words slide and stretch within the video, and keep their place in their sh
   // The shot (2 to 5, first in the strip) gets a second shorter: the words lose it too.
   const at = previewLayout(d, { durations: { stalls: 2 } }).at
   assert.deepEqual(at.w, { start: at.stalls.start + 0.5, duration: 1 })
+})
+
+const words = (over: Partial<TextItem> = {}): TextItem => ({
+  id: 'cap', kind: 'text', track: 'text', text: 'Fresh fish', style: 'caption', start: 2, duration: 3, size: 1, font_size: 37,
+  look: 'shadow', color: '#FFFFFF', font: 'LiberationSans-Bold', position: [0.5, 0.88], placed: null, ...over,
+})
+
+test('new words are drawn like the ones of their kind before them', () => {
+  const d = doc([clip(), clip({ id: 'end', start: 5 })])
+  d.tracks.push({ id: 'text', kind: 'text', items: [words({ look: 'box', font_size: 74, placed: [0.5, 0.3] }), words({ id: 'name', style: 'title', look: 'outline' })] })
+  const made = addWords(d, 'end', 'caption')
+  assert.deepEqual(made.change(emptyEdits()).overrides[made.id], { look: 'box', size: 2, position: [0.5, 0.3] })
+  // Nothing to say where they look the way their kind does by itself.
+  const plain = addWords(doc([clip()]), 'stalls', 'caption')
+  assert.equal(plain.change(emptyEdits()).overrides[plain.id], undefined)
+  const copy = duplicateText(d, words({ look: 'box' }))!
+  assert.deepEqual(copy.change(emptyEdits()).added?.[copy.id], { kind: 'text', style: 'caption', over: 'end', text: 'Fresh fish' })
+})
+
+test('one look goes to every caption, and only to captions', () => {
+  const d = doc([clip()])
+  const like = words({ id: 'a', look: 'box', color: '#FFE14D', placed: [0.5, 0.2] })
+  d.tracks.push({ id: 'text', kind: 'text', items: [like, words({ id: 'b', font_size: 74, size: 2 }), words({ id: 't', style: 'title' }), words({ ...like, id: 'c' })] })
+  assert.deepEqual(unlikeTexts(d, like).map(t => t.id), ['b'])
+  assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { b: { look: 'box', color: '#FFE14D', size: 1, position: [0.5, 0.2] } })
+})
+
+test('a sound is copied right behind itself', () => {
+  const { id, change } = duplicateSound(doc([clip()], [music]), music)
+  assert.deepEqual(change(emptyEdits()).added?.[id], { kind: 'audio', slot: 'm', at: 5, src: [0.5, 4.5], label: 'music' })
 })

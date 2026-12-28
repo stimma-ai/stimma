@@ -4,7 +4,10 @@
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride } from './edits.ts'
 import { MIN_LENGTH, frameFloor, itemLabel, rowsOf } from './timeline.ts'
-import type { AddedItem, CardItem, Edits, Override, Rect, Timeline, TimelineItem, VisualItem } from './types'
+import type { AddedItem, AudioItem, CardItem, Edits, Override, Rect, TextItem, Timeline, TimelineItem, VisualItem } from './types'
+
+/** The least a part is cut down to by a key. */
+export const LEAST = 0.2
 
 const r6 = (v: number) => Math.round(v * 1e6) / 1e6
 
@@ -138,9 +141,75 @@ export function addClips(mediaIds: readonly number[], after: string | null): { i
   }
 }
 
-export function addWords(over: string, style: 'title' | 'caption'): { id: string; change: Change } {
+/** Size of each kind of words before it is changed, as a fraction of the frame height. */
+const TEXT_SIZE: Record<string, number> = { title: 0.085, caption: 0.052, label: 0.036 }
+const LOOK_DEFAULT = { look: 'shadow', color: '#FFFFFF', font: 'LiberationSans-Bold' } as const
+const looks = (t: TextItem) => ({ look: t.look || LOOK_DEFAULT.look, color: (t.color || LOOK_DEFAULT.color).toUpperCase(), font: t.font || LOOK_DEFAULT.font })
+/** Where words were put, by the program or by hand; null for the usual place of their kind. */
+const placeOf = (t: TextItem) => t.placed ?? null
+const samePlace = (a: [number, number] | null, b: [number, number] | null) => (!a || !b ? a === b : Math.abs(a[0] - b[0]) < 0.004 && Math.abs(a[1] - b[1]) < 0.004)
+
+/** What makes words drawn at `basePx` look like `like`: only what differs from `now`. */
+function lookOf(like: TextItem, basePx: number, now: { look: string; color: string; font: string; size: number; place: [number, number] | null }): Override {
+  const want = looks(like)
+  const ov: Override = {}
+  if (want.look !== now.look) ov.look = want.look
+  if (want.color !== now.color) ov.color = want.color
+  if (want.font !== now.font) ov.font = want.font
+  const size = like.font_size && basePx ? Math.round((like.font_size / basePx) * 100) / 100 : now.size
+  if (Math.abs(size - now.size) > 0.02) ov.size = size
+  if (!samePlace(placeOf(like), now.place)) ov.position = placeOf(like)
+  return ov
+}
+
+/** The other words of the same kind in the video that look unlike these. */
+export function unlikeTexts(doc: Timeline | null | undefined, like: TextItem): TextItem[] {
+  return (rowsOf(doc).text as TextItem[]).filter(t => t.id !== like.id && (t.style || 'caption') === (like.style || 'caption') && Object.keys(toLook(t, like)).length > 0)
+}
+function toLook(t: TextItem, like: TextItem): Override {
+  const size = t.size || 1
+  return lookOf(like, (t.font_size || 0) / size, { ...looks(t), size, place: placeOf(t) })
+}
+
+/** Every other text of the same kind drawn like this one: look, font, color, size and place. */
+export function matchTexts(doc: Timeline, like: TextItem): Change {
+  const others = unlikeTexts(doc, like).map(t => [t.id, toLook(t, like)] as const)
+  return e => others.reduce((next, [id, ov]) => Object.entries(ov).reduce(
+    (n, [key, value]) => setOverride(n, id, key as keyof Override, value as any), next), e)
+}
+
+/** Words over a shot, drawn like the last ones of their kind before it. */
+export function addWords(doc: Timeline, over: string, style: 'title' | 'caption', text = style === 'title' ? 'Title' : 'Caption'): { id: string; change: Change } {
   const id = newId(style)
-  return { id, change: e => setAdded(e, 'added', id, { kind: 'text', style, over, text: style === 'title' ? 'Title' : 'Caption' }) }
+  const at = rowsOf(doc).main.find(m => m.id === over)?.start ?? 0
+  const kin = (rowsOf(doc).text as TextItem[]).filter(t => (t.style || 'caption') === style)
+  const like = kin.filter(t => t.start <= at + 1e-6).pop() || kin[0]
+  const ov = like ? lookOf(like, Math.max(8, Math.round(TEXT_SIZE[style] * doc.height)), { ...LOOK_DEFAULT, size: 1, place: null }) : {}
+  return { id, change: e => withItem(e, id, { kind: 'text', style, over, text }, ov) }
+}
+
+/** The same words again: over the next shot, else over the same one. */
+export function duplicateText(doc: Timeline, item: TextItem): { id: string; change: Change } | null {
+  const main = rowsOf(doc).main
+  const here = main.findIndex(m => m.start + m.duration > item.start + 1e-6)
+  const over = main[here + 1] || main[here]
+  if (!over) return null
+  const style = item.style === 'title' || item.style === 'label' ? item.style : 'caption'
+  const id = newId(style)
+  const ov = lookOf(item, Math.max(8, Math.round(TEXT_SIZE[style] * doc.height)), { ...LOOK_DEFAULT, size: 1, place: null })
+  return { id, change: e => withItem(e, id, { kind: 'text', style, over: over.id, text: item.text }, ov) }
+}
+
+/** The same stretch of sound again, right behind itself; at the start when nothing is left behind it. */
+export function duplicateSound(doc: Timeline, item: AudioItem): { id: string; change: Change } {
+  const id = newId('sound')
+  const end = item.start + item.duration
+  const at = end < doc.duration - 0.1 ? end : 0
+  const spec: AddedItem = { kind: 'audio', slot: item.slot, at: r6(at), src: [r6(item.src_in), r6(item.src_out)], label: itemLabel(item) }
+  if (item.gain_db) spec.gain_db = item.gain_db
+  if (item.fade_in) spec.fade_in = item.fade_in
+  if (item.fade_out) spec.fade_out = item.fade_out
+  return { id, change: e => setAdded(e, 'added', id, spec) }
 }
 
 export function addSound(mediaId: number, at: number): { id: string; change: Change } {

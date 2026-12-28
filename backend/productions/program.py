@@ -32,6 +32,7 @@ TRACK_ORDER = ("text", "V2", "V1", "audio")
 TRANSITION_KINDS = ("cut", "dissolve", "wipe", "dip")
 TEXT_STYLES = ("title", "caption", "label")
 TEXT_ALIGNS = ("left", "center", "right")
+TEXT_LOOKS = ("shadow", "box", "outline")
 FIT_MODES = ("fill", "fit")
 # Text size in output pixels for each style, as a fraction of the frame height.
 def _id_label(id):
@@ -56,7 +57,7 @@ DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
-                 "fade_in", "fade_out", "shift")
+                 "fade_in", "fade_out", "shift", "look", "color", "font")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
                   "trim_take", "freeze", "speed", "hidden"},
@@ -66,8 +67,9 @@ _APPLIES = {
     "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden"},
     "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden"},
     "layer_still": {"crop", "frame", "hidden"},
-    "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta"},
-    "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta"},
+    "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
+    "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
+                "color", "font"},
     "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift"},
 }
 _KIND_NAMES = {
@@ -87,6 +89,8 @@ ADDED_STILL = 3.0
 # The hand edit of the video as a whole, kept beside the knobs: seconds it fades to black at its end.
 END_FADE = "@end_fade"
 END_FADE_MAX = 5.0
+# The other one: the frame's size, [width, height], in place of the program's.
+SHAPE = "@shape"
 MIN_TEXT = 0.2
 # Limits of the hand edits that take a number.
 MAX_FREEZE = 10.0
@@ -285,8 +289,10 @@ def _intersect(a, b):
 class Production:
     def __init__(self, meta, slots, edits, fonts=None, rules=None):
         self._rules = int(rules or RULES)
+        # The program works in the size it was written for; what it places is moved into the frame's.
         self.width = int(meta["width"])
         self.height = int(meta["height"])
+        self._w, self._h = self.width, self.height
         self.fps = meta["fps"]
         self._F = float(meta["fps"])
         self.background = meta["background"]
@@ -295,6 +301,10 @@ class Production:
         self._overrides = dict(edits.get("overrides") or {})
         self._take_edits = dict(edits.get("takes") or {})
         self._values = dict(edits.get("params") or {})
+        shape = self._values.get(SHAPE)
+        if (isinstance(shape, (list, tuple)) and len(shape) == 2
+                and all(isinstance(v, int) and not isinstance(v, bool) and 16 <= v <= 7680 for v in shape)):
+            self._w, self._h = shape[0] - shape[0] % 2, shape[1] - shape[1] % 2
         self._hand_order = edits.get("order")
         self._added = dict(edits.get("added") or {})
         self._after = {}  # main-track items added by hand: id -> the item each follows, or None
@@ -436,6 +446,13 @@ class Production:
                 data = found
         self._slots_used.setdefault(slot, data["id"])
         return Take(slot, s.get("kind") or "clip", data)
+
+    def _in_frame(self, box):
+        """A box the program placed, in a frame that was given another shape."""
+        if (self._w, self._h) == (self.width, self.height):
+            return box
+        sx, sy = self._w / self.width, self._h / self.height
+        return {"x": _r(box["x"] * sx, 2), "y": _r(box["y"] * sy, 2), "w": _r(box["w"] * sx, 2), "h": _r(box["h"] * sy, 2)}
 
     def _area(self, area):
         if area is None:
@@ -700,8 +717,8 @@ class Production:
             else:
                 self._warnings.append(f"'{id}': the hand-drawn crop was drawn on take '{c.get('take')}', so it is "
                                       f"set aside while take '{take.id}' is chosen")
-        area = {"x": 0.0, "y": 0.0, "w": float(self.width), "h": float(self.height)} if box is None \
-            else _box(box, f"'{id}' box")
+        area = {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)} if box is None \
+            else self._in_frame(_box(box, f"'{id}' box"))
         framing = self._framing(id, ov, applies, fit, edited)
         out_box, out_crop, picture = self._place_picture(crop, take, area, framing)
         d.update(crop=out_crop, box=out_box, area={k: _r(area[k], 2) for k in ("x", "y", "w", "h")},
@@ -877,7 +894,7 @@ class Production:
         return Item(d)
 
     def text(self, id, text, *, over=None, at=None, dur=None, style="caption", size=None, color="#FFFFFF",
-             align="center", position=None, font=None, fade=None, label=None):
+             align="center", position=None, font=None, fade=None, look="shadow", label=None):
         """Text above everything, across `over` (an item or a list of items) or at `at` for `dur`."""
         line = _caller_line()
         ov = self._claim(id, line)
@@ -887,6 +904,8 @@ class Production:
             raise ProgramError(f"'{id}': style {style!r} is unknown; use one of: {', '.join(TEXT_STYLES)}")
         if align not in TEXT_ALIGNS:
             raise ProgramError(f"'{id}': align {align!r} is unknown; use one of: {', '.join(TEXT_ALIGNS)}")
+        if look not in TEXT_LOOKS:
+            raise ProgramError(f"'{id}': look {look!r} is unknown; use one of: {', '.join(TEXT_LOOKS)}")
         color = _color(color, f"'{id}' color")
         if size is None:
             px = _bmax(8, int(round(STYLE_SIZES[style] * self.height)))
@@ -957,12 +976,32 @@ class Production:
             else:
                 fade = _bmin(_bmax(float(ov["fade"]), 0.0), TEXT_FADE_MAX)
                 edited.append("fade")
+        if ov.get("look") is not None:
+            if ov["look"] in TEXT_LOOKS:
+                look = ov["look"]
+                edited.append("look")
+            else:
+                self._warnings.append(f"'{id}': the hand-set look is unknown and was set aside")
+        if ov.get("color") is not None:
+            try:
+                color = _color(ov["color"], f"'{id}' color")
+                edited.append("color")
+            except ProgramError:
+                self._warnings.append(f"'{id}': the hand-set color is not a color and was set aside")
+        if ov.get("font") is not None:
+            if isinstance(ov["font"], str) and (self._fonts is None or ov["font"] in self._fonts):
+                font = ov["font"]
+                edited.append("font")
+            else:
+                self._warnings.append(f"'{id}': the hand-set font is unknown and was set aside")
         if ef - sf < 1:
             self._warnings.append(f"'{id}' is shown for less than a frame")
-        font_size = int(_bmin(_bmax(4, round(px * mult)), self.height))
+        # Words keep their size against the frame's short side.
+        px *= _bmin(self._w, self._h) / _bmin(self.width, self.height)
+        font_size = int(_bmin(_bmax(4, round(px * mult)), self._h))
         d = {"id": id, "label": label or _words_label(text), "kind": "text", "track": "text", "text": text, "style": style,
              "size": mult, "font_size": font_size, "color": color, "align": align, "position": position,
-             "font": font, "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)), "over": over_ids,
+             "placed": position, "look": look, "font": font, "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)), "over": over_ids,
              "fade_in": 0.0, "fade_out": 0.0, "_fade": fade, "_sf": sf, "_nf": _bmax(0, ef - sf),
              "edited": edited, "base": base, "line": line, "ov": ov}
         self._items["text"].append(d)
@@ -1404,12 +1443,12 @@ class Production:
             if name not in self._slots:
                 self._warnings.append(f"a take was chosen for slot '{name}', which no longer exists")
         for name in self._values:
-            if name not in self._param_names and name != END_FADE:
+            if name not in self._param_names and name not in (END_FADE, SHAPE):
                 self._warnings.append(f"knob '{name}' has an edited value but the program no longer has that knob")
         orphans = [{"id": i, "keys": sorted(o)} for i, o in self._overrides.items()
                    if i not in self._ids and isinstance(o, dict) and o]
         return {
-            "width": self.width, "height": self.height, "fps": self.fps, "background": self.background,
+            "width": self._w, "height": self._h, "shape": [self.width, self.height], "fps": self.fps, "background": self.background,
             "rules": self._rules,
             "end_fade": self._end_fade,
             "duration": duration,

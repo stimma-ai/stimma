@@ -264,6 +264,9 @@ def summarize_timeline(timeline: dict) -> dict:
     removed = [r.get("id") for r in timeline.get("removed") or [] if isinstance(r, dict)]
     if removed:
         out["removed"] = removed
+    made = timeline.get("shape")
+    if made and list(made) != out["size"]:
+        out["made_size"] = list(made)
     order = timeline.get("order") or {}
     if order.get("hand"):
         out["hand_order"] = [it["id"] for track in timeline.get("tracks") or [] if track.get("id") == "V1"

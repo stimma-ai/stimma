@@ -873,17 +873,20 @@ async def list_chat_previews(
 
 
 @router.get("/agent/running")
-async def get_running_agent_chats():
+async def get_running_agent_chats(session: AsyncSession = Depends(get_db_session)):
     """Chat ids with an active agent execution — lets the frontend prime
     its spinner state on load/reconnect instead of relying solely on
     agent_started/agent_stopped WebSocket events. Must stay declared
     before the /{chat_id} routes."""
     from agent.v2.service import get_active_chat_ids  # includes runtime chats
     from agent.v2.background import running_task_ids_by_chat
+    from agent_runtime.waiting import waiting_chat_ids
     # chat_ids: a turn is running. background: chats whose turn may have
     # ended but whose background tasks (ids listed) are still running.
+    # waiting: chats with a card the user has to answer (see chats_waiting).
     background = [{"chat_id": c, "task_ids": ids} for c, ids in sorted(running_task_ids_by_chat().items())]
-    return {"chat_ids": get_active_chat_ids(), "background": background}
+    return {"chat_ids": get_active_chat_ids(), "background": background,
+            "waiting": await waiting_chat_ids(session)}
 
 
 @router.get("/{chat_id}", response_model=ChatResponse)

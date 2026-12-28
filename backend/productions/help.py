@@ -99,10 +99,11 @@ More takes for a shot
   {"stalls": {"replace": [new1]}}.
 
 What the person can change by hand
-  In the side panel the person can pick a take for a shot, trim either end of
+  In the side panel the person can change the shape of the video (wide, tall,
+  square), pick a take for a shot, trim either end of
   a shot, change its length, speed, transition, volume or mute it, hold its
   last frame longer, fit or fill the picture and zoom or move it, change the
-  words, size, place, time on screen and fade of a text item, change the fades of a sound,
+  words, size, font, color, look, place, time on screen and fade of a text item, change the fades of a sound,
   remove a shot, reorder the shots, and turn the knobs your program declares.
   Those changes are tied to item ids, so keep every item's id the same when
   you rewrite the program, and the person's changes stay on it. They are kept
@@ -195,11 +196,17 @@ Above the main track
       fit="fill").
   p.text(id, text, *, over=None, at=None, dur=None, style="caption", size=None,
          color="#FFFFFF", align="center", position=None, font=None, fade=None,
-         label=None)
+         look="shadow", label=None)
       words above everything, for as long as over runs, or from at for dur.
       style: "title" (large, centered), "caption" (lower third), "label" (small,
       upper left). position=(x, y) puts the text's center at fractions of the
-      frame. Text over items fades in and out with their dissolves and dips;
+      frame. look: "shadow" (plain words with a soft shadow), "box" (words on a
+      solid box, readable over anything) or "outline" (a thick edge, for loud
+      social captions). Fonts: LiberationSans-Bold (the default),
+      LiberationSerif-Bold, LiberationMono-Bold, Bangers-Regular (comic),
+      PatrickHand-Regular (handwritten), Jua-Regular (round). Pick what suits
+      the video, and keep all captions of one video alike and off the faces.
+      Text over items fades in and out with their dissolves and dips;
       fade=seconds sets its fade in and out instead.
 
 Levels
