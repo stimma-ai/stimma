@@ -1278,3 +1278,52 @@ def test_parallel_scan_uses_process_pool_for_large_managed_libraries(managed_ins
     corrupt_path.write_bytes(prompt_history_rewrite.PNG_HEADER + b"\x00\x00\x00\x01tEXt")
     with pytest.raises(RewriteError, match="Truncated PNG"):
         run_rewrite(data, plan, apply=False, workers=4, console=_quiet_console())
+
+
+def test_parallel_chunked_database_scan_aggregates_columns_and_skips_binary_blobs(tmp_path):
+    data_dir = tmp_path / "install"
+    profile_dir = data_dir / "profile"
+    profile_dir.mkdir(parents=True)
+    db = profile_dir / "stimma_v1.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript(
+            """
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                embedding BLOB,
+                raw_metadata TEXT,
+                prompt TEXT,
+                notes TEXT
+            );
+            CREATE TABLE kv_norowid (
+                k TEXT PRIMARY KEY,
+                val TEXT
+            ) WITHOUT ROWID;
+            """
+        )
+        # Insert 5,000 rows spanning multiple rowid chunks with binary BLOBs + 3 matches across chunks.
+        binary_blob = b"\x00\x01secretterm\x00\xff"
+        utf8_blob = b"secretterm in utf8 blob"
+        rows = []
+        for idx in range(1, 5001):
+            prompt = f"portrait #{idx} — studio"
+            notes = None
+            blob = binary_blob
+            if idx in (5, 2500, 4995):
+                prompt = f"SecretTerm portrait #{idx}"
+            if idx == 3000:
+                blob = utf8_blob
+                notes = "note with secretterm"
+            rows.append((idx, blob, '{"meta":"ok"}', prompt, notes))
+        conn.executemany("INSERT INTO items VALUES (?, ?, ?, ?, ?)", rows)
+        conn.execute("INSERT INTO kv_norowid VALUES ('k1', 'secretterm in without-rowid')")
+
+    plan = ReplacementPlan([Rule("secretterm", "cleanterm")], ignore_case=True)
+    summary = run_rewrite(data_dir, plan, apply=False, workers=4, console=_quiet_console())
+    by_loc = {item.location: (item.occurrences, item.values) for item in summary.database_report.locations}
+    assert by_loc == {
+        "stimma_v1.db:items.embedding": (1, 1),
+        "stimma_v1.db:items.notes": (1, 1),
+        "stimma_v1.db:items.prompt": (3, 3),
+        "stimma_v1.db:kv_norowid.val": (1, 1),
+    }

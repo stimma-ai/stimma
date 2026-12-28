@@ -14,6 +14,7 @@ for the target sandbox is stopped.
 from __future__ import annotations
 
 import argparse
+import atexit
 import concurrent.futures
 import hashlib
 import json
@@ -1198,56 +1199,101 @@ def _assert_no_preserved_db_matches(
                     raise RewriteError(
                         f"{database.name}: search term matches SQLite schema definition"
                     )
+            by_table: dict[str, list[tuple[str, bool]]] = {}
             for table_name, column_name, is_structural in _iter_classified_columns(connection):
+                by_table.setdefault(table_name, []).append((column_name, is_structural))
+
+            for table_name, col_specs in by_table.items():
                 quoted_table = _quote(table_name)
-                quoted_column = _quote(column_name)
-                key = (table_name.lower(), column_name.lower())
-                if is_structural:
-                    for (value,) in connection.execute(
-                        f"SELECT {quoted_column} FROM {quoted_table} "
-                        f"WHERE typeof({quoted_column}) IN ('text', 'blob')"
-                    ):
-                        decoded = _database_value_text(value)
-                        if decoded is not None and _has_residual(decoded[0]):
-                            raise RewriteError(
-                                f"{database.name}: search term matches preserved structural value "
-                                f"in {table_name}.{column_name}"
-                            )
+                has_filtered = any(
+                    not is_structural and _column_row_filter(connection, table_name, col_name)
+                    for col_name, is_structural in col_specs
+                )
+                if not has_filtered:
+                    col_names = tuple(col_name for col_name, _ in col_specs)
+                    is_struct_flags = tuple(is_structural for _, is_structural in col_specs)
+                    sql, params = _build_table_select_sql(table_name, col_names, "", None)
+                    may_match = plan.may_match_text
+                    for row in connection.execute(sql, params):
+                        for idx, value in enumerate(row):
+                            if value is None:
+                                continue
+                            if isinstance(value, str):
+                                text = value
+                            else:
+                                decoded = _database_value_text(value)
+                                if decoded is None:
+                                    continue
+                                text = decoded[0]
+                            if not may_match(text):
+                                continue
+                            col_name = col_names[idx]
+                            if is_struct_flags[idx]:
+                                if _has_residual(text):
+                                    raise RewriteError(
+                                        f"{database.name}: search term matches preserved structural value "
+                                        f"in {table_name}.{col_name}"
+                                    )
+                            else:
+                                rewritten, _counts = _rewrite_column_text(
+                                    table_name, col_name, text, plan
+                                )
+                                if _has_residual(rewritten):
+                                    raise RewriteError(
+                                        f"{database.name}: search term matches preserved value "
+                                        f"in {table_name}.{col_name}"
+                                    )
                     continue
 
-                row_filter = _column_row_filter(connection, table_name, column_name)
-                if row_filter:
-                    predicate = COLUMN_ROW_FILTERS[key]
+                for column_name, is_structural in col_specs:
+                    quoted_column = _quote(column_name)
+                    key = (table_name.lower(), column_name.lower())
+                    if is_structural:
+                        for (value,) in connection.execute(
+                            f"SELECT {quoted_column} FROM {quoted_table} "
+                            f"WHERE typeof({quoted_column}) IN ('text', 'blob')"
+                        ):
+                            decoded = _database_value_text(value)
+                            if decoded is not None and _has_residual(decoded[0]):
+                                raise RewriteError(
+                                    f"{database.name}: search term matches preserved structural value "
+                                    f"in {table_name}.{column_name}"
+                                )
+                        continue
+
+                    row_filter = _column_row_filter(connection, table_name, column_name)
+                    if row_filter:
+                        predicate = COLUMN_ROW_FILTERS[key]
+                        for (value,) in connection.execute(
+                            f"SELECT {quoted_column} FROM {quoted_table} "
+                            f"WHERE typeof({quoted_column}) IN ('text', 'blob') "
+                            f"AND ({predicate}) IS NOT 1"
+                        ):
+                            decoded = _database_value_text(value)
+                            if decoded is not None and _has_residual(decoded[0]):
+                                raise RewriteError(
+                                    f"{database.name}: search term matches pending runtime state "
+                                    f"in {table_name}.{column_name}"
+                                )
+
                     for (value,) in connection.execute(
                         f"SELECT {quoted_column} FROM {quoted_table} "
-                        f"WHERE typeof({quoted_column}) IN ('text', 'blob') "
-                        f"AND ({predicate}) IS NOT 1"
+                        f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter}"
                     ):
                         decoded = _database_value_text(value)
-                        if decoded is not None and _has_residual(decoded[0]):
+                        if decoded is None:
+                            continue
+                        text = decoded[0]
+                        if not plan.may_match_text(text):
+                            continue
+                        rewritten, _counts = _rewrite_column_text(
+                            table_name, column_name, text, plan
+                        )
+                        if _has_residual(rewritten):
                             raise RewriteError(
-                                f"{database.name}: search term matches pending runtime state "
+                                f"{database.name}: search term matches preserved value "
                                 f"in {table_name}.{column_name}"
                             )
-
-                for (value,) in connection.execute(
-                    f"SELECT {quoted_column} FROM {quoted_table} "
-                    f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter}"
-                ):
-                    decoded = _database_value_text(value)
-                    if decoded is None:
-                        continue
-                    text = decoded[0]
-                    if not plan.may_match_text(text):
-                        continue
-                    rewritten, _counts = _rewrite_column_text(
-                        table_name, column_name, text, plan
-                    )
-                    if _has_residual(rewritten):
-                        raise RewriteError(
-                            f"{database.name}: search term matches preserved value "
-                            f"in {table_name}.{column_name}"
-                        )
             if "media_text_search" in fts_tables(connection):
                 _assert_media_text_search_will_clear(connection, database, plan)
 
@@ -1267,6 +1313,81 @@ def _column_row_filter(
     return f" AND ({predicate})"
 
 
+def _grouped_table_text_columns(
+    connection: sqlite3.Connection,
+) -> list[tuple[str, str, tuple[str, ...]]]:
+    grouped: dict[tuple[str, str], list[str]] = {}
+    for table_name, column_name in _database_text_columns(connection):
+        row_filter = _column_row_filter(connection, table_name, column_name)
+        grouped.setdefault((table_name, row_filter), []).append(column_name)
+    return [
+        (table_name, row_filter, tuple(columns))
+        for (table_name, row_filter), columns in grouped.items()
+    ]
+
+
+def _build_table_select_sql(
+    table_name: str,
+    columns: Sequence[str],
+    row_filter: str,
+    rowid_range: tuple[int, int] | None,
+) -> tuple[str, tuple[object, ...]]:
+    select_exprs = ", ".join(
+        f"CASE WHEN typeof({qc}) = 'text' THEN {qc} "
+        f"WHEN typeof({qc}) = 'blob' AND instr({qc}, x'00') = 0 THEN {qc} END"
+        for qc in (_quote(col) for col in columns)
+    )
+    where_parts: list[str] = []
+    params: list[object] = []
+    if rowid_range is not None:
+        where_parts.append("rowid >= ? AND rowid <= ?")
+        params.extend(rowid_range)
+    if row_filter:
+        where_parts.append(row_filter.removeprefix(" AND "))
+    where_clause = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    sql = f"SELECT {select_exprs} FROM {_quote(table_name)}{where_clause}"
+    return sql, tuple(params)
+
+
+def _scan_table_chunk(
+    connection: sqlite3.Connection,
+    db_name: str,
+    table_name: str,
+    columns: Sequence[str],
+    row_filter: str,
+    rowid_range: tuple[int, int] | None,
+    plan: ReplacementPlan,
+) -> list[tuple[str, int, int]]:
+    sql, params = _build_table_select_sql(table_name, columns, row_filter, rowid_range)
+    occ_counts = [0] * len(columns)
+    val_counts = [0] * len(columns)
+    col_names = tuple(columns)
+    may_match = plan.may_match_text
+    for row in connection.execute(sql, params):
+        for idx, value in enumerate(row):
+            if value is None:
+                continue
+            if isinstance(value, str):
+                if not may_match(value):
+                    continue
+                text = value
+            else:
+                decoded = _database_value_text(value)
+                if decoded is None or not may_match(decoded[0]):
+                    continue
+                text = decoded[0]
+            count = sum(_rewrite_column_text(table_name, col_names[idx], text, plan)[1].values())
+            if count:
+                occ_counts[idx] += count
+                val_counts[idx] += 1
+    prefix = f"{db_name}:" if db_name else ""
+    return [
+        (f"{prefix}{table_name}.{col_names[idx]}", occ_counts[idx], val_counts[idx])
+        for idx in range(len(col_names))
+        if occ_counts[idx]
+    ]
+
+
 def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
     report = ScanReport()
     uri = f"{path.as_uri()}?mode=ro"
@@ -1275,24 +1396,15 @@ def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
     # WAL sidecars alive for the rest of the process.
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("PRAGMA query_only = ON")
-        for table_name, column_name in _database_text_columns(connection):
-            row_filter = _column_row_filter(connection, table_name, column_name)
-            sql = (
-                f"SELECT {_quote(column_name)} FROM {_quote(table_name)} "
-                f"WHERE typeof({_quote(column_name)}) IN ('text', 'blob'){row_filter}"
-            )
-            occurrences = 0
-            values = 0
-            for (value,) in connection.execute(sql):
-                decoded = _database_value_text(value)
-                if decoded is None or not plan.may_match_text(decoded[0]):
-                    continue
-                count = sum(_rewrite_column_text(table_name, column_name, decoded[0], plan)[1].values())
-                if count:
-                    occurrences += count
-                    values += 1
-            report.add(f"{path.name}:{table_name}.{column_name}", occurrences, values)
+        for table_name, row_filter, columns in _grouped_table_text_columns(connection):
+            for loc, occ, vals in _scan_table_chunk(
+                connection, path.name, table_name, columns, row_filter, None, plan
+            ):
+                report.add(loc, occ, vals)
     return report
+
+
+_DEFAULT_SCAN_DATABASE = scan_database
 
 
 def rewrite_database(
@@ -1330,33 +1442,23 @@ def rewrite_database(
                 location_prefix=path.name,
             ),
         )
-        for table_name, column_name in _database_text_columns(connection):
-            quoted_table = _quote(table_name)
-            quoted_column = _quote(column_name)
-            row_filter = _column_row_filter(connection, table_name, column_name)
-            values = list(connection.execute(
-                f"SELECT {quoted_column} FROM {quoted_table} "
-                f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter} "
-                f"AND stimma_has_rewrite(?, ?, {quoted_column})",
-                (table_name, column_name),
-            ))
-            if not values:
+        for table_name, row_filter, columns in _grouped_table_text_columns(connection):
+            matched_columns = _scan_table_chunk(
+                connection, "", table_name, columns, row_filter, None, plan
+            )
+            if not matched_columns:
                 continue
-            occurrences = sum(
-                sum(
-                    _rewrite_column_text(
-                        table_name, column_name, _database_value_text(value)[0], plan
-                    )[1].values()
+            quoted_table = _quote(table_name)
+            for loc, occurrences, value_count in matched_columns:
+                column_name = loc.split(".", 1)[1]
+                quoted_column = _quote(column_name)
+                connection.execute(
+                    f"UPDATE {quoted_table} SET {quoted_column} = stimma_rewrite(?, ?, {quoted_column}) "
+                    f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter} "
+                    f"AND stimma_has_rewrite(?, ?, {quoted_column})",
+                    (table_name, column_name, table_name, column_name),
                 )
-                for (value,) in values
-            )
-            connection.execute(
-                f"UPDATE {quoted_table} SET {quoted_column} = stimma_rewrite(?, ?, {quoted_column}) "
-                f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter} "
-                f"AND stimma_has_rewrite(?, ?, {quoted_column})",
-                (table_name, column_name, table_name, column_name),
-            )
-            report.add(f"{path.name}:{table_name}.{column_name}", occurrences, len(values))
+                report.add(f"{path.name}:{table_name}.{column_name}", occurrences, value_count)
 
         remaining = scan_database_connection(connection, plan)
         if remaining.occurrences:
@@ -1427,24 +1529,11 @@ def vacuum_database(path: Path) -> None:
 
 def scan_database_connection(connection: sqlite3.Connection, plan: ReplacementPlan) -> ScanReport:
     report = ScanReport()
-    for table_name, column_name in _database_text_columns(connection):
-        quoted_table = _quote(table_name)
-        quoted_column = _quote(column_name)
-        row_filter = _column_row_filter(connection, table_name, column_name)
-        occurrences = 0
-        values = 0
-        for (value,) in connection.execute(
-            f"SELECT {quoted_column} FROM {quoted_table} "
-            f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter}"
+    for table_name, row_filter, columns in _grouped_table_text_columns(connection):
+        for loc, occ, vals in _scan_table_chunk(
+            connection, "", table_name, columns, row_filter, None, plan
         ):
-            decoded = _database_value_text(value)
-            if decoded is None or not plan.may_match_text(decoded[0]):
-                continue
-            count = sum(_rewrite_column_text(table_name, column_name, decoded[0], plan)[1].values())
-            if count:
-                occurrences += count
-                values += 1
-        report.add(f"{table_name}.{column_name}", occurrences, values)
+            report.add(loc, occ, vals)
     return report
 
 
@@ -2066,12 +2155,99 @@ def _merge_report(target: ScanReport, source: ScanReport) -> None:
 
 
 _WORKER_PLAN: ReplacementPlan | None = None
+_WORKER_DB_CONNS: dict[str, sqlite3.Connection] = {}
 _FILE_SCAN_BATCH_SIZE = 64
+_DB_SCAN_ROWID_CHUNK = 2000
+
+
+def _close_worker_db_conns() -> None:
+    for conn in _WORKER_DB_CONNS.values():
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _WORKER_DB_CONNS.clear()
 
 
 def _init_scan_worker(rules: tuple[Rule, ...], ignore_case: bool) -> None:
     global _WORKER_PLAN
     _WORKER_PLAN = ReplacementPlan(rules, ignore_case=ignore_case)
+    atexit.register(_close_worker_db_conns)
+
+
+@dataclass(frozen=True)
+class _DbChunkTask:
+    db_path: str
+    db_name: str
+    table_name: str
+    columns: tuple[str, ...]
+    row_filter: str
+    rowid_range: tuple[int, int] | None
+
+
+def _plan_db_scan_chunks(
+    databases: Sequence[Path], proc_workers: int
+) -> list[_DbChunkTask]:
+    chunks: list[_DbChunkTask] = []
+    for db in databases:
+        uri = f"{db.as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            for table_name, row_filter, columns in _grouped_table_text_columns(connection):
+                quoted_table = _quote(table_name)
+                try:
+                    bounds = connection.execute(
+                        f"SELECT MIN(rowid), MAX(rowid) FROM {quoted_table}"
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    chunks.append(
+                        _DbChunkTask(str(db), db.name, table_name, columns, row_filter, None)
+                    )
+                    continue
+                if bounds is None or bounds[0] is None:
+                    continue
+                min_id, max_id = int(bounds[0]), int(bounds[1])
+                span = max_id - min_id + 1
+                if span <= _DB_SCAN_ROWID_CHUNK:
+                    chunks.append(
+                        _DbChunkTask(
+                            str(db), db.name, table_name, columns, row_filter, (min_id, max_id)
+                        )
+                    )
+                    continue
+                target_chunks = min(256, max(proc_workers * 4, span // _DB_SCAN_ROWID_CHUNK))
+                step = max(1, (span + target_chunks - 1) // target_chunks)
+                for start in range(min_id, max_id + 1, step):
+                    end = min(max_id, start + step - 1)
+                    chunks.append(
+                        _DbChunkTask(
+                            str(db), db.name, table_name, columns, row_filter, (start, end)
+                        )
+                    )
+    return chunks
+
+
+def _scan_db_chunk_worker(
+    task: _DbChunkTask,
+) -> tuple[str, list[tuple[str, int, int]]]:
+    plan = _WORKER_PLAN
+    assert plan is not None
+    conn = _WORKER_DB_CONNS.get(task.db_path)
+    if conn is None:
+        uri = f"{Path(task.db_path).as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.execute("PRAGMA query_only = ON")
+        _WORKER_DB_CONNS[task.db_path] = conn
+    locations = _scan_table_chunk(
+        conn,
+        task.db_name,
+        task.table_name,
+        task.columns,
+        task.row_filter,
+        task.rowid_range,
+        plan,
+    )
+    return f"{task.db_name}:{task.table_name}", locations
 
 
 def _scan_file_batch(
@@ -2104,18 +2280,26 @@ def _parallel_scan_jobs(
     *,
     workers: int,
     progress: Progress,
-    task_id,
+    db_task_id,
+    file_task_id,
     summary: RewriteSummary,
 ) -> None:
-    """Run a bounded set of read-only scan jobs and merge on the main thread."""
+    """Run a bounded set of read-only scan jobs across all cores and merge on the main thread."""
     if not jobs:
         return
     db_jobs = [job for job in jobs if job.surface == "database"]
     file_jobs = [job for job in jobs if job.surface != "database"]
+    proc_workers = min(workers, os.cpu_count() or 4)
+    can_parallel_dbs = workers > 1 and scan_database is _DEFAULT_SCAN_DATABASE
+    can_parallel_files = workers > 1 and scan_managed_payload is _DEFAULT_SCAN_MANAGED_PAYLOAD
+    db_chunks = (
+        _plan_db_scan_chunks([job.path for job in db_jobs], proc_workers)
+        if can_parallel_dbs and db_jobs
+        else []
+    )
     use_process_pool = (
-        workers > 1
-        and len(file_jobs) >= _FILE_SCAN_BATCH_SIZE
-        and scan_managed_payload is _DEFAULT_SCAN_MANAGED_PAYLOAD
+        (can_parallel_files and len(file_jobs) >= _FILE_SCAN_BATCH_SIZE)
+        or (can_parallel_dbs and len(db_chunks) >= 4)
     )
     if not use_process_pool:
         pending: dict[concurrent.futures.Future, ScanJob] = {}
@@ -2137,22 +2321,19 @@ def _parallel_scan_jobs(
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
                 if not done:
-                    progress.update(
-                        task_id,
-                        description=f"Scanning: {len(pending)} active/queued jobs remain",
-                    )
                     continue
                 for future in done:
                     job = pending.pop(future)
                     surface, report = future.result()
-                    target = (
-                        summary.database_report
-                        if surface == "database"
-                        else summary.file_report
-                    )
-                    _merge_report(target, report)
-                    progress.update(task_id, description=job.description)
-                    progress.advance(task_id)
+                    if surface == "database":
+                        _merge_report(summary.database_report, report)
+                        progress.update(db_task_id, description=f"DB: {job.path.name}")
+                        progress.advance(db_task_id)
+                    else:
+                        _merge_report(summary.file_report, report)
+                        if file_task_id is not None:
+                            progress.update(file_task_id, description=f"Files: {job.path.name}")
+                            progress.advance(file_task_id)
                     try:
                         next_job = next(job_iterator)
                     except StopIteration:
@@ -2160,73 +2341,119 @@ def _parallel_scan_jobs(
                     pending[executor.submit(_scan_job, next_job, plan)] = next_job
         return
 
-    proc_workers = min(workers, os.cpu_count() or 4)
-    batch_size = max(1, min(_FILE_SCAN_BATCH_SIZE, len(file_jobs) // (proc_workers * 4) or 1))
-    batches = [
-        [str(job.path) for job in file_jobs[i:i + batch_size]]
-        for i in range(0, len(file_jobs), batch_size)
+    if can_parallel_dbs:
+        if db_chunks:
+            progress.update(db_task_id, total=len(db_chunks), completed=0)
+        else:
+            progress.update(db_task_id, total=1, completed=1, description="DB: done")
+
+    file_batches: list[list[str]] = []
+    if can_parallel_files and file_jobs:
+        batch_size = max(1, min(_FILE_SCAN_BATCH_SIZE, len(file_jobs) // (proc_workers * 4) or 1))
+        file_batches = [
+            [str(job.path) for job in file_jobs[i:i + batch_size]]
+            for i in range(0, len(file_jobs), batch_size)
+        ]
+
+    # Queue DB table chunks first, then file batches, all sharing the same ProcessPoolExecutor.
+    proc_work: list[tuple[str, object]] = [
+        *(("db_chunk", chunk) for chunk in (db_chunks if can_parallel_dbs else ())),
+        *(("file_batch", batch) for batch in file_batches),
     ]
-    batch_iter = iter(batches)
-    max_pending_batches = max(proc_workers, proc_workers * 4)
+    proc_iter = iter(proc_work)
+    thread_jobs: list[ScanJob] = [
+        *(db_jobs if not can_parallel_dbs else ()),
+        *(file_jobs if not can_parallel_files else ()),
+    ]
+    max_pending_proc = max(proc_workers, proc_workers * 4)
     start_method = (
         "forkserver"
         if "forkserver" in multiprocessing.get_all_start_methods()
         else "spawn"
     )
     mp_context = multiprocessing.get_context(start_method)
+    db_totals: dict[str, list[int]] = {}
 
     with (
         concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, min(workers, len(db_jobs) or 1)),
-            thread_name_prefix="prompt-rewrite-db-scan",
-        ) as db_executor,
+            max_workers=max(1, min(workers, len(thread_jobs) or 1)),
+            thread_name_prefix="prompt-rewrite-fallback-scan",
+        ) as thread_executor,
         concurrent.futures.ProcessPoolExecutor(
             max_workers=proc_workers,
             mp_context=mp_context,
             initializer=_init_scan_worker,
             initargs=(plan.rules, plan.ignore_case),
-        ) as file_executor,
+        ) as proc_executor,
     ):
-        db_pending: dict[concurrent.futures.Future, ScanJob] = {
-            db_executor.submit(_scan_job, job, plan): job for job in db_jobs
+        thread_pending: dict[concurrent.futures.Future, ScanJob] = {
+            thread_executor.submit(_scan_job, job, plan): job for job in thread_jobs
         }
-        file_pending: set[concurrent.futures.Future] = set()
-        for _ in range(min(max_pending_batches, len(batches))):
-            file_pending.add(file_executor.submit(_scan_file_batch, next(batch_iter)))
+        proc_pending: dict[concurrent.futures.Future, str] = {}
 
-        while db_pending or file_pending:
-            all_pending = set(db_pending) | file_pending
+        def _submit_next_proc() -> bool:
+            try:
+                kind, payload = next(proc_iter)
+            except StopIteration:
+                return False
+            if kind == "db_chunk":
+                fut = proc_executor.submit(_scan_db_chunk_worker, payload)
+            else:
+                fut = proc_executor.submit(_scan_file_batch, payload)
+            proc_pending[fut] = kind
+            return True
+
+        for _ in range(min(max_pending_proc, len(proc_work))):
+            _submit_next_proc()
+
+        while thread_pending or proc_pending:
+            all_pending = set(thread_pending) | set(proc_pending)
             done, _not_done = concurrent.futures.wait(
                 all_pending,
                 timeout=1,
                 return_when=concurrent.futures.FIRST_COMPLETED,
             )
             if not done:
-                progress.update(
-                    task_id,
-                    description=f"Scanning: {len(all_pending)} active/queued jobs remain",
-                )
                 continue
             for future in done:
-                if future in db_pending:
-                    job = db_pending.pop(future)
-                    _surface, report = future.result()
-                    _merge_report(summary.database_report, report)
-                    progress.update(task_id, description=job.description)
-                    progress.advance(task_id)
+                if future in thread_pending:
+                    job = thread_pending.pop(future)
+                    surface, report = future.result()
+                    if surface == "database":
+                        _merge_report(summary.database_report, report)
+                        progress.update(db_task_id, description=f"DB: {job.path.name}")
+                        progress.advance(db_task_id)
+                    else:
+                        _merge_report(summary.file_report, report)
+                        if file_task_id is not None:
+                            progress.update(file_task_id, description=f"Files: {job.path.name}")
+                            progress.advance(file_task_id)
                 else:
-                    file_pending.remove(future)
-                    count, last_name, locations, errors = future.result()
-                    for loc, occ, vals in locations:
-                        summary.file_report.add(loc, occ, vals)
-                    summary.file_report.errors.extend(errors)
-                    progress.update(task_id, description=f"Scanning {last_name}")
-                    progress.advance(task_id, advance=count)
-                    try:
-                        next_batch = next(batch_iter)
-                    except StopIteration:
-                        continue
-                    file_pending.add(file_executor.submit(_scan_file_batch, next_batch))
+                    kind = proc_pending.pop(future)
+                    if kind == "db_chunk":
+                        label, locations = future.result()
+                        for loc, occ, vals in locations:
+                            entry = db_totals.get(loc)
+                            if entry is None:
+                                db_totals[loc] = [occ, vals]
+                            else:
+                                entry[0] += occ
+                                entry[1] += vals
+                        progress.update(db_task_id, description=f"DB: {label}")
+                        progress.advance(db_task_id)
+                    else:
+                        count, last_name, locations, errors = future.result()
+                        for loc, occ, vals in locations:
+                            summary.file_report.add(loc, occ, vals)
+                        summary.file_report.errors.extend(errors)
+                        if file_task_id is not None:
+                            progress.update(file_task_id, description=f"Files: {last_name}")
+                            progress.advance(file_task_id, advance=count)
+                    _submit_next_proc()
+
+    for loc in sorted(db_totals):
+        occ, vals = db_totals[loc]
+        summary.database_report.add(loc, occ, vals)
 
 
 def fts_tables(connection: sqlite3.Connection) -> list[str]:
@@ -2926,8 +3153,21 @@ def run_rewrite(
     ]
     summary = RewriteSummary()
     with _new_progress(console) as progress:
-        task = progress.add_task("Scanning SQLite and managed objects", total=len(jobs))
-        _parallel_scan_jobs(jobs, plan, workers=workers, progress=progress, task_id=task, summary=summary)
+        db_task = progress.add_task("Scanning databases", total=len(databases))
+        file_task = (
+            progress.add_task("Scanning media files", total=len(objects))
+            if objects
+            else None
+        )
+        _parallel_scan_jobs(
+            jobs,
+            plan,
+            workers=workers,
+            progress=progress,
+            db_task_id=db_task,
+            file_task_id=file_task,
+            summary=summary,
+        )
     if not apply:
         return summary
 
