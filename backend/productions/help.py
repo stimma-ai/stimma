@@ -169,6 +169,11 @@ build function; it receives p.
   def build(p):
       ...
 
+width and height are the finished video's size, in the shape of the clips.
+Clips smaller than 720 on the short side: enlarge the frame to 720 or more
+there (640x384 clips: 1200x720), so the words are drawn sharp; the clips fill
+it by themselves. Sizes and boxes given in pixels are pixels of this frame.
+
 Times are in seconds. Every item has an id, unique in the program; keep it
 stable across rewrites, because the person's hand changes are tied to it. Each
 item call returns an item with .id, .start, .duration and .end.
@@ -340,7 +345,7 @@ shows one whole.
 With a narrator, make the voice lines together with the clips, and let each shot
 last as long as its line:
 
-  @production(width=640, height=384, fps=24)
+  @production(width=1200, height=720, fps=24)
   def build(p):
       def step(id, words, caption):          # slots "pour" and "say-pour"
           s = p.shot(id, id, last=p.take("say-" + id), level=-34)

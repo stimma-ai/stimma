@@ -11,6 +11,8 @@ from productions import bundle as B
 
 STILL_SECONDS = 3.0
 MAX_CLIPS = 200
+# Small clips are shown in a frame at least this large on its short side, so the words over them are sharp.
+LEAST_SIDE = 720
 
 
 def _shape(take: dict[str, Any]) -> str:
@@ -44,7 +46,9 @@ async def compose_bundle(session: AsyncSession, media_ids: list[int]) -> dict[st
     clips = [t for t in takes if t["kind"] == "clip"] or takes
     shapes = [_shape(t) for t in clips]
     lead = clips[shapes.index(max(shapes, key=shapes.count))]
-    meta = B.clip_frame(lead)
+    short = min(lead["width"], lead["height"])
+    grow = max(1.0, LEAST_SIDE / short)
+    meta = B.clip_frame({**lead, "width": round(lead["width"] * grow), "height": round(lead["height"] * grow)})
     return {
         "filename": "video.py",
         "program_source": B.program_head(meta) + "\n".join(lines) + "\n",

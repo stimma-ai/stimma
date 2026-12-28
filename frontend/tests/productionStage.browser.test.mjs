@@ -1128,4 +1128,11 @@ test('words have a look, and the video a shape', { timeout: 60000, skip: !hasFfm
   await page.getByTestId('production-panel-open').click()
   await page.locator('[data-shape="9:16"]').click()
   await expect.poll(() => lastEdits(calls).params['@shape']).toEqual([180, 320])
+  // Larger, in the shape it has now, and that size stays when the shape goes back.
+  await page.locator('[data-size="1080"]').click()
+  await expect.poll(() => lastEdits(calls).params['@shape']).toEqual([1080, 1920])
+  await page.locator('[data-shape="16:9"]').click()
+  await expect.poll(() => lastEdits(calls).params['@shape']).toEqual([1920, 1080])
+  await page.locator('[data-size="180"]').click()
+  await expect.poll(() => lastEdits(calls).params?.['@shape']).toBeUndefined()
 })
