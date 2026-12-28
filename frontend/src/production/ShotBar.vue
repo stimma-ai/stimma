@@ -113,8 +113,9 @@ const values = computed(() => {
   if (i.kind === 'clip' || i.kind === 'still') {
     const f = (i as VisualItem).frame || {}
     const zoom = Number(f.zoom) || 1
-    out.push({ group: 'picture', label: 'Framing', value: `${f.mode === 'fit' ? 'Fit' : 'Fill'}${zoom > 1 ? ` ${Math.round(zoom * 100) / 100}×` : ''}`, changed: changed.has('framing') })
+    out.push({ group: 'picture', label: 'Framing', value: `${f.mode === 'fit' ? 'Fit' : 'Fill'}${zoom > 1 ? ` ${Math.round(zoom * 100) / 100}×` : ''}`, changed: changed.has('framing') || changed.has('move') })
   }
+  if (i.kind === 'clip' || i.kind === 'still') out.push({ group: 'color', label: 'Color', value: i.adjust ? 'Adjusted' : 'As is', changed: changed.has('color') })
   if (i.kind === 'audio') out.push({ group: 'sound', label: 'Volume', value: formatDb(i.gain_db || 0), changed: changed.has('volume') || changed.has('fade') })
   else if (i.kind === 'clip' && i.has_audio && !i.hold) out.push({ group: 'sound', label: 'Volume', value: i.mute ? 'Muted' : formatDb(i.volume_db || 0), changed: changed.has('volume') || changed.has('mute') })
   return out

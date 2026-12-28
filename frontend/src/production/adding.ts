@@ -82,7 +82,10 @@ function sameShot(doc: Timeline, item: VisualItem | CardItem, from: number, to: 
   if (item.volume_db) spec.volume_db = item.volume_db
   if (item.mute) spec.mute = true
   const f = item.frame || {}
-  return { spec, ov: (f.zoom || 1) !== 1 || f.x || f.y ? { frame: { ...f } } : {} }
+  const ov: Override = (f.zoom || 1) !== 1 || f.x || f.y ? { frame: { ...f } } : {}
+  if (item.adjust) ov.adjust = { ...item.adjust }
+  if (item.move) ov.move = { ...item.move }
+  return { spec, ov }
 }
 
 function withItem(e: Edits, id: string, spec: AddedItem, ov: Override = {}): Edits {
@@ -106,11 +109,17 @@ export function split(doc: Timeline, item: VisualItem | CardItem, at: number): {
   const before = at - item.start
   const rest = r6(item.duration - before)
   const ov = item.ov || {}
+  // The shot goes on moving over its picture where the first piece left off.
+  const move = item.kind !== 'card' && item.move
+  const [m0, m1] = (move && move.span) || [0, 1]
+  const mid = Math.round((m0 + (m1 - m0) * (before / item.duration)) * 1e4) / 1e4
+  const first = (e: Edits) => (move ? setOverride(e, item.id, 'move', { ...move, span: [m0, mid] }) : e)
+  const second = (made: Override): Override => (move ? { ...made, move: { ...move, span: [mid, m1] } } : made)
   if (item.kind !== 'clip' || item.hold) {
     const { spec, ov: extra } = sameShot(doc, item, item.kind === 'clip' ? item.src_in : 0, item.kind === 'clip' ? item.src_in : 0, rest)
     return {
       id,
-      change: e => withItem(setOverride(e, item.id, 'dur_delta', r6((Number(ov.dur_delta) || 0) - rest)), id, { ...spec, after: item.id, piece_of: item.id }, extra),
+      change: e => withItem(first(setOverride(e, item.id, 'dur_delta', r6((Number(ov.dur_delta) || 0) - rest))), id, { ...spec, after: item.id, piece_of: item.id }, second(extra)),
     }
   }
   const speed = item.speed || 1
@@ -128,7 +137,7 @@ export function split(doc: Timeline, item: VisualItem | CardItem, at: number): {
       next = setOverride(next, item.id, 'trim_take', item.take)
       if (!mine) next = setOverride(next, item.id, 'in_delta', 0)
       if (freeze) next = setOverride(next, item.id, 'freeze', 0)
-      return withItem(next, id, { ...spec, after: item.id, piece_of: item.id }, extra)
+      return withItem(first(next), id, { ...spec, after: item.id, piece_of: item.id }, second(extra))
     },
   }
 }

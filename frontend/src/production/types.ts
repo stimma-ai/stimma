@@ -15,6 +15,12 @@ export interface Transition {
 /** How a picture sits in its area: fit or fill, zoomed up, moved within the slack (-1..1). */
 export interface Framing { mode?: 'fit' | 'fill'; zoom?: number; x?: number; y?: number }
 
+/** How a picture is adjusted, each from -1 to 1; 0 is as it is. */
+export interface Adjust { brightness?: number; contrast?: number; saturation?: number; warmth?: number }
+
+/** How a shot moves over its picture; `span` is the stretch of it that a piece of a split shot shows. */
+export interface Move { kind: 'none' | 'in' | 'out' | 'left' | 'right'; amount?: number; span?: [number, number] }
+
 export interface Override {
   in_delta?: number | null
   out_delta?: number | null
@@ -31,6 +37,8 @@ export interface Override {
   freeze?: number | null
   speed?: number | null
   frame?: Framing | null
+  adjust?: Adjust | null
+  move?: Move | null
   hidden?: boolean | null
   /** Text: a multiplier on its size. */
   size?: number | null
@@ -91,7 +99,7 @@ export interface AddedItem {
 export type OverrideKey = keyof Override
 
 /** The groups of properties a part can have, as the panel and the bar name them. */
-export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'sound' | 'words'
+export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'color' | 'sound' | 'words'
 
 export interface Edits {
   overrides: Record<string, Override>
@@ -145,6 +153,8 @@ export interface VisualItem extends ItemBase {
   over?: string[]
   freeze?: number
   frame?: Framing | null
+  adjust?: Adjust | null
+  move?: Move | null
   /** The rect, in output pixels, the picture is fitted to. */
   area?: Rect | null
   /** The whole picture's rect in output pixels, which may reach past its area. */

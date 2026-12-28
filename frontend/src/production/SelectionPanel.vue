@@ -109,6 +109,26 @@
             <SegmentedControl :model-value="framing.mode" :options="FRAMINGS" aria-label="Framing" @update:model-value="setFrame({ mode: $event as 'fit' | 'fill' })" />
           </InspectorRow>
           <InspectorRow label="Zoom" ratio :value="framing.zoom" :min="1" :max="8" :step="0.05" :format="formatTimes" :default-value="1" @update="setFrame({ zoom: round2($event) })" />
+          <template v-if="onMain">
+            <div :class="HEAD" class="!mt-2">
+              <span>Movement</span>
+              <ResetButton :shown="hasChange('move')" what="Movement" @reset="undo('move')" />
+            </div>
+            <div class="grid grid-cols-3 gap-1.5" role="group" aria-label="Movement">
+              <button v-for="m in MOVES" :key="m.value" type="button" :class="[CHOICE, move.kind === m.value ? 'bg-selection/15 text-content' : 'bg-overlay-subtle text-content-secondary hover:text-content']" :aria-pressed="move.kind === m.value" @click="setMove({ kind: m.value })">{{ m.label }}</button>
+            </div>
+            <InspectorRow v-if="move.kind !== 'none'" label="How far" :value="Math.round(move.amount * 100)" :min="2" :max="100" :step="1" :format="v => `${Math.round(v)}%`" :default-value="15" @update="setMove({ amount: round2($event / 100) })" />
+          </template>
+        </div>
+
+        <!-- Color -->
+        <div v-if="shows('color') && isPicture" data-testid="production-color">
+          <div :class="HEAD">
+            <span>Color</span>
+            <ResetButton :shown="hasChange('color')" what="Color" @reset="undo('color')" />
+          </div>
+          <InspectorRow v-for="a in ADJUSTMENTS" :key="a.key" :label="a.label" :value="Math.round((adjust[a.key] || 0) * 100)" :min="-100" :max="100" :step="1" :format="v => (v > 0 ? `+${Math.round(v)}` : String(Math.round(v)))" :default-value="0" @update="setAdjust(a.key, $event / 100)" />
+          <Button v-if="!many && onMain && colorsDiffer" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-color-all" @click="colorAll">Use for all shots</Button>
         </div>
 
         <div v-if="shows('words') && !many && it.kind === 'audio' && isSpoken(it)" class="space-y-1">
@@ -155,9 +175,9 @@ import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
-import type { Edits, Framing, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
+import type { Adjust, Edits, Framing, Move, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
+  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
@@ -185,6 +205,20 @@ const TRANSITIONS = [
   { value: 'wipe', label: 'Wipe' },
   { value: 'dip', label: 'Dip' },
 ]
+const MOVES = [
+  { value: 'none', label: 'None' },
+  { value: 'in', label: 'Zoom in' },
+  { value: 'out', label: 'Zoom out' },
+  { value: 'left', label: 'Pan left' },
+  { value: 'right', label: 'Pan right' },
+] as const
+const ADJUSTMENTS = [
+  { key: 'brightness', label: 'Brightness' },
+  { key: 'contrast', label: 'Contrast' },
+  { key: 'saturation', label: 'Saturation' },
+  { key: 'warmth', label: 'Warmth' },
+] as const
+const CHOICE = 'h-7 truncate rounded-md px-2 text-xs transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-11'
 const FRAMINGS = [
   { value: 'fill', label: 'Fill' },
   { value: 'fit', label: 'Fit' },
@@ -343,6 +377,34 @@ function undoSpeed() {
 function setFrame(change: Framing) {
   editAll((e, i) => setOverride(e, i.id, 'frame', { ...((i as VisualItem).ov?.frame || {}), ...change }),
     { group: `frame:${Object.keys(change).join()}`, fits: i => i.kind === 'clip' || i.kind === 'still' })
+}
+
+const move = computed(() => ({ kind: 'none' as Move['kind'], amount: MOVE_AMOUNT, ...((it.value as VisualItem | null)?.move || {}) }))
+function setMove(change: Partial<Move>) {
+  editAll((e, i) => {
+    const now = (i as VisualItem).move
+    const next: Move = { kind: 'none', ...now, ...change }
+    if (next.kind !== 'none') return setOverride(e, i.id, 'move', next)
+    return (i.base as { move?: Move } | null)?.move ? setOverride(e, i.id, 'move', { kind: 'none' }) : undoOverride(e, i.id, ['move'])
+  }, { group: 'amount' in change ? 'move' : undefined, fits: i => i.track === 'V1' && isPictureItem(i) })
+}
+
+const isPictureItem = (i: TimelineItem): i is VisualItem => i.kind === 'clip' || i.kind === 'still'
+const adjust = computed<Adjust>(() => (it.value as VisualItem | null)?.adjust || {})
+/** Nothing left to adjust is as good as untouched, unless the program adjusts it. */
+function withAdjust(e: Edits, i: TimelineItem, now: Adjust): Edits {
+  const kept = Object.fromEntries(Object.entries(now).filter(([, v]) => v)) as Adjust
+  return Object.keys(kept).length || (i.base as { adjust?: Adjust } | null)?.adjust
+    ? setOverride(e, i.id, 'adjust', kept) : undoOverride(e, i.id, ['adjust'])
+}
+function setAdjust(key: keyof Adjust, value: number) {
+  editAll((e, i) => withAdjust(e, i, { ...(i as VisualItem).adjust, [key]: round2(value) }), { group: `adjust:${key}`, fits: isPictureItem })
+}
+const sameAdjust = (a?: Adjust | null, b?: Adjust | null) => ADJUSTMENTS.every(({ key }) => (a?.[key] || 0) === (b?.[key] || 0))
+const colorsDiffer = computed(() => main.value.some(m => isPictureItem(m) && !sameAdjust(m.adjust, adjust.value)))
+function colorAll() {
+  const want = adjust.value
+  editor.edit(e => main.value.filter(isPictureItem).filter(m => !sameAdjust(m.adjust, want)).reduce((next, m) => withAdjust(next, m, want), e))
 }
 
 function setTransition(kind: Transition['kind'], duration?: number) {

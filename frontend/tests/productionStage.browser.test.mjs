@@ -102,6 +102,8 @@ function makeTimeline(edits) {
     const bw = W * f.zoom
     const bh = H * f.zoom
     const box = { x: area.x + (area.w - bw) * (f.x + 1) / 2, y: area.y + (area.h - bh) * (f.y + 1) / 2, w: bw, h: bh }
+    if (o.adjust) it = { ...it, adjust: o.adjust }
+    if (o.move && o.move.kind !== 'none') it = { ...it, move: o.move }
     return { ...it, frame: f, area, box, crop: { x: 0, y: 0, w: 1, h: 1 }, media_width: 320, media_height: 180 }
   }
   const program = [
@@ -1248,4 +1250,32 @@ test('a deletion undone while it is saved is undone after it', { timeout: 60000,
   await expect(page.locator('[data-item="stalls"]')).toBeVisible()
   await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'edit')
   await expect(page.getByTestId('production-save')).toBeVisible()
+})
+
+test('a shot moves over its picture and has its colors adjusted, for one shot or all', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { width: 1100 })
+  await page.locator('[data-item="lantern"]').click()
+  const panel = page.getByTestId('production-panel')
+  await panel.getByRole('button', { name: 'Zoom in', exact: true }).click()
+  await expect.poll(() => lastEdits(calls).overrides.lantern?.move).toEqual({ kind: 'in' })
+  await expect(panel.getByRole('slider', { name: 'How far' })).toHaveAttribute('aria-valuetext', '15%')
+
+  const zoom = () => page.evaluate(() => Math.max(1, ...[...document.querySelectorAll('[data-testid="production-viewer"] div')].map(d => Number(/scale\(([\d.]+)\)/.exec(d.style.transform)?.[1] || 1))))
+  await page.keyboard.press('End')
+  await seekTo(page, 6.2)
+  await expect.poll(zoom).toBeGreaterThan(1.01)
+
+  await page.locator('[data-item="lantern"]').click()
+  const before = await colorAt(page)
+  const slider = panel.getByRole('slider', { name: 'Saturation' })
+  await slider.scrollIntoViewIfNeeded()
+  const b = await slider.boundingBox()
+  await page.mouse.click(b.x + 1, b.y + b.height / 2)
+  await expect.poll(() => lastEdits(calls).overrides.lantern?.adjust?.saturation).toBeLessThan(-0.9)
+  // Yellow without its color is gray.
+  await expect.poll(async () => { const c = await colorAt(page); return Math.max(...c) - Math.min(...c) }).toBeLessThan(30)
+  assert.ok(Math.max(...before) - Math.min(...before) > 100)
+  await panel.getByTestId('production-color-all').click()
+  await expect.poll(() => ['arrive', 'stalls'].every(id => lastEdits(calls).overrides[id]?.adjust?.saturation < -0.9)).toBe(true)
+  await expect(panel.getByTestId('production-color-all')).toHaveCount(0)
 })

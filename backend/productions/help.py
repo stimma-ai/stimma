@@ -138,7 +138,8 @@ What the person can change by hand
   In the side panel the person can change the shape of the video (wide, tall,
   square), pick a take for a shot, trim either end of
   a shot, change its length, speed, transition, volume or mute it, hold its
-  last frame longer, fit or fill the picture and zoom or move it, change the
+  last frame longer, fit or fill the picture and zoom or move it,
+  let the shot move slowly over it, adjust its color, change the
   words, size, font, color, look, place, time on screen and fade of a text item, change the fades of a sound,
   remove a shot, reorder the shots, and turn the knobs your program declares.
   Those changes are tied to item ids, so keep every item's id the same when
@@ -211,7 +212,7 @@ Facts about the clips
 The main track (one item after another)
   p.shot(id, slot, *, src=None, last=None, until=None, dur=None, hold=False, crop=None,
          box=None, fit="fill", transition=None, level=None, volume_db=0.0,
-         mute=False, label=None)
+         mute=False, move=None, adjust=None, label=None)
       src=(a, b) is the part of the take to use (default: all of it).
       last= is how long the shot stays, in seconds or as p.take(voice slot): as
       long as that voice. A longer clip is cut, a shorter one plays a little
@@ -232,6 +233,13 @@ The main track (one item after another)
       overlap this shot with the one before by their length; a dip fades the
       one before out to the color and this one back in from it, half the
       length each, so it does not change the video's length.
+      move= moves slowly over the picture for as long as the shot lasts, which
+      brings a still to life: "in", "out", "left" or "right", or with how far,
+      ("in", 0.3) (default 0.15).
+      adjust= changes how the picture looks, each from -1 to 1 with 0 for as it
+      is: {"brightness": 0.2, "contrast": 0.1, "saturation": -0.3, "warmth":
+      0.2}. Small steps (0.1 to 0.3) go a long way; use it to match clips that
+      were made separately.
       Times snap to whole frames.
   p.card(id, *, dur=None, last=None, color="#000000", transition=None,
          label=None)
@@ -239,7 +247,7 @@ The main track (one item after another)
 
 Above the main track
   p.layer(id, slot, *, over, src=None, dur=None, hold=False, crop=None,
-          box=None, fit="fit", opacity=1.0, label=None)
+          box=None, fit="fit", opacity=1.0, adjust=None, label=None)
       a second picture for exactly as long as over (an item or a list of
       items) runs, e.g. picture in picture. The clip plays at normal speed and
       holds its last frame if it is shorter; dur= retimes it to that length.

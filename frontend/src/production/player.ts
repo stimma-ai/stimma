@@ -10,7 +10,7 @@
 // timeline time falls to its frame, and each clip shows the source frame on
 // screen at its source time, sought in the middle of that frame.
 import type { AudioItem, CardItem, Rect, TextItem, Timeline, TimelineItem, VisualItem } from './types'
-import { clamp, dbToGain, frameFloor, gainAt, gainPoints, rowsOf, seekTarget, sourceTime, takeFps, transitionOf } from './timeline'
+import { adjustFilter, clamp, dbToGain, frameFloor, gainAt, gainPoints, movedView, rowsOf, seekTarget, sourceTime, takeFps, transitionOf } from './timeline'
 
 export interface PlayerSources {
   /** The take's original file (Range-capable). */
@@ -28,6 +28,8 @@ interface Layer {
   el: HTMLDivElement
   area: HTMLDivElement | null
   box: HTMLDivElement | null
+  /** The picture inside its box, which moves and is adjusted. */
+  pane: HTMLDivElement | null
   media: HTMLVideoElement | HTMLImageElement | null
   poster: HTMLImageElement | null
   ready: boolean
@@ -62,6 +64,8 @@ export class Player {
   private layerRoot: HTMLDivElement
   private dipEl: HTMLDivElement
   private textRoot: HTMLDivElement
+  private warmth: SVGSVGElement
+  private warmId = `warm-${Math.random().toString(36).slice(2, 8)}`
   private raf = 0
   private destroyed = false
   private useCtx = false
@@ -92,7 +96,9 @@ export class Player {
     this.layerRoot = this.div('position:absolute;inset:0')
     this.dipEl = this.div('position:absolute;inset:0;opacity:0;pointer-events:none;z-index:2000')
     this.textRoot = this.div('position:absolute;inset:0;pointer-events:none;z-index:3000')
-    stage.append(this.layerRoot, this.dipEl, this.textRoot)
+    this.warmth = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    this.warmth.setAttribute('style', 'position:absolute;width:0;height:0')
+    stage.append(this.warmth, this.layerRoot, this.dipEl, this.textRoot)
     this.raf = requestAnimationFrame(() => this.tick())
   }
 
@@ -109,6 +115,7 @@ export class Player {
     cancelAnimationFrame(this.raf)
     this.stopVoices()
     for (const key of [...this.layers.keys()]) this.dropLayer(key)
+    this.warmth.remove()
     this.layerRoot.remove()
     this.dipEl.remove()
     this.textRoot.remove()
@@ -328,12 +335,15 @@ export class Player {
       const el = this.div('position:absolute;inset:0')
       let area: HTMLDivElement | null = null
       let box: HTMLDivElement | null = null
+      let pane: HTMLDivElement | null = null
       let media: HTMLVideoElement | HTMLImageElement | null = null
       let poster: HTMLImageElement | null = null
-      const layer: Layer = { key, owner, el, area: null, box: null, media: null, poster: null, ready: it.kind === 'card', sig: '' }
+      const layer: Layer = { key, owner, el, area: null, box: null, pane: null, media: null, poster: null, ready: it.kind === 'card', sig: '' }
       if (it.kind !== 'card') {
         area = this.div('position:absolute;overflow:hidden')
         box = this.div('position:absolute;overflow:hidden')
+        pane = this.div('position:absolute;inset:0;transform-origin:0 0')
+        box.append(pane)
         if (it.kind === 'clip' && !replacing) {
           poster = document.createElement('img')
           poster.decoding = 'async'
@@ -341,7 +351,7 @@ export class Player {
           poster.alt = ''
           poster.src = this.sources.poster(it.media_id)
           poster.style.cssText = 'position:absolute;display:block;max-width:none;object-fit:fill'
-          box.append(poster)
+          pane.append(poster)
         }
         if (it.kind === 'clip') {
           const v = document.createElement('video')
@@ -368,18 +378,18 @@ export class Player {
           img.src = this.sources.file(it.media_id)
           media = img
         }
-        box.append(media)
+        pane.append(media)
         area.append(box)
         el.append(area)
       }
-      Object.assign(layer, { area, box, media, poster })
+      Object.assign(layer, { area, box, pane, media, poster })
       this.layerRoot.append(el)
       L = layer
       this.layers.set(key, L)
     }
     const doc = this.doc!
     const dragBox = this.boxes.get(it.id)
-    const sig = JSON.stringify([it.kind === 'card' ? it.color : [dragBox || it.box, it.crop, it.area, it.opacity], p.z, p.main, L.ready, doc.width, doc.height])
+    const sig = JSON.stringify([it.kind === 'card' ? it.color : [dragBox || it.box, it.crop, it.area, it.opacity, it.adjust], p.z, p.main, L.ready, doc.width, doc.height])
     if (sig !== L.sig) {
       L.sig = sig
       L.el.style.zIndex = String(p.z)
@@ -398,12 +408,31 @@ export class Player {
         const c = (dragBox ? it.source_crop : it.crop) || FULL
         Object.assign(L.area!.style, { left: pct(a.x / W), top: pct(a.y / H), width: pct(a.w / W), height: pct(a.h / H) })
         Object.assign(L.box!.style, { left: pct((b.x - a.x) / a.w), top: pct((b.y - a.y) / a.h), width: pct(b.w / a.w), height: pct(b.h / a.h) })
+        L.pane!.style.filter = adjustFilter(it.adjust, (r, b) => this.warm(r, b))
         const place = { width: pct(1 / c.w), height: pct(1 / c.h), left: pct(-c.x / c.w), top: pct(-c.y / c.h) }
         Object.assign(L.media!.style, place)
         if (L.poster) Object.assign(L.poster.style, place)
       }
     }
     return L
+  }
+
+  /** A filter that warms or cools: CSS has none, so one is drawn up for each strength in use. */
+  private warm(red: number, blue: number): string {
+    const id = `${this.warmId}-${Math.round(red * 1000)}`
+    if (!this.warmth.querySelector(`[id="${id}"]`)) {
+      this.warmth.insertAdjacentHTML('beforeend', `<filter id="${id}" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1"><feColorMatrix type="matrix" values="${red} 0 0 0 0 0 1 0 0 0 0 0 ${blue} 0 0 0 0 0 1 0"/></filter>`)
+    }
+    return `url(#${id})`
+  }
+
+  /** Move over the picture as far as the shot is at `t`; paused, as far as the file is at that frame. */
+  private look(L: Layer, it: VisualItem, t: number) {
+    const fps = this.doc?.fps || 24
+    const frames = Math.max(1, Math.round(it.duration * fps) - 1)
+    const view = it.move && it.move.kind !== 'none' ? movedView(it.move, ((t - it.start) * fps) / frames) : null
+    const css = view ? `scale(${view.zoom}) translate(${pct(-view.x)}, ${pct(-view.y)})` : ''
+    if (L.pane && L.pane.style.transform !== css) L.pane.style.transform = css
   }
 
   private textLayer(it: TextItem): Layer | null {
@@ -420,7 +449,7 @@ export class Player {
       img.src = this.sources.text(it.image.key)
       el.append(img)
       this.textRoot.append(el)
-      L = { key, owner: `text|${it.id}`, el, area: null, box: null, media: img, poster: null, ready: true, sig: '' }
+      L = { key, owner: `text|${it.id}`, el, area: null, box: null, pane: null, media: img, poster: null, ready: true, sig: '' }
       this.layers.set(key, L)
     }
     return L
@@ -534,6 +563,7 @@ export class Player {
       const opacity = fx.opacity * (it.kind !== 'card' && it.opacity != null ? it.opacity : 1)
       L.el.style.opacity = String(opacity)
       L.el.style.clipPath = fx.clip
+      if (it.kind !== 'card') this.look(L, it, tv)
       if (it.kind === 'clip' && L.media instanceof HTMLVideoElement) this.sync(L.media, it, tv)
     }
 

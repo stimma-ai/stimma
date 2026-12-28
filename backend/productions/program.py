@@ -57,16 +57,16 @@ DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
-                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot")
+                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot", "adjust", "move")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
-                  "trim_take", "freeze", "speed", "hidden", "slot"},
-    "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden", "slot"},
-    "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden", "slot"},
+                  "trim_take", "freeze", "speed", "hidden", "slot", "adjust", "move"},
+    "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden", "slot", "adjust", "move"},
+    "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden", "slot", "adjust", "move"},
     "card": {"dur_delta", "transition", "hidden"},
-    "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden"},
-    "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden"},
-    "layer_still": {"crop", "frame", "hidden"},
+    "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden", "adjust"},
+    "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden", "adjust"},
+    "layer_still": {"crop", "frame", "hidden", "adjust"},
     "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
                 "color", "font"},
@@ -102,6 +102,11 @@ SHAPE = "@shape"
 MIN_TEXT = 0.2
 # Seconds left of a shot that makes up for a longer one before it.
 LEAST_LEFT = 0.5
+# How a picture is adjusted, each from -1 to 1 with 0 for as it is, and how a shot moves over its picture.
+ADJUSTMENTS = ("brightness", "contrast", "saturation", "warmth")
+MOVES = ("in", "out", "left", "right")
+MOVE_AMOUNT = 0.15
+MOVE_RANGE = (0.02, 1.0)
 # Seconds a shot goes on after the voice it lasts for, the slowest it plays to reach that, and how
 # long one repeat of the music runs into the next.
 VOICE_AIR = 0.6
@@ -592,6 +597,32 @@ class Production:
         edited.append("frame")
         return frame
 
+    def _adjusted(self, id, ov, applies, asked, edited):
+        """The picture's adjustments that are not zero, with the hand edit in place of the program's."""
+        asked = _adjust(asked, f"'{id}' adjust")
+        if "adjust" not in ov or "adjust" not in applies or ov["adjust"] is None:
+            return asked, asked
+        try:
+            hand = _adjust(ov["adjust"], "adjust")
+        except ProgramError as e:
+            self._warnings.append(f"'{id}': the hand adjustment was set aside ({e})")
+            return asked, asked
+        edited.append("adjust")
+        return asked, hand
+
+    def _moved(self, id, ov, applies, asked, edited):
+        """How the shot moves over its picture, or None, with the hand edit in place of the program's."""
+        asked = _move(asked, f"'{id}' move")
+        if "move" not in ov or "move" not in applies or ov["move"] is None:
+            return asked, asked
+        try:
+            hand = _move(ov["move"], "move")
+        except ProgramError as e:
+            self._warnings.append(f"'{id}': the hand-set movement was set aside ({e})")
+            return asked, asked
+        edited.append("move")
+        return asked, hand
+
     @staticmethod
     def _keep_faces(take, area, frame, hand):
         """Where a good part of the picture is cut away, cut it around the people in it, unless it was placed by hand."""
@@ -712,7 +743,7 @@ class Production:
         dur = _bmin(want, have / SLOWEST)
         return (a, b), dur, want - dur
 
-    def _picture(self, id, slot, line, ov, *, src, dur, hold, crop, box, fit, role, freeze_for=0.0):
+    def _picture(self, id, slot, line, ov, *, src, dur, hold, crop, box, fit, role, freeze_for=0.0, adjust=None, move=None):
         """Resolve a picture item: what the program asked for, then the hand edits for this id."""
         take = self.take(slot)
         if take.kind == "audio":
@@ -871,6 +902,12 @@ class Production:
         out_box, out_crop, picture = self._place_picture(crop, take, area, framing)
         d.update(crop=out_crop, box=out_box, area={k: _r(area[k], 2) for k in ("x", "y", "w", "h")},
                  frame=framing, source_crop=dict(crop), picture=picture)
+        for key, (made, now) in (("adjust", self._adjusted(id, ov, applies, adjust, edited)),
+                                 ("move", self._moved(id, ov, applies, move, edited))):
+            if made:
+                base[key] = made
+            if now:
+                d[key] = now
         return d
 
     def _fit_layer(self, d, frames):
@@ -977,7 +1014,8 @@ class Production:
         return self._last_main
 
     def shot(self, id, slot, *, src=None, dur=None, hold=False, crop=None, box=None, fit="fill",
-             transition=None, volume_db=0.0, mute=False, label=None, last=None, level=None, until=None):
+             transition=None, volume_db=0.0, mute=False, label=None, last=None, level=None, until=None, adjust=None,
+             move=None):
         """The next item on the main track. It starts where the previous one ends."""
         line = _caller_line()
         ov = self._claim(id, line)
@@ -1001,7 +1039,7 @@ class Production:
                 played = _bmin(shown, _bmax(1, _bmin(self._fr((b - a) / speed), there)))
                 src, dur, rest = (a, b), None, self._sec(shown - played)
         d = self._picture(id, slot, line, ov, src=src, dur=dur, hold=hold, crop=crop, box=box, fit=fit,
-                          role="shot", freeze_for=rest)
+                          role="shot", freeze_for=rest, adjust=adjust, move=move)
         self._check_keys(id, ov, d["_role"])
         self._sound(d, ov, self._gain(id, self.take(slot), level, volume_db), mute, d["_role"])
         d["_rest"] = rest
@@ -1045,7 +1083,7 @@ class Production:
         return (_bmin(self._fr(i.start) for i in items), _bmax(self._fr(i.end) for i in items))
 
     def layer(self, id, slot, *, over, src=None, dur=None, hold=False, crop=None, box=None, fit="fit", opacity=1.0,
-              label=None):
+              label=None, adjust=None):
         """A second picture above the main track for exactly as long as `over` runs.
 
         The clip plays at its own speed and holds its last frame if it is shorter; dur= retimes
@@ -1058,7 +1096,7 @@ class Production:
         if ef - sf < 1:
             raise ProgramError(f"'{id}' would be shown for less than a frame")
         d = self._picture(id, slot, line, ov, src=src, dur=dur, hold=hold, crop=crop, box=box, fit=fit,
-                          role="layer")
+                          role="layer", adjust=adjust)
         self._check_keys(id, ov, d["_role"])
         opacity = _num(opacity, f"'{id}' opacity", minimum=0.0, maximum=1.0)
         d["opacity"] = _r(opacity, 4)
@@ -1868,6 +1906,37 @@ class Production:
             "orphans": orphans,
             "warnings": self._warnings,
         }
+
+
+def _adjust(value, what):
+    """{name: -1..1} without what is zero, or None."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or any(k not in ADJUSTMENTS for k in value):
+        raise ProgramError(f"{what} must be a dict with any of {', '.join(ADJUSTMENTS)}, each from -1 to 1, got {value!r}")
+    out = {k: _r(_num(value[k], f"{what} {k}", minimum=-1.0, maximum=1.0), 3) for k in ADJUSTMENTS if value.get(k) is not None}
+    return {k: v for k, v in out.items() if v} or None
+
+
+def _move(value, what):
+    """{"kind", "amount"} of a movement given as a kind, (kind, amount) or that dict; None for none."""
+    kind, amount, span = value, None, None
+    if isinstance(value, dict):
+        kind, amount, span = value.get("kind"), value.get("amount"), value.get("span")
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        kind, amount = value
+    if kind in (None, "none"):
+        return None
+    if kind not in MOVES:
+        raise ProgramError(f"{what} must be one of {', '.join(MOVES)}, or a pair of that and how far (0.02 to 1), got {value!r}")
+    amount = MOVE_AMOUNT if amount is None else _num(amount, f"{what} amount", minimum=MOVE_RANGE[0], maximum=MOVE_RANGE[1])
+    move = {"kind": kind, "amount": _r(amount, 3)}
+    if span is not None:
+        # The stretch of the movement a piece of a split shot goes on with.
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            raise ProgramError(f"{what} span must be two numbers from 0 to 1, got {span!r}")
+        move["span"] = [_r(_num(v, f"{what} span", minimum=0.0, maximum=1.0), 4) for v in span]
+    return move
 
 
 def _is_dark(color):

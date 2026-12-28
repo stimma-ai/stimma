@@ -1,6 +1,6 @@
 // Pure time math over a timeline document: formatting, lookups, trims and
 // gains. No DOM, no Vue, so it runs under the plain node test runner.
-import type { AudioItem, CardItem, Override, OverrideKey, Timeline, TimelineItem, Transition, VisualItem } from './types'
+import type { Adjust, AudioItem, CardItem, Move, Override, OverrideKey, Timeline, TimelineItem, Transition, VisualItem } from './types'
 
 export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 export const dbToGain = (db: number) => Math.pow(10, db / 20)
@@ -595,6 +595,30 @@ export function speedEdit(item: VisualItem, speed: number): Override {
   return { speed, out_delta: r6(inDelta + (outDelta - inDelta) * (speed / (item.speed || 1))), trim_take: item.take }
 }
 
+// ---- adjusted and moving pictures --------------------------------------------------------
+
+/** How much a movement goes by itself, as the server has it. */
+export const MOVE_AMOUNT = 0.15
+
+/** The CSS filters that adjust a picture as the saved file's are (see `_adjust_fx`); warmth is `warm(gain of red, gain of blue)`. */
+export function adjustFilter(adjust: Adjust | null | undefined, warm: (red: number, blue: number) => string): string {
+  const { brightness: b = 0, contrast: c = 0, saturation: s = 0, warmth: w = 0 } = adjust || {}
+  return [
+    b && `brightness(${r6(1 + b / 2)})`, c && `contrast(${r6(1 + c / 2)})`, s && `saturate(${r6(1 + s)})`,
+    w && warm(r6(1 + 0.15 * w), r6(1 - 0.15 * w)),
+  ].filter(Boolean).join(' ')
+}
+
+/** Where a moving shot looks `p` of the way through it: how far in, and the view's left and top edge in the picture. */
+export function movedView(move: Move, p: number): { zoom: number; x: number; y: number } {
+  const [a, b] = move.span || [0, 1]
+  const at = a + (b - a) * clamp(p, 0, 1)
+  const far = move.amount ?? MOVE_AMOUNT
+  const zoom = move.kind === 'in' ? 1 + far * at : move.kind === 'out' ? 1 + far * (1 - at) : 1 + far
+  const rest = 1 - 1 / zoom
+  return { zoom, x: rest * (move.kind === 'left' ? 1 - at : move.kind === 'right' ? at : 0.5), y: rest * 0.5 }
+}
+
 // ---- reordering ----------------------------------------------------------------------
 
 /** `ids` with `id` taken out and put back at `index` (an index into the rest). */
@@ -662,6 +686,8 @@ const CHANGE_GROUPS: ChangeGroup[] = [
   { name: 'length', label: 'Length', keys: ['dur_delta'] },
   { name: 'speed', label: 'Speed', keys: ['speed'] },
   { name: 'framing', label: 'Framing', keys: ['frame', 'crop'] },
+  { name: 'move', label: 'Movement', keys: ['move'] },
+  { name: 'color', label: 'Color', keys: ['adjust'] },
   { name: 'transition', label: 'Transition', keys: ['transition'] },
   { name: 'text', label: 'Words', keys: ['text'] },
   { name: 'look', label: 'Look', keys: ['look', 'color', 'font'] },
