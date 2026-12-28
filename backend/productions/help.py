@@ -58,7 +58,10 @@ Steps
      picks the moments).
      Everything you need to know about clips, levels and the result comes from
      look, check, save and frames. Do not run ffprobe or ffmpeg in a shell for
-     it: that stops the person with a question, and takes longer.
+     it: that stops the person with a question, and takes longer. You cannot
+     hear what is said in a clip: go by its label, the prompt it was made from
+     and when it is heard, and tell the person what to listen for. Never start a
+     speech recognizer or another model on their computer to find out.
   5. stimma.show(r, role="final", artifact=True, title="Night market") shows
      it the first time.
      For every later version: stimma.show(r, role="final", revises=<asset id>,
