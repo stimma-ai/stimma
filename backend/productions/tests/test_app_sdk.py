@@ -253,3 +253,14 @@ def test_when_a_sound_is_heard():
            "  Integrated loudness:\n    I:         -21.4 LUFS\n  Sample peak:\n    Peak:       -6.2 dBFS\n")
     assert sound_from_log(log, 4.0) == {"lufs": -21.4, "peak": -6.2, "from": 0.61, "to": 3.2}
     assert sound_from_log("    I:         -70.0 LUFS\n", 4.0)["lufs"] is None
+
+
+def test_a_voice_that_skips_words_or_is_cut_off_shows():
+    from productions.sdk import add_sound
+
+    item = {"id": "say", "kind": "audio", "media_id": 7, "label": "The medium box. A classic. Comfortable. Honest.",
+            "start": 1.0, "duration": 1.2, "src_in": 0.0, "media_duration": 3.0, "gain_db": 0.0}
+    timeline = {"tracks": [{"id": "audio", "items": [item]}]}
+    summary = {"items": [{"id": "say", "track": "audio"}]}
+    add_sound(summary, timeline, {7: {"lufs": -18.0, "peak": -3.0, "from": 0.0, "to": 2.7}})
+    assert summary["items"][0]["sound"] == "sound -18 LUFS, 7 words in 1.2 s, cut off: it goes on for 1.5 s more"

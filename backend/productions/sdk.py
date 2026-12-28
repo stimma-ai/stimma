@@ -205,6 +205,13 @@ def add_sound(summary: dict[str, Any], timeline: dict[str, Any], measured: dict[
             first, last = max(0.0, facts["from"] - src), min(length, facts["to"] - src)
             if last > first and (first > 0.05 or last < length - 0.05):
                 said += f", heard {_num(start + first)}-{_num(start + last)} s"
+            # A spoken line is labeled with its words: how fast they go tells whether it says them all.
+            words = len(str(it.get("label") or "").split())
+            if words >= 4 and 0 < last - first < 30:
+                said += f", {words} words in {last - first:.1f} s"
+            rest = facts["to"] - src - length
+            if rest > 0.15 and float(it.get("media_duration") or 0.0) < 20:
+                said += f", cut off: it goes on for {rest:.1f} s more"
         elif row.get("track") == "V1" and facts.get("lufs") is not None:
             shots.append((str(row.get("id")), facts["lufs"] + gain))
         row["sound"] = said

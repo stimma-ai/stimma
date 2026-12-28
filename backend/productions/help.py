@@ -218,6 +218,9 @@ Levels
   -30 and on its own at about -20, and a clip's own sound at about -24, lower
   under a voice. Set volume_db and gain_db by the difference; one pass is
   enough. Keep a voice inside its shot, and its caption up while it is heard.
+  A line labeled with its words also says how fast they go. People speak two or
+  three words a second; at more than four the voice has skipped some, so make
+  that line again. "cut off" means the item ends before the voice does.
 
 The end
   p.fade_out(seconds=1.0)
