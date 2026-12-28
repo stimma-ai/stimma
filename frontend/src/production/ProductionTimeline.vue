@@ -343,10 +343,14 @@ type Lane = (typeof lanes.value)[number]
 const soundOf = (lane: Lane) => lane.items.filter((i): i is AudioItem | VisualItem => i.kind === 'audio' || (lane.id === 'main' && i.kind === 'clip' && !!i.has_audio && !i.hold))
 const isSilent = (lane: Lane) => soundOf(lane).every(i => i.mute)
 const muteLabel = (lane: Lane) => `${isSilent(lane) ? 'Unmute' : 'Mute'} ${lane.id === 'main' ? "the shots' own sound" : lane.name.toLowerCase()}`
+/** By track, what was silent before all of it was: it stays so when the rest is heard again. */
+const quietBefore = new Map<string, Set<string>>()
 function muteLane(lane: Lane) {
   const on = !isSilent(lane)
   const items = soundOf(lane)
-  editor.edit(e => items.reduce((next, i) => setOverride(next, i.id, 'mute', on), e))
+  if (on) quietBefore.set(lane.id, new Set(items.filter(i => i.mute).map(i => i.id)))
+  const keep = on ? null : quietBefore.get(lane.id)
+  editor.edit(e => items.filter(i => !keep?.has(i.id)).reduce((next, i) => setOverride(next, i.id, 'mute', on), e))
 }
 const byId = computed<Record<string, TimelineItem>>(() => Object.fromEntries(rows.value.main.map(m => [m.id, m])))
 const fps = computed(() => state.timeline?.fps || 24)
@@ -1029,20 +1033,22 @@ function levelLine(it: TimelineItem): { w: number; d: string } | null {
   return { w, d: `M-2 ${pts[0].y}${pts.map(p => `L${p.x.toFixed(1)} ${p.y}`).join('')}L${w + 2} ${pts[pts.length - 1].y}` }
 }
 
-/** How high up a sound's volume is drawn: from -30 dB at the bottom to +10 at the top. */
-const levelY = (db: number, height: number) => 3 + (1 - (Math.max(-30, Math.min(10, db)) + 30) / 40) * (height - 6)
+/** How high up a sound's volume is drawn, over the range Properties has. */
+const QUIETEST = -40
+const LOUDEST = 12
+const levelY = (db: number, height: number) => 3 + ((LOUDEST - Math.max(QUIETEST, Math.min(LOUDEST, db))) / (LOUDEST - QUIETEST)) * (height - 6)
 const volumeDrag = ref<{ id: string; db: number } | null>(null)
 const gainNow = (it: TimelineItem) => (volumeDrag.value?.id === it.id ? volumeDrag.value.db : (it as AudioItem).gain_db || 0)
 function onVolumeDown(e: PointerEvent, it: AudioItem, height: number) {
   if (e.button !== 0) return
   const from = it.gain_db || 0
-  const perPixel = 40 / (height - 6)
+  const perPixel = (LOUDEST - QUIETEST) / (height - 6)
   let moved = false
   listen(e.currentTarget as HTMLElement, e.pointerId, ev => {
     const dy = ev.clientY - e.clientY
     if (!moved && Math.abs(dy) < 2) return
     moved = true
-    volumeDrag.value = { id: it.id, db: Math.round(Math.max(-30, Math.min(10, from - dy * perPixel)) * 2) / 2 }
+    volumeDrag.value = { id: it.id, db: Math.round(Math.max(Math.min(QUIETEST, from), Math.min(Math.max(LOUDEST, from), from - dy * perPixel)) * 2) / 2 }
   }, () => {
     const to = volumeDrag.value
     volumeDrag.value = null

@@ -169,7 +169,7 @@
             <InspectorRow v-if="speechBeside" label="Lower under speech" :changed="hasKey('duck')" data-testid="production-duck" @reset="undoChange(['duck'])">
               <Toggle :model-value="ducked" label="Lower under speech" @update:model-value="setKey('duck', $event ? -12 : 0)" />
             </InspectorRow>
-            <Button v-if="!many && !isSpoken(it) && repeatsToEnd(state.timeline, it)" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-repeat" @click="editor.repeatToEnd(it.id)">Repeat to the end of the video</Button>
+            <Button v-if="!many && repeatsToEnd(state.timeline, it)" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-repeat" @click="editor.repeatToEnd(it.id)">Repeat to the end of the video</Button>
           </template>
         </div>
       </div>

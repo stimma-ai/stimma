@@ -302,3 +302,9 @@ test('a clip taken apart at its cuts moves on from piece to piece', () => {
   const e = splitAtCuts(doc([it]), it, [1, 3])(emptyEdits())
   assert.deepEqual(Object.values(e.overrides).flatMap(o => (o.move ? [o.move.span] : [])), [[0, 0.25], [0.25, 0.75], [0.75, 1]])
 })
+
+test('a muted sound stays silent in its pieces and copies', () => {
+  const it = { id: 'n', kind: 'audio', track: 'audio', slot: 'n', take: 't1', media_id: 9, start: 0, duration: 4, src_in: 0, src_out: 4, media_duration: 4, gain_db: 0, fade_in: 0, fade_out: 0, envelope: [], mute: true } as any
+  const piece = splitSound(it, 2), copy = duplicateSound(doc([clip({ id: 'a', start: 0, duration: 9 })]), it)
+  assert.deepEqual([piece.change(emptyEdits()).overrides[piece.id].mute, copy.change(emptyEdits()).overrides[copy.id].mute], [true, true])
+})

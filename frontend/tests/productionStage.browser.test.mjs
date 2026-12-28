@@ -1348,6 +1348,13 @@ test('tools are in reach: trims in the bar, a track muted at its glyph, volume o
   await expect(shots).toHaveAttribute('aria-pressed', 'true')
   await shots.click()
   await expect.poll(() => ['arrive', 'stalls'].some(id => lastEdits(calls).overrides[id]?.mute === true)).toBe(false)
+  // One that was silent by itself stays so.
+  await openTab(page, 'sound')
+  await page.getByTestId('production-sound').getByRole('switch', { name: 'Mute' }).click()
+  await shots.click()
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.mute).toBe(true)
+  await shots.click()
+  await expect.poll(() => [lastEdits(calls).overrides.arrive?.mute, !!lastEdits(calls).overrides.stalls?.mute]).toEqual([true, false])
 
   await page.locator('[data-item="music"]').click()
   const line = await page.locator('[data-volume-line]').boundingBox()

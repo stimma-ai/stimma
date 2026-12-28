@@ -554,12 +554,14 @@ export function createProductionEditor(opts: EditorOptions) {
    */
   async function settleSound(it: AudioItem) {
     const group = `add:${it.id}`
-    // A line or an effect belongs to what is seen with it; music doesn't.
-    // Music starts with the video, wherever it was put in.
-    if (isBed(it) && it.start > 0 && it.start < (state.timeline?.duration || 0)) edit(e => setOverride(e, it.id, 'shift', -it.start), { group })
+    // Music starts with the video, wherever it was put in; a line or an effect belongs to what is seen with it.
+    const total = state.timeline?.duration || 0
+    const early = isBed(it) && it.start < total ? it.start : 0
+    if (early > 0) edit(e => setOverride(e, it.id, 'shift', -early), { group })
     const on = isBed(it) ? null : adding.shotFor(state.timeline, it.start, !isSpoken(it))
     if (on) edit(e => setOverride(e, it.id, 'on', on), { group })
-    if ((it.media_duration || 0) > it.src_out + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, it.duration / 3)), { group })
+    const heard = Math.min((it.media_duration || 0) - it.src_in, total - it.start + early)
+    if ((it.media_duration || 0) > it.src_in + heard + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, heard / 3)), { group })
     const level = await api.fetchLoudness([it.media_id]).then(l => l[it.media_id]).catch(() => null)
     const now = allItems(state.timeline).find(i => i.id === it.id)
     if (level == null || now?.kind !== 'audio' || now.gain_db) return

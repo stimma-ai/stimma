@@ -20,6 +20,9 @@ export function duckOf(item: AudioItem): number {
   return least < -1 ? least : 0
 }
 
+/** What another piece or copy of a sound keeps of how it is heard. */
+const levelOf = (item: AudioItem): Override => ({ ...(duckOf(item) ? { duck: duckOf(item) } : {}), ...(item.mute ? { mute: true } : {}) })
+
 /** Cut a sound in two at `at`: it ends there, and a new one plays the rest from there on. */
 export function splitSound(item: AudioItem, at: number): { id: string; change: Change } {
   const id = newId(item.id.replace(/-[a-z0-9]{5}$/, ''))
@@ -33,7 +36,6 @@ export function splitSound(item: AudioItem, at: number): { id: string; change: C
     piece_of: item.id, take: item.take, was_out: r6(item.src_out - (mine ? Number(ov.out_delta) || 0 : 0)),
     anchor: r6(item.start - item.src_in - (Number(ov.shift) || 0)),
   }
-  const duck = duckOf(item)
   if (item.gain_db) spec.gain_db = item.gain_db
   if (item.fade_out) spec.fade_out = item.fade_out
   return {
@@ -43,7 +45,7 @@ export function splitSound(item: AudioItem, at: number): { id: string; change: C
       let next = setOverride(e, item.id, 'out_delta', r6(mine ? (Number(ov.out_delta) || 0) + cut - item.src_out : cut - Number(base?.src_out ?? item.src_out)))
       next = setOverride(next, item.id, 'trim_take', item.take)
       if (item.fade_out) next = setOverride(next, item.id, 'fade_out', 0)
-      return withItem(next, id, spec, duck ? { duck } : {})
+      return withItem(next, id, spec, levelOf(item))
     },
   }
 }
@@ -312,7 +314,8 @@ function lookOf(like: TextItem, basePx: number, now: { look: string; color: stri
 export function unlikeTexts(doc: Timeline | null | undefined, like: TextItem): TextItem[] {
   // Words on a card are its title, not a caption of what is seen.
   const cards = new Set(rowsOf(doc).main.filter(m => m.kind === 'card').map(m => m.id))
-  const onCard = (t: TextItem) => !!t.over?.length && t.over.every(id => cards.has(id))
+  const under = (t: TextItem) => (t.over?.length ? t.over : [rowsOf(doc).main.filter(m => m.start <= t.start + 1e-6).pop()?.id || ''])
+  const onCard = (t: TextItem) => under(t).every(id => cards.has(id))
   return (rowsOf(doc).text as TextItem[]).filter(t => t.id !== like.id && onCard(t) === onCard(like) && (t.style || 'caption') === (like.style || 'caption') && Object.keys(toLook(t, like)).length > 0)
 }
 function toLook(t: TextItem, like: TextItem): Override {
@@ -391,7 +394,7 @@ export function repeatsToEnd(doc: Timeline | null | undefined, item: TimelineIte
 export function repeatToEnd(doc: Timeline, item: AudioItem): Change {
   const n = repeatsToEnd(doc, item)
   const step = item.duration - LAP
-  const duck = duckOf(item)
+  const kept = levelOf(item)
   return e => {
     let next = setOverride(e, item.id, 'fade_out', LAP)
     for (let i = 1; i <= n; i++) {
@@ -401,7 +404,7 @@ export function repeatToEnd(doc: Timeline, item: AudioItem): Change {
       next = withItem(next, newId('sound'), {
         kind: 'audio', slot: item.slot, at: r6(at), src: [r6(item.src_in), r6(item.src_in + dur)], label: itemLabel(item),
         ...(item.gain_db ? { gain_db: item.gain_db } : {}), fade_in: LAP, fade_out: i === n ? Math.min(1.5, r6(dur / 2)) : LAP,
-      }, duck ? { duck } : {})
+      }, kept)
     }
     return next
   }
@@ -416,9 +419,8 @@ export function duplicateSound(doc: Timeline, item: AudioItem, place?: number): 
   if (item.gain_db) spec.gain_db = item.gain_db
   if (item.fade_in) spec.fade_in = item.fade_in
   if (item.fade_out) spec.fade_out = item.fade_out
-  const duck = duckOf(item)
   const on = isBed(item) ? null : shotFor(doc, at, !isSpoken(item))
-  return { id, change: e => withItem(e, id, spec, { ...(duck ? { duck } : {}), ...(on ? { on } : {}) }) }
+  return { id, change: e => withItem(e, id, spec, { ...levelOf(item), ...(on ? { on } : {}) }) }
 }
 
 export function addSound(mediaId: number, at: number): { id: string; change: Change } {

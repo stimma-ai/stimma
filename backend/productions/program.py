@@ -1032,7 +1032,7 @@ class Production:
         d["track"] = "V1"
         # A shot nobody named is called by its place, which is only known once the order is.
         # Nor is one by the name of what it showed before another clip was swapped in.
-        swapped = d["kind"] != "card" and d["id"] not in self._added and self.take(d["slot"]).by_hand
+        swapped = d["kind"] != "card" and (d["id"] not in self._added or ov.get("slot")) and self.take(d["slot"]).by_hand
         d["_unnamed"] = swapped or (d["kind"] != "card" and not label and _names_nothing(d["id"]))
         d["label"] = "Shot" if d["_unnamed"] else label or _id_label(d["id"])
         prev = self._last_main._d if self._last_main is not None else None
@@ -1445,8 +1445,6 @@ class Production:
                 self._ids[name] = self._items["audio"][-1]["line"] = m["line"]
                 d = self._items["audio"][-1]
                 d["_music"] = True
-                if not first and (self._overrides.get(m["id"]) or {}).get("mute") is True:
-                    d["mute"] = True  # a repeat is as silent as the first time
                 if d["ov"].get("hidden") is True:
                     self._items["audio"].pop()
 
