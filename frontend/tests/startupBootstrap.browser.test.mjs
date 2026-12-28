@@ -74,7 +74,7 @@ test.after(async () => {
  * id -> PIN the fixture enforces on profile-scoped routes like the server's
  * middleware does.
  */
-async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile = 'main', cachedPin = null, desktop = false, desktopConnectionState = 'ready', profilesStatus = 200, path = 'home', savedRoute = null, savedRoutes = null, stallFlows = false, holdSettings = false, installClock = false, viewport = { width: 1280, height: 860 }, collection7ProjectId = null } = {}) {
+async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile = 'main', cachedPin = null, desktop = false, desktopConnectionState = 'ready', profilesStatus = 200, path = 'home', savedRoute = null, savedRoutes = null, stallFlows = false, holdSettings = false, installClock = false, viewport = { width: 1280, height: 860 }, collection7ProjectId = null, preferences = {}, holdUpdaterLoop = false } = {}) {
   const context = await browser.newContext({ viewport })
   t.after(() => context.close())
   const page = await context.newPage()
@@ -131,6 +131,12 @@ async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile 
       }
       window.stimmaDesktop = new Proxy(calls, { get: (target, key) => (key in target ? target[key] : async () => null) })
     }, { port, checkMs: DESKTOP_CHECK_MS, connectionState: desktopConnectionState })
+  }
+  if (holdUpdaterLoop) {
+    // Another window owns the update loop until the test releases it.
+    await page.addInitScript(() => {
+      void navigator.locks.request('stimma-updater-loop', () => new Promise(resolve => { window.releaseUpdaterLoop = resolve }))
+    })
   }
   // Page-clock timeline: when the shell first renders, and every API request's
   // start and response end (Resource Timing), so ordering is exact.
@@ -189,6 +195,8 @@ async function boot(t, { profiles = [profile('main')], pins = {}, storedProfile 
     } else if (path === '/api/headless/status') {
       status = 404
       body = {}
+    } else if (path.startsWith('/api/preferences/') && preferences[path.split('/')[3]]) {
+      body = { value: preferences[path.split('/')[3]] }
     } else if (fixed[path]) {
       body = fixed[path]
     }
@@ -306,6 +314,19 @@ test('the desktop update loop finishes its first check before the next maintenan
   for (const path of MAINTENANCE) assert.ok(work.some(r => r.path === path), `${path} still runs`)
   assert.ok(work.filter(r => r.path === '/api/headless/status').length >= 2, 'the update check consults the server too')
   assertSequential(work, [{ path: 'app update check', parallel: true, ...checks[0] }])
+})
+
+test('a window that takes over the update loop after locking keeps its manual update policy', async t => {
+  const { page, backend } = await boot(t, { desktop: true, holdUpdaterLoop: true,
+    profiles: [profile('main', { has_pin: true })], pins: { main: '2468' }, cachedPin: { profileId: 'main', pin: '2468' },
+    preferences: { app_updates_policy: { mode: 'manual' } } })
+  await shellVisibleAt(page)
+  await settle(page, backend)
+  await page.keyboard.press('Control+Shift+L')
+  await page.locator('.lock-screen-profile-dropdown').waitFor()
+  await page.evaluate(() => window.releaseUpdaterLoop())
+  await page.waitForTimeout(1000)
+  assert.equal(await page.evaluate(() => window.updateChecks.length), 0)
 })
 
 test('a PIN-locked start sees only profile metadata, then unlock fetches its settings fresh', async t => {

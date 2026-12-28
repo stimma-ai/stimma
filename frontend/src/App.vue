@@ -1464,6 +1464,10 @@ async function startUpdaterLoop(privacyLockdownActive) {
   if (privacyLockdownActive) return
   if (updaterLoopStarted) return
 
+  // Read the policy while this profile is unlocked: this window may take the
+  // loop over later, after it has auto-locked and can no longer read it.
+  await loadUpdatePreferences()
+
   // With several profile windows open, only one may run the update loop —
   // concurrent automatic downloads would collide. The Web Lock is held for
   // as long as the loop runs; if the owning window closes, a waiting window

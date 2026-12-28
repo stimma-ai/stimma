@@ -45,7 +45,11 @@ const SKIP_PREF_KEY = 'app_updates_skip_version'
 const LAST_CHECK_PREF_KEY = 'app_updates_last_checked_at'
 
 const policy = ref<UpdatePolicy>('automatic')
+// The first load attempt has finished, whether or not it could read anything.
 const loadedPrefs = ref(false)
+// The stored preferences were actually read. A PIN-locked profile refuses them,
+// so until this is true every check tries again.
+let prefsRead = false
 const isChecking = ref(false)
 const downloading = ref(false)
 const lastCheckedAt = ref<string | null>(null)
@@ -158,7 +162,7 @@ async function setPreference(key: string, value: Record<string, any>): Promise<v
 }
 
 async function loadPreferences(): Promise<void> {
-  if (!isDesktop() || loadedPrefs.value) return
+  if (!isDesktop() || prefsRead) return
   try {
     currentVersion.value = await desktop.getAppVersion()
   } catch {
@@ -187,9 +191,11 @@ async function loadPreferences(): Promise<void> {
     if (storedSkip?.version) {
       downloadedVersion.value = storedSkip.version
     }
-    if (storedLastChecked?.checked_at) {
+    // A check made while preferences were unreadable is newer than the stored one.
+    if (storedLastChecked?.checked_at && !lastCheckedAt.value) {
       lastCheckedAt.value = storedLastChecked.checked_at
     }
+    prefsRead = true
   } catch (error) {
     console.error('[updater] Failed to load preferences:', error)
   } finally {
@@ -213,7 +219,13 @@ async function setUpdatePolicy(nextPolicy: UpdatePolicy): Promise<void> {
 async function saveLastCheckedAt(): Promise<void> {
   const checkedAt = new Date().toISOString()
   lastCheckedAt.value = checkedAt
-  await setPreference(LAST_CHECK_PREF_KEY, { checked_at: checkedAt })
+  // Checks keep running after the profile auto-locks, when the server refuses
+  // preference writes. Failing to record the time must not lose the update.
+  try {
+    await setPreference(LAST_CHECK_PREF_KEY, { checked_at: checkedAt })
+  } catch (error) {
+    console.warn('[updater] Could not save the last check time:', error)
+  }
 }
 
 async function checkForUpdates(trigger: 'manual' | 'auto' = 'auto'): Promise<void> {
@@ -227,6 +239,8 @@ async function checkForUpdates(trigger: 'manual' | 'auto' = 'auto'): Promise<voi
   }
   await loadPreferences()
   if (isPrivacyLockdownActive() || isChecking.value) return
+  // The loop may have started before a stored manual policy could be read.
+  if (trigger === 'auto' && policy.value === 'manual') return
   // A canary package can still be downloading when the next scheduled check
   // fires. Do not race two updater resources against the app bundle; check
   // again as soon as the current background install finishes instead.
