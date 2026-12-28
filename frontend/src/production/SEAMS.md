@@ -34,6 +34,7 @@ the two test files at the end, and undoing each line below.
 - `src/views/ChatView.vue` — imports `ProductionRefTray` — the composer's reference chips in a plain chat.
 - `src/views/ChatView.vue` — `<ProductionRefTray>` as the fallback of the `context-header` slot — a plain chat shows the chips; a flow's chat keeps its own tray.
 - `src/views/ChatView.vue` — `openInDock` and `videoEditorOnScreen` — a docked chat that finishes or asks shows a notice, not its window, while a video is being edited.
+- `src/components/ToastContainer.vue` — `videoEditorOnScreen` in `lifted` — notices sit above the editor's undo and zoom bar.
 - `src/views/ChatView.vue` — `transcriptLoaded` around `applyStageIntent()` — a chat opened to edit a video shows that one, not its newest. Not part of the feature; keep it.
 - `src/views/ChatView.vue` — `referVideoItem` and `@refer-item="referVideoItem"` on `ArtifactStage` — puts the referred item, and a ready request about it, into the next message.
 - `tests/productionStage.browser.test.mjs`, `tests/fixtures/productionStage.ts` — new files: the editor's browser test and its fixture — kept where the repo's browser tests and fixtures live.
