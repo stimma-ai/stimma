@@ -399,7 +399,7 @@ LOOK_KEYS = {"look", "color", "font", "size", "position", "fade", "gain_db", "vo
 
 PART_TOOLS = (
     ("Clips from words", "text-to-video"), ("Clips from a picture", "image-to-video"), ("Clips made longer", "video-extend"),
-    ("Voices", "text-to-speech"), ("Music and sound effects", "text-to-audio"), ("Pictures", "text-to-image"),
+    ("Voices", "text-to-speech"), ("Music and sound effects (use these for music too: describe an instrumental)", "text-to-audio"), ("Pictures", "text-to-image"),
 )
 _TOLD = ("prompt", "duration", "extend_seconds", "width", "height", "megapixels", "generate_audio", "speaker")
 
