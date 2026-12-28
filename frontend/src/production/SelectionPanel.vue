@@ -111,7 +111,7 @@
           <InspectorRow v-if="layerWidth != null" label="Size" ratio :value="layerWidth" :min="3" :max="200" :step="1" :format="formatPercent" @update="setLayerWidth" />
           <InspectorRow label="Opacity" :value="Math.round((layer.opacity ?? 1) * 100)" :min="0" :max="100" :step="1" :format="formatPercent" :changed="hasChange('opacity')" @update="setKey('opacity', round2($event / 100))" @reset="undo('opacity')" />
           <InspectorRow v-if="layer.added" label="Shown over">
-            <SegmentedControl :model-value="layerShots > 1 ? 'all' : 'one'" :options="SPANS" aria-label="Shown over" @update:model-value="editor.layerThrough(layer!.id, $event === 'all')" />
+            <SegmentedControl :model-value="layer.through ? 'all' : 'one'" :options="SPANS" aria-label="Shown over" @update:model-value="($event === 'all') !== !!layer!.through && editor.layerThrough(layer!.id, $event === 'all')" />
           </InspectorRow>
         </div>
 
@@ -413,13 +413,11 @@ function setMove(change: Partial<Move>) {
   editAll((e, i) => {
     const now = (i as VisualItem).move
     const next: Move = { kind: 'none', ...now, ...change }
-    if (next.kind !== 'none') return setOverride(e, i.id, 'move', next)
-    return (i.base as { move?: Move } | null)?.move ? setOverride(e, i.id, 'move', { kind: 'none' }) : undoOverride(e, i.id, ['move'])
+    return setOverride(e, i.id, 'move', next.kind === 'none' ? { kind: 'none' } : next)
   }, { group: 'amount' in change ? 'move' : undefined, fits: i => i.track === 'V1' && isPictureItem(i) })
 }
 
 const layer = computed(() => (isLayer(it.value) ? it.value : null))
-const layerShots = computed(() => layer.value?.over?.length || 0)
 /** Its width in the frame; none while it fills all of it. */
 const layerWidth = computed(() => {
   const i = layer.value
@@ -438,12 +436,8 @@ function setLayerWidth(percent: number) {
 const round4 = (v: number) => Math.round(v * 1e4) / 1e4
 const isPictureItem = (i: TimelineItem): i is VisualItem => i.kind === 'clip' || i.kind === 'still'
 const adjust = computed<Adjust>(() => (it.value as VisualItem | null)?.adjust || {})
-/** Nothing left to adjust is as good as untouched, unless the program adjusts it. */
-function withAdjust(e: Edits, i: TimelineItem, now: Adjust): Edits {
-  const kept = Object.fromEntries(Object.entries(now).filter(([, v]) => v)) as Adjust
-  return Object.keys(kept).length || (i.base as { adjust?: Adjust } | null)?.adjust
-    ? setOverride(e, i.id, 'adjust', kept) : undoOverride(e, i.id, ['adjust'])
-}
+const withAdjust = (e: Edits, i: TimelineItem, now: Adjust) =>
+  setOverride(e, i.id, 'adjust', Object.fromEntries(Object.entries(now).filter(([, v]) => v)) as Adjust)
 function setAdjust(key: keyof Adjust, value: number) {
   editAll((e, i) => withAdjust(e, i, { ...(i as VisualItem).adjust, [key]: round2(value) }), { group: `adjust:${key}`, fits: isPictureItem })
 }

@@ -838,6 +838,16 @@ async def test_a_picture_on_top_is_added_placed_and_timed_by_hand():
     assert (await top({"through": True}, order=["c", "a", "b"]))["duration"] == 4.5
     extra = {"x": {"kind": "shot", "slot": "a", "src": [0, 1], "after": "c"}}
     assert (await top({"through": True}, more=extra))["duration"] == 5.5
+    assert (await top({"through": True}))["through"] is True
+    # One the program zoomed into keeps what is seen of it.
+    zoomed = program('a = p.shot("a", "a", src=(0, 2))\np.layer("pip", "b", over=a, box={"x": 0, "y": 0, "w": 320, "h": 320})')
+    ov = {"frame": {"mode": "fit", "zoom": 2.0}}
+    seen = items(await run({"overrides": {"pip": ov}}, zoomed))["pip"]
+    moved = items(await run({"overrides": {"pip": {**ov, "place": {"x": 0.5, "y": 0.5, "w": 0.25}}}}, zoomed))["pip"]
+    assert moved["crop"] == seen["crop"] and moved["box"]["w"] == 320 and moved["box"]["h"] == pytest.approx(320 * seen["box"]["h"] / seen["box"]["w"], abs=0.1)
+    # A field that is not a shot's is no reason to wait for it forever.
+    odd = {"added": {"x": {"kind": "shot", "slot": "a", "after": "a", "through": True}}}
+    assert "x" in items(await run(odd, program(body), slots=slots))
     # Its shot taken out, it goes too.
     gone = await run({"added": {"top": {"kind": "layer", "slot": "logo", "over": "b"}}, "overrides": {"b": {"hidden": True}}}, program(body), slots=slots)
     assert "top" not in items(gone)

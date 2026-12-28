@@ -161,6 +161,8 @@ export interface VisualItem extends ItemBase {
   follows?: string | null
   /** Layers: the main-track items it is shown over. */
   over?: string[]
+  /** Put on top of the whole video by hand. */
+  through?: boolean
   freeze?: number
   frame?: Framing | null
   adjust?: Adjust | null

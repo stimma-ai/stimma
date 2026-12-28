@@ -148,7 +148,7 @@ class _Graph:
 
 
 def _alpha_fx(g: _Graph, src: str, kind: str, duration: float, offset: float, vx: int, vw: int, vh: int,
-              length: float) -> str:
+              length: float, keep_alpha: bool = False) -> str:
     """Apply a dissolve (fade) or wipe (reveal) to a yuva stream that starts at local time 0.
 
     `offset` is when the transition starts in the stream's own time (a layer that starts before
@@ -168,6 +168,13 @@ def _alpha_fx(g: _Graph, src: str, kind: str, duration: float, offset: float, vx
     g.chains.append(f"color=c=black:s={W}x{vh}:r={_f(F)}:d={_f(mlen)},format=gray[{m2}]")
     p = f"min(1\\,max(0\\,(t-{_f(offset)})/{_f(duration)}))"
     g.chains.append(f"[{m1}][{m2}]hstack=inputs=2,crop=w={vw}:h={vh}:x='{W}*(1-{p})+{vx}':y=0[{mask}]")
+    if keep_alpha:
+        # What is see-through in the picture stays so inside the wipe.
+        pic, own, alpha, both = (g.label(n) for n in ("pic", "own", "alpha", "both"))
+        g.chains.append(f"[{src}]split[{pic}][{own}]")
+        g.chains.append(f"[{own}]alphaextract,format=gray[{alpha}]")
+        g.chains.append(f"[{alpha}][{mask}]blend=all_mode=multiply:shortest=1[{both}]")
+        src, mask = pic, both
     g.chains.append(f"[{src}][{mask}]alphamerge[{out}]")
     return out
 
@@ -311,7 +318,7 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
     if full_frame:
         vx, vw, vh = 0, W, H
     kind, tdur, offset = fx
-    stream = _alpha_fx(g, stream, kind, tdur, offset, vx, vw, vh, D)
+    stream = _alpha_fx(g, stream, kind, tdur, offset, vx, vw, vh, D, keep_alpha=not full_frame and g.rules >= 4)
     # After the transition: a wipe's mask replaces alpha, opacity scales whatever alpha is left.
     opacity = float(item.get("opacity", 1.0))
     if opacity < 1.0 - EPS:
@@ -455,6 +462,7 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
     frames = max(1, round(float(timeline.get("duration") or 0.0) * F))
     g = _Graph(W, H, F, frames)
     g.channels = channels
+    g.rules = int(timeline.get("rules") or 1)
     background = _hex(timeline.get("background"))
     D = g.duration
     half_frame = 0.5 / F

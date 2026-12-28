@@ -395,7 +395,7 @@ def _reserve(sdk, root_fd, stem: str, suffix: str) -> Path:
 
 
 # What a video keeps of another it is made after: how things look and sound, not when they happen.
-LOOK_KEYS = {"look", "color", "font", "size", "position", "fade", "gain_db", "volume_db", "mute", "duck", "adjust", "place", "opacity", "fade_in",
+LOOK_KEYS = {"look", "color", "font", "size", "position", "fade", "gain_db", "volume_db", "mute", "duck", "adjust", "fade_in",
              "fade_out", "transition"}
 
 PART_TOOLS = (

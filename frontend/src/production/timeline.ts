@@ -486,10 +486,10 @@ export function planRoll(out: TimelineItem, into: TimelineItem, dt: number, fps:
 }
 
 /** A picture on top of the shots. */
-export const isLayer = (item: TimelineItem | null | undefined): item is VisualItem => item?.track === 'V2'
+export const isLayer = (item: TimelineItem | null | undefined): item is VisualItem & { track: 'V2' } => item?.track === 'V2'
 
-/** Where a picture on top is, in output pixels; it may reach past the frame. */
-export const layerRect = (item: VisualItem): Rect | null => (item.frame?.mode === 'fit' ? item.picture : null) || item.area || item.box || null
+/** Where what is seen of a picture on top is, in output pixels; it may reach past the frame. */
+export const layerRect = (item: VisualItem): Rect | null => item.box || item.area || null
 
 /** Sounds, words and pictures on top: what can be slid along the video, and pulled at either end. */
 export function canSlide(item: TimelineItem): boolean {

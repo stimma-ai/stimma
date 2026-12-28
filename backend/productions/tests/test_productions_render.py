@@ -367,3 +367,17 @@ async def test_a_picture_put_on_top_by_hand_is_where_and_when_it_was_put(media, 
     f = _frames(out)
     assert near(px(f, 6, 140, 70), (0, 0, 255)) and near(px(f, 18, 140, 70), (127, 0, 127), 20)
     assert near(px(f, 18, 115, 70), (0, 0, 255))  # 80 pixels wide around the middle
+
+
+async def test_a_see_through_picture_stays_so_while_it_wipes_in(media, tmp_path):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red@0.0:s=100x100,format=rgba", "-frames:v", "1",
+                    str(media / "clear.png")], check=True)
+    slots = {**SLOTS, "clear": {"kind": "still", "takes": [_take("c", 9, duration=None, width=100, height=100, fps=None, has_audio=False)]}}
+    src = (f'@production(width={W}, height={H}, fps={FPS})\ndef build(p):\n    p.shot("a", "red", src=(0, 1))\n'
+           '    b = p.shot("b", "blue", src=(0, 2), transition=("wipe", 1))\n    p.layer("logo", "clear", over=b)\n')
+    tl = await run_program(program_source=src, slots=slots)
+    out = tmp_path / "wipe.mp4"
+    await render_timeline(tl, media_paths={**_paths(media), 9: media / "clear.png"}, text_dir=tmp_path, out_path=out)
+    f = _frames(out)
+    n = round(tl["tracks"][2]["items"][1]["start"] * FPS) if tl["tracks"][2]["id"] == "V1" else 0
+    assert near(px(f, n + 12, 110, 90), (0, 0, 255)) and near(px(f, n + 30, 160, 90), (0, 0, 255))

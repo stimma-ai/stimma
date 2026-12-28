@@ -434,7 +434,15 @@ export class Player {
     const fps = this.doc?.fps || 24
     const frames = Math.max(1, Math.round(it.duration * fps) - 1)
     const view = it.move && it.move.kind !== 'none' ? movedView(it.move, ((t - it.start) * fps) / frames) : null
-    const css = view ? `scale(${view.zoom}) translate(${pct(-view.x)}, ${pct(-view.y)})` : ''
+    let css = ''
+    if (view && this.doc) {
+      // Within what the frame shows of it, as in the file: a box may reach past the frame.
+      const b = it.box || { x: 0, y: 0, w: this.doc.width, h: this.doc.height }
+      const seen = (at: number, size: number, frame: number) => { const from = clamp(-at / size, 0, 1); return [from, clamp((frame - at) / size, 0, 1) - from] }
+      const [x0, w] = seen(b.x, b.w, this.doc.width)
+      const [y0, h] = seen(b.y, b.h, this.doc.height)
+      css = `translate(${pct(x0 - view.zoom * (x0 + view.x * w))}, ${pct(y0 - view.zoom * (y0 + view.y * h))}) scale(${view.zoom})`
+    }
     if (L.pane && L.pane.style.transform !== css) L.pane.style.transform = css
   }
 

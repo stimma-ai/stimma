@@ -151,12 +151,13 @@ const CORNERS = [
 /** Where it is while it is dragged, until the new timeline has it there. */
 const layerAt = ref<Rect | null>(null)
 const onNow = (it: TimelineItem) => editor.state.t >= it.start && editor.state.t < it.start + it.duration
-/** Over the whole frame there is nothing to take hold of. */
+/** Over the whole frame there is nothing to take hold of, unless it is what is selected. */
+const isFull = (it: VisualItem) => !!it.ov?.place && 'full' in it.ov.place
 const covers = (r: Rect) => !!doc.value && r.x <= 1 && r.y <= 1 && r.x + r.w >= doc.value.width - 1 && r.y + r.h >= doc.value.height - 1
 const selectedLayer = computed(() => {
   const it = selected.value
   const rect = isLayer(it) ? layerRect(it) : null
-  return isLayer(it) && rect && !covers(rect) ? { item: it, rect } : null
+  return isLayer(it) && rect && !isFull(it) ? { item: it, rect } : null
 })
 const layerBox = computed(() => {
   const d = doc.value
@@ -174,7 +175,7 @@ function layerUnder(e: PointerEvent): { item: VisualItem; rect: Rect } | null {
   const fy = ((e.clientY - r.top) / r.height) * d.height
   const under = rowsOf(d).overlay.flatMap(item => {
     const rect = layerRect(item)
-    return rect && onNow(item) && !covers(rect) && fx >= rect.x && fx <= rect.x + rect.w && fy >= rect.y && fy <= rect.y + rect.h ? [{ item, rect }] : []
+    return rect && onNow(item) && !isFull(item) && (item.id === selected.value?.id || !covers(rect)) && fx >= rect.x && fx <= rect.x + rect.w && fy >= rect.y && fy <= rect.y + rect.h ? [{ item, rect }] : []
   })
   return under.find(u => u.item.id === selected.value?.id) || under[under.length - 1] || null
 }

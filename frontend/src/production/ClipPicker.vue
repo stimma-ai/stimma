@@ -5,14 +5,14 @@
     :anchor-el="request.at"
     :show-drop-hint="false"
     :nearby="nearby"
-    :multiple="request.accept === 'image'"
+    :multiple="request.accept === 'image' && !request.one"
     :used-ids="used"
     @pick="done([$event])"
     @pick-many="done"
     @browse="fileRef?.click()"
     @close="request = null"
   />
-  <input ref="fileRef" type="file" class="hidden" :accept="FILES[request?.accept || 'image']" :multiple="request?.accept === 'image'" @change="onFiles" />
+  <input ref="fileRef" type="file" class="hidden" :accept="FILES[request?.accept || 'image']" :multiple="request?.accept === 'image' && !request.one" @change="onFiles" />
 </template>
 
 <script setup lang="ts">
@@ -48,7 +48,7 @@ const nearby = {
 
 type Accept = 'image' | 'video' | 'audio'
 const FILES: Record<Accept, string> = { image: 'video/*,image/*', video: 'video/*', audio: 'audio/*,video/*' }
-const request = ref<{ accept: Accept; at: HTMLElement | null; done: (mediaIds: number[]) => void } | null>(null)
+const request = ref<{ accept: Accept; at: HTMLElement | null; done: (mediaIds: number[]) => void; one?: boolean } | null>(null)
 const fileRef = ref<HTMLInputElement | null>(null)
 
 function done(ids: number[]) {
@@ -79,8 +79,8 @@ async function onFiles(event: Event) {
 }
 
 /** `image` also takes videos: everything that can be a shot. */
-function open(accept: Accept, at: HTMLElement | null, onPick: (mediaIds: number[]) => void) {
-  request.value = { accept, at, done: onPick }
+function open(accept: Accept, at: HTMLElement | null, onPick: (mediaIds: number[]) => void, one = false) {
+  request.value = { accept, at, done: onPick, one }
 }
 defineExpose({ open })
 </script>

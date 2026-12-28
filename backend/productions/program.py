@@ -601,23 +601,18 @@ class Production:
         edited.append("frame")
         return frame
 
-    def _placed(self, id, place, crop, take, area, framing, edited):
-        """The area of a picture on top that was placed by hand: the whole frame, or its center and width as
-        fractions of the frame, in the shape it has. It may reach past the frame."""
+    def _placed(self, id, place, crop, take, area, framing):
+        """(area, crop, framing) of a picture on top that was placed by hand: over the whole frame, or with what
+        is seen of it at a center and a width given as fractions of the frame. It may reach past the frame."""
+        plain = {"mode": "fill", "zoom": 1.0, "x": 0.0, "y": 0.0}
         if place == {"full": True}:
-            framing["mode"] = "fill"
-            edited.append("place")
-            return {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)}
-        try:
-            x, y, w = (_num(place[k], f"place {k}", minimum=lo, maximum=hi)
-                       for k, lo, hi in (("x", -1.0, 2.0), ("y", -1.0, 2.0), ("w", 0.02, 4.0)))
-        except (KeyError, TypeError, ProgramError):
-            self._warnings.append(f"'{id}': where it was placed by hand is not valid and was set aside")
-            return area
-        shape = area["w"] / area["h"] if framing["mode"] == "fill" else crop["w"] * take.width / (crop["h"] * take.height)
+            return {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)}, crop, plain
+        x, y, w = (_num(place.get(k), f"place {k}", minimum=lo, maximum=hi)
+                   for k, lo, hi in (("x", -1.0, 2.0), ("y", -1.0, 2.0), ("w", 0.02, 4.0)))
+        seen, seen_crop, _ = self._place_picture(crop, take, area, framing)
         wide = w * self._w
-        edited.append("place")
-        return {"x": x * self._w - wide / 2, "y": y * self._h - wide / shape / 2, "w": wide, "h": wide / shape}
+        high = wide * seen["h"] / seen["w"]
+        return {"x": x * self._w - wide / 2, "y": y * self._h - high / 2, "w": wide, "h": high}, seen_crop, plain
 
     def _adjusted(self, id, ov, applies, asked, edited):
         """The picture's adjustments that are not zero, with the hand edit in place of the program's."""
@@ -920,7 +915,11 @@ class Production:
             else self._in_frame(_box(box, f"'{id}' box"))
         framing = self._framing(id, ov, applies, fit, edited)
         if "place" in applies and ov.get("place") is not None:
-            area = self._placed(id, ov["place"], crop, take, area, framing, edited)
+            try:
+                area, crop, framing = self._placed(id, ov["place"], crop, take, area, framing)
+                edited.append("place")
+            except (AttributeError, ProgramError):
+                self._warnings.append(f"'{id}': where it was placed by hand is not valid and was set aside")
         if self._rules >= 3 and take.focus and framing["mode"] == "fill" and crop == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}:
             self._keep_faces(take, area, framing, ov.get("frame") if isinstance(ov.get("frame"), dict) else {})
         out_box, out_crop, picture = self._place_picture(crop, take, area, framing)
@@ -1572,7 +1571,7 @@ class Production:
         while waiting:
             later = []
             for id, a in waiting:
-                if a.get("through") is True and any(b.get("kind") in ("shot", "card") for _, b in waiting):
+                if a.get("kind") == "layer" and a.get("through") is True and any(b.get("kind") in ("shot", "card") for _, b in waiting):
                     later.append((id, a))  # over the whole video, whatever is still to come
                     continue
                 lean = a.get("after") if a.get("kind") in ("shot", "card") else a.get("over")
@@ -1589,7 +1588,7 @@ class Production:
                         items[id] = self._decl[-1]
                         items[id]["added"] = True
             if len(later) == len(waiting):
-                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card") or a.get("through") is True]
+                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card", "layer")]
             waiting = later
 
     def _add_one(self, id, a, items):
@@ -1617,6 +1616,8 @@ class Production:
             shots = [Item(d) for d in self._items["V1"] if a.get("through") is True or d["id"] == a.get("over")]
             if shots:  # else what it was shown over is gone, and so is it
                 self.layer(id, a.get("slot"), over=shots, label=a.get("label"))
+                if a.get("through") is True:
+                    self._decl[-1]["through"] = True
         elif kind == "text":
             over = a.get("over")
             if over not in items:
