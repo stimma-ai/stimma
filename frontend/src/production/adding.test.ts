@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, matchTexts, repeatToEnd, repeatsToEnd, split, splitAtCuts, splitTime, swapClip, unlikeTexts } from './adding.ts'
+import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, split, splitAtCuts, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
 import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
@@ -166,4 +166,23 @@ test('the shots\' own sound is brought to one level, lower under music', () => {
   assert.equal(alone.count, 2)
   assert.deepEqual(alone.change(emptyEdits()).overrides, { quiet: { volume_db: 12 }, loud: { volume_db: -6 } })
   assert.deepEqual(evenSound(doc(main, [music]), levels).change(emptyEdits()).overrides.loud, { volume_db: -12 })
+})
+
+test('the pauses of a talking shot are left out, and the words over it stay whole', () => {
+  // A second of talk, a second of quiet, a second of talk; 10 values a second.
+  const peaks = [...Array(10).fill(0.8), ...Array(10).fill(0.01), ...Array(10).fill(0.6), ...Array(10).fill(0.01), ...Array(10).fill(0.7)]
+  const ranges = heardRanges(peaks, 10, 0, 5).map(r => r.map(v => Math.round(v * 100) / 100))
+  assert.deepEqual(ranges, [[0, 1.15], [1.92, 3.15], [3.92, 5]])
+  const it = clip({ src_in: 0, src_out: 5, duration: 5, ov: { out_delta: -1, trim_take: 't1' } })
+  const e = withoutPauses(doc([it]), it, [[0, 1.15], [1.92, 3.15], [3.92, 5]])(emptyEdits())
+  assert.deepEqual(e.overrides.stalls, { in_delta: 0, out_delta: -4.85, trim_take: 't1' })
+  const pieces = Object.entries(e.added || {})
+  assert.deepEqual(pieces.map(([, p]) => p!.src), [[1.92, 3.15], [3.92, 5]])
+  assert.deepEqual([pieces[0][1]!.piece_of, pieces[1][1]!.piece_of], ['stalls', pieces[0][0]])
+})
+
+test('a new recording of a voice is played whole, whatever part of the old one was used', () => {
+  const voice = { ...music, base: { src_in: 0.5, src_out: 4.5 } }
+  const e = replaceSound({ ...doc([clip()], [voice]), slots: { m: { kind: 'audio', chosen: 't1', takes: [{ id: 't1', media_id: 9 }] } } }, voice, 50, 2.5)(emptyEdits())
+  assert.deepEqual([e.takes, e.clips, e.overrides.music], [{ m: 't2' }, { m: [50] }, { in_delta: -0.5, out_delta: -2, trim_take: 't2' }])
 })

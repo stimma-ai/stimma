@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -186,6 +186,26 @@ async def loudness(media_ids: str, session: AsyncSession = Depends(get_db_sessio
         return str(media_id), (facts or {}).get("lufs")
 
     return {"levels": dict(await asyncio.gather(*(one(i, p) for i, p in rows.all())))}
+
+
+_peaks_cache: OrderedDict[str, bytes] = OrderedDict()
+
+
+@router.get("/media/{media_id}/peaks")
+async def sound_outline(media_id: int, session: AsyncSession = Depends(get_db_session)):
+    """The outline of a clip's own sound, for the strip: one byte for each 1/60 of a second."""
+    from productions import probe
+
+    media = await session.get(MediaItem, media_id)
+    if media is None or media.deleted_at is not None or not media.file_path or not Path(media.file_path).is_file():
+        raise HTTPException(status_code=404, detail="Not a clip")
+    key = f"{media_id}:{media.file_hash}"
+    if key not in _peaks_cache:
+        _peaks_cache[key] = await probe.sound_peaks(Path(media.file_path))
+        while len(_peaks_cache) > 256:
+            _peaks_cache.popitem(last=False)
+    return Response(_peaks_cache[key], media_type="application/octet-stream",
+                    headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 @router.get("/media/{media_id}/program")
@@ -378,6 +398,36 @@ async def _render(stored: dict[str, Any], edits: dict[str, Any], session: AsyncS
             raise HTTPException(status_code=422, detail="Unable to render this video with these changes.")
         data = await asyncio.to_thread(out.read_bytes)
     return data, timeline, facts
+
+
+@router.post("/media/{media_id}/tighten")
+async def tighten_voice(media_id: int, start: float = 0.0, end: Optional[float] = None,
+                        session: AsyncSession = Depends(get_db_session)):
+    """The voice (from ``start`` to ``end``) again without its long pauses, as a sound of its own; ``media_id`` is null when it has none."""
+    from productions import probe
+    from upload_service import UploadError, UploadService
+    from utils.lineage import record_lineage_from_inputs
+
+    media = await session.get(MediaItem, media_id)
+    if media is None or media.deleted_at is not None or not media.file_path or not Path(media.file_path).is_file():
+        raise HTTPException(status_code=404, detail="Not a sound")
+    with tempfile.TemporaryDirectory(prefix="voice-") as tmp:
+        out = Path(tmp) / "voice.wav"
+        try:
+            before, after = await probe.tighten(Path(media.file_path), out, start=start, end=end)
+        except probe.ProbeError as exc:
+            log.warning("Taking out pauses failed", media_id=media_id, error=str(exc))
+            raise HTTPException(status_code=422, detail="Unable to take the pauses out of this sound.")
+        if after >= before:
+            return {"media_id": None, "before": before, "after": before}
+        data = await asyncio.to_thread(out.read_bytes)
+    try:
+        made, _ = await UploadService().upload_file(data, "voice without pauses.wav", materialize_asset=False)
+    except UploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await record_lineage_from_inputs(session, int(made.id), [{"media_id": media_id, "role": "source"}], B.TOOL_ID)
+    await session.commit()
+    return {"media_id": int(made.id), "before": round(before, 2), "after": round(after, 2)}
 
 
 async def _upload_mp4(data: bytes, source_item: MediaItem | None, title: str | None = None) -> int:

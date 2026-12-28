@@ -220,7 +220,9 @@ Levels
   enough. Keep a voice inside its shot, and its caption up while it is heard.
   A line labeled with its words also says how fast they go. People speak two or
   three words a second; at more than four the voice has skipped some, so make
-  that line again. "cut off" means the item ends before the voice does.
+  that line again. A voice with long pauses is made tighter with
+  short = await stimma.video.tighten(line), a new sound to use in its place.
+  "cut off" means the item ends before the voice does.
 
 The end
   p.fade_out(seconds=1.0)
@@ -361,6 +363,10 @@ _METHODS = {
     "video.look": (
         "await stimma.video.look(*clips, count=None) -> str",
         "Length, size, loudness and frames of several clips and sounds at once; names one picture of them all for view_image.",
+    ),
+    "video.tighten": (
+        "await stimma.video.tighten(voice) -> str",
+        "A voice without its long pauses, as a new workspace file to use as a take; says how much shorter it is.",
     ),
     "video.frames": (
         "await stimma.video.frames(video, *, count=6, times=None) -> str",

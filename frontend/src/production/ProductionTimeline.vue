@@ -83,6 +83,10 @@
                 <span v-if="tiles(it).length" class="pointer-events-none absolute inset-0 flex overflow-hidden" aria-hidden="true">
                   <span v-for="(tile, j) in tiles(it)" :key="j" class="h-full flex-none" :style="tile" />
                 </span>
+                <!-- Its own sound, to cut by. -->
+                <svg v-if="shotWave(it)" class="pointer-events-none absolute inset-x-0 bottom-0 w-full bg-black/45 text-white/85" :style="{ height: WAVE + 'px' }" :viewBox="`0 0 ${shotWave(it)!.w} ${WAVE}`" preserveAspectRatio="none" aria-hidden="true" data-shot-wave>
+                  <path :d="shotWave(it)!.d" fill="currentColor" />
+                </svg>
                 <!-- The last frame held past the end of the clip. -->
                 <span
                   v-if="frozen(it) > 0"
@@ -255,7 +259,7 @@ import {
   sourceTime, transitionOf, type Layout, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
-import { framesUrl } from './api'
+import { fetchPeaks, framesUrl } from './api'
 import { Player } from './player'
 import { useEditor } from './useProductionEditor'
 
@@ -828,6 +832,46 @@ watch(() => [editor.player.value, rows.value.audio.map(a => a.media_id).join(','
     void p.peaks(a.media_id).then(v => { peaks.value = { ...peaks.value, [a.media_id]: v } })
   }
 }, { immediate: true })
+
+const WAVE = 14
+const shotPeaks = shallowRef<Record<number, Float32Array | null>>({})
+watch(() => rows.value.main.map(m => (m.kind === 'clip' && m.has_audio && !m.hold ? m.media_id : 0)).join(','), () => {
+  for (const m of rows.value.main) {
+    if (m.kind !== 'clip' || !m.has_audio || m.hold || m.media_id in shotPeaks.value) continue
+    const id = m.media_id
+    shotPeaks.value = { ...shotPeaks.value, [id]: null }
+    fetchPeaks(id).then(v => { shotPeaks.value = { ...shotPeaks.value, [id]: v } }).catch(() => { /* The shot shows without. */ })
+  }
+}, { immediate: true })
+/** The outline of a shot's own sound over the part it plays, from the bottom up; null when nothing is heard. */
+const shotWaves = computed(() => {
+  const out: Record<string, { w: number; d: string }> = {}
+  for (const it of rows.value.main) {
+    if (it.kind !== 'clip' || it.mute || it.hold) continue
+    const data = shotPeaks.value[it.media_id]
+    let top = 0
+    if (data) for (const v of data) if (v > top) top = v
+    if (!data || top < 0.02) continue
+    const d = drag.value
+    const plan = d?.kind === 'trim' && d.id === it.id ? d.plan : null
+    const at = place(it)
+    const from = plan ? plan.srcIn : it.src_in
+    const to = plan ? plan.srcOut : it.src_out
+    const w = Math.max(1, Math.round(at.duration * pps.value))
+    const step = Math.max(2, Math.ceil(w / 1500))
+    const parts = [`M0 ${WAVE}`]
+    for (let px = 0; px <= w; px += step) {
+      const a = from + (px / pps.value) * (it.speed || 1)
+      const b = a + (step / pps.value) * (it.speed || 1)
+      let v = 0
+      if (a < to) for (let i = Math.floor(a * Player.PEAKS_PER_SECOND); i <= Math.floor(b * Player.PEAKS_PER_SECOND); i++) v = Math.max(v, data[i] || 0)
+      parts.push(`L${px} ${(WAVE - Math.sqrt(v / top) * (WAVE - 1)).toFixed(1)}`)
+    }
+    out[it.id] = { w, d: `${parts.join('')}L${w} ${WAVE}Z` }
+  }
+  return out
+})
+const shotWave = (it: TimelineItem) => shotWaves.value[it.id] || null
 
 function wave(it: TimelineItem): { w: number; d: string } | null {
   if (it.kind !== 'audio') return null

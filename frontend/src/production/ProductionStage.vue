@@ -195,6 +195,12 @@ async function splitAtItsCuts(id: string) {
   } catch (error) { reportActionError("Couldn't look for cuts.", error) }
 }
 
+async function takeOutPauses(id: string) {
+  try {
+    if (!await editor.tighten(id)) addToast('No long pauses in it.', 'info')
+  } catch (error) { reportActionError("Couldn't take out the pauses.", error) }
+}
+
 // ---- layout ----------------------------------------------------------------------------
 
 const PANEL = 320
@@ -318,13 +324,16 @@ const menuActions = computed(() => {
     { id: 'trim-end', label: 'Trim end to the playhead', shortcut: 'W', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('end') },
   ]
   const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => editor.duplicate(id) }
-  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...trims, ...(it.track === 'V2' ? [] : [twin]), ...swap, { id: 'divider' }, remove]
+  const tighten = it.kind === 'audio' || (it.kind === 'clip' && it.has_audio && !it.hold && !it.mute)
+    ? [{ id: 'tighten', label: 'Take out the pauses', action: () => takeOutPauses(id) }] : []
+  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...trims, ...tighten, ...(it.track === 'V2' ? [] : [twin]), ...swap, { id: 'divider' }, remove]
   return [
     refer,
     ...retake,
     { id: 'divider' },
     { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() },
     ...trims,
+    ...tighten,
     ...(it.kind === 'clip' && !it.hold ? [{ id: 'cuts', label: 'Split at its cuts', action: () => splitAtItsCuts(id) }] : []),
     twin,
     ...swap,

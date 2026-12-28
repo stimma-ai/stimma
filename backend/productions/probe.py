@@ -198,6 +198,99 @@ def sound_from_log(log: str, duration: float | None) -> dict:
     return {"lufs": round(lufs, 1), "peak": peak, "from": round(start, 2), "to": round(max(start, end), 2)}
 
 
+PEAKS_PER_SECOND = 60
+
+
+async def sound_peaks(path: Path, *, timeout: float = 60.0) -> bytes:
+    """The outline of a file's sound: PEAKS_PER_SECOND values a second, 0..255; empty when there is none."""
+    import numpy as np
+    from productions.render import ffmpeg_path
+
+    ffmpeg = ffmpeg_path()
+    if not ffmpeg:
+        return b""
+    per = 100
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path), "-map", "0:a:0", "-vn", "-ac", "1",
+        "-ar", str(PEAKS_PER_SECOND * per), "-f", "s16le", "-", stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException as exc:
+        proc.kill()
+        await proc.wait()
+        if isinstance(exc, asyncio.TimeoutError):
+            return b""
+        raise
+    samples = np.abs(np.frombuffer(out[:len(out) - len(out) % 2], dtype="<i2").astype(np.int32))
+    if proc.returncode != 0 or not len(samples):
+        return b""
+    samples = np.pad(samples, (0, -len(samples) % per))
+    return np.minimum(255, samples.reshape(-1, per).max(axis=1) >> 7).astype(np.uint8).tobytes()
+
+
+def heard_ranges(peaks: bytes, *, gap: float = 0.35, before: float = 0.08, after: float = 0.15) -> list[tuple[float, float]]:
+    """The stretches of a voice between its pauses, in seconds, each with a little air around it.
+
+    A pause is at least ``gap`` seconds near the quietest the recording gets. The same rule as
+    `heardRanges` in the editor.
+    """
+    if not peaks:
+        return []
+    per = PEAKS_PER_SECOND
+    floor, top = sorted(peaks)[len(peaks) // 10], max(peaks)
+    line = max(top * 0.08, floor * 2.0, 3)
+    runs: list[list[int]] = []
+    for i, v in enumerate(peaks):
+        if v < line:
+            continue
+        if runs and i - runs[-1][1] <= gap * per:
+            runs[-1][1] = i + 1
+        else:
+            runs.append([i, i + 1])
+    end = len(peaks) / per
+    return [(max(0.0, a / per - before), min(end, b / per + after)) for a, b in runs if b - a >= 0.06 * per]
+
+
+async def tighten(path: Path, out_path: Path, *, start: float = 0.0, end: float | None = None,
+                  timeout: float = 120.0) -> tuple[float, float]:
+    """Write a voice (or its part from ``start`` to ``end``) without its long pauses to a wav.
+
+    Returns its length before and after; equal when there were none.
+    """
+    from productions.render import ffmpeg_path
+
+    peaks = await sound_peaks(path)
+    first = max(0, round(start * PEAKS_PER_SECOND))
+    peaks = peaks[first:None if end is None else max(first, round(end * PEAKS_PER_SECOND))]
+    offset = first / PEAKS_PER_SECOND
+    ranges = [(a + offset, b + offset) for a, b in heard_ranges(peaks)]
+    length = len(peaks) / PEAKS_PER_SECOND
+    total = sum(b - a for a, b in ranges)
+    if not ranges or length - total < 0.15:
+        return length, length
+    parts = [f"[0:a]atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.02,"
+             f"afade=t=out:st={max(0.0, b - a - 0.03):.3f}:d=0.03[p{i}]" for i, (a, b) in enumerate(ranges)]
+    graph = ";".join(parts) + ";" + "".join(f"[p{i}]" for i in range(len(ranges))) + f"concat=n={len(ranges)}:v=0:a=1[out]"
+    if len(ranges) == 1:
+        graph = parts[0].replace("[p0]", "[out]")
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path), "-filter_complex", graph,
+        "-map", "[out]", "-c:a", "pcm_s16le", str(out_path),
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL)
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException as exc:
+        proc.kill()
+        await proc.wait()
+        if isinstance(exc, asyncio.TimeoutError):
+            raise ProbeError("taking out the pauses took too long") from None
+        raise
+    if proc.returncode != 0:
+        raise ProbeError((err or b"").decode("utf-8", "replace").strip()[-500:] or "ffmpeg failed")
+    return length, total
+
+
 async def sound_facts(path: Path, duration: float | None = None, *, timeout: float = 60.0) -> dict | None:
     """How loud a file sounds and which part of it is heard; None when that can't be measured."""
     from productions.render import ffmpeg_path

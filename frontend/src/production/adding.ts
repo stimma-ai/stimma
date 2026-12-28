@@ -119,6 +119,55 @@ export function splitAtCuts(doc: Timeline, item: VisualItem, cuts: readonly numb
   }
 }
 
+/**
+ * The stretches of a clip between its pauses, in seconds of it, each with a little
+ * air around it: `peaks` is its outline, `per` values a second. The same rule as the
+ * server's for a voice.
+ */
+export function heardRanges(peaks: ArrayLike<number>, per: number, from: number, to: number): Array<[number, number]> {
+  const a = Math.floor(from * per)
+  const b = Math.min(peaks.length, Math.ceil(to * per))
+  const part = Array.from({ length: Math.max(0, b - a) }, (_, i) => peaks[a + i])
+  if (!part.length) return []
+  const floor = [...part].sort((x, y) => x - y)[Math.floor(part.length / 10)]
+  const line = Math.max(Math.max(...part) * 0.08, floor * 2, 0.012)
+  const runs: Array<[number, number]> = []
+  part.forEach((v, i) => {
+    if (v < line) return
+    const last = runs[runs.length - 1]
+    if (last && i - last[1] <= 0.35 * per) last[1] = i + 1
+    else runs.push([i, i + 1])
+  })
+  return runs.filter(([x, y]) => y - x >= 0.06 * per)
+    .map(([x, y]) => [Math.max(from, (a + x) / per - 0.08), Math.min(to, (a + y) / per + 0.15)])
+}
+
+/** A shot without its pauses: it plays the first stretch, and a new piece behind it each of the others. */
+export function withoutPauses(doc: Timeline, item: VisualItem, ranges: ReadonlyArray<readonly [number, number]>): Change {
+  const [first, ...rest] = ranges
+  if (!first) return e => e
+  const ov = item.ov || {}
+  const mine = !ov.trim_take || ov.trim_take === item.take
+  const base = item.base as { src_in?: number; src_out?: number } | null
+  const at = (now: number, key: 'in_delta' | 'out_delta', own: number | undefined, want: number) =>
+    r6(mine ? (Number(ov[key]) || 0) + want - now : want - Number(own ?? now))
+  const stem = item.id.replace(/-[a-z0-9]{5}$/, '')
+  return e => {
+    let next = setOverride(e, item.id, 'in_delta', at(item.src_in, 'in_delta', base?.src_in, first[0]))
+    next = setOverride(next, item.id, 'out_delta', at(item.src_out, 'out_delta', base?.src_out, first[1]))
+    next = setOverride(next, item.id, 'trim_take', item.take)
+    if (Number(item.freeze)) next = setOverride(next, item.id, 'freeze', 0)
+    let after = item.id
+    for (const [from, to] of rest) {
+      const id = newId(stem)
+      const { spec, ov: extra } = sameShot(doc, item, from, to, (to - from) / (item.speed || 1))
+      next = withItem(next, id, { ...spec, after, piece_of: after }, extra)
+      after = id
+    }
+    return next
+  }
+}
+
 /** The shot again, right behind itself. */
 export function duplicate(doc: Timeline, item: VisualItem | CardItem): { id: string; change: Change } {
   const id = newId(item.id.replace(/-[a-z0-9]{5}$/, ''))
@@ -260,6 +309,17 @@ export function duplicateSound(doc: Timeline, item: AudioItem): { id: string; ch
 export function addSound(mediaId: number, at: number): { id: string; change: Change } {
   const id = newId('sound')
   return { id, change: e => setAdded(setAdded(e, 'added', id, { kind: 'audio', slot: id, at: r6(at), label: 'Sound' }), 'clips', id, [mediaId]) }
+}
+
+/** A sound replaced by a new recording of `length` seconds, played whole whatever part of the old one was used. */
+export function replaceSound(doc: Timeline, item: AudioItem, mediaId: number, length: number): Change {
+  const base = item.base as { src_in?: number; src_out?: number } | null | undefined
+  return e => {
+    let next = swapClip(doc, item.slot, mediaId)(e)
+    next = setOverride(next, item.id, 'in_delta', r6(-Number(base?.src_in ?? item.src_in)))
+    next = setOverride(next, item.id, 'out_delta', r6(length - Number(base?.src_out ?? item.src_out)))
+    return setOverride(next, item.id, 'trim_take', next.takes[item.slot])
+  }
 }
 
 /** Another clip as a new take of the item's slot, picked at once. */

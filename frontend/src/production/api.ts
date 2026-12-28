@@ -27,6 +27,19 @@ export async function fetchLoudness(mediaIds: number[]): Promise<Record<string, 
   return data?.levels || {}
 }
 
+/** The part of a voice from `start` to `end` without its long pauses, as new media; null when it has none. */
+export async function tightenVoice(mediaId: number, start: number, end: number): Promise<{ id: number; length: number } | null> {
+  const { data } = await axios.post(`${base()}/media/${mediaId}/tighten`, null, { params: { start, end } })
+  return data?.media_id == null ? null : { id: Number(data.media_id), length: Number(data.after) }
+}
+
+/** The outline of a clip's own sound, 60 values a second, 0..1; null when it has none. */
+export async function fetchPeaks(mediaId: number): Promise<Float32Array | null> {
+  const { data } = await axios.get(`${base()}/media/${mediaId}/peaks`, { responseType: 'arraybuffer' })
+  const bytes = new Uint8Array(data)
+  return bytes.length ? Float32Array.from(bytes, v => v / 255) : null
+}
+
 /** Media made in the same chats as this video's clips, newest first. */
 export async function fetchNearby(mediaId: number): Promise<number[]> {
   const { data } = await axios.get(`${base()}/media/${mediaId}/nearby`)

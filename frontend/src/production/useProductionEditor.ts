@@ -424,6 +424,26 @@ export function createProductionEditor(opts: EditorOptions) {
     return count
   }
 
+  /** Take the pauses out of a talking shot or a voice; false when it has none. */
+  async function tighten(id: string): Promise<boolean> {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (it?.kind === 'audio') {
+      const made = await api.tightenVoice(it.media_id, it.src_in, it.src_out)
+      if (!made || !state.timeline) return false
+      edit(adding.replaceSound(state.timeline, it, made.id, made.length), { reveal: id })
+      return true
+    }
+    if (it?.kind !== 'clip') return false
+    const peaks = await api.fetchPeaks(it.media_id)
+    const doc = state.timeline
+    if (!peaks || !doc) return false
+    const ranges = adding.heardRanges(peaks, 60, it.src_in, it.src_out)
+    const kept = ranges.reduce((n, [a, b]) => n + b - a, 0)
+    if (!ranges.length || it.src_out - it.src_in - kept < 0.15) return false
+    edit(adding.withoutPauses(doc, it, ranges), { reveal: id })
+    return true
+  }
+
   function repeatToEnd(id: string) {
     const it = allItems(state.timeline).find(i => i.id === id)
     if (state.timeline && it?.kind === 'audio') edit(adding.repeatToEnd(state.timeline, it))
@@ -627,7 +647,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

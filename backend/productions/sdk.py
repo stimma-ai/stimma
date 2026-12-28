@@ -496,6 +496,19 @@ class StimmaVideoAPI:
             lines.append(f"Frames of each, in rows: view_image {_rel(self._sdk, out)!r}")
         return "\n".join(lines)
 
+    async def tighten(self, voice: Any) -> str:
+        """The voice without its long pauses, as a new workspace file; the same file name when it had none."""
+        from productions import probe
+
+        async with self._db_lock:
+            media = await self._media_for(voice)
+        out = _workspace_root(self._sdk) / f"voice_{media.id}_{uuid.uuid4().hex[:6]}.wav"
+        before, after = await probe.tighten(Path(media.file_path), out)
+        if after >= before:
+            raise ValueError(f"Media {media.id} has no long pauses to take out")
+        print(f"{before:.1f} s -> {after:.1f} s")
+        return _rel(self._sdk, out)
+
     async def _measured(self, timeline: dict[str, Any]) -> dict[int, dict[str, Any] | None]:
         """How loud each clip and sound in use is, by media id."""
         from productions import probe
