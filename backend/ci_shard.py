@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-_DEFAULT_SECONDS_PER_TEST = 0.2
+_DEFAULT_SECONDS_PER_TEST = 0.05
 _WEIGHTS_PATH = Path(__file__).with_name('ci_shard_weights.json')
 
 

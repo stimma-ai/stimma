@@ -78,7 +78,6 @@ jobs:
     with:
       ref: ${{ needs.version.outputs.ref }}
       runs_on: '["self-hosted","linux","x64","stimma-test"]'
-      acceptance_runs_on: '["self-hosted","linux","x64","stimma-test-fast"]'
       reuse_ci: true
       emit_canary_gate: true
 
