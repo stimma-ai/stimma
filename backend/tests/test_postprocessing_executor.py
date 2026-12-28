@@ -3,6 +3,7 @@ media-type validation, pause-on-failure, and Retry."""
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -387,6 +388,12 @@ class TestChainExecutorFilters:
         db = get_database_registry().get_database("default")
         assert not await executor._save_progress(db, old, 0, [{"status": "failed"}], "paused", base.id)
         assert await start_chain_for_job(_fake_job(), base.id, [{}], "default", None) is None
+        # A delayed task may not even have loaded its first step yet.
+        from unittest.mock import AsyncMock
+        dispatch = AsyncMock(return_value=kept.id)
+        monkeypatch.setattr(executor, "_run_tool_step", dispatch)
+        await executor._run_chain(old.id, "default", None, None, old.created_at)
+        dispatch.assert_not_awaited()
 
     async def test_dismiss_discards_retry_data_even_if_progress_arrives_late(
         self, generation_app, generation_client, generation_db_session,
@@ -709,8 +716,8 @@ async def test_chain_tasks_are_keyed_by_profile():
     original = executor._run_chain
     executor._run_chain = fake_run
     try:
-        executor._spawn(7, "p1", None, None)
-        executor._spawn(7, "p2", None, None)
+        executor._spawn(7, "p1", None, None, datetime.utcnow())
+        executor._spawn(7, "p2", None, None, datetime.utcnow())
         assert executor.cancel_chain_run(7, "p1") is True
         await asyncio.sleep(0)
         await asyncio.sleep(0)

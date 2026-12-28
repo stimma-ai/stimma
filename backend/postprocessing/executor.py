@@ -177,11 +177,10 @@ async def start_chain_for_job(
         )
         session.add(run)
         await session.commit()
-        await session.refresh(run)
         run_id = run.id
 
     log.info(f"[postproc] Job {job.id}: starting chain run {run_id} with {len(steps)} step(s)")
-    _spawn(run_id, profile_id, job.generator_instance_id, websocket_manager)
+    _spawn(run_id, profile_id, job.generator_instance_id, websocket_manager, run.created_at)
     return run_id
 
 
@@ -218,7 +217,7 @@ async def retry_chain_run(chain_run_id: int, profile_id: str, websocket_manager)
         get_telemetry_client().track("chain_retried", category="postprocess")
     except Exception:
         pass
-    _spawn(chain_run_id, profile_id, job_instance_id, websocket_manager)
+    _spawn(chain_run_id, profile_id, job_instance_id, websocket_manager, run.created_at)
     return True
 
 
@@ -257,8 +256,8 @@ async def _base_job_instance_id(session, job_id: int) -> Optional[str]:
     return row[0] if row else None
 
 
-def _spawn(run_id: int, profile_id: str, job_instance_id: Optional[str], websocket_manager) -> None:
-    task = asyncio.create_task(_run_chain(run_id, profile_id, job_instance_id, websocket_manager))
+def _spawn(run_id: int, profile_id: str, job_instance_id: Optional[str], websocket_manager, created_at: datetime) -> None:
+    task = asyncio.create_task(_run_chain(run_id, profile_id, job_instance_id, websocket_manager, created_at))
     key = (profile_id, run_id)
     _running_tasks[key] = task
 
@@ -286,20 +285,23 @@ def cancel_chain_run(run_id: int, profile_id: str) -> bool:
     return False
 
 
-async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str], websocket_manager) -> None:
+async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str], websocket_manager,
+                     run_created_at: datetime) -> None:
     set_current_profile(profile_id)
     db = get_database_registry().get_database(profile_id)
 
     try:
         async with db.async_session_maker() as session:
             result = await session.execute(
-                select(PostProcessingChainRun).where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
+                select(PostProcessingChainRun).where(
+                    PostProcessingChainRun.id == run_id,
+                    PostProcessingChainRun.created_at == run_created_at,
+                    PostProcessingChainRun.deleted_at.is_(None),
+                )
             )
             run = result.scalar_one_or_none()
             if not run:
-                log.error(f"[postproc] Chain run {run_id} not found")
                 return
-            run_created_at = run.created_at
             steps: List[Dict[str, Any]] = json.loads(run.chain)
             step_results: List[Dict[str, Any]] = json.loads(run.step_results or "[]")
             while len(step_results) < len(steps):

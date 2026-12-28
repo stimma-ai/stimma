@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -3075,6 +3076,15 @@ def _tombstone_media_refs(obj: Any, deleted_set: set[int]) -> bool:
     return changed
 
 
+def tagged_result_media_id(raw: str) -> int | None:
+    # call_tool and the grid/set tools prefix successful results with this
+    # tag. Ignore lookalikes inside prompts and other free-form text.
+    if not isinstance(raw, str):
+        return None
+    match = re.match(r'<result media_id=([0-9]+)(?: workspace_file="[^"]*")? />', raw)
+    return coerce_media_ref(match[1]) if match else None
+
+
 async def _scrub_chat_item_references(session, media_ids: list[int], deleted_paths: set[str]) -> None:
     """Strip references to permanently-deleted media from ChatItem JSON columns.
 
@@ -3107,6 +3117,7 @@ async def _scrub_chat_item_references(session, media_ids: list[int], deleted_pat
     # instead of a Media id. The calling job may also contain inline pixels.
     snapshots = set(await session.scalars(select(MediaThumbnailCache.cache_path).where(
         MediaThumbnailCache.media_id.in_(media_ids)))) | deleted_paths
+    affected_calls = set()
     json_fields = ("item_metadata", "tool_args", "tool_result", "grid_layout")
     for item in result.scalars().all():
         if item.media_ids:
@@ -3124,35 +3135,48 @@ async def _scrub_chat_item_references(session, media_ids: list[int], deleted_pat
             raw = getattr(item, field)
             if not raw:
                 continue
-            try:
-                parsed = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                setattr(item, field, None)
-                continue
+            tagged_id = tagged_result_media_id(raw) if field == "tool_result" else None
+            if tagged_id is not None:
+                parsed = {"media_id": tagged_id}
+            else:
+                try:
+                    parsed = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    setattr(item, field, None)
+                    continue
             if (field == "tool_result" and isinstance(parsed, dict) and parsed.get("__view_image__")
                     and any(isinstance(parsed.get(k), str) and parsed[k] in snapshots for k in ("path", "source_path"))):
                 parsed = {"deleted": True}
             elif not _tombstone_media_refs(parsed, deleted_set):
                 continue
             setattr(item, field, json.dumps(parsed))
-            if field != "tool_result" or not item.tool_call_id:
-                continue
+            if field == "tool_result" and item.tool_call_id:
+                affected_calls.add((item.chat_id, item.tool_call_id))
+                affected_calls.add((item.chat_id, f"{item.tool_call_id}:approved"))
 
-            # An approved call still uses the original call ID in chat. Its
-            # separate replay receipt can contain paths or even inline pixels.
-            from agent_runtime.ledger import Receipt
-            from database import RuntimeJob
+    # An older delete could clear all plain-text chat results, leaving the
+    # receipt as the only remaining record of a tagged output.
+    from agent_runtime.ledger import Receipt
+    from database import RuntimeJob
 
-            for job in await session.scalars(select(RuntimeJob).where(
-                RuntimeJob.chat_id == item.chat_id,
-                RuntimeJob.tool_use_id.in_([item.tool_call_id, f"{item.tool_call_id}:approved"]),
-                RuntimeJob.receipt.is_not(None),
-            )):
-                old = Receipt.from_json(job.receipt)
-                unavailable = Receipt.text("Media no longer available.", is_error=True)
-                unavailable.delivered = bool(old and old.delivered)
-                job.receipt = unavailable.to_json()
-                job.args_json = "{}"
+    calls = text("SELECT value FROM json_each(:calls)").bindparams(
+        calls=json.dumps([call for _, call in affected_calls]))
+    jobs = await session.scalars(select(RuntimeJob).where(
+        RuntimeJob.receipt.is_not(None),
+        or_(RuntimeJob.tool_use_id.in_(calls),
+            RuntimeJob.tool_name.in_(("call_tool", "assemble_set", "create_parameter_sweep"))
+            & RuntimeJob.receipt.contains("<result media_id=")),
+    ))
+    for job in jobs:
+        old = Receipt.from_json(job.receipt)
+        if (job.chat_id, job.tool_use_id) not in affected_calls and not (
+            old and any(tagged_result_media_id(c.get("text")) in deleted_set for c in old.content)
+        ):
+            continue
+        unavailable = Receipt.text("Media no longer available.", is_error=True)
+        unavailable.delivered = bool(old and old.delivered)
+        job.receipt = unavailable.to_json()
+        job.args_json = "{}"
 
 
 async def _tombstone_descendant_lineage(session, deleted_media_ids: list[int], paths: set[str]) -> None:

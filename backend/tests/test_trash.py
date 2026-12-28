@@ -1422,8 +1422,14 @@ class TestLineageTombstoning:
             assert json.loads((await session.get(ChatItem, result.id)).tool_result) == {"deleted": True}
             assert (await session.get(ChatItem, other.id)).tool_result == other.tool_result
 
-    async def test_permanent_delete_scrubs_tool_receipts(self, client, db_session, tmp_path):
+    @pytest.mark.parametrize("result_format", ["json", "tag", "legacy_cleared"])
+    async def test_permanent_delete_scrubs_tool_receipts(
+        self, client, db_session, tmp_path, monkeypatch, result_format,
+    ):
+        import agent.v2.tools.call_tool as ct
+        from agent_runtime.dispatch import receipt_from_result
         from agent_runtime.ledger import Ledger, Receipt
+        from agent_runtime.tool_calls import serialize_tool_result
 
         async with db_session() as session:
             source = await create_trashable_media(session, file_path=tmp_path / "output.png")
@@ -1431,13 +1437,25 @@ class TestLineageTombstoning:
             session.add(chat)
             await session.flush()
             payload = {"media_id": source.id, "path": "workspace/output.png"}
-            session.add(ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id="generate",
-                                 tool_result=json.dumps({"output": payload})))
-            job = Ledger.new_row(chat.id, 1, "generate:approved", "call_tool", payload, state="done")
-            job.receipt = Receipt.text(json.dumps(payload)).to_json()
+
+            async def generate(**kwargs):
+                return payload
+
+            monkeypatch.setattr(ct, "execute_call_tool", generate)
+            result = await ct.call_tool(tool_id="test:tool", parameters={})
+            assert result.startswith(f'<result media_id={source.id} workspace_file="output.png" />')
+            if result_format == "json":
+                result = json.dumps({"output": payload})
+            item = ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id="generate",
+                            tool_result=None if result_format == "legacy_cleared" else serialize_tool_result("call_tool", result))
+            use_id = "generate:approved" if result_format == "json" else "generate"
+            job = Ledger.new_row(chat.id, 1, use_id, "call_tool", payload, state="done")
+            job.receipt = receipt_from_result("call_tool", result).to_json()
             other = Ledger.new_row(chat.id, 1, "other", "call_tool", {}, state="done")
-            other.receipt = Receipt.text("kept").to_json()
-            session.add_all([job, other])
+            kept = f"<result media_id={source.id}0 />Kept"
+            other.receipt = Receipt.text(kept).to_json()
+            unrelated = ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id="other", tool_result=kept)
+            session.add_all([item, job, other, unrelated])
             await session.commit()
 
         await client.delete(f"/api/media/{source.id}")
@@ -1450,6 +1468,13 @@ class TestLineageTombstoning:
             replay = Receipt.from_json(saved.receipt)
             assert replay.is_error and not replay.delivered
             assert "media_id" not in saved.receipt and "output.png" not in saved.receipt
+            stored = (await session.get(ChatItem, item.id)).tool_result
+            if result_format == "legacy_cleared":
+                assert stored is None
+            else:
+                deleted = {"deleted": True}
+                assert json.loads(stored) == ({"output": deleted} if result_format == "json" else deleted)
+            assert (await session.get(ChatItem, unrelated.id)).tool_result == kept
             assert (await Ledger.find(session, chat.id, "other")).receipt == other.receipt
         async with db_session() as session:
             # The harness may acknowledge a result it read before the delete.

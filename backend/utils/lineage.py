@@ -46,7 +46,7 @@ def _history_step(mid: int, meta: dict, created_date) -> dict:
         step["seed"] = meta["seed"]
         if step["parameters"].get("seed") is None:
             step["parameters"]["seed"] = meta["seed"]
-    if not step["negative_prompt"]:
+    if not step["negative_prompt"] and "negative_prompt" in step["parameters"]:
         step["negative_prompt"] = step["parameters"].get("negative_prompt")
     if not step["generated_at"] and created_date:
         step["generated_at"] = created_date.isoformat() + "Z"

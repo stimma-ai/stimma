@@ -245,7 +245,7 @@ async def test_compact_history_orders_shared_ancestors_once_and_stops_at_cycles(
     async with db_session() as session:
         root = await media(session, prompt="original", seed=10)
         left = await media(session, prompt="left", lineage_trace=parent(root))
-        right = await media(session, prompt="right", lineage_trace=parent(root))
+        right = await media(session, prompt="right", negative_prompt="", lineage_trace=parent(root))
         final = await media(session, prompt="final", lineage_trace=parent(left) + parent(right))
         missing = {"media_id": 99999999, "task_type": "lost", "_lineage_parent": True}
         root.generation_metadata = json.dumps({
@@ -257,6 +257,7 @@ async def test_compact_history_orders_shared_ancestors_once_and_stops_at_cycles(
         assert trace[0] == {"deleted": True, "task_type": "lost"}
         assert [step["prompt"] for step in trace[1:]] == ["original", "left", "right"]
         assert trace[1]["parameters"]["seed"] == 10
+        assert trace[3]["negative_prompt"] == ""
         assert [s.get("prompt") for s in result["items"][1]["generation_metadata"]["lineage_trace"]] == [
             "left", "right", "final", None,
         ]
