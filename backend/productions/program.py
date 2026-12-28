@@ -997,7 +997,8 @@ class Production:
                 want, a = self._wanted(id, last), src[0] if src else 0.0
                 b = _bmin(self.take(slot).duration, a + want * speed)
                 shown = self._fr(want)
-                played = _bmin(shown, int(math.floor((b - a) / speed * self._F + 1e-3)))
+                there = int(math.floor((self.take(slot).duration - a) / speed * self._F + 1e-3))
+                played = _bmin(shown, self._fr((b - a) / speed), _bmax(1, there))
                 src, dur, rest = (a, b), None, self._sec(shown - played)
         d = self._picture(id, slot, line, ov, src=src, dur=dur, hold=hold, crop=crop, box=box, fit=fit,
                           role="shot", freeze_for=rest)

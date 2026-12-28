@@ -1202,6 +1202,19 @@ test('what is changed while a version is saved is in the file too', { timeout: 6
   await file
   assert.equal(calls.revisions.length, 2)
   assert.equal(calls.revisions[1].edits.overrides.lantern.hidden, true)
+
+  // Saved, and asked for before the chat shows the new version: still the new one.
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+  await page.evaluate(() => { window.stage.showAfter.value = 1500 })
+  await page.locator('[data-item="arrive"]').click()
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+d')
+  const newest = page.waitForRequest(r => /\/media\/103\/file/.test(r.url()))
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => page.evaluate(() => window.stage.saved.length)).toBe(3)
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await newest
+  assert.equal(calls.revisions.length, 3)
 })
 
 test('a deletion undone while it is saved is undone after it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {

@@ -469,6 +469,8 @@ function openSaveMenu(e: MouseEvent) {
 }
 /** The save on its way: a download waits for it. */
 let saving: Promise<SavedVersion | null> | null = null
+/** The version just saved, until the view moves on to it. */
+let kept: number | null = null
 function save(asNew = false): Promise<SavedVersion | null> {
   if (saving) return saving
   saving = saveNow(asNew).finally(() => { saving = null })
@@ -483,7 +485,7 @@ async function done() {
 /** Everything on screen as a file: null when it could not be saved. */
 async function savedMedia(): Promise<number | null> {
   if (saving) return (await saving)?.media_id ?? null
-  return editor.dirty.value ? (await save())?.media_id ?? null : props.mediaId
+  return editor.dirty.value ? (await save())?.media_id ?? null : kept ?? props.mediaId
 }
 async function saveNow(asNew: boolean): Promise<SavedVersion | null> {
   try {
@@ -491,6 +493,7 @@ async function saveNow(asNew: boolean): Promise<SavedVersion | null> {
     if (!saved) return null
     if (asNew) sessionFor(sessionKey(saved.asset_id, saved.media_id)).editing = true
     addToast(asNew ? 'Saved as a new video. The original is as it was.' : `Saved version ${saved.revision_number}`, 'success')
+    if (!asNew) kept = saved.media_id
     emit('saved', saved)
     return saved
   } catch (error: any) {
