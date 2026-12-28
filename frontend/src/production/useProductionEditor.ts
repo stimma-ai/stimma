@@ -35,6 +35,8 @@ export function createProductionEditor(opts: EditorOptions) {
     updating: false,
     saving: false,
     selected: session.selected,
+    /** Several parts picked together, the selected one among them; empty when there is only that one. */
+    picked: [] as string[],
     focus: session.focus,
     t: session.t,
     /** The text just added, whose words are waiting to be typed. */
@@ -48,6 +50,12 @@ export function createProductionEditor(opts: EditorOptions) {
 
   const items = computed(() => allItems(state.timeline))
   const selectedItem = computed<TimelineItem | null>(() => items.value.find(i => i.id === state.selected) || null)
+  /** Everything a change in the panel applies to: the selected part, or all that were picked with it. */
+  const selectedItems = computed<TimelineItem[]>(() => {
+    const it = selectedItem.value
+    if (!it) return []
+    return state.picked.length ? items.value.filter(i => state.picked.includes(i.id)) : [it]
+  })
   const dirty = computed(() => hasEdits(state.draft))
   const canUndo = computed(() => session.history.undo.length > 0)
   const canRedo = computed(() => session.history.redo.length > 0)
@@ -64,7 +72,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   const onScreen = (it: TimelineItem | null) => !!it && holdsTime(it, state.t, state.timeline?.duration || 0)
   function followPlayhead() {
-    if (state.playing || !state.timeline || onScreen(selectedItem.value)) return
+    if (state.playing || !state.timeline || state.picked.length || onScreen(selectedItem.value)) return
     const shot = shotAt(state.timeline, state.t)
     if (shot) select(shot.id)
   }
@@ -108,6 +116,10 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function accept(doc: Timeline) {
     state.timeline = doc
+    if (state.picked.length) {
+      const left = state.picked.filter(id => allItems(doc).some(i => i.id === id))
+      state.picked = left.length > 1 ? left : []
+    }
     if (state.selected && !allItems(doc).some(i => i.id === state.selected)) {
       state.selected = null
       state.focus = null
@@ -135,7 +147,7 @@ export function createProductionEditor(opts: EditorOptions) {
       const id = reveal
       reveal = null
       revealItem(id)
-    } else if (!state.playing && state.selected && !onScreen(selectedItem.value)) revealItem(state.selected)
+    } else if (!state.playing && !state.picked.length && state.selected && !onScreen(selectedItem.value)) revealItem(state.selected)
     followPlayhead()
   }
 
@@ -284,6 +296,14 @@ export function createProductionEditor(opts: EditorOptions) {
   function reset() {
     if (!hasEdits(state.draft)) return
     edit(() => emptyEdits())
+  }
+
+  /** Take what is selected out of the video. */
+  function removeSelected() {
+    const ids = selectedItems.value.map(i => i.id)
+    if (ids.length < 2) { if (ids[0]) remove(ids[0]); return }
+    edit(e => ids.reduce((next, id) => setOverride(next, id, 'hidden', true), e))
+    select(rowsOf(state.timeline).main.find(m => !ids.includes(m.id))?.id ?? null)
   }
 
   /** Take an item out of the video, by hand. */
@@ -480,7 +500,35 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function select(id: string | null, focus: 'transition' | null = null) {
     state.selected = id
+    state.picked = []
     state.focus = id ? focus : null
+  }
+
+  /** Pick another part of the same track beside the selected one: it alone, or (`range`) everything up to it. */
+  function pickAlso(id: string, range = false) {
+    const row = Object.values(rowsOf(state.timeline)).find(r => (r as TimelineItem[]).some(i => i.id === id)) as TimelineItem[] | undefined
+    if (!row || !row.some(i => i.id === state.selected)) return select(id)
+    const now = state.picked.length ? state.picked : [state.selected!]
+    const at = (x: string | null) => row.findIndex(i => i.id === x)
+    let next: string[]
+    if (range) {
+      const [a, b] = [at(state.selected), at(id)].sort((x, y) => x - y)
+      next = row.slice(a, b + 1).map(i => i.id)
+    } else next = now.includes(id) ? now.filter(x => x !== id) : [...now, id]
+    if (next.length < 2) return select(next[0] ?? id)
+    if (!next.includes(state.selected!)) state.selected = next[0]
+    state.picked = next
+    state.focus = null
+  }
+
+  /** Every shot, or everything on the track of the selected part. */
+  function pickAll() {
+    const rows = rowsOf(state.timeline)
+    const row = (Object.values(rows) as TimelineItem[][]).find(r => r.some(i => i.id === state.selected)) || rows.main
+    if (row.length < 2) return
+    if (!row.some(i => i.id === state.selected)) state.selected = row[0].id
+    state.picked = row.map(i => i.id)
+    state.focus = null
   }
 
   function seek(t: number) {
@@ -563,7 +611,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   return {
-    state, session, player, items, selectedItem, dirty, canUndo, canRedo,
+    state, session, player, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,

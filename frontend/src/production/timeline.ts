@@ -508,6 +508,18 @@ export function trimLimits(item: TimelineItem, side: Side, fps = 24): [number, n
     : [item.duration - lo.duration, item.duration - hi.duration]
 }
 
+/** How long an item can be shown before a clip runs out and its last frame is held. */
+export function clipRoom(item: TimelineItem): number {
+  if (item.kind !== 'clip' || item.hold || item.media_duration == null) return Infinity
+  return (item.media_duration - item.src_in) / (item.speed || 1)
+}
+
+/** Several parts by one name: "5 shots", "2 captions". */
+export function manyLabel(items: readonly TimelineItem[]): string {
+  const kind = items.every(i => i.kind === 'text') ? 'texts' : items.every(i => i.kind === 'audio') ? 'sounds' : 'shots'
+  return `${items.length} ${kind}`
+}
+
 /** The hand edits that make a main-track item `want` seconds long. */
 export function lengthEdit(item: TimelineItem, want: number, fps = 24): Override {
   return planTrim(item, 'end', Math.max(MIN_LENGTH, want) - item.duration, fps).edits

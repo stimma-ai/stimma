@@ -78,10 +78,11 @@ const font = computed(() => props.item.font || 'LiberationSans-Bold')
 const color = computed(() => (props.item.color || '#FFFFFF').toUpperCase())
 const changed = computed(() => itemChanges(props.item).some(c => c.name === 'look'))
 function set<K extends 'look' | 'font' | 'color'>(key: K, value: Override[K]) {
-  const id = props.item.id
-  editor.edit(e => setOverride(e, id, key, value), { group: `${id}:${key}`, reveal: id })
+  const ids = editor.selectedItems.value.map(i => i.id)
+  editor.edit(e => ids.reduce((next, id) => setOverride(next, id, key, value), e), { group: `${ids.join()}:${key}`, reveal: ids.length > 1 ? null : props.item.id })
 }
 function reset() {
-  editor.edit(e => undoOverride(e, props.item.id, ['look', 'font', 'color']), { reveal: props.item.id })
+  const ids = editor.selectedItems.value.map(i => i.id)
+  editor.edit(e => ids.reduce((next, id) => undoOverride(next, id, ['look', 'font', 'color']), e))
 }
 </script>

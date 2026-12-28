@@ -131,7 +131,7 @@ import { discardOrphans } from './edits'
 import { cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { PanelGroup } from './types'
-import { allItems, referenceFor, rowsOf } from './timeline'
+import { allItems, manyLabel, referenceFor, rowsOf } from './timeline'
 
 const props = defineProps<{
   mediaId: number
@@ -291,6 +291,14 @@ const menuActions = computed(() => {
   const id = menu.value?.id
   const it = allItems(state.timeline).find(i => i.id === id)
   if (!id || !it) return []
+  const several = editor.selectedItems.value
+  if (several.length > 1 && several.some(i => i.id === id)) {
+    return [
+      { id: 'refer', label: 'Refer in chat', action: () => several.forEach(i => emit('refer', referenceFor(i, props.title))) },
+      { id: 'divider' },
+      { id: 'remove', label: `Remove ${manyLabel(several)}`, shortcut: 'Del', danger: true, action: () => editor.removeSelected() },
+    ]
+  }
   const main = rowsOf(state.timeline).main
   const at = main.findIndex(m => m.id === id)
   const remove = { id: 'remove', label: 'Remove from the video', shortcut: 'Del', danger: true, action: () => editor.remove(id) }
@@ -423,6 +431,7 @@ function onKeydown(e: KeyboardEvent) {
       consumeEscape(e)
       if (group.value) group.value = null
       else if (field) field.blur()
+      else if (state.picked.length) editor.select(state.selected)
       return
     }
   }
@@ -436,6 +445,7 @@ function onKeydown(e: KeyboardEvent) {
   if (mod) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
+    else if (key === 'a') { take(); editor.pickAll() }
     else if (key === 'd' && state.selected) { take(); editor.duplicate(state.selected) }
     return
   }
@@ -460,9 +470,8 @@ function onKeydown(e: KeyboardEvent) {
     case 'l': take(); editor.play(); break
     case 'Delete':
     case 'Backspace': {
-      const id = state.selected
-      if (!id) return
-      take(); editor.remove(id); break
+      if (!state.selected) return
+      take(); editor.removeSelected(); break
     }
     case 'q': if (session.editing) { take(); editor.trimToPlayhead('start') } break
     case 'w': if (session.editing) { take(); editor.trimToPlayhead('end') } break

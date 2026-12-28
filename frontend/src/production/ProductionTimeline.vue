@@ -67,7 +67,7 @@
               :aria-pressed="isSelected(it)"
               :data-item="it.id"
               @pointerdown="onBodyDown($event, it)"
-              @click="onBodyClick(it)"
+              @click="onBodyClick(it, $event)"
               @contextmenu.prevent.stop="openMenu($event, it)"
             >
               <span class="flex w-full flex-none items-center gap-1.5 overflow-hidden text-[11px] font-medium" :class="barClass(it)" :style="barStyle(it, i)" data-bar>
@@ -180,7 +180,7 @@
               :aria-pressed="isSelected(it)"
               :data-item="it.id"
               @pointerdown="onSlideDown($event, it)"
-              @click="pick(it)"
+              @click="onBodyClick(it, $event)"
               @contextmenu.prevent.stop="openMenu($event, it)"
             >
               <svg v-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/50' : 'text-accent/60'" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
@@ -195,7 +195,7 @@
             <template v-if="lane.kind !== 'overlay'">
               <template v-for="it in lane.items" :key="'ends-' + it.id">
                 <span
-                  v-for="side in (isSelected(it) ? SIDES : [])"
+                  v-for="side in (isSelected(it) && !state.picked.length ? SIDES : [])"
                   :key="side"
                   class="absolute inset-y-0 flex cursor-ew-resize touch-none items-center justify-center bg-selection coarse:hidden"
                   :class="side === 'end' ? 'rounded-r-md' : 'rounded-l-md'"
@@ -674,14 +674,17 @@ function onDrop(e: DragEvent) {
   else editor.addClips(ids, place.after)
 }
 
-function onBodyClick(it: TimelineItem) {
-  pick(it)
+/** With Shift, everything up to it; with Ctrl or Cmd, it as well. */
+function onBodyClick(it: TimelineItem, e: MouseEvent) {
+  if (suppressClick) { suppressClick = false; return }
+  if (e.shiftKey || e.ctrlKey || e.metaKey) editor.pickAlso(it.id, e.shiftKey)
+  else pick(it)
 }
 
 // ---- drawing --------------------------------------------------------------------------
 
 const label = (it: TimelineItem) => itemLabel(it)
-const isSelected = (it: TimelineItem) => state.selected === it.id && state.focus !== 'transition'
+const isSelected = (it: TimelineItem) => state.focus !== 'transition' && (state.selected === it.id || state.picked.includes(it.id))
 const joinSelected = (id: string) => state.selected === id && state.focus === 'transition'
 const takesOf = (it: TimelineItem) => ('slot' in it && it.slot ? state.timeline?.slots?.[it.slot]?.takes || [] : [])
 const takeCount = (it: TimelineItem) => takesOf(it).length
@@ -696,8 +699,10 @@ const JOIN_SHAPES: Record<string, string> = {
 }
 
 function openMenu(e: MouseEvent, it: TimelineItem) {
-  editor.select(it.id)
-  editor.revealItem(it.id)
+  if (!state.picked.includes(it.id)) {
+    editor.select(it.id)
+    editor.revealItem(it.id)
+  }
   emit('menu', { x: e.clientX, y: e.clientY, id: it.id })
 }
 function blockStyle(it: TimelineItem) {
@@ -731,7 +736,7 @@ function barStyle(it: TimelineItem, i: number) {
 }
 type Handle = { id: string; side: Side }
 const dragging = (h: Handle) => drag.value?.kind === 'trim' && drag.value.id === h.id && drag.value.side === h.side
-const gripShown = (h: Handle) => dragging(h) || (state.selected === h.id && state.focus !== 'transition')
+const gripShown = (h: Handle) => dragging(h) || (!state.picked.length && state.selected === h.id && state.focus !== 'transition')
 function gripClass(h: Handle) {
   const round = h.side === 'end' ? 'rounded-r-md' : 'rounded-l-md'
   if (gripShown(h)) return ['w-full bg-selection', round]
