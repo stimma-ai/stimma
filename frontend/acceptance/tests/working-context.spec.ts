@@ -180,10 +180,15 @@ test.describe('working context', () => {
       method: 'POST',
       data: JSON.stringify({ name: `Saved pins ${Date.now().toString(36)}` }),
     } as any);
+    const headers = { 'X-Profile-ID': profile.id };
+    await expect.poll(async () => (await page.request.get('/api/tools/pinned', { headers })).status(), {
+      message: 'The new profile serves pin requests after database setup',
+      timeout: 15000,
+    }).toBe(200);
+    await apiJSON(page, '/api/tools/pin', {
+      method: 'POST', headers, data: JSON.stringify({ full_tool_id: TEST_I2I_TOOL_ID }),
+    } as any);
     await page.evaluate(id => localStorage.setItem('profileId', id), profile.id);
-    await expect.poll(async () => (await page.request.get('/api/profiles')).ok()).toBe(true);
-    await expect.poll(() => apiJSON(page, '/api/tools/pinned').then(() => true, () => false)).toBe(true);
-    await apiJSON(page, '/api/tools/pin', { method: 'POST', data: JSON.stringify({ full_tool_id: TEST_I2I_TOOL_ID }) } as any);
     await page.reload();
     await waitForShell(page);
     await expect(sidebar(page).getByText('Pinned', { exact: true })).toBeVisible();
