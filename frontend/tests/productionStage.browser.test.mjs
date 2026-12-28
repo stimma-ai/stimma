@@ -927,11 +927,13 @@ test('the place, the zoom and undo survive a rebuild and a saved version', { tim
   await page.getByTestId('production-save').click()
   await expect.poll(() => page.evaluate(() => window.stage.saved.length)).toBe(1)
   await expect.poll(() => calls.timeline.length > 0 && page.evaluate(() => document.querySelector('[data-testid="production-save-row"]') === null)).toBe(true)
+  await expect.poll(() => page.evaluate(() => window.stage.shown())).toBe(101)
+  await expect(page.locator('[data-item="arrive"]')).toBeVisible()
   await expect.poll(read).toEqual(was)
   // Undo after saving takes the trim back to the program's, over the new version.
   await page.getByTestId('production-undo').click()
   await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta).toBe(null)
-  await expect.poll(async () => Math.round((await box(page, 'arrive')).width)).toBeGreaterThan(was.width)
+  await expect.poll(async () => Math.round((await box(page, 'arrive'))?.width || 0)).toBeGreaterThan(was.width)
   await expect(page.getByTestId('production-save')).toBeVisible()
 })
 
