@@ -347,6 +347,42 @@ def _reserve(sdk, root_fd, stem: str, suffix: str) -> Path:
     raise RuntimeError(f"Could not find a free workspace name for '{safe}{suffix}'")
 
 
+PART_TOOLS = (
+    ("Clips from words", "text-to-video"), ("Clips from a picture", "image-to-video"), ("Clips made longer", "video-extend"),
+    ("Voices", "text-to-speech"), ("Music and sound effects", "text-to-audio"), ("Pictures", "text-to-image"),
+)
+_TOLD = ("prompt", "duration", "extend_seconds", "width", "height", "megapixels", "generate_audio", "speaker")
+
+
+def part_tools(folder: Path) -> str:
+    """The person's tools for the parts of a video, each with its arguments, read from the workspace's tool files."""
+    import ast
+
+    lines: list[str] = []
+    for title, task in PART_TOOLS:
+        rows = []
+        for path in sorted((folder / task).glob("*.py"))[:12]:
+            try:
+                made = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(n, ast.AsyncFunctionDef))
+                args = [a.arg if d is None else f"{a.arg}={ast.unparse(d)}"
+                        for a, d in zip(made.args.kwonlyargs, made.args.kw_defaults)
+                        if a.arg in _TOLD or a.arg.startswith("input_")]
+                about = [line.strip() for line in (ast.get_docstring(made) or "").splitlines() if line.strip()]
+            except (OSError, SyntaxError, StopIteration, ValueError):
+                continue
+            if task == "text-to-image":  # many, and alike
+                rows.append(made.name)
+                continue
+            said = f": {about[1].split('. ')[0][:100]}" if len(about) > 1 else ""
+            rows.append(f"  {made.name}({', '.join(args)}){said}")
+        if rows:
+            head = f"{title}: from stimma.tools.{task.replace('-', '_')} import"
+            lines += [f"{head} {', '.join(rows)}"] if task == "text-to-image" else [f"{head} ...", *rows]
+    if not lines:
+        return ""
+    return "\n".join(["Tools you have for the parts (a tool's file in .stimma/tools says more about its arguments)", *lines])
+
+
 # ---------------------------------------------------------------------------
 # The namespace
 # ---------------------------------------------------------------------------
@@ -362,10 +398,13 @@ class StimmaVideoAPI:
     # -- help ---------------------------------------------------------------
 
     def help(self, topic: str | None = None) -> str:
-        """How to build a video from clips with a program (sync)."""
+        """How to build a video from clips with a program, and the tools to make its parts with (sync)."""
         from productions.help import video_help
 
-        return video_help(topic)
+        if topic is not None and str(topic).strip():
+            return video_help(topic)
+        tools = part_tools(Path(self._sdk.workspace_dir) / ".stimma" / "tools")
+        return "\n\n".join(part for part in (video_help("all"), tools) if part)
 
     async def frames(self, video: Any, *, count: int = 6, times: list[float] | None = None) -> str:
         """Frames of a clip or video in one picture, each with its time; returns its workspace path for view_image."""

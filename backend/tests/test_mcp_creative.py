@@ -281,7 +281,11 @@ async def test_production_check_render_edit_and_restore(mcp_http, tmp_path, swit
     assert checked["timeline"]["duration"] == 3.25
     project = (await write(mcp_http, "projects_update", action="create", name="Video"))["project_ref"]
     original = await save(mcp_http, format="video", program=PROGRAM, slots=slots, title="Film", project_ref=project)
-    assert original["timeline"] == checked["timeline"]
+    # Rendering also says how it sounds.
+    sound = ("sound", "levels")
+    rendered = {k: v for k, v in original["timeline"].items() if k not in sound}
+    rendered["items"] = [{k: v for k, v in item.items() if k not in sound} for item in rendered["items"]]
+    assert rendered == checked["timeline"]
     assert (await call(mcp_http, "assets_query", project_ref=project))["total"] == 1
     download = await call(mcp_http, "media_export", ref=original["media_ref"])
     assert (await mcp_http.get(download["download_url"])).content[4:8] == b"ftyp"

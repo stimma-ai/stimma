@@ -23,6 +23,10 @@ with it. The person then sees the video in the chat's side panel, plays it,
 picks a different take for a shot, trims shots, turns the program's knobs and
 refers to a shot in their next message.
 
+Get to a first version fast. Do not work out the timing beforehand: write the
+program, let check say how it falls, and adjust once. The person would rather
+see a rough cut in two minutes than wait for a careful one.
+
 Steps
   1. Generate the clips with the video tools (run several in parallel, in the
      background when they take minutes). When the person asks for options,
@@ -124,8 +128,7 @@ When the person refers to a shot
   video they have open is the artifact in your context. Change that item in
   the program, then save with base= and show with revises=.
 
-Call stimma.video.help("program") for everything a program can do,
-stimma.video.help("example") for a complete worked example.'''
+All of this is in stimma.video.help(); "program" and "example" are parts of it.'''
 
 PROGRAM = '''\
 The program
@@ -272,6 +275,21 @@ options), write the program, check it, save it, show it.
   print(r)
   stimma.show(r, role="final", artifact=True, title="Night market")
 
+With a narrator, make the voice lines together with the clips, and let each shot
+last as long as its line:
+
+  def said(p, id, slot, line, words):
+      v = p.take(line)
+      s = p.shot(id, slot, src=(0, min(p.take(slot).duration, v.duration + 0.6)))
+      p.audio("say-" + id, line, at=s.start + 0.2, label=words)
+      p.text("cap-" + id, words, over=s)
+      return s
+
+A line longer than its clip needs a longer clip, or a second shot to run on over
+(p.text and p.layer take a list of shots). Lines of one narrator come from one
+voice: make the first line, then clone that voice for the rest when a tool can,
+or keep the same voice and seed.
+
 Later, "make the lantern shot longer" (the video is asset 42): change dur= on
 "lantern" in video.py, then
 
@@ -305,7 +323,7 @@ REMINDER = (
     "stimma.video inside run_code, like the rest of the stimma SDK: generate the clips with the "
     "video tools, write a small program that places them on a timeline, then "
     "stimma.video.check / .save and stimma.show with artifact=True. Before the first one, call run_code with "
-    "print(stimma.video.help()) and follow it. Never deliver such a video as one flat file from ffmpeg, "
+    "print(stimma.video.help()): it is the whole guide and lists the tools for clips, voices and music, so read nothing else first. Never deliver such a video as one flat file from ffmpeg, "
     "stimma.join_video or seamkit.join, whatever a skill says about joining shots: the person could not open its shots, "
     "change its words or swap a take. seamkit is only for pieces that must play as one unbroken shot; "
     "use what it returns as a single take.\n"
@@ -321,7 +339,7 @@ REMINDER = (
 
 QUICK_REF_LINE = (
     "\n  Videos from several clips: write video.py (@production), then await stimma.video.check('video.py', slots={...}) / "
-    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .look(*clips) / .frames(video); print(stimma.video.help(topic)) (sync)."
+    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .look(*clips) / .frames(video); print(stimma.video.help()) first (sync)."
 )
 
 _METHODS = {
@@ -347,7 +365,7 @@ _METHODS = {
     ),
     "video.help": (
         "stimma.video.help(topic=None) -> str",
-        "How to build a video from clips with a program; topics 'program' and 'example'.",
+        "Everything about building a video from clips, and the tools to make the parts with.",
     ),
 }
 
