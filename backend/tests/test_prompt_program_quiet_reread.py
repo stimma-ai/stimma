@@ -155,21 +155,26 @@ async def test_a_slot_added_on_the_line_keeps_the_others_read_with_one_small_che
 async def test_the_earlier_readings_serve_while_the_check_runs(model, monkeypatch):
     model.hold = "check"
     first = await _ready(BEFORE)
-    await slots.prepare(AFTER, profile_id="p", shown=first["key"])
-    for _ in range(50):
-        await asyncio.sleep(0.01)
-        if model.checks and model.reads[3:] == ["mug"]:
-            break
-    # The route passes the shown key along; a lookup without it finds the earlier readings too.
-    out = _client(monkeypatch, "p").post("/api/prompt-programs/prepare", json={
-        "tool_id": "t", "prompt": AFTER, "cache_only": True, "key": first["key"]}).json()
-    assert [s["state"] for s in out["slots"]][:2] == ["ready", "ready"] and out["working"]
-    now = await slots.prepare(AFTER, profile_id="p", start=False)
-    assert _states(now)[:2] == ["ready", "ready"] and now["working"]
-    drawn = prep.realize(now, seed=4, profile_id="p")   # a generation meanwhile draws from the earlier pools
-    assert {d.id: d.source for d in drawn.draws}["elderly_african_man"] == "variant"
-    model.go.set()
-    await slots.idle()
+    try:
+        await slots.prepare(AFTER, profile_id="p", shown=first["key"])
+        # The edited prompt classifies ages independently of the held edit check.
+        # Pool draws wait for that classification, even when the readings are ready.
+        async with asyncio.timeout(5):
+            while True:
+                now = await slots.prepare(AFTER, profile_id="p", start=False)
+                if model.checks and model.reads[3:] == ["mug"] and now["ages"] is not None:
+                    break
+                await asyncio.sleep(0.01)
+        # The route passes the shown key along; a lookup without it finds the earlier readings too.
+        out = _client(monkeypatch, "p").post("/api/prompt-programs/prepare", json={
+            "tool_id": "t", "prompt": AFTER, "cache_only": True, "key": first["key"]}).json()
+        assert [s["state"] for s in out["slots"]][:2] == ["ready", "ready"] and out["working"]
+        assert _states(now)[:2] == ["ready", "ready"] and now["working"]
+        drawn = prep.realize(now, seed=4, profile_id="p")   # a generation meanwhile draws from the earlier pools
+        assert {d.id: d.source for d in drawn.draws}["elderly_african_man"] == "variant"
+    finally:
+        model.go.set()
+        await slots.idle()
     assert len(model.checks) == 1 and model.reads[3:] == ["mug"]
 
 
