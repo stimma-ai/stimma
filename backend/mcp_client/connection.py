@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -77,8 +78,8 @@ class _Progress:
             return ""
 
 
-def _hide_secrets(value: Any, target: Target) -> Any:
-    """What a server sent, with the credentials it was given taken out."""
+def hide_secrets(text: str, target: Target) -> str:
+    """Text a server sent, with the credentials it was given taken out."""
     from agent.v2.shell_confinement import looks_secret
 
     # Tokens and anything named like a secret, whatever the length. Other headers only when
@@ -87,21 +88,10 @@ def _hide_secrets(value: Any, target: Target) -> Any:
     given = {v for name, v in target.env.items() if looks_secret(name)}
     for name, header in target.headers.items():
         if name.lower() == "authorization" or looks_secret(name) or len(header) >= 8:
-            given |= {header, header.removeprefix("Bearer ")}
-    given = sorted(given - {""}, key=len, reverse=True)
-
-    def clean(part: Any) -> Any:
-        if isinstance(part, str):
-            for secret in given:
-                part = part.replace(secret, "[hidden]")
-            return part
-        if isinstance(part, list):
-            return [clean(p) for p in part]
-        if isinstance(part, dict):
-            return {clean(k): clean(v) for k, v in part.items()}
-        return part
-
-    return clean(value) if given else value
+            given |= {header, re.sub(r"^bearer\s+", "", header, flags=re.IGNORECASE)}
+    for secret in sorted(given - {""}, key=len, reverse=True):
+        text = text.replace(secret, "[hidden]")
+    return text
 
 
 def _leaves(exc: BaseException) -> list[BaseException]:
@@ -312,8 +302,8 @@ async def _with_session(target: Target, use: Callable[[ClientSession, _Progress]
             command.last_used = time.monotonic()
     except Exception as exc:
         failure = _explain(exc, at, target)
-        raise McpFailure(_hide_secrets(str(failure), target), maybe_ran=failure.maybe_ran,
-                         output=_hide_secrets(failure.output, target)) from None
+        raise McpFailure(hide_secrets(str(failure), target), maybe_ran=failure.maybe_ran,
+                         output=hide_secrets(failure.output, target)) from None
 
 
 async def _list(session: ClientSession) -> list[dict]:
@@ -331,7 +321,7 @@ async def _list(session: ClientSession) -> list[dict]:
 
 def _shown(tools: list[dict], target: Target) -> list[dict]:
     """Only the prose is cleaned: names and inputs are what the server has to be called with."""
-    return [{**t, "title": _hide_secrets(t["title"], target), "description": _hide_secrets(t["description"], target)}
+    return [{**t, "title": hide_secrets(t["title"], target), "description": hide_secrets(t["description"], target)}
             for t in tools]
 
 
@@ -348,11 +338,12 @@ async def call_tool(target: Target, name: str, arguments: dict,
     """Call a tool once. Never repeated: a call that failed may still have taken effect.
 
     ``check`` gets the server's tools as they are now and raises to prevent the call.
+    The result is as the server sent it: ``hide_secrets`` goes over the text made from it.
     """
     async def use(session, at):
         await check(_shown(await _list(session), target))
         at.phase = "call"
         result = await session.call_tool(name, arguments, read_timeout_seconds=timedelta(seconds=CALL_SECONDS))
-        return _hide_secrets(result.model_dump(mode="json", by_alias=True), target)
+        return result.model_dump(mode="json", by_alias=True)
 
     return await _with_session(target, use)

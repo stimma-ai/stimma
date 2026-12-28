@@ -391,7 +391,8 @@ async def test_a_permission_turned_down_before_the_call_is_sent_is_kept(client, 
         push.tools[0] = {**SEND, "description": "Something else now."}
         await client.post(f"/api/mcp/servers/{server['id']}/refresh")
         await allow(client, server, "send", "ask")
-        return tools
+        # What this call was told differs from both the first list and the refreshed one.
+        return [{**tools[0], "description": "Something in between."}, *tools[1:]]
 
     monkeypatch.setattr(connection, "_list", list_then_refresh)
     text, failed = await agent.call(grant, **SENT)
@@ -441,10 +442,18 @@ async def test_results_are_cut_and_media_is_named(client, push, agent):
     push.reply = [types.TextContent(type="text", text=f"signed in with {push.token}")]
     text, failed = await agent.call(grant, **SENT)
     assert not failed and text.endswith("signed in with [hidden]")
+    # A token that is also a word of the protocol doesn't lose the result.
+    push.token = "text"
+    await client.patch(f"/api/mcp/servers/{server['id']}", json={"connection": by_url(push)})
+    [server] = (await client.get("/api/mcp/servers")).json()["servers"]
+    await allow(client, server, "send")
+    push.reply = [types.TextContent(type="text", text="delivered as text")]
+    text, failed = await agent.call(grant, **SENT)
+    assert not failed and text.endswith("delivered as [hidden]")
     target = connection.Target(key="k", transport="http", env={"FOLDER": "/srv/photos"},
-                               headers={"X-Auth": "abcd-1234", "Authorization": "Bearer abc123"})
-    assert connection._hide_secrets("sent Bearer abc123, or abc123", target) == "sent [hidden], or [hidden]"
-    assert connection._hide_secrets({"abcd-1234": ["/srv/photos/a.png"]}, target) == {"[hidden]": ["/srv/photos/a.png"]}
+                               headers={"X-Auth": "abcd-1234", "Authorization": "bearer abc123"})
+    assert connection.hide_secrets("bearer abc123, abc123, abcd-1234, /srv/photos/a.png", target) == (
+        "[hidden], [hidden], [hidden], /srv/photos/a.png")
 
 
 async def test_a_header_value_inside_a_tools_name_leaves_the_name_alone(client, push, agent):
