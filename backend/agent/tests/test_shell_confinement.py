@@ -319,6 +319,40 @@ async def test_timeout_and_cancellation_end_the_whole_command(install):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["cancel", "shutdown"])
+async def test_programs_left_by_a_finished_shell_are_ended(install, how):
+    from agent.v2.tools.bash import stop_running_commands
+
+    beats = install.workspace / "beat"
+    # The shell exits at once; the loop keeps its output open.
+    task = asyncio.create_task(_run(install, "(while true; do echo x >> beat; sleep 0.05; done) &"))
+    while not beats.exists():
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.3)
+    if how == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        stop_running_commands()
+        await asyncio.wait_for(task, 5)
+    await asyncio.sleep(0.2)
+    size = beats.stat().st_size
+    await asyncio.sleep(0.3)
+    assert beats.stat().st_size == size
+
+
+def test_launcher_imports_on_windows():
+    code = (
+        "import ctypes, runpy, sys\n"
+        "def refuse(*a, **k): raise TypeError('no name')\n"
+        "ctypes.CDLL = refuse; sys.platform = 'win32'\n"
+        f"runpy.run_path({confine_exec.__file__!r}, run_name='imported')\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(not (shutil.which("magick") or shutil.which("convert")), reason="ImageMagick is not installed")
 async def test_imagemagick_works(install):
     tool = "magick" if shutil.which("magick") else "convert"

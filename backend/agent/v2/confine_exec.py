@@ -41,7 +41,8 @@ UNAVAILABLE = (
 )
 UNAVAILABLE_EXIT = 126
 
-_libc = ctypes.CDLL(None, use_errno=True)
+# The backend imports this module everywhere; Windows can't load a library by no name.
+_libc = None if sys.platform == "win32" else ctypes.CDLL(None, use_errno=True)
 
 CLONE_NEWNS = 0x00020000
 CLONE_NEWUSER = 0x10000000

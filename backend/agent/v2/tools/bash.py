@@ -26,15 +26,25 @@ def get_shell_runtime_name() -> str:
     return "PowerShell" if is_windows_host() else "bash"
 
 
+# Each command has its own process group, so ending the backend's group misses it.
+_running: set[asyncio.subprocess.Process] = set()
+
+
+def stop_running_commands() -> None:
+    """End every command still running, for when the backend shuts down."""
+    for proc in list(_running):
+        _stop(proc)
+
+
 def _stop(proc: asyncio.subprocess.Process) -> None:
-    """End the shell and the programs it started."""
-    if is_windows_host():
-        proc.kill()
-        return
+    """End the shell and the programs it started, even if the shell itself has exited."""
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        if is_windows_host():
+            proc.kill()
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass  # nothing left to end
 
 
 @tool(
@@ -87,19 +97,22 @@ async def bash(command: str, timeout: int = 120, **kwargs) -> str:
             env=program_environment(),
             start_new_session=not is_windows_host(),
         )
+        _running.add(proc)
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         if proc:
             _stop(proc)
         return f"Error: command timed out after {timeout}s"
     except asyncio.CancelledError:
-        if proc and proc.returncode is None:
+        if proc:
             _stop(proc)
         raise
     except ConfinementUnavailable as e:
         return f"Error: {e}"
     except Exception as e:
         return f"Error running command: {e}"
+    finally:
+        _running.discard(proc)
 
     output = ""
     if stdout:
