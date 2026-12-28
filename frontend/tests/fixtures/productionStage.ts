@@ -25,6 +25,7 @@ const viewed = ref(revisions.value[0])
 const refs = useFlowReferences(1)
 ;(window as any).stage = {
   width, height, referred, saved, showAfter,
+  shown: () => viewed.value.media_id,
   message: () => formatReferencesForMessage(refs.items.value),
   remount: () => { generation.value++ },
 }

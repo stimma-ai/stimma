@@ -57,16 +57,20 @@ DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
-                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot")
+                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot", "adjust", "move",
+                 "place", "opacity", "from_delta", "to_delta")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
-                  "trim_take", "freeze", "speed", "hidden", "slot"},
-    "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden", "slot"},
-    "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden", "slot"},
+                  "trim_take", "freeze", "speed", "hidden", "slot", "adjust", "move"},
+    "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden", "slot", "adjust", "move"},
+    "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden", "slot", "adjust", "move"},
     "card": {"dur_delta", "transition", "hidden"},
-    "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden"},
-    "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden"},
-    "layer_still": {"crop", "frame", "hidden"},
+    "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden", "adjust", "place", "opacity",
+                   "from_delta", "to_delta", "slot"},
+    "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden", "adjust", "place", "opacity",
+                   "from_delta", "to_delta", "slot"},
+    "layer_still": {"crop", "frame", "hidden", "adjust", "place", "opacity",
+                   "from_delta", "to_delta", "slot"},
     "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
                 "color", "font"},
@@ -91,7 +95,8 @@ _KIND_NAMES = {
 #      wrapped words are spread evenly over their lines
 #   4  a shot that ends at a set time keeps that end when its speed is changed, and shows more or less of its clip;
 #      one that makes up for a longer shot before it keeps half a second instead of being squeezed to a flash
-RULES = 4
+#   5  a see-through picture on top stays see-through while it wipes in
+RULES = 5
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
 # The hand edit of the video as a whole, kept beside the knobs: seconds it fades to black at its end.
@@ -102,6 +107,11 @@ SHAPE = "@shape"
 MIN_TEXT = 0.2
 # Seconds left of a shot that makes up for a longer one before it.
 LEAST_LEFT = 0.5
+# How a picture is adjusted, each from -1 to 1 with 0 for as it is, and how a shot moves over its picture.
+ADJUSTMENTS = ("brightness", "contrast", "saturation", "warmth")
+MOVES = ("in", "out", "left", "right")
+MOVE_AMOUNT = 0.15
+MOVE_RANGE = (0.02, 1.0)
 # Seconds a shot goes on after the voice it lasts for, the slowest it plays to reach that, and how
 # long one repeat of the music runs into the next.
 VOICE_AIR = 0.6
@@ -592,6 +602,45 @@ class Production:
         edited.append("frame")
         return frame
 
+    def _placed(self, id, place, crop, take, area, framing):
+        """(area, crop, framing) of a picture on top that was placed by hand: over the whole frame, or with what
+        is seen of it at a center and a width given as fractions of the frame. It may reach past the frame."""
+        plain = {"mode": "fill", "zoom": 1.0, "x": 0.0, "y": 0.0}
+        if place == {"full": True}:
+            return {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)}, crop, plain
+        x, y, w = (_num(place.get(k), f"place {k}", minimum=lo, maximum=hi)
+                   for k, lo, hi in (("x", -1.0, 2.0), ("y", -1.0, 2.0), ("w", 0.02, 4.0)))
+        seen, seen_crop, _ = self._place_picture(crop, take, area, framing)
+        wide = w * self._w
+        high = wide * seen["h"] / seen["w"]
+        return {"x": x * self._w - wide / 2, "y": y * self._h - high / 2, "w": wide, "h": high}, seen_crop, plain
+
+    def _adjusted(self, id, ov, applies, asked, edited):
+        """The picture's adjustments that are not zero, with the hand edit in place of the program's."""
+        asked = _adjust(asked, f"'{id}' adjust")
+        if "adjust" not in ov or "adjust" not in applies or ov["adjust"] is None:
+            return asked, asked
+        try:
+            hand = _adjust(ov["adjust"], "adjust")
+        except ProgramError as e:
+            self._warnings.append(f"'{id}': the hand adjustment was set aside ({e})")
+            return asked, asked
+        edited.append("adjust")
+        return asked, hand
+
+    def _moved(self, id, ov, applies, asked, edited):
+        """How the shot moves over its picture, or None, with the hand edit in place of the program's."""
+        asked = _move(asked, f"'{id}' move")
+        if "move" not in ov or "move" not in applies or ov["move"] is None:
+            return asked, asked
+        try:
+            hand = _move(ov["move"], "move")
+        except ProgramError as e:
+            self._warnings.append(f"'{id}': the hand-set movement was set aside ({e})")
+            return asked, asked
+        edited.append("move")
+        return asked, hand
+
     @staticmethod
     def _keep_faces(take, area, frame, hand):
         """Where a good part of the picture is cut away, cut it around the people in it, unless it was placed by hand."""
@@ -712,7 +761,7 @@ class Production:
         dur = _bmin(want, have / SLOWEST)
         return (a, b), dur, want - dur
 
-    def _picture(self, id, slot, line, ov, *, src, dur, hold, crop, box, fit, role, freeze_for=0.0):
+    def _picture(self, id, slot, line, ov, *, src, dur, hold, crop, box, fit, role, freeze_for=0.0, adjust=None, move=None):
         """Resolve a picture item: what the program asked for, then the hand edits for this id."""
         take = self.take(slot)
         if take.kind == "audio":
@@ -866,11 +915,28 @@ class Production:
         area = {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)} if box is None \
             else self._in_frame(_box(box, f"'{id}' box"))
         framing = self._framing(id, ov, applies, fit, edited)
-        if self._rules >= 3 and take.focus and framing["mode"] == "fill" and crop == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}:
-            self._keep_faces(take, area, framing, ov.get("frame") if isinstance(ov.get("frame"), dict) else {})
+        hand = ov.get("frame") if isinstance(ov.get("frame"), dict) else {}
+        whole = crop == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
+        faces = self._rules >= 3 and take.focus and whole
+        if faces and framing["mode"] == "fill":
+            self._keep_faces(take, area, framing, hand)
+        if "place" in applies and ov.get("place") is not None:
+            try:
+                area, crop, framing = self._placed(id, ov["place"], crop, take, area, framing)
+                edited.append("place")
+                if faces and ov["place"] == {"full": True}:
+                    self._keep_faces(take, area, framing, {})
+            except (AttributeError, ProgramError):
+                self._warnings.append(f"'{id}': where it was placed by hand is not valid and was set aside")
         out_box, out_crop, picture = self._place_picture(crop, take, area, framing)
         d.update(crop=out_crop, box=out_box, area={k: _r(area[k], 2) for k in ("x", "y", "w", "h")},
                  frame=framing, source_crop=dict(crop), picture=picture)
+        for key, (made, now) in (("adjust", self._adjusted(id, ov, applies, adjust, edited)),
+                                 ("move", self._moved(id, ov, applies, move, edited))):
+            if made:
+                base[key] = made
+            if now:
+                d[key] = now
         return d
 
     def _fit_layer(self, d, frames):
@@ -977,7 +1043,8 @@ class Production:
         return self._last_main
 
     def shot(self, id, slot, *, src=None, dur=None, hold=False, crop=None, box=None, fit="fill",
-             transition=None, volume_db=0.0, mute=False, label=None, last=None, level=None, until=None):
+             transition=None, volume_db=0.0, mute=False, label=None, last=None, level=None, until=None, adjust=None,
+             move=None):
         """The next item on the main track. It starts where the previous one ends."""
         line = _caller_line()
         ov = self._claim(id, line)
@@ -1001,7 +1068,7 @@ class Production:
                 played = _bmin(shown, _bmax(1, _bmin(self._fr((b - a) / speed), there)))
                 src, dur, rest = (a, b), None, self._sec(shown - played)
         d = self._picture(id, slot, line, ov, src=src, dur=dur, hold=hold, crop=crop, box=box, fit=fit,
-                          role="shot", freeze_for=rest)
+                          role="shot", freeze_for=rest, adjust=adjust, move=move)
         self._check_keys(id, ov, d["_role"])
         self._sound(d, ov, self._gain(id, self.take(slot), level, volume_db), mute, d["_role"])
         d["_rest"] = rest
@@ -1045,7 +1112,7 @@ class Production:
         return (_bmin(self._fr(i.start) for i in items), _bmax(self._fr(i.end) for i in items))
 
     def layer(self, id, slot, *, over, src=None, dur=None, hold=False, crop=None, box=None, fit="fit", opacity=1.0,
-              label=None):
+              label=None, adjust=None):
         """A second picture above the main track for exactly as long as `over` runs.
 
         The clip plays at its own speed and holds its last frame if it is shorter; dur= retimes
@@ -1053,14 +1120,19 @@ class Production:
         """
         line = _caller_line()
         ov = self._claim(id, line)
+        slot = self._own_slot(ov, slot)
         items = _items_of(over, f"'{id}' over")
         sf, ef = self._span(items)
         if ef - sf < 1:
             raise ProgramError(f"'{id}' would be shown for less than a frame")
         d = self._picture(id, slot, line, ov, src=src, dur=dur, hold=hold, crop=crop, box=box, fit=fit,
-                          role="layer")
+                          role="layer", adjust=adjust)
         self._check_keys(id, ov, d["_role"])
         opacity = _num(opacity, f"'{id}' opacity", minimum=0.0, maximum=1.0)
+        d["base"]["opacity"] = _r(opacity, 4)
+        if ov.get("opacity") is not None:
+            opacity = _bmin(_bmax(_ov_num(ov, "opacity"), 0.0), 1.0)
+            d["edited"].append("opacity")
         d["opacity"] = _r(opacity, 4)
         d["_sf"], d["start"] = sf, self._sec(sf)
         self._fit_layer(d, ef - sf)
@@ -1435,6 +1507,22 @@ class Production:
             d["_sf"], d["_nf"] = sf, ef - sf
             d["start"], d["duration"] = self._sec(sf), self._sec(ef - sf)
 
+    def _time_layers(self):
+        """Give pictures on top the time on screen they were given by hand, within the video."""
+        starts = {m["id"]: m["_sf"] for m in self._items["V1"]}
+        for d in self._items["V2"]:
+            di, do = _ov_num(d["ov"], "from_delta"), _ov_num(d["ov"], "to_delta")
+            if not di and not do:
+                continue
+            least = _bmax(1, self._fr(MIN_TEXT))
+            sf = _bmin(_bmax(d["_sf"] + self._fr(di), 0), _bmax(0, self._cursor - least))
+            ef = _bmin(_bmax(d["_sf"] + d["_nf"] + self._fr(do), sf + least), _bmax(self._cursor, sf + least))
+            d["edited"] += [k for k, v in (("from_delta", di), ("to_delta", do)) if v]
+            if sf != starts.get(d.get("follows"), sf):
+                d["follows"] = None  # it no longer comes in with a shot, nor by its transition
+            d["_sf"], d["start"] = sf, self._sec(sf)
+            self._fit_layer(d, ef - sf)
+
     def _text_joins(self, d):
         """The transitions at the two ends of what a text is shown over: ("in", shot, None), ("out", next shot, shot)."""
         shown = self._items["V1"]
@@ -1489,6 +1577,9 @@ class Production:
         while waiting:
             later = []
             for id, a in waiting:
+                if a.get("kind") == "layer" and a.get("through") is True and any(b.get("kind") in ("shot", "card") for _, b in waiting):
+                    later.append((id, a))  # over the whole video, whatever is still to come
+                    continue
                 lean = a.get("after") if a.get("kind") in ("shot", "card") else a.get("over")
                 if isinstance(lean, str) and lean not in items and any(lean == j for j, _ in waiting if j != id):
                     later.append((id, a))
@@ -1503,7 +1594,7 @@ class Production:
                         items[id] = self._decl[-1]
                         items[id]["added"] = True
             if len(later) == len(waiting):
-                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card")]
+                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card") or (a.get("kind") == "layer" and a.get("through") is True)]
             waiting = later
 
     def _add_one(self, id, a, items):
@@ -1527,6 +1618,12 @@ class Production:
                 for d in self._decl:
                     if piece in (d.get("over") or []):
                         d["over"].append(id)
+        elif kind == "layer":
+            shots = [Item(d) for d in self._items["V1"] if a.get("through") is True or d["id"] == a.get("over")]
+            if shots:  # else what it was shown over is gone, and so is it
+                self.layer(id, a.get("slot"), over=shots, label=a.get("label"))
+                if a.get("through") is True:
+                    self._decl[-1]["through"] = True
         elif kind == "text":
             over = a.get("over")
             if over not in items:
@@ -1810,6 +1907,7 @@ class Production:
         hand = [m["id"] for m in seq] != natural
         self._pieces()
         self._ending()
+        self._time_layers()
         self._time_text()
         self._text_fades()
         ends = [i["_sf"] + i["_nf"] for t in ("V1", "V2", "text") for i in self._items[t]]
@@ -1868,6 +1966,37 @@ class Production:
             "orphans": orphans,
             "warnings": self._warnings,
         }
+
+
+def _adjust(value, what):
+    """{name: -1..1} without what is zero, or None."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or any(k not in ADJUSTMENTS for k in value):
+        raise ProgramError(f"{what} must be a dict with any of {', '.join(ADJUSTMENTS)}, each from -1 to 1, got {value!r}")
+    out = {k: _r(_num(value[k], f"{what} {k}", minimum=-1.0, maximum=1.0), 3) for k in ADJUSTMENTS if value.get(k) is not None}
+    return {k: v for k, v in out.items() if v} or None
+
+
+def _move(value, what):
+    """{"kind", "amount"} of a movement given as a kind, (kind, amount) or that dict; None for none."""
+    kind, amount, span = value, None, None
+    if isinstance(value, dict):
+        kind, amount, span = value.get("kind"), value.get("amount"), value.get("span")
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        kind, amount = value
+    if kind in (None, "none"):
+        return None
+    if kind not in MOVES:
+        raise ProgramError(f"{what} must be one of {', '.join(MOVES)}, or a pair of that and how far (0.02 to 1), got {value!r}")
+    amount = MOVE_AMOUNT if amount is None else _num(amount, f"{what} amount", minimum=MOVE_RANGE[0], maximum=MOVE_RANGE[1])
+    move = {"kind": kind, "amount": _r(amount, 3)}
+    if span is not None:
+        # The stretch of the movement a piece of a split shot goes on with.
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            raise ProgramError(f"{what} span must be two numbers from 0 to 1, got {span!r}")
+        move["span"] = [_r(_num(v, f"{what} span", minimum=0.0, maximum=1.0), 4) for v in span]
+    return move
 
 
 def _is_dark(color):

@@ -288,3 +288,17 @@ test('several shots move together, and a changed caption knows the line it was f
   assert.equal(lineToSay(d, cap('Neighbors dig the beds over')), line)
   assert.equal(lineToSay(d, cap('neighbors dig the beds!')), null)
 })
+
+test('a split shot goes on moving over its picture, in the same colors', () => {
+  const it = clip({ id: 'a', move: { kind: 'in', amount: 0.2 }, adjust: { warmth: 0.3 } } as any)
+  const { id, change } = split(doc([it]), it, it.start + it.duration / 2)
+  const e = change(emptyEdits())
+  assert.deepEqual([e.overrides.a.move, e.overrides[id].move], [{ kind: 'in', amount: 0.2, span: [0, 0.5] }, { kind: 'in', amount: 0.2, span: [0.5, 1] }])
+  assert.deepEqual(e.overrides[id].adjust, { warmth: 0.3 })
+})
+
+test('a clip taken apart at its cuts moves on from piece to piece', () => {
+  const it = clip({ id: 'a', src_in: 0, src_out: 4, duration: 4, media_duration: 4, move: { kind: 'in', amount: 0.2 } } as any)
+  const e = splitAtCuts(doc([it]), it, [1, 3])(emptyEdits())
+  assert.deepEqual(Object.values(e.overrides).flatMap(o => (o.move ? [o.move.span] : [])), [[0, 0.25], [0.25, 0.75], [0.75, 1]])
+})

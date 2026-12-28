@@ -373,7 +373,7 @@ const menuActions = computed(() => {
   const ask = (label: string, text: string) => ({ id: 'ask', label, action: () => { emit('refer', { ...referenceFor(it, props.title), ask: text }) } })
   const retake = it.kind === 'clip' && !it.hold ? [ask('Ask for another take', 'Make another take of this shot, and keep the ones it has.')]
     : it.kind === 'audio' ? [ask('Ask for another take', 'Make another take of this sound, and keep the ones it has.')] : []
-  const trims = it.track === 'V2' ? [] : [
+  const trims = [
     { id: 'trim-start', label: 'Trim start to the playhead', shortcut: 'Q', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('start') },
     { id: 'trim-end', label: 'Trim end to the playhead', shortcut: 'W', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('end') },
   ]
@@ -417,12 +417,13 @@ function openAdd(at: HTMLElement) {
   addedFrom = at
   adding.value = { x: r.left, y: r.top - 8, at }
 }
-function pickClips(accept: 'image' | 'video' | 'audio', done: (mediaIds: number[]) => void) {
-  pickerRef.value?.open(accept, addedFrom && document.contains(addedFrom) ? addedFrom : rootRef.value, done)
+function pickClips(accept: 'image' | 'video' | 'audio', done: (mediaIds: number[]) => void, one = false) {
+  pickerRef.value?.open(accept, addedFrom && document.contains(addedFrom) ? addedFrom : rootRef.value, done, one)
 }
 const addActions = computed(() => [
   ...(session.copied.length ? [{ id: 'paste', label: 'Paste', shortcut: 'Ctrl V', action: () => editor.paste() }] : []),
   { id: 'clips', label: 'Clips and pictures…', action: () => pickClips('image', ids => editor.addClips(ids)) },
+  { id: 'layer', label: 'Picture on top…', action: () => pickClips('image', ids => editor.addLayer(ids[0]), true) },
   { id: 'title', label: 'Title', action: () => editor.addWords('title') },
   { id: 'caption', label: 'Caption', action: () => editor.addWords('caption') },
   { id: 'end', label: editor.state.timeline?.end_fade ? 'No fade at the end' : 'Fade out at the end', action: () => { editor.setEndFade(editor.state.timeline?.end_fade ? 0 : 1); editor.goTo(Math.max(0, (state.timeline?.duration || 0) - 1)) } },

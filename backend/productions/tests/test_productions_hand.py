@@ -392,7 +392,7 @@ async def test_a_video_saved_under_older_rules_keeps_them():
     edits = {"overrides": {"a": {"out_delta": -1.0, "trim_take": "a1"}}, "takes": {"a": "a2"}}
     old, new = await run(edits, rules=1), await run(edits)
     assert (old["rules"], items(old)["a"]["duration"]) == (1, 2.0) and any("set aside" in w for w in old["warnings"])
-    assert (new["rules"], items(new)["a"]["duration"]) == (4, 1.0)
+    assert (new["rules"], items(new)["a"]["duration"]) == (5, 1.0)
 
 
 async def test_words_never_show_through_each_other_at_a_dissolve():
@@ -812,3 +812,45 @@ async def test_music_changes_where_a_shot_begins():
     assert await spans({}) == [(0.0, 4.8), (4.0, 12.0)]
     # With the shots before it trimmed, the change goes along.
     assert await spans({"overrides": {"a": {"out_delta": -2.0, "trim_take": "a1"}}}) == [(0.0, 2.8), (2.0, 10.0)]
+
+
+async def test_a_picture_on_top_is_added_placed_and_timed_by_hand():
+    logo = {"kind": "still", "takes": [take("l1", 9, width=200, height=100, duration=None)]}
+    slots = {**SLOTS, "logo": logo}
+    body = 'p.shot("a", "a", src=(0, 2))\np.shot("b", "b", src=(0, 2), transition=("dissolve", 0.5))\np.shot("c", "a", src=(0, 1))'
+    w, h = 1280, 720
+
+    async def top(added, order=None, more=None, **ov):
+        edits = {"added": {"top": {"kind": "layer", "slot": "logo", **added}, **(more or {})}, "overrides": {"top": ov}}
+        tl = await run({**edits, **({"order": order} if order else {})}, program(body), slots=slots)
+        assert not tl["warnings"]
+        return items(tl).get("top")
+
+    it = await top({"over": "b"}, place={"x": 0.8, "y": 0.2, "w": 0.25}, opacity=0.5)
+    # In its own shape, a quarter of the frame wide, for as long as its shot and in with its transition.
+    assert it["area"] == {"x": 0.8 * w - 160, "y": 0.2 * h - 80, "w": 320.0, "h": 160.0} and it["opacity"] == 0.5
+    assert (it["start"], it["duration"], it["follows"]) == (1.5, 2.0, "b")
+    # The whole frame, and later than its shot: then it cuts in.
+    it = await top({"over": "b"}, place={"full": True}, from_delta=0.5, to_delta=-0.5)
+    assert (it["box"]["w"], it["box"]["h"], it["start"], it["duration"], it["follows"]) == (w, h, 2.0, 1.0, None)
+    # Over the whole video, whatever the order and what is added to it.
+    assert (await top({"through": True}))["duration"] == 4.5
+    assert (await top({"through": True}, order=["c", "a", "b"]))["duration"] == 4.5
+    extra = {"x": {"kind": "shot", "slot": "a", "src": [0, 1], "after": "c"}}
+    assert (await top({"through": True}, more=extra))["duration"] == 5.5
+    assert (await top({"through": True}))["through"] is True
+    # One the program zoomed into keeps what is seen of it.
+    zoomed = program('a = p.shot("a", "a", src=(0, 2))\np.layer("pip", "b", over=a, box={"x": 0, "y": 0, "w": 320, "h": 320})')
+    ov = {"frame": {"mode": "fit", "zoom": 2.0}}
+    seen = items(await run({"overrides": {"pip": ov}}, zoomed))["pip"]
+    moved = items(await run({"overrides": {"pip": {**ov, "place": {"x": 0.5, "y": 0.5, "w": 0.25}}}}, zoomed))["pip"]
+    assert moved["crop"] == seen["crop"] and moved["box"]["w"] == 320 and moved["box"]["h"] == pytest.approx(320 * seen["box"]["h"] / seen["box"]["w"], abs=0.1)
+    # Nor are two that wait for each other.
+    ring = {"added": {i: {"kind": "layer", "slot": "logo", "over": o} for i, o in (("x", "y"), ("y", "x"))}}
+    assert "x" not in items(await run(ring, program(body), slots=slots))
+    # A field that is not a shot's is no reason to wait for it forever.
+    odd = {"added": {"x": {"kind": "shot", "slot": "a", "after": "a", "through": True}}}
+    assert "x" in items(await run(odd, program(body), slots=slots))
+    # Its shot taken out, it goes too.
+    gone = await run({"added": {"top": {"kind": "layer", "slot": "logo", "over": "b"}}, "overrides": {"b": {"hidden": True}}}, program(body), slots=slots)
+    assert "top" not in items(gone)

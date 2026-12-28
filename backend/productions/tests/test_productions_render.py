@@ -308,3 +308,77 @@ async def test_clip_sound_follows_speed_and_is_silent_during_a_freeze(media, tmp
     assert _peak_db(out, 0.2, 1.8) > -19.5
     assert _peak_db(out, 2.1, 2.9) < -60
     assert _peak_db(out, 3.1, 3.9) > -19.5
+
+
+def _shots(tl):
+    return next(t for t in tl["tracks"] if t["id"] == "V1")["items"]
+
+
+async def test_a_shot_moves_over_its_picture_from_its_first_frame_to_its_last(media, tmp_path):
+    body = """
+    p.shot("pan", "quad", dur=1, move=("right", 1.0))
+    p.shot("in", "quad", dur=1, box={"x": 0, "y": 0, "w": 90, "h": 90}, move=("in", 1.0))
+    p.shot("clip", "blue", src=(0, 1), move="out")
+"""
+    tl, result, out = await _render(media, tmp_path, body)
+    assert [i.get("move") for i in _shots(tl)] == [
+        {"kind": "right", "amount": 1.0}, {"kind": "in", "amount": 1.0}, {"kind": "out", "amount": 0.15}]
+    f = _frames(out)
+    assert len(f) == 3 * FPS
+    left, right = 10, W - 11
+    # The view starts at the left half of the picture and ends at the right half.
+    assert near(px(f, 0, left, 10), (255, 0, 0)) and near(px(f, 0, right - 20, 10), (255, 0, 0))
+    assert near(px(f, FPS - 1, left + 20, 10), (0, 255, 0)) and near(px(f, FPS - 1, right, 10), (0, 255, 0))
+    # It moves inside its own area, and what is beside that stays the background.
+    assert near(px(f, FPS, 40, 5), (255, 0, 0)) and near(px(f, 2 * FPS - 1, 40, 5), (255, 0, 0))
+    assert near(px(f, 2 * FPS - 1, 130, 45), (0x20, 0x20, 0x20))
+    assert near(px(f, 2 * FPS + 3, 80, 45), (0, 0, 255))
+
+
+async def test_a_picture_is_adjusted_and_what_is_beside_it_is_not(media, tmp_path):
+    body = """
+    p.shot("gray", "red", src=(0, 1), adjust={"saturation": -1})
+    p.shot("warm", "quad", dur=1, fit="fit", adjust={"warmth": -1, "brightness": -0.5})
+"""
+    tl, result, out = await _render(media, tmp_path, body, {"overrides": {"gray": {"adjust": {"saturation": -1, "contrast": 0.5}}}})
+    it = {i["id"]: i for i in _shots(tl)}
+    assert it["gray"]["adjust"] == {"contrast": 0.5, "saturation": -1.0} and "adjust" in it["gray"]["edited"]
+    f = _frames(out)
+    want = 0.213 * 255  # contrast pushes red up and the rest to nothing, which is then made gray
+    assert near(px(f, 3, 80, 45), (want, want, want))
+    # White, darker by a quarter and colder; the bars beside the picture stay as they are.
+    white = 255 * 0.75
+    assert near(px(f, FPS + 3, 200, 150), (white * 0.85, white, min(255, white * 1.15)))
+    assert near(px(f, FPS + 3, 5, 45), (0x20, 0x20, 0x20))
+
+
+async def test_a_wrong_hand_adjustment_or_movement_is_set_aside():
+    src = "@production(width=160, height=90, fps=24)\ndef build(p):\n    p.shot('a', 'quad', dur=1, move='in')\n"
+    tl = await run_program(program_source=src, slots=SLOTS, edits={"overrides": {"a": {"adjust": {"glow": 1}, "move": {"kind": "none"}}}})
+    a = _shots(tl)[0]
+    assert "adjust" not in a and "move" not in a and a["base"]["move"] == {"kind": "in", "amount": 0.15}
+    assert any("adjustment was set aside" in w for w in tl["warnings"])
+
+
+async def test_a_picture_put_on_top_by_hand_is_where_and_when_it_was_put(media, tmp_path):
+    edits = {"added": {"top": {"kind": "layer", "slot": "quad", "over": "a"}},
+             "overrides": {"top": {"place": {"x": 0.5, "y": 0.5, "w": 0.25}, "from_delta": 0.5, "opacity": 0.5}}}
+    _, _, out = await _render(media, tmp_path, '    p.shot("a", "blue", src=(0, 1))\n', edits)
+    f = _frames(out)
+    assert near(px(f, 6, 140, 70), (0, 0, 255)) and near(px(f, 18, 140, 70), (127, 0, 127), 20)
+    assert near(px(f, 18, 115, 70), (0, 0, 255))  # 80 pixels wide around the middle
+
+
+async def test_a_see_through_picture_stays_so_while_it_wipes_in(media, tmp_path):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red@0.0:s=100x100,format=rgba", "-frames:v", "1",
+                    str(media / "clear.png")], check=True)
+    slots = {**SLOTS, "clear": {"kind": "still", "takes": [_take("c", 9, duration=None, width=100, height=100, fps=None, has_audio=False)]}}
+    src = (f'@production(width={W}, height={H}, fps={FPS})\ndef build(p):\n    p.shot("a", "red", src=(0, 1))\n'
+           '    b = p.shot("b", "blue", src=(0, 2), transition=("wipe", 1))\n    p.layer("logo", "clear", over=b)\n')
+    # In a video saved before, too, when it was put there or moved by hand since.
+    for rules, edits in ((None, {}), (4, {"overrides": {"logo": {"place": {"x": 0.5, "y": 0.5, "w": 0.5}}}})):
+        tl = await run_program(program_source=src, slots=slots, edits=edits, rules=rules)
+        out = tmp_path / "wipe.mp4"
+        await render_timeline(tl, media_paths={**_paths(media), 9: media / "clear.png"}, text_dir=tmp_path, out_path=out)
+        f = _frames(out)
+        assert near(px(f, 12, 110, 90), (0, 0, 255)) and near(px(f, 30, 160, 90), (0, 0, 255))

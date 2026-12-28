@@ -60,7 +60,7 @@ import Button from '../components/ui/Button.vue'
 import IconButton from '../components/ui/IconButton.vue'
 import OverflowButton from '../components/ui/OverflowButton.vue'
 import { MediaImage } from '../components/media'
-import { formatDb, formatSeconds, isFixedLength, isSpoken, itemChanges, itemLabel, lineToSay, manyLabel, rowsOf, transitionOf } from './timeline'
+import { formatDb, formatSeconds, isFixedLength, isLayer, isSpoken, isWholeFrame, itemChanges, itemLabel, lineToSay, manyLabel, rowsOf, transitionOf } from './timeline'
 import { kindOf } from './kind'
 import WordsField from './WordsField.vue'
 import SpokenField from './SpokenField.vue'
@@ -110,11 +110,13 @@ const values = computed(() => {
     if (at > 0 || many.value) out.push({ group: 'transition', label: 'Transition', value: KINDS[transitionOf(editor.selectedItems.value.find(t => t.id !== main[0]?.id) || i).kind], changed: changed.has('transition') })
     if (i.kind === 'clip' && !isFixedLength(i)) out.push({ group: 'timing', label: 'Speed', value: `${Math.round((i.speed || 1) * 100) / 100}×`, changed: changed.has('speed') })
   }
-  if (i.kind === 'clip' || i.kind === 'still') {
+  if (isLayer(i)) out.push({ group: 'picture', label: 'Place', value: isWholeFrame(i) ? 'Whole frame' : 'On top', changed: changed.has('position') || changed.has('opacity') })
+  else if (i.kind === 'clip' || i.kind === 'still') {
     const f = (i as VisualItem).frame || {}
     const zoom = Number(f.zoom) || 1
-    out.push({ group: 'picture', label: 'Framing', value: `${f.mode === 'fit' ? 'Fit' : 'Fill'}${zoom > 1 ? ` ${Math.round(zoom * 100) / 100}×` : ''}`, changed: changed.has('framing') })
+    out.push({ group: 'picture', label: 'Framing', value: `${f.mode === 'fit' ? 'Fit' : 'Fill'}${zoom > 1 ? ` ${Math.round(zoom * 100) / 100}×` : ''}`, changed: changed.has('framing') || changed.has('move') })
   }
+  if (i.kind === 'clip' || i.kind === 'still') out.push({ group: 'color', label: 'Color', value: i.adjust ? 'Adjusted' : 'As is', changed: changed.has('color') })
   if (i.kind === 'audio') out.push({ group: 'sound', label: 'Volume', value: formatDb(i.gain_db || 0), changed: changed.has('volume') || changed.has('fade') })
   else if (i.kind === 'clip' && i.has_audio && !i.hold) out.push({ group: 'sound', label: 'Volume', value: i.mute ? 'Muted' : formatDb(i.volume_db || 0), changed: changed.has('volume') || changed.has('mute') })
   return out

@@ -148,7 +148,7 @@ class _Graph:
 
 
 def _alpha_fx(g: _Graph, src: str, kind: str, duration: float, offset: float, vx: int, vw: int, vh: int,
-              length: float) -> str:
+              length: float, keep_alpha: bool = False) -> str:
     """Apply a dissolve (fade) or wipe (reveal) to a yuva stream that starts at local time 0.
 
     `offset` is when the transition starts in the stream's own time (a layer that starts before
@@ -162,12 +162,19 @@ def _alpha_fx(g: _Graph, src: str, kind: str, duration: float, offset: float, vx
         return out
     # Wipe: a mask strip [white | black] slides so the opaque part ends at p * frame width.
     W, F = g.width, g.fps
-    mlen = min(length, offset + duration + 2.0 / F)
+    mlen = length if keep_alpha else min(length, offset + duration + 2.0 / F)
     m1, m2, mask = g.label("mw"), g.label("mb"), g.label("mask")
     g.chains.append(f"color=c=white:s={W}x{vh}:r={_f(F)}:d={_f(mlen)},format=gray[{m1}]")
     g.chains.append(f"color=c=black:s={W}x{vh}:r={_f(F)}:d={_f(mlen)},format=gray[{m2}]")
     p = f"min(1\\,max(0\\,(t-{_f(offset)})/{_f(duration)}))"
     g.chains.append(f"[{m1}][{m2}]hstack=inputs=2,crop=w={vw}:h={vh}:x='{W}*(1-{p})+{vx}':y=0[{mask}]")
+    if keep_alpha:
+        # What is see-through in the picture stays so inside the wipe.
+        pic, own, alpha, both = (g.label(n) for n in ("pic", "own", "alpha", "both"))
+        g.chains.append(f"[{src}]split[{pic}][{own}]")
+        g.chains.append(f"[{own}]alphaextract,format=gray[{alpha}]")
+        g.chains.append(f"[{alpha}][{mask}]blend=all_mode=multiply:shortest=1[{both}]")
+        src, mask = pic, both
     g.chains.append(f"[{src}][{mask}]alphamerge[{out}]")
     return out
 
@@ -207,6 +214,40 @@ def _source_frames(g: _Graph, item: dict, path: Path, frames: int) -> tuple[int,
     return idx, timing, preroll
 
 
+def _adjust_fx(adjust: dict | None) -> str:
+    """Filters for a picture's adjustments. The player does the same with CSS filters (see `adjustFilter`)."""
+    if not adjust:
+        return ""
+    b, c, s, w = (float(adjust.get(k) or 0.0) for k in ("brightness", "contrast", "saturation", "warmth"))
+    steps = ["format=gbrap"]
+    if b or c:
+        gain, slope = 1 + b / 2, 1 + c / 2
+        curve = f"clip((clip(val*{_f(gain)}\\,0\\,255)-127.5)*{_f(slope)}+127.5\\,0\\,255)"
+        steps.append(f"lutrgb=r='{curve}':g='{curve}':b='{curve}'")
+    if s:
+        k = 1 + s
+        luma = (0.213, 0.715, 0.072)
+        rows = [[lu * (1 - k) + (k if i == j else 0.0) for j, lu in enumerate(luma)] for i in range(3)]
+        steps.append("colorchannelmixer=" + ":".join(
+            f"{o}{i}={_f(rows[r][j])}" for r, o in enumerate("rgb") for j, i in enumerate("rgb")))
+    if w:
+        steps.append(f"lutrgb=r='clip(val*{_f(1 + 0.15 * w)}\\,0\\,255)':b='clip(val*{_f(1 - 0.15 * w)}\\,0\\,255)'")
+    return "," + ",".join(steps) + ",format=yuva444p"
+
+
+def _move_fx(move: dict, frames: int, vw: int, vh: int) -> str:
+    """Filters that move over a picture drawn larger than the `vw` by `vh` it is seen in (see `movedView`)."""
+    far = 1 + float(move["amount"])
+    a, b = move.get("span") or (0.0, 1.0)
+    p = f"({_f(a)}+{_f(b - a)}*min(1\\,(on-1)/{max(1, frames - 1)}))"
+    zoom = {"in": f"(1+{_f(far - 1)}*{p})", "out": f"({_f(far)}-{_f(far - 1)}*{p})"}.get(move["kind"], _f(far))
+    x = {"left": f"(1-{p})", "right": p}.get(move["kind"], "0.5")
+    left, top, size = f"(1-1/{zoom})*{x}", f"(1-1/{zoom})*0.5", f"1/{zoom}"
+    xs, ys = (f"W*{left}", f"W*({left}+{size})"), (f"H*{top}", f"H*({top}+{size})")
+    corners = ":".join(f"x{n}='{xs[n % 2]}':y{n}='{ys[n // 2]}'" for n in range(4))
+    return f",perspective={corners}:eval=frame:interpolation=cubic,scale={vw}:{vh}:flags=bicubic,setsar=1"
+
+
 def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, background: str,
                     fx: tuple[str, float, float]) -> tuple[str, int, int] | None:
     """A stream of the item's picture with timestamps on the timeline, and where it overlays."""
@@ -222,10 +263,14 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
     hold = bool(item.get("hold")) or still
     # Crop in 4:4:4, so the edges land where the player puts them (no half chroma sample shift).
     cx, cy, cw, ch = (_f(crop[k]) for k in ("x", "y", "w", "h"))
+    move = item.get("move") if frames > 1 else None
+    # A picture that is moved over is drawn as large as it gets, so it stays sharp up close.
+    far = 1 + float(move["amount"]) if move else 1.0
+    moving = _move_fx(move, frames, vw, vh) if move else ""
     geometry = (f"format=yuva444p,crop=w='max(1\\,min(iw-round(iw*{cx})\\,round(iw*{cw})))'"
                 f":h='max(1\\,min(ih-round(ih*{cy})\\,round(ih*{ch})))'"
                 f":x='round(iw*{cx})':y='round(ih*{cy})':exact=1,"
-                f"scale={vw}:{vh}:flags=bicubic,setsar=1")
+                f"scale={round(vw * far)}:{round(vh * far)}:flags=bicubic,setsar=1{_adjust_fx(item.get('adjust'))}")
     if hold:
         pic = g.label("pic")
         if still:
@@ -234,7 +279,18 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
         else:
             idx, timing, _ = _source_frames(g, item, path, frames)
             g.chains.append(f"[{idx}:v]{timing},{geometry}[{pic}]")
-        if full_frame:
+        if move:
+            looped, seen = g.label("loop"), g.label("seen")
+            g.chains.append(f"[{pic}]loop=loop={frames - 1}:size=1:start=0,setpts=N/({_f(F)}*TB),"
+                            f"trim=end_frame={frames}{moving}[{seen}]")
+            pic, ox, oy = seen, vx, vy
+            if full_frame:
+                bg = g.label("bg")
+                g.chains.append(f"color=c={background}:s={W}x{H}:r={_f(F)}:d={_f(D)},format=yuva444p[{bg}]")
+                g.chains.append(f"[{bg}][{pic}]overlay=x={vx}:y={vy}:format=yuv444,"
+                                f"trim=end_frame={frames},format=yuva444p[{looped}]")
+                pic, ox, oy = looped, 0, 0
+        elif full_frame:
             bg, flat = g.label("bg"), g.label("flat")
             g.chains.append(f"color=c={background}:s={W}x{H}:r={_f(F)}:d=1,format=yuva444p[{bg}]")
             g.chains.append(f"[{bg}][{pic}]overlay=x={vx}:y={vy}:format=yuv444:shortest=1,"
@@ -242,10 +298,11 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
             pic, ox, oy = flat, 0, 0
         else:
             ox, oy = vx, vy
-        looped = g.label("loop")
-        g.chains.append(f"[{pic}]loop=loop={frames - 1}:size=1:start=0,setpts=N/({_f(F)}*TB),"
-                        f"trim=end_frame={frames}[{looped}]")
-        stream = looped
+        stream = pic
+        if not move:
+            stream = g.label("loop")
+            g.chains.append(f"[{pic}]loop=loop={frames - 1}:size=1:start=0,setpts=N/({_f(F)}*TB),"
+                            f"trim=end_frame={frames}[{stream}]")
     else:
         idx, timing, preroll = _source_frames(g, item, path, frames)
         g.item_inputs[item["id"]] = (idx, path, preroll)
@@ -254,14 +311,16 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
         if full_frame and (vx, vy, vw, vh) != (0, 0, W, H):
             pad = f",pad={W}:{H}:{vx}:{vy}:color={background}"
         g.chains.append(
-            f"[{idx}:v]{timing},{geometry}{pad},"
-            f"tpad=stop_mode=clone:stop_duration={_f(D + 1.0 / F)},trim=end_frame={frames}[{clip}]")
+            f"[{idx}:v]{timing},{geometry},"
+            f"tpad=stop_mode=clone:stop_duration={_f(D + 1.0 / F)},trim=end_frame={frames}{moving}{pad}[{clip}]")
         stream = clip
         ox, oy = (0, 0) if full_frame else (vx, vy)
     if full_frame:
         vx, vw, vh = 0, W, H
     kind, tdur, offset = fx
-    stream = _alpha_fx(g, stream, kind, tdur, offset, vx, vw, vh, D)
+    # A layer nobody touched looks as it did under the rules its video was saved with.
+    by_hand = item.get("added") or (item.get("ov") or {}).get("place")
+    stream = _alpha_fx(g, stream, kind, tdur, offset, vx, vw, vh, D, keep_alpha=not full_frame and bool(g.rules >= 5 or by_hand))
     # After the transition: a wipe's mask replaces alpha, opacity scales whatever alpha is left.
     opacity = float(item.get("opacity", 1.0))
     if opacity < 1.0 - EPS:
@@ -405,6 +464,7 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
     frames = max(1, round(float(timeline.get("duration") or 0.0) * F))
     g = _Graph(W, H, F, frames)
     g.channels = channels
+    g.rules = int(timeline.get("rules") or 1)
     background = _hex(timeline.get("background"))
     D = g.duration
     half_frame = 0.5 / F

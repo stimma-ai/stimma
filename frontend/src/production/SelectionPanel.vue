@@ -99,8 +99,24 @@
           <div v-else-if="noRoom" class="text-xs text-content-tertiary" data-testid="production-shortened">The shots around it are too short for a {{ noRoom }}.</div>
         </div>
 
+        <!-- Where a picture on top is, and when -->
+        <div v-if="shows('picture') && !many && layer" class="space-y-1" data-testid="production-layer">
+          <div :class="HEAD">
+            <span>Place</span>
+            <ResetButton :shown="hasChange('position') && !layer.added" what="Place" @reset="undo('position')" />
+          </div>
+          <div class="grid grid-cols-3 gap-1.5" role="group" aria-label="Place">
+            <button v-for="c in PLACES" :key="c.value" type="button" :class="[CHOICE, 'bg-overlay-subtle text-content-secondary hover:text-content']" @click="setPlace(c.value)">{{ c.label }}</button>
+          </div>
+          <InspectorRow v-if="layerWidth != null" label="Size" ratio :value="layerWidth" :min="3" :max="200" :step="1" :format="formatPercent" @update="setLayerWidth" />
+          <InspectorRow label="Opacity" :value="Math.round((layer.opacity ?? 1) * 100)" :min="0" :max="100" :step="1" :format="formatPercent" :changed="hasChange('opacity')" @update="setKey('opacity', round2($event / 100))" @reset="undo('opacity')" />
+          <InspectorRow v-if="layer.added" label="Shown over">
+            <SegmentedControl :model-value="layer.through ? 'all' : 'one'" :options="SPANS" aria-label="Shown over" @update:model-value="($event === 'all') !== !!layer!.through && editor.layerThrough(layer!.id, $event === 'all')" />
+          </InspectorRow>
+        </div>
+
         <!-- Picture -->
-        <div v-if="shows('picture') && isPicture" data-testid="production-picture">
+        <div v-if="shows('picture') && isPicture && !layer" data-testid="production-picture">
           <div :class="HEAD">
             <span>Picture</span>
             <ResetButton :shown="hasChange('framing')" what="Framing" @reset="undo('framing')" />
@@ -109,6 +125,26 @@
             <SegmentedControl :model-value="framing.mode" :options="FRAMINGS" aria-label="Framing" @update:model-value="setFrame({ mode: $event as 'fit' | 'fill' })" />
           </InspectorRow>
           <InspectorRow label="Zoom" ratio :value="framing.zoom" :min="1" :max="8" :step="0.05" :format="formatTimes" :default-value="1" @update="setFrame({ zoom: round2($event) })" />
+          <template v-if="onMain">
+            <div :class="HEAD" class="!mt-2">
+              <span>Movement</span>
+              <ResetButton :shown="hasChange('move')" what="Movement" @reset="undo('move')" />
+            </div>
+            <div class="grid grid-cols-3 gap-1.5" role="group" aria-label="Movement">
+              <button v-for="m in MOVES" :key="m.value" type="button" :class="[CHOICE, move.kind === m.value ? 'bg-selection/15 text-content' : 'bg-overlay-subtle text-content-secondary hover:text-content']" :aria-pressed="move.kind === m.value" @click="setMove({ kind: m.value })">{{ m.label }}</button>
+            </div>
+            <InspectorRow v-if="move.kind !== 'none'" label="How far" :value="Math.round(move.amount * 100)" :min="2" :max="100" :step="1" :format="v => `${Math.round(v)}%`" :default-value="15" @update="setMove({ amount: round2($event / 100) })" />
+          </template>
+        </div>
+
+        <!-- Color -->
+        <div v-if="shows('color') && isPicture" data-testid="production-color">
+          <div :class="HEAD">
+            <span>Color</span>
+            <ResetButton :shown="hasChange('color')" what="Color" @reset="undo('color')" />
+          </div>
+          <InspectorRow v-for="a in ADJUSTMENTS" :key="a.key" :label="a.label" :value="Math.round((adjust[a.key] || 0) * 100)" :min="-100" :max="100" :step="1" :format="v => (v > 0 ? `+${Math.round(v)}` : String(Math.round(v)))" :default-value="0" @update="setAdjust(a.key, $event / 100)" />
+          <Button v-if="!many && onMain && colorsDiffer" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-color-all" @click="colorAll">Use for all shots</Button>
         </div>
 
         <div v-if="shows('words') && !many && it.kind === 'audio' && isSpoken(it)" class="space-y-1">
@@ -155,13 +191,13 @@ import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
-import type { Edits, Framing, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
+import type { Adjust, Edits, Framing, Move, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
+  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, isWholeFrame, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, layerRect, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
-import { repeatsToEnd, unlikeTexts } from './adding'
+import { cornerPlace, repeatsToEnd, unlikeTexts } from './adding'
 import { useEditor } from './useProductionEditor'
 
 const props = defineProps<{
@@ -185,6 +221,33 @@ const TRANSITIONS = [
   { value: 'wipe', label: 'Wipe' },
   { value: 'dip', label: 'Dip' },
 ]
+const MOVES = [
+  { value: 'none', label: 'None' },
+  { value: 'in', label: 'Zoom in' },
+  { value: 'out', label: 'Zoom out' },
+  { value: 'left', label: 'Pan left' },
+  { value: 'right', label: 'Pan right' },
+] as const
+const ADJUSTMENTS = [
+  { key: 'brightness', label: 'Brightness' },
+  { key: 'contrast', label: 'Contrast' },
+  { key: 'saturation', label: 'Saturation' },
+  { key: 'warmth', label: 'Warmth' },
+] as const
+const PLACES = [
+  { value: 'top-left', label: 'Top left' },
+  { value: 'top-right', label: 'Top right' },
+  { value: 'full', label: 'Whole frame' },
+  { value: 'bottom-left', label: 'Bottom left' },
+  { value: 'bottom-right', label: 'Bottom right' },
+  { value: 'center', label: 'Center' },
+] as const
+const SPANS = [
+  { value: 'one', label: 'This shot' },
+  { value: 'all', label: 'Whole video' },
+]
+const formatPercent = (v: number) => `${Math.round(v)}%`
+const CHOICE = 'h-7 truncate rounded-md px-2 text-xs transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-11'
 const FRAMINGS = [
   { value: 'fill', label: 'Fill' },
   { value: 'fit', label: 'Fit' },
@@ -343,6 +406,45 @@ function undoSpeed() {
 function setFrame(change: Framing) {
   editAll((e, i) => setOverride(e, i.id, 'frame', { ...((i as VisualItem).ov?.frame || {}), ...change }),
     { group: `frame:${Object.keys(change).join()}`, fits: i => i.kind === 'clip' || i.kind === 'still' })
+}
+
+const move = computed(() => ({ kind: 'none' as Move['kind'], amount: MOVE_AMOUNT, ...((it.value as VisualItem | null)?.move || {}) }))
+function setMove(change: Partial<Move>) {
+  editAll((e, i) => {
+    const now = (i as VisualItem).move
+    const next: Move = { kind: 'none', ...now, ...change }
+    return setOverride(e, i.id, 'move', next.kind === 'none' ? { kind: 'none' } : next)
+  }, { group: 'amount' in change ? 'move' : undefined, fits: i => i.track === 'V1' && isPictureItem(i) })
+}
+
+const layer = computed(() => (isLayer(it.value) ? it.value : null))
+/** Its width in the frame; none while it fills all of it. */
+const layerWidth = computed(() => {
+  const i = layer.value
+  const r = i && layerRect(i)
+  return r && state.timeline && !isWholeFrame(i) ? round2((r.w / state.timeline.width) * 100) : null
+})
+function setPlace(where: typeof PLACES[number]['value']) {
+  if (layer.value && state.timeline) setKey('place', where === 'full' ? { full: true } : cornerPlace(state.timeline, layer.value, where))
+}
+function setLayerWidth(percent: number) {
+  const r = layer.value && layerRect(layer.value)
+  const d = state.timeline
+  if (r && d) setKey('place', { x: round4((r.x + r.w / 2) / d.width), y: round4((r.y + r.h / 2) / d.height), w: round4(percent / 100) })
+}
+const round4 = (v: number) => Math.round(v * 1e4) / 1e4
+const isPictureItem = (i: TimelineItem): i is VisualItem => i.kind === 'clip' || i.kind === 'still'
+const adjust = computed<Adjust>(() => (it.value as VisualItem | null)?.adjust || {})
+const withAdjust = (e: Edits, i: TimelineItem, now: Adjust) =>
+  setOverride(e, i.id, 'adjust', Object.fromEntries(Object.entries(now).filter(([, v]) => v)) as Adjust)
+function setAdjust(key: keyof Adjust, value: number) {
+  editAll((e, i) => withAdjust(e, i, { ...(i as VisualItem).adjust, [key]: round2(value) }), { group: `adjust:${key}`, fits: isPictureItem })
+}
+const sameAdjust = (a?: Adjust | null, b?: Adjust | null) => ADJUSTMENTS.every(({ key }) => (a?.[key] || 0) === (b?.[key] || 0))
+const colorsDiffer = computed(() => main.value.some(m => isPictureItem(m) && !sameAdjust(m.adjust, adjust.value)))
+function colorAll() {
+  const want = adjust.value
+  editor.edit(e => main.value.filter(isPictureItem).filter(m => !sameAdjust(m.adjust, want)).reduce((next, m) => withAdjust(next, m, want), e))
 }
 
 function setTransition(kind: Transition['kind'], duration?: number) {

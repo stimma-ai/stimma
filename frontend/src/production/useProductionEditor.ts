@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, isBed, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
+import { allItems, frameFloor, holdsTime, isBed, isLayer, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -449,7 +449,7 @@ export function createProductionEditor(opts: EditorOptions) {
   /** Which ends of the selected part could come to the playhead: it has to stand well inside. */
   const trimmable = computed(() => {
     const it = selectedItem.value
-    if (!it || !state.timeline || it.track === 'V2') return false
+    if (!it || !state.timeline) return false
     const least = Math.min(adding.LEAST, it.duration / 2)
     return state.t - it.start >= least - 1e-6 && itemEnd(it) - state.t >= least - 1e-6
   })
@@ -464,7 +464,7 @@ export function createProductionEditor(opts: EditorOptions) {
     const dt = side === 'start' ? at - it.start : at - itemEnd(it)
     const onMain = rowsOf(doc).main.some(m => m.id === it.id)
     const edits = onMain ? planTrim(it, side, dt, doc.fps).edits
-      : it.kind === 'text' ? planTextTrim(it, side, dt, doc.fps, doc.duration).edits
+      : it.kind === 'text' || isLayer(it) ? planTextTrim(it, side, dt, doc.fps, doc.duration).edits
       : planSoundTrim(it as AudioItem, side, dt, doc.fps).edits
     const ov = (it.ov || {}) as Record<string, unknown>
     edit(e => Object.entries(edits).reduce((next, [key, value]) =>
@@ -520,6 +520,20 @@ export function createProductionEditor(opts: EditorOptions) {
     const made = adding.addClips(mediaIds, behind)
     // With the order set by hand, a new shot follows the one it was put behind there too.
     editAndSelect(made.change, made.ids[0])
+  }
+
+  /** Put a picture or clip on top of the shot at the playhead. */
+  function addLayer(mediaId: number) {
+    const over = shotAtPlayhead()
+    if (!over || !mediaId) return
+    const made = adding.addLayer(mediaId, over.id)
+    editAndSelect(made.change, made.id)
+  }
+
+  /** Show a picture on top that was put in by hand over the whole video, or over the shot at the playhead. */
+  function layerThrough(id: string, through: boolean) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (isLayer(it)) edit(adding.layerThrough(it, through, shotAtPlayhead()?.id ?? null), { reveal: id })
   }
 
   function addWords(style: 'title' | 'caption') {
@@ -733,7 +747,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addWords, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

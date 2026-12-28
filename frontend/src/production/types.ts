@@ -15,6 +15,15 @@ export interface Transition {
 /** How a picture sits in its area: fit or fill, zoomed up, moved within the slack (-1..1). */
 export interface Framing { mode?: 'fit' | 'fill'; zoom?: number; x?: number; y?: number }
 
+/** How a picture is adjusted, each from -1 to 1; 0 is as it is. */
+export interface Adjust { brightness?: number; contrast?: number; saturation?: number; warmth?: number }
+
+/** How a shot moves over its picture; `span` is the stretch of it that a piece of a split shot shows. */
+export interface Move { kind: 'none' | 'in' | 'out' | 'left' | 'right'; amount?: number; span?: [number, number] }
+
+/** Where a picture on top is: its center and width as fractions of the frame, or the whole frame. */
+export type Place = { x: number; y: number; w: number } | { full: true }
+
 export interface Override {
   in_delta?: number | null
   out_delta?: number | null
@@ -31,6 +40,13 @@ export interface Override {
   freeze?: number | null
   speed?: number | null
   frame?: Framing | null
+  adjust?: Adjust | null
+  move?: Move | null
+  /** Pictures on top: where, how see-through, and seconds it comes and goes later than its shots. */
+  place?: Place | null
+  opacity?: number | null
+  from_delta?: number | null
+  to_delta?: number | null
   hidden?: boolean | null
   /** Text: a multiplier on its size. */
   size?: number | null
@@ -59,7 +75,7 @@ export interface Override {
 export interface SoundPlace { shot: string; offset: number; src?: number; take?: string }
 
 export interface AddedItem {
-  kind: 'shot' | 'card' | 'text' | 'audio'
+  kind: 'shot' | 'card' | 'layer' | 'text' | 'audio'
   label?: string
   /** Shots and cards: the item it follows; null puts it first. */
   after?: string | null
@@ -82,6 +98,8 @@ export interface AddedItem {
   text?: string
   style?: string
   over?: string
+  /** A picture on top of the whole video, not of one shot. */
+  through?: boolean
   at?: number
   gain_db?: number
   fade_in?: number
@@ -91,7 +109,7 @@ export interface AddedItem {
 export type OverrideKey = keyof Override
 
 /** The groups of properties a part can have, as the panel and the bar name them. */
-export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'sound' | 'words'
+export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'color' | 'sound' | 'words'
 
 export interface Edits {
   overrides: Record<string, Override>
@@ -143,8 +161,12 @@ export interface VisualItem extends ItemBase {
   follows?: string | null
   /** Layers: the main-track items it is shown over. */
   over?: string[]
+  /** Put on top of the whole video by hand. */
+  through?: boolean
   freeze?: number
   frame?: Framing | null
+  adjust?: Adjust | null
+  move?: Move | null
   /** The rect, in output pixels, the picture is fitted to. */
   area?: Rect | null
   /** The whole picture's rect in output pixels, which may reach past its area. */

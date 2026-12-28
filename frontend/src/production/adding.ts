@@ -2,9 +2,9 @@
 // over one, a sound at a time, a copy of a shot, and the cut that makes two
 // shots of one. Each is a hand edit like the others: plain data over the
 // program, so it can be undone, moved, trimmed and saved the same way.
-import { setAdded, setOverride } from './edits.ts'
-import { MIN_LENGTH, frameFloor, isBed, isSpoken, itemLabel, rowsOf } from './timeline.ts'
-import type { AddedItem, AudioItem, CardItem, Edits, Override, Rect, SoundPlace, TextItem, Timeline, TimelineItem, VisualItem } from './types'
+import { setAdded, setOverride, undoOverride } from './edits.ts'
+import { MIN_LENGTH, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
+import type { AddedItem, AudioItem, CardItem, Edits, Override, Place, Rect, SoundPlace, TextItem, Timeline, TimelineItem, VisualItem } from './types'
 
 /** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
 export function splitSoundTime(doc: Timeline | null | undefined, item: AudioItem, t: number): number | null {
@@ -82,7 +82,10 @@ function sameShot(doc: Timeline, item: VisualItem | CardItem, from: number, to: 
   if (item.volume_db) spec.volume_db = item.volume_db
   if (item.mute) spec.mute = true
   const f = item.frame || {}
-  return { spec, ov: (f.zoom || 1) !== 1 || f.x || f.y ? { frame: { ...f } } : {} }
+  const ov: Override = (f.zoom || 1) !== 1 || f.x || f.y ? { frame: { ...f } } : {}
+  if (item.adjust) ov.adjust = { ...item.adjust }
+  if (item.move) ov.move = { ...item.move }
+  return { spec, ov }
 }
 
 function withItem(e: Edits, id: string, spec: AddedItem, ov: Override = {}): Edits {
@@ -106,11 +109,17 @@ export function split(doc: Timeline, item: VisualItem | CardItem, at: number): {
   const before = at - item.start
   const rest = r6(item.duration - before)
   const ov = item.ov || {}
+  // The shot goes on moving over its picture where the first piece left off.
+  const move = item.kind !== 'card' && item.move
+  const [m0, m1] = (move && move.span) || [0, 1]
+  const mid = Math.round((m0 + (m1 - m0) * (before / item.duration)) * 1e4) / 1e4
+  const first = (e: Edits) => (move ? setOverride(e, item.id, 'move', { ...move, span: [m0, mid] }) : e)
+  const second = (made: Override): Override => (move ? { ...made, move: { ...move, span: [mid, m1] } } : made)
   if (item.kind !== 'clip' || item.hold) {
     const { spec, ov: extra } = sameShot(doc, item, item.kind === 'clip' ? item.src_in : 0, item.kind === 'clip' ? item.src_in : 0, rest)
     return {
       id,
-      change: e => withItem(setOverride(e, item.id, 'dur_delta', r6((Number(ov.dur_delta) || 0) - rest)), id, { ...spec, after: item.id, piece_of: item.id }, extra),
+      change: e => withItem(first(setOverride(e, item.id, 'dur_delta', r6((Number(ov.dur_delta) || 0) - rest))), id, { ...spec, after: item.id, piece_of: item.id }, second(extra)),
     }
   }
   const speed = item.speed || 1
@@ -128,7 +137,7 @@ export function split(doc: Timeline, item: VisualItem | CardItem, at: number): {
       next = setOverride(next, item.id, 'trim_take', item.take)
       if (!mine) next = setOverride(next, item.id, 'in_delta', 0)
       if (freeze) next = setOverride(next, item.id, 'freeze', 0)
-      return withItem(next, id, { ...spec, after: item.id, piece_of: item.id }, extra)
+      return withItem(first(next), id, { ...spec, after: item.id, piece_of: item.id }, second(extra))
     },
   }
 }
@@ -156,6 +165,12 @@ export function splitAtCuts(doc: Timeline, item: VisualItem, cuts: readonly numb
     for (let i = 0; i < at.length; i++) {
       const to = at[i + 1] ?? item.src_out
       const { spec, ov } = sameShot(doc, item, at[i], to, (to - at[i]) / (item.speed || 1))
+      if (item.move) {
+        // Each goes on moving where the one before it left off.
+        const [m0, m1] = item.move.span || [0, 1]
+        const by = (t: number) => round4(m0 + (m1 - m0) * Math.min(1, (t - item.src_in) / ((item.speed || 1) * item.duration)))
+        ov.move = { ...item.move, span: [by(at[i]), i === at.length - 1 ? m1 : by(to)] }
+      }
       const held = i === at.length - 1 && freeze ? { freeze, trim_take: item.take } : {}
       if (i === 0 && last) next = { ...next, overrides: Object.fromEntries(Object.entries(next.overrides).filter(([k]) => k !== first.id)) }
       next = withItem(next, id, { ...spec, after, piece_of: after }, { ...ov, ...held })
@@ -236,6 +251,36 @@ export function addClips(mediaIds: readonly number[], after: string | null): { i
     ), e),
   }
 }
+
+/** A picture or clip on top of a shot, in the upper right corner. */
+export function addLayer(mediaId: number, over: string): { id: string; change: Change } {
+  const id = newId('top')
+  return {
+    id,
+    change: e => withItem(setAdded(e, 'clips', id, [mediaId]), id, { kind: 'layer', slot: id, over, label: 'Picture on top' }, { place: { x: 0.79, y: 0.2, w: 0.34 } }),
+  }
+}
+
+/** A picture on top put in by hand, shown over the whole video or over one shot only. */
+export function layerThrough(item: VisualItem, through: boolean, shot: string | null): Change {
+  const spec: AddedItem = { kind: 'layer', slot: item.slot, label: itemLabel(item), ...(through ? { through: true } : { over: shot || item.over?.[0] }) }
+  return e => undoOverride(setAdded(e, 'added', item.id, spec), item.id, ['from_delta', 'to_delta'])
+}
+
+export const CORNERS = ['top-left', 'top-right', 'center', 'bottom-left', 'bottom-right'] as const
+/** The place that puts a picture on top into a corner, a little off the edges, or in the middle. */
+export function cornerPlace(doc: Timeline, item: VisualItem, where: typeof CORNERS[number]): Place {
+  const r = layerRect(item) || { x: 0, y: 0, w: doc.width, h: doc.height }
+  // Coming from the whole frame it gets small again.
+  const full = r.w >= doc.width * 0.98 && r.h >= doc.height * 0.98
+  const w = full ? doc.width * 0.34 : r.w
+  const h = w * (full && item.media_width && item.media_height ? item.media_height / item.media_width : r.h / r.w)
+  const off = 0.04 * Math.min(doc.width, doc.height)
+  const x = where === 'center' ? 0.5 : where.endsWith('left') ? (off + w / 2) / doc.width : 1 - (off + w / 2) / doc.width
+  const y = where === 'center' ? 0.5 : where.startsWith('top') ? (off + h / 2) / doc.height : 1 - (off + h / 2) / doc.height
+  return { x: round4(x), y: round4(y), w: round4(w / doc.width) }
+}
+const round4 = (v: number) => Math.round(v * 1e4) / 1e4
 
 /** Size of each kind of words before it is changed, as a fraction of the frame height. */
 const TEXT_SIZE: Record<string, number> = { title: 0.085, caption: 0.052, label: 0.036 }

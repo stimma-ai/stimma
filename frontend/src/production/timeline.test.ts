@@ -4,7 +4,7 @@ import test from 'node:test'
 import {
   packRows,
   askedTransition, cutPoints, dropIndex, formatClock, formatShort, frameFloor, gainAt, gainPoints, holdsTime, isEdited, itemChanges, layoutMain,
-  lengthEdit, moveTo, nextCut, orderEdit, planTrim, previewLayout, readableWarnings, referenceFor, rowsOf, rulerLabel, rulerStep, speedEdit,
+  adjustFilter, lengthEdit, movedView, moveTo, nextCut, orderEdit, planTrim, previewLayout, readableWarnings, referenceFor, rowsOf, rulerLabel, rulerStep, speedEdit,
   seekTarget, sharesTake, shotAt, snapToFrame, sourceTime, stepFrames, transitionOf, trimLimits,
 } from './timeline.ts'
 
@@ -270,4 +270,19 @@ test('a shot trimmed by hand that ends at a set time is as long at another speed
   assert.deepEqual(speedEdit(it, 2), { speed: 2, out_delta: -1.5, trim_take: 't1' })
   assert.deepEqual(speedEdit(clip({ until: true } as any), 2), { speed: 2 })
   assert.deepEqual(speedEdit(clip({ ov: { out_delta: -0.5 } }), 2), { speed: 2 })
+})
+
+// ---- adjusted and moving pictures --------------------------------------------------------
+
+test('a picture is adjusted the way the saved file is', () => {
+  const warm = (r: number, b: number) => `warm(${r} ${b})`
+  assert.equal(adjustFilter({ brightness: 0.2, contrast: -0.4, saturation: -1, warmth: 1 }, warm), 'brightness(1.1) contrast(0.8) saturate(0) warm(1.15 0.85)')
+  assert.equal(adjustFilter(null, warm), '')
+})
+
+test('a shot moves over its picture from its first frame to its last', () => {
+  assert.deepEqual(movedView({ kind: 'in', amount: 1 }, 0), { zoom: 1, x: 0, y: 0 })
+  assert.deepEqual(movedView({ kind: 'in', amount: 1 }, 1), { zoom: 2, x: 0.25, y: 0.25 })
+  assert.deepEqual(movedView({ kind: 'left', amount: 1 }, 0), { zoom: 2, x: 0.5, y: 0.25 })
+  assert.deepEqual(movedView({ kind: 'right', amount: 1, span: [0.5, 1] }, 0), { zoom: 2, x: 0.25, y: 0.25 })
 })
