@@ -94,6 +94,45 @@ Claude Code-style filesystem access. The agent operates on the real filesystem w
 - **Library save is explicit** — nothing auto-saves to the user's media library
 - **Bash access** — permission-gated shell for ImageMagick, ffmpeg, etc.
 
+### Shell Confinement
+
+Approval decides which commands run. Separately, the operating system keeps every
+command, and everything it starts, away from Stimma's own files: the data and
+cache folders of every channel and sandbox, and on a server its backups. The
+chat's workspace, its project folder, skills and memory are given back. The
+user's other files are not restricted. Nothing depends on reading paths out of
+command text. The code is in `backend/agent/v2/shell_confinement.py`.
+
+| System | How | Notes |
+|---|---|---|
+| Linux | A private view of the filesystem (user and mount namespaces) | Desktop default |
+| Linux without those: containers, Ubuntu 23.10+ | Landlock, Linux 5.13+ | Can't list, or create entries directly in, the folders that lead to Stimma's data, such as `~` |
+| macOS | Seatbelt through `/usr/bin/sandbox-exec` | |
+| Windows | **Not confined** | Only the environment is cleaned |
+
+If a Linux or macOS computer supports none of these, shell commands are refused
+with a short message. `stimma.ffmpeg` and `stimma.ffprobe` use the same
+confinement but still run there, because their arguments are already checked.
+
+Commands also can't:
+
+- see environment variables that are named `STIMMA_*` or look like secrets;
+- connect to the backend's port, whose API has no login (on Linux this needs 6.7+);
+- use UNIX sockets, which lead to the system keyring, service managers and
+  container daemons. This also rules out the Docker CLI, SSH agents and, on
+  macOS, `open` and the keychain.
+
+What this doesn't cover:
+
+- `run_code` and `run_file` run inside the backend process, so only the Python
+  sandbox restricts them.
+- Coding agents connected with their own shell.
+- Under Landlock, file names, sizes and permissions of a known path stay visible
+  and permissions can be changed; contents can't be read or written.
+- On macOS, the environment that other programs were started with is readable.
+- A command the user approves can still change files outside Stimma that run
+  later on their own, such as a shell profile.
+
 ### Core Tool Surface
 
 | # | Tool | Purpose |

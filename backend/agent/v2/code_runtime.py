@@ -2319,10 +2319,15 @@ class StimmaSDK:
             from .file_sources import FfmpegTrace
             trace = await asyncio.to_thread(FfmpegTrace, argv, Path(self.workspace_dir))
 
+        # Filters, playlists and protocols can name files the argument check above
+        # can't see, so the system keeps Stimma's own files out of reach too.
+        from .shell_confinement import confined_command, program_environment
+        command = await asyncio.to_thread(
+            confined_command, [exe, *argv], self.workspace_dir, self.project_workspace_dir, required=False)
         proc = await asyncio.create_subprocess_exec(
-            exe,
-            *argv,
+            *command,
             cwd=str(self.workspace_dir),
+            env=program_environment(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
