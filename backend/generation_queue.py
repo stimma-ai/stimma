@@ -608,6 +608,7 @@ class GenerationQueue:
         # (profile_id, batch_id) -> lock serializing batch settlement, so
         # concurrent finalizers agree on one output set.
         self._batch_locks: "weakref.WeakValueDictionary[tuple, asyncio.Lock]" = weakref.WeakValueDictionary()
+        self._pending_batch_responses: set[tuple[str, str]] = set()
 
         # Prompt warm pool: server-owned, in-memory-only pre-enhancement of
         # generate-forever prompts. Scoped exactly to a generator instance's
@@ -2465,12 +2466,20 @@ class GenerationQueue:
         count closes over it when settle_batch runs."""
         fields.setdefault("auto_delete_duration", None)
         fields.setdefault("preset_id", None)
+        # Register before the failed slot becomes visible to sibling workers.
+        # The response callback closes the batch once the client has its ID.
+        key = (get_current_profile(), fields["batch_id"])
+        if key not in self._pending_batch_responses:
+            self._pending_batch_responses.add(key)
+            # An aborted request may never run its response callback.
+            asyncio.current_task().add_done_callback(lambda _: self._pending_batch_responses.discard(key))
         return await self._create_job(**fields, failed_error=error)
 
     async def settle_batch(self, batch_id: str, profile_id: Optional[str] = None) -> None:
         """Count a batch's progress again, closing it if every job has finished: for
         jobs made already failed (submit_failed_batch_job), which no worker settles."""
         profile_id = profile_id or get_current_profile()
+        self._pending_batch_responses.discard((profile_id, batch_id))
         async with self._get_db(profile_id).async_session_maker() as session:
             job = (await session.execute(
                 select(GenerationJob)
@@ -2850,6 +2859,7 @@ class GenerationQueue:
         """Interrupt all unfinished work before workers start. The startup purge
         removes standalone failures. Batch slots must count toward settlement."""
         self._prompts.clear()
+        self._pending_batch_responses.clear()
         terminal_statuses = {'completed', 'failed', 'cancelled'}
         for profile_id, db in self._get_all_jobs_dbs():
             try:
@@ -3612,6 +3622,13 @@ class GenerationQueue:
             # Count completed and failed jobs
             completed_count = sum(1 for j in batch_jobs if j.status == 'completed')
             failed_count = sum(1 for j in batch_jobs if j.status in ('failed', 'cancelled'))
+            # The response callback and one or more workers can all see a
+            # terminal count. Only the first may finalize under the batch lock.
+            settled = batch_pending_settlement(first_job) is False
+            if settled and media_item is None:
+                return
+            ready = (completed_count + failed_count >= batch_total
+                     and (profile_id, batch_id) not in self._pending_batch_responses)
 
             # Get batch metadata from first job's input data
             tool_id = first_job.tool_id or first_job.model_name
@@ -3641,7 +3658,7 @@ class GenerationQueue:
                         'failed': failed_count,
                         'total': batch_total,
                     })
-                if completed_count + failed_count >= batch_total:
+                if ready and not settled:
                     if failed_count == 0:
                         batch_status = 'completed'
                     elif completed_count == 0:
@@ -3740,7 +3757,15 @@ class GenerationQueue:
                 })
 
             # Check if batch is complete
-            if completed_count + failed_count >= batch_total:
+            if ready:
+                # A worker commits its result before it takes this lock. Leave
+                # creation of the first set to that worker if it is still due.
+                if not output_set_id and completed_count:
+                    result_ids = [j.result_media_id for j in batch_jobs if j.result_media_id]
+                    if result_ids and await jobs_session.scalar(
+                        select(MediaItem.id).where(MediaItem.id.in_(result_ids), MediaItem.deleted_at.is_(None)).limit(1)
+                    ):
+                        return
                 log.info(f"Batch {batch_id}: All jobs complete. completed={completed_count}, failed={failed_count}, total={batch_total}")
 
                 # Determine batch status
@@ -3793,6 +3818,9 @@ class GenerationQueue:
                     except Exception as e:
                         log.error(f"Batch {batch_id}: Failed to reorder output set: {e}", exc_info=True)
 
+                # A late worker may still have had a member to append and order.
+                if settled:
+                    return
                 scrubbed_job_ids: List[int] = []
                 if failed_count > 0:
                     settled_ok, scrubbed_job_ids = await self._try_scrub_settled_batch_jobs(

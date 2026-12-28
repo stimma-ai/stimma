@@ -350,13 +350,28 @@ def test_chain_rules_preserve_translation_and_prompt_options():
     }
 
 
-async def test_rewrite_failure_after_a_finished_batch_child_still_settles(
+@pytest.mark.parametrize("route", ["submit-batch", "submit-media-batch"])
+@pytest.mark.parametrize("finish", ["before_failure", "before_response", "before_append", "after_response"])
+async def test_rewrite_failure_settles_batch_once(
     enabled, generation_queue, generation_client, generation_db_session, output_folder, monkeypatch, mock_ws,
+    route, finish,
 ):
     from tests.helpers.media import create_media_item
 
     async with generation_db_session() as session:
         media = [await create_media_item(session, file_format="png") for _ in range(2)]
+        payload = {
+            "tool_id": "test:image-to-image:test-edit", "folder_path": output_folder, "task_type": "image-to-image",
+            "parameters": {"prompt": "paint Frostberry"},
+        }
+        if route == "submit-media-batch":
+            payload["batch_input"] = {"field": "input_images", "media_ids": [m.id for m in media]}
+        else:
+            group = await create_media_item(session, file_format="stimmaset.json", raw_metadata=json.dumps({
+                "version": 1,
+                "items": [{"path": m.file_path, "resolved": {"id": m.id, "file_format": "png"}} for m in media],
+            }))
+            payload["parameters"]["input_image"] = {"set_id": group.id}
 
     async def prepare(params, **kwargs):
         if params["_batch_index"] == 1:
@@ -365,22 +380,46 @@ async def test_rewrite_failure_after_a_finished_batch_child_still_settles(
         return params
 
     submit = generation_queue.submit_batch_job
+    submit_failed = generation_queue.submit_failed_batch_job
+    handle = generation_queue._handle_batch_job_completion
+    queued = []
+    delayed = []
 
-    async def finish_first(**fields):
-        jid = await submit(**fields)
-        job = await _process(generation_queue, generation_db_session, jid)
+    async def complete(job, media_item, profile_id):
+        if finish == "before_append" and media_item is not None:
+            delayed.append((job, media_item, profile_id))
+            return
+        await handle(job, media_item, profile_id)
+
+    async def run_worker():
+        job = await _process(generation_queue, generation_db_session, queued[0])
         assert job["status"] == "completed", job.get("error")
+
+    async def queue_child(**fields):
+        jid = await submit(**fields)
+        queued.append(jid)
+        if finish == "before_failure":
+            await run_worker()
+        return jid
+
+    async def fail_child(**fields):
+        jid = await submit_failed(**fields)
+        if finish in ("before_response", "before_append"):
+            await run_worker()
+        assert not mock_ws.get_broadcasts("batch_completed")
         return jid
 
     monkeypatch.setattr("routes.generation._apply_generation_prompt_pipeline", prepare)
-    monkeypatch.setattr(generation_queue, "submit_batch_job", finish_first)
+    monkeypatch.setattr(generation_queue, "submit_batch_job", queue_child)
+    monkeypatch.setattr(generation_queue, "submit_failed_batch_job", fail_child)
+    monkeypatch.setattr(generation_queue, "_handle_batch_job_completion", complete)
     mock_ws.clear()
-    response = await generation_client.post("/api/generate/submit-media-batch", json={
-        "tool_id": "test:image-to-image:test-edit", "folder_path": output_folder, "task_type": "image-to-image",
-        "batch_input": {"field": "input_images", "media_ids": [m.id for m in media]},
-        "parameters": {"prompt": "paint Frostberry"},
-    })
+    response = await generation_client.post(f"/api/generate/{route}", json=payload)
     assert response.is_success, response.text
+    if finish == "after_response":
+        await run_worker()
+    if finish == "before_append":
+        await handle(*delayed.pop())
     first, failed = response.json()["job_ids"]
     row = await generation_queue.get_job(failed)
     assert row["status"] == "failed" and "Frostberry" not in str(row)
@@ -388,3 +427,7 @@ async def test_rewrite_failure_after_a_finished_batch_child_still_settles(
     assert not json.loads((await generation_queue.get_job(first))["parameters"])["_batch_pending_settlement"]
     events = mock_ws.get_broadcasts("batch_completed")
     assert len(events) == 1 and events[0][1]["status"] == "partial"
+    if route == "submit-batch":
+        assert events[0][1]["output_set_id"] and events[0][1]["result_asset_id"]
+    await generation_queue.settle_batch(response.json()["batch_id"])
+    assert len(mock_ws.get_broadcasts("batch_completed")) == 1
