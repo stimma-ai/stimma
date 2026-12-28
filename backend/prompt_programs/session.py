@@ -1128,7 +1128,9 @@ async def run_scoped_suggest(
     try:
         return await task, False
     except asyncio.CancelledError:
-        if task in _canceled_suggest_tasks:
+        cur = asyncio.current_task()
+        outer_canceled = cur is not None and cur.cancelling() > 0
+        if not outer_canceled and (task in _canceled_suggest_tasks or task.cancelled()):
             return None, True
         if not task.done():
             task.cancel()

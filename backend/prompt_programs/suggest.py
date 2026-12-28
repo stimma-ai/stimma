@@ -436,7 +436,7 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
                   project_id: Optional[int] = None, model: str = "", raw: bool = False,
                   previous: Optional[Dict[str, Any]] = None, *,
                   scope_key: Optional[str] = None, profile_id: Optional[str] = None,
-                  session_id: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
+                  session_id: Optional[str] = None) -> Dict[str, Any]:
     """{"phrases": [{from, to, text, kind, way, mode, label}], "adds": [{key, label, at, text}]} for the
     prompt as sent. No call for an empty prompt (or only comment lines) or Raw mode.
     When `scope_key` is set, runs as a turn in the tab's Fluent parent session and bypasses the
@@ -460,7 +460,7 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
                     for_suggest=True,
                 )
             except session.StaleSessionError:
-                return {k: [] for k in EMPTY}
+                return {**{k: [] for k in EMPTY}, "canceled": True}
             got_suggest = res.get("suggest")
             if isinstance(got_suggest, dict) and all(isinstance(got_suggest.get(k), list) for k in EMPTY):
                 return got_suggest
@@ -477,7 +477,7 @@ async def suggest(prompt: str, ask: Optional[Ask] = None, cache: Optional[Narrow
         try:
             reply = await ask(messages, project_id, SUGGEST_TOKENS)
         except session.StaleSessionError:
-            return {k: [] for k in EMPTY}
+            return {**{k: [] for k in EMPTY}, "canceled": True}
         got = _json_object(reply)
         if got is not None:
             checked = check_suggestions(prompt, got, previous)
