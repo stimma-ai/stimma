@@ -30,6 +30,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import zlib
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
@@ -64,11 +65,15 @@ TEXT_SUFFIXES = {
     ".py", ".toml", ".tsv", ".txt", ".xml", ".yaml", ".yml",
 }
 STRUCTURAL_COLUMN_NAMES = {
-    "id", "original_filename", "cache_path", "external_path", "file_format", "file_hash", "file_path",
+    "id", "cache_path", "external_path", "file_format", "file_hash", "file_path",
     "fingerprint", "folder_path", "locator", "locked_output_folder", "mime_type",
     "namespace", "object_key", "output_folder", "slug", "source_file_path",
     "state_locator", "storage_object_key", "thumbnail_paths", "version_num",
 }
+PATH_BASENAME_COLUMNS = frozenset({
+    ("media_items", "file_path"),
+    ("storage_objects", "external_path"),
+})
 STRUCTURAL_COLUMN_SUFFIXES = (
     "_hash", "_id", "_ids", "_key", "_locator", "_path", "_slug", "_uid",
 )
@@ -208,10 +213,30 @@ class Rule:
     new: str
 
 
+def _rule_pattern_fragment(term: str, *, word_boundary: bool) -> str:
+    escaped = re.escape(term)
+    if not word_boundary:
+        return escaped
+    prefix = r"(?<![^\W_])" if term and term[0].isalnum() else ""
+    suffix = r"(?![^\W_])" if term and term[-1].isalnum() else ""
+    return f"{prefix}{escaped}{suffix}"
+
+
+def _strip_diacritics(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
 class ReplacementPlan:
     """A non-cascading literal multi-replacement plan."""
 
-    def __init__(self, rules: Sequence[Rule], *, ignore_case: bool = False):
+    def __init__(
+        self,
+        rules: Sequence[Rule],
+        *,
+        ignore_case: bool = False,
+        word_boundary: bool = False,
+    ):
         if not rules:
             raise RewriteError("At least one --replace OLD NEW pair is required")
         if any(rule.old == "" for rule in rules):
@@ -222,24 +247,31 @@ class ReplacementPlan:
         if len(set(normalized)) != len(normalized):
             raise RewriteError("Search terms must be unique")
 
-        # A successful verification is impossible if replacement output itself
-        # contains a search term.  Refuse swaps/cascades instead of claiming the
-        # old value has disappeared when it has merely been reintroduced.
-        for rule in rules:
-            replacement = normalize(rule.new)
-            for other_rule, old in zip(rules, normalized):
-                if old in replacement:
-                    raise RewriteError(
-                        f"A replacement contains a search term ({rule.new!r} for {rule.old!r} "
-                        f"contains {other_rule.old!r}); the requested rewrite cannot finish with zero matches"
-                    )
-
         flags = re.IGNORECASE if ignore_case else 0
         ordered = sorted(rules, key=lambda rule: len(rule.old), reverse=True)
         self.rules = tuple(rules)
         self.ignore_case = ignore_case
+        self.word_boundary = word_boundary
         self._ordered = ordered
-        self._pattern = re.compile("|".join(f"({re.escape(rule.old)})" for rule in ordered), flags)
+        self._pattern = re.compile(
+            "|".join(
+                f"({_rule_pattern_fragment(rule.old, word_boundary=word_boundary)})"
+                for rule in ordered
+            ),
+            flags,
+        )
+
+        # A successful verification is impossible if replacement output itself
+        # contains a search term.  Refuse swaps/cascades instead of claiming the
+        # old value has disappeared when it has merely been reintroduced.
+        for rule in rules:
+            match = self._pattern.search(rule.new)
+            if match is not None:
+                matched_old = self._ordered[match.lastindex - 1].old
+                raise RewriteError(
+                    f"A replacement contains a search term ({rule.new!r} for {rule.old!r} "
+                    f"contains {matched_old!r}); the requested rewrite cannot finish with zero matches"
+                )
         self._literals = tuple(rule.old for rule in ordered)
         self._lower_literals = tuple(rule.old.lower() for rule in ordered)
         self._folded_literals = tuple(rule.old.casefold() for rule in ordered)
@@ -326,10 +358,14 @@ class ReplacementPlan:
 
     def has_match(self, value: str) -> bool:
         if not self.ignore_case:
-            return any(needle in value for needle in self._literals)
+            if not any(needle in value for needle in self._literals):
+                return False
+            return self._pattern.search(value) is not None if self.word_boundary else True
         if not self._has_non_ascii and value.isascii():
             low = value.lower()
-            return any(needle in low for needle in self._lower_literals)
+            if not any(needle in low for needle in self._lower_literals):
+                return False
+            return self._pattern.search(value) is not None if self.word_boundary else True
         folded = value.casefold()
         if not any(needle in folded for needle in self._folded_literals):
             return False
@@ -634,7 +670,11 @@ def _find_rule_snippet_in_text(
     """Return (rule.old, context_snippet) for the first match in text (including JSON strings)."""
     if rule_old is not None:
         flags = re.IGNORECASE if plan.ignore_case else 0
-        match = re.search(re.escape(rule_old), text, flags)
+        match = re.search(
+            _rule_pattern_fragment(rule_old, word_boundary=plan.word_boundary),
+            text,
+            flags,
+        )
         if match is not None:
             return rule_old, _sanitize_excerpt(text, match.start(), match.end(), radius=radius)
     else:
@@ -846,12 +886,15 @@ def _iter_classified_columns(
             hidden = column[6] if len(column) > 6 else 0
             if hidden != 0:
                 continue
-            structural = is_pk or _is_structural_column(
-                column_name,
-                table_name=table_name,
-                column_type=column_type,
-                check_constrained=(column_name in check_cols),
-            )
+            if (table_name.lower(), column_name.lower()) in PATH_BASENAME_COLUMNS:
+                structural = False
+            else:
+                structural = is_pk or _is_structural_column(
+                    column_name,
+                    table_name=table_name,
+                    column_type=column_type,
+                    check_constrained=(column_name in check_cols),
+                )
             yield table_name, column_name, structural
 
 
@@ -1187,10 +1230,143 @@ def _rewrite_runtime_json(
     return f"{text[:start]}{serialized}{text[end:]}", total
 
 
+def _split_path_basename(raw: str) -> tuple[str, str, str]:
+    """Split a DB path string into (parent, separator, basename) preserving separator style."""
+    idx = max(raw.rfind("/"), raw.rfind("\\"))
+    if idx < 0:
+        return "", "", raw
+    return raw[:idx], raw[idx], raw[idx + 1:]
+
+
+def _rewrite_path_basename(raw: str, plan: ReplacementPlan) -> tuple[str, Counter[str]]:
+    """Rewrite only the filename (basename) portion of a DB path string safely."""
+    parent, sep, basename = _split_path_basename(raw)
+    if not basename or not plan.has_match(basename):
+        return raw, Counter()
+    new_base, counts = plan.replace(basename)
+    if not counts:
+        return raw, Counter()
+    if (
+        not new_base
+        or new_base in {".", ".."}
+        or "/" in new_base
+        or "\\" in new_base
+        or "\x00" in new_base
+    ):
+        return raw, Counter()
+    return f"{parent}{sep}{new_base}", counts
+
+
+def _resolve_db_path(raw: str, *, database: Path, data_dir: Path | None) -> Path:
+    path = Path(raw).expanduser()
+    if path.parts and path.parts[0] == "@data" and data_dir is not None:
+        return data_dir.joinpath(*path.parts[1:])
+    if not path.is_absolute():
+        return database.parent / path
+    return path
+
+
+def _collect_path_rename_plan(
+    databases: Sequence[Path],
+    plan: ReplacementPlan,
+    *,
+    data_dir: Path | None = None,
+) -> tuple[list[tuple[Path, Path]], list[str]]:
+    """Plan filesystem renames for rewritten media_items.file_path / storage_objects.external_path rows."""
+    renames_by_src: dict[Path, Path] = {}
+    targets: dict[Path, Path] = {}
+    blockers: list[str] = []
+
+    for database in databases:
+        db_label = _db_label(database, data_dir)
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table'"
+                )
+            }
+            for table_name, col_name in sorted(PATH_BASENAME_COLUMNS):
+                if table_name not in tables:
+                    continue
+                cols = {
+                    row[1] for row in connection.execute(f"PRAGMA table_info({_quote(table_name)})")
+                }
+                if col_name not in cols:
+                    continue
+                qc = _quote(col_name)
+                qt = _quote(table_name)
+                for rowid, raw in connection.execute(
+                    f"SELECT rowid, {qc} FROM {qt} WHERE typeof({qc}) = 'text'"
+                ):
+                    new_raw, counts = _rewrite_path_basename(raw, plan)
+                    if not counts:
+                        continue
+                    old_path = _resolve_db_path(raw, database=database, data_dir=data_dir)
+                    new_path = _resolve_db_path(new_raw, database=database, data_dir=data_dir)
+                    if old_path == new_path:
+                        continue
+                    existing_target = renames_by_src.get(old_path)
+                    if existing_target is not None:
+                        if existing_target != new_path:
+                            blockers.append(
+                                f"{db_label}: conflicting rename target for {table_name}.{col_name} "
+                                f"(rowid={rowid}): {old_path.name!r} -> {new_path.name!r}"
+                            )
+                        continue
+                    other_src = targets.get(new_path)
+                    if other_src is not None and other_src != old_path:
+                        blockers.append(
+                            f"{db_label}: filename rename collision in {table_name}.{col_name} "
+                            f"(rowid={rowid}): both {other_src.name!r} and {old_path.name!r} "
+                            f"would rename to {new_path.name!r}"
+                        )
+                        continue
+                    if os.path.lexists(old_path) and os.path.lexists(new_path):
+                        same = False
+                        try:
+                            same = os.path.samefile(old_path, new_path)
+                        except OSError:
+                            same = False
+                        if not same:
+                            blockers.append(
+                                f"{db_label}: filename rename target already exists on disk for "
+                                f"{table_name}.{col_name} (rowid={rowid}): {new_path}"
+                            )
+                            continue
+                    renames_by_src[old_path] = new_path
+                    targets[new_path] = old_path
+
+    return list(renames_by_src.items()), blockers
+
+
+def _apply_path_renames(renames: Sequence[tuple[Path, Path]]) -> None:
+    synced_dirs: set[Path] = set()
+    for old_path, new_path in renames:
+        if not os.path.lexists(old_path):
+            continue
+        if os.path.lexists(new_path):
+            try:
+                if os.path.samefile(old_path, new_path):
+                    continue
+            except OSError:
+                pass
+            raise RewriteError(f"Filename rename target already exists: {new_path}")
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(old_path, new_path)
+        synced_dirs.add(new_path.parent)
+        synced_dirs.add(old_path.parent)
+    for directory in synced_dirs:
+        if directory.is_dir():
+            sync_directory(directory)
+
+
 def _rewrite_column_text(
     table_name: str, column_name: str, text: str, plan: ReplacementPlan
 ) -> tuple[str, Counter[str]]:
     key = (table_name.lower(), column_name.lower())
+    if key in PATH_BASENAME_COLUMNS:
+        return _rewrite_path_basename(text, plan)
     if key in RUNTIME_JSON_COLUMNS:
         return _rewrite_runtime_json(key, text, plan)
     return rewrite_structured_text(text, plan)
@@ -1200,6 +1376,8 @@ def _column_text_has_match(
     table_name: str, column_name: str, text: str, plan: ReplacementPlan
 ) -> bool:
     key = (table_name.lower(), column_name.lower())
+    if key in PATH_BASENAME_COLUMNS:
+        return bool(_rewrite_path_basename(text, plan)[1])
     if key in RUNTIME_JSON_COLUMNS:
         return bool(_rewrite_runtime_json(key, text, plan)[1])
     return structured_text_has_match(text, plan)
@@ -1213,21 +1391,75 @@ def _fts_phrase_query(term: str) -> str | None:
     return '"' + " ".join(tokens).replace('"', '""') + '"'
 
 
-def _media_text_search_hit_id(connection: sqlite3.Connection, term: str) -> int | None:
-    """Return the first active asset id whose media_text_search entry matches term as a phrase."""
+def _fts_indexed_texts(
+    title: object, extracted_prompt: object, generation_metadata: object
+) -> list[tuple[str, str]]:
+    """Return the (field_name, text) pairs indexed into media_text_search by mts02 triggers."""
+    def _to_str(val: object) -> str | None:
+        if val is None:
+            return None
+        if isinstance(val, str):
+            return val
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace")
+        return str(val)
+
+    fields: list[tuple[str, str]] = []
+    t_str = _to_str(title)
+    if t_str:
+        fields.append(("title", t_str))
+    e_str = _to_str(extracted_prompt)
+    if e_str:
+        fields.append(("extracted_prompt", e_str))
+    m_str = _to_str(generation_metadata)
+    if m_str:
+        try:
+            parsed = json.loads(m_str)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            prompt_val = parsed.get("prompt")
+            if isinstance(prompt_val, str) and prompt_val:
+                fields.append(("generation_metadata.prompt", prompt_val))
+            pm = parsed.get("prompt_metadata")
+            if isinstance(pm, dict):
+                orig = pm.get("original_prompt")
+                if isinstance(orig, str) and orig:
+                    fields.append(("generation_metadata.original_prompt", orig))
+    return fields
+
+
+def _fts_text_matches_rule(text: str, rule_old: str, *, word_boundary: bool) -> bool:
+    """Confirm rule_old (including punctuation like '|') matches diacritic/case-folded text."""
+    folded_term = _strip_diacritics(rule_old)
+    folded_text = _strip_diacritics(text)
+    pattern = _rule_pattern_fragment(folded_term, word_boundary=word_boundary)
+    return re.search(pattern, folded_text, re.IGNORECASE) is not None
+
+
+def _media_text_search_hit_id(
+    connection: sqlite3.Connection,
+    term: str,
+    *,
+    word_boundary: bool = False,
+) -> int | None:
+    """Return the first active asset id whose indexed media_text_search fields match term."""
     phrase = _fts_phrase_query(term)
     if phrase is None:
         return None
-    row = connection.execute(
-        "SELECT a.id FROM assets a "
+    for asset_id, title, extracted_prompt, generation_metadata in connection.execute(
+        "SELECT a.id, a.title, m.extracted_prompt, m.generation_metadata "
+        "FROM assets a "
         "JOIN asset_revisions r ON r.id = a.current_revision_id "
         "JOIN media_items m ON m.id = r.primary_media_id "
         "WHERE a.deleted_at IS NULL "
-        "AND m.id IN (SELECT rowid FROM media_text_search WHERE media_text_search MATCH ?) "
-        "LIMIT 1",
+        "AND m.id IN (SELECT rowid FROM media_text_search WHERE media_text_search MATCH ?)",
         (phrase,),
-    ).fetchone()
-    return int(row[0]) if row is not None else None
+    ):
+        for _fname, ftext in _fts_indexed_texts(title, extracted_prompt, generation_metadata):
+            if _fts_text_matches_rule(ftext, term, word_boundary=word_boundary):
+                return int(asset_id)
+    return None
 
 
 def _collect_media_text_search_blockers(
@@ -1285,7 +1517,12 @@ def _collect_media_text_search_blockers(
                 id INTEGER PRIMARY KEY, current_revision_id INTEGER, title TEXT, deleted_at DATETIME
             );
             CREATE TABLE asset_revisions (id INTEGER PRIMARY KEY, primary_media_id INTEGER);
-            CREATE TABLE media_items (id INTEGER PRIMARY KEY, file_format TEXT);
+            CREATE TABLE media_items (
+                id INTEGER PRIMARY KEY,
+                file_format TEXT,
+                extracted_prompt TEXT,
+                generation_metadata TEXT
+            );
             CREATE VIRTUAL TABLE media_text_search USING fts5(
                 prompt, title, content='', contentless_delete=1,
                 tokenize='unicode61 remove_diacritics 2'
@@ -1321,8 +1558,9 @@ def _collect_media_text_search_blockers(
                 (rev_id, media_id),
             )
             mem.execute(
-                "INSERT INTO media_items(id, file_format) VALUES (?, ?)",
-                (media_id, file_format),
+                "INSERT INTO media_items(id, file_format, extracted_prompt, generation_metadata) "
+                "VALUES (?, ?, ?, ?)",
+                (media_id, file_format, new_extracted, new_metadata),
             )
             # Match mts02's SQLite trigger expression verbatim (including duplicate-key behavior).
             mem.execute(
@@ -1345,7 +1583,9 @@ def _collect_media_text_search_blockers(
                 ),
             )
         for rule in plan.rules:
-            hit_asset_id = _media_text_search_hit_id(mem, rule.old)
+            hit_asset_id = _media_text_search_hit_id(
+                mem, rule.old, word_boundary=plan.word_boundary
+            )
             if hit_asset_id is not None:
                 hint = " (try --ignore-case)" if not plan.ignore_case else ""
                 detail = f"asset_id={hit_asset_id}"
@@ -1353,38 +1593,24 @@ def _collect_media_text_search_blockers(
                 if rec is not None:
                     media_id, new_title, new_extracted, new_metadata = rec
                     detail = f"asset_id={hit_asset_id}, media_id={media_id}"
-                    ci_plan = ReplacementPlan([rule], ignore_case=True)
+                    ci_plan = ReplacementPlan(
+                        [rule], ignore_case=True, word_boundary=plan.word_boundary
+                    )
                     matched_field = False
-                    for fname, fval in (
-                        ("title", new_title),
-                        ("extracted_prompt", new_extracted),
-                        ("generation_metadata", new_metadata),
-                    ):
-                        ftext = _decoded_text(fval)
-                        if ftext is None:
-                            if isinstance(fval, bytes):
-                                ftext = fval.decode("utf-8", errors="replace")
-                            else:
-                                continue
+                    for fname, ftext in _fts_indexed_texts(new_title, new_extracted, new_metadata):
                         found = _find_rule_snippet_in_text(ftext, ci_plan, rule_old=rule.old)
                         if found is not None:
                             detail += f", {fname}={found[1]}"
                             matched_field = True
                             break
+                        if _fts_text_matches_rule(ftext, rule.old, word_boundary=plan.word_boundary):
+                            detail += f", {fname}={_sanitize_excerpt(ftext, 0, min(len(ftext), 64), radius=0)}"
+                            matched_field = True
+                            break
                     if not matched_field:
-                        for fname, fval in (
-                            ("title", new_title),
-                            ("extracted_prompt", new_extracted),
-                            ("generation_metadata", new_metadata),
-                        ):
-                            if fval:
-                                preview = (
-                                    fval.decode("utf-8", errors="replace")
-                                    if isinstance(fval, bytes)
-                                    else str(fval)
-                                )
-                                detail += f", {fname}={_sanitize_excerpt(preview, 0, min(len(preview), 64), radius=0)}"
-                                break
+                        for fname, ftext in _fts_indexed_texts(new_title, new_extracted, new_metadata):
+                            detail += f", {fname}={_sanitize_excerpt(ftext, 0, min(len(ftext), 64), radius=0)}"
+                            break
                 blockers.append(
                     f"{label}: media_text_search would still return a target search hit after rewrite "
                     f"for {rule.old!r} ({detail}){hint}"
@@ -1702,7 +1928,7 @@ def _collect_preserved_db_blockers(
                 max_workers=proc_workers,
                 mp_context=mp_context,
                 initializer=_init_scan_worker,
-                initargs=(plan.rules, plan.ignore_case),
+                initargs=(plan.rules, plan.ignore_case, plan.word_boundary),
             ) as executor:
                 for chunk_hits in executor.map(_scan_preflight_chunk_worker, chunk_tasks):
                     for item in chunk_hits:
@@ -1754,7 +1980,11 @@ def _collect_preserved_db_blockers(
                 f"{db_label}: search term {rule_old!r} matches {kind} in {location} "
                 f"({row_info}): {snippet}"
             )
+    _renames, rename_blockers = _collect_path_rename_plan(
+        databases, plan, data_dir=data_dir
+    )
     lines.extend(extra_blockers)
+    lines.extend(rename_blockers)
     return lines
 
 
@@ -2677,9 +2907,13 @@ def _close_worker_db_conns() -> None:
     _WORKER_DB_CONNS.clear()
 
 
-def _init_scan_worker(rules: tuple[Rule, ...], ignore_case: bool) -> None:
+def _init_scan_worker(
+    rules: tuple[Rule, ...], ignore_case: bool, word_boundary: bool = False
+) -> None:
     global _WORKER_PLAN
-    _WORKER_PLAN = ReplacementPlan(rules, ignore_case=ignore_case)
+    _WORKER_PLAN = ReplacementPlan(
+        rules, ignore_case=ignore_case, word_boundary=word_boundary
+    )
     atexit.register(_close_worker_db_conns)
 
 
@@ -2900,7 +3134,7 @@ def _parallel_scan_jobs(
             max_workers=proc_workers,
             mp_context=mp_context,
             initializer=_init_scan_worker,
-            initargs=(plan.rules, plan.ignore_case),
+            initargs=(plan.rules, plan.ignore_case, plan.word_boundary),
         ) as proc_executor,
     ):
         thread_pending: dict[concurrent.futures.Future, ScanJob] = {
@@ -3051,7 +3285,9 @@ def verify_database(
             quoted = _quote(table)
             for rule in plan.rules:
                 if table == "media_text_search":
-                    hit_id = _media_text_search_hit_id(connection, rule.old)
+                    hit_id = _media_text_search_hit_id(
+                        connection, rule.old, word_boundary=plan.word_boundary
+                    )
                     if hit_id is not None:
                         raise RewriteError(
                             f"{label}: {table} still returns a target search hit for {rule.old!r} "
@@ -3124,7 +3360,19 @@ def raw_match_detail(
             if key not in seen:
                 seen.add(key)
                 specs.append((key, rule.old, encoding))
-    overlap = max(len(needle) for needle, _, _ in specs)
+    overlap = max(len(needle) for needle, _, _ in specs) + (4 if plan.word_boundary else 0)
+
+    def _is_alnum_byte(buf: bytes, index: int, step: int, encoding: str) -> bool:
+        if index < 0 or index + step > len(buf):
+            return False
+        if step == 1:
+            b = buf[index]
+            return (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122)
+        try:
+            ch = buf[index:index + step].decode(encoding)
+        except UnicodeDecodeError:
+            return False
+        return len(ch) == 1 and ch.isalnum()
 
     chunk_size = 4 * 1024 * 1024
     fd, _size, times = _open_scan_fd(path)
@@ -3140,8 +3388,20 @@ def raw_match_detail(
             window = tail + chunk
             haystack = window.lower() if plan.ignore_case else window
             for needle, rule_old, encoding in specs:
-                pos = haystack.find(needle)
-                if pos >= 0:
+                step = 2 if encoding in ("utf-16-le", "utf-16-be") else 1
+                need_left = plan.word_boundary and bool(rule_old) and rule_old[0].isalnum()
+                need_right = plan.word_boundary and bool(rule_old) and rule_old[-1].isalnum()
+                search_from = 0
+                while True:
+                    pos = haystack.find(needle, search_from)
+                    if pos < 0:
+                        break
+                    if need_left and _is_alnum_byte(window, pos - step, step, encoding):
+                        search_from = pos + 1
+                        continue
+                    if need_right and _is_alnum_byte(window, pos + len(needle), step, encoding):
+                        search_from = pos + 1
+                        continue
                     left = max(0, pos - 32)
                     right = min(len(window), pos + len(needle) + 32)
                     decode_enc = encoding if encoding in ("utf-8", "utf-16-le", "utf-16-be") else "utf-8"
@@ -3916,19 +4176,30 @@ def run_rewrite(
     matching_paths = {Path(item.location) for item in summary.file_report.locations}
     matches = [obj for obj in objects if obj.path in matching_paths]
     _assert_no_preserved_db_matches(databases, plan, data_dir=data_dir, workers=workers)
+    path_renames, rename_blockers = _collect_path_rename_plan(
+        databases, plan, data_dir=data_dir
+    )
+    if rename_blockers:
+        raise RewriteError("\n".join(rename_blockers))
     with ExitStack() as stack:
         prepared = _prepare_managed_objects(matches, data_dir, plan, stack)
         if backup_dir is not None:
             backup_databases(databases, data_dir=data_dir, backup_dir=backup_dir)
-            backup_files(matching_paths, data_dir=data_dir, backup_dir=backup_dir)
+            in_data_renames = {
+                old_p for old_p, _new_p in path_renames if old_p.is_relative_to(data_dir)
+            }
+            backup_files(matching_paths | in_data_renames, data_dir=data_dir, backup_dir=backup_dir)
         advance = _new_progress(console)
         with advance:
             task = advance.add_task(
                 "Rewriting SQLite and matching objects",
-                total=len(databases) + len(prepared),
+                total=len(databases) + len(prepared) + (1 if path_renames else 0),
             )
             for database in databases:
                 rewrite_database(database, plan, vacuum=False)
+                advance.advance(task)
+            if path_renames:
+                _apply_path_renames(path_renames)
                 advance.advance(task)
             for obj, staged in prepared:
                 rekey_managed_object(obj, staged, data_dir)
@@ -4088,6 +4359,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Literal replacement pair; repeat for multiple terms",
     )
     parser.add_argument("--ignore-case", action="store_true", help="Match OLD terms case-insensitively")
+    parser.add_argument(
+        "--word-boundary",
+        action="store_true",
+        help="Require alphanumeric word boundaries on alphanumeric ends of OLD terms (e.g. 'age 19' skips 'page 19')",
+    )
     parser.add_argument("--apply", action="store_true", help="Perform the rewrite (default: dry run)")
     parser.add_argument("--yes", action="store_true", help="Confirm the destructive apply operation")
     parser.add_argument(
@@ -4117,6 +4393,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         plan = ReplacementPlan(
             [Rule(old, new) for old, new in args.replace],
             ignore_case=args.ignore_case,
+            word_boundary=args.word_boundary,
         )
         data_dir = args.data_dir.expanduser().resolve()
         rewrite_options = {

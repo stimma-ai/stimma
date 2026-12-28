@@ -1354,7 +1354,7 @@ def test_diagnostics_report_per_rule_context_profiles_and_preflight_blockers(tmp
                 """
             )
             conn.execute(
-                "INSERT INTO media_items VALUES (1, 'objects/media/sam_01.png', ?)",
+                "INSERT INTO media_items VALUES (1, 'objects/media/sam_dir/photo.png', ?)",
                 (json.dumps({"sampler": "euler", "prompt": "portrait of Zara"}),),
             )
             conn.execute(
@@ -1510,3 +1510,123 @@ def test_terminal_runtime_args_rewrites_prompt_code_and_custom_parameters(manage
     assert stored[0] == {"code": "stimma.generate(prompt='cleanterm portrait')"}
     assert stored[1] == {"tool_id": "comfy:flux", "parameters": {"positive": "cleanterm scene", "negative": "blurry"}}
     assert stored[2] == {"action": "tag", "tags": ["cleanterm"], "collection_name": "cleanterm set"}
+
+
+def test_word_boundary_and_pipe_punctuation_in_fts_and_text(managed_install, tmp_path):
+    data, db = managed_install
+    png_a = tmp_path / "a.png"
+    png_b = tmp_path / "b.png"
+    Image.new("RGB", (2, 2), "red").save(png_a)
+    Image.new("RGB", (2, 2), "blue").save(png_b)
+    add_library_item(db, png_a.read_bytes(), "png", "shot on iPhone 14, page 19 layout, age 190")
+    add_library_item(db, png_b.read_bytes(), "png", "portrait |14, age 19 studio")
+
+    plan = ReplacementPlan(
+        [Rule("|14", "|99"), Rule("age 19", "adult")],
+        ignore_case=True,
+        word_boundary=True,
+    )
+    dry = run_rewrite(data, plan, apply=False, console=_quiet_console())
+    assert dry.preflight_blockers == []
+
+    run_rewrite(data, plan, apply=True, console=_quiet_console())
+    with closing(sqlite3.connect(db)) as conn:
+        prompts = [
+            row[0] for row in conn.execute("SELECT extracted_prompt FROM media_items ORDER BY id")
+        ]
+    assert prompts == [
+        "shot on iPhone 14, page 19 layout, age 190",
+        "portrait |99, adult studio",
+    ]
+
+
+def test_filename_rewrite_renames_managed_compat_and_external_files_and_updates_db(
+    managed_install, tmp_path
+):
+    data, db = managed_install
+    managed_png = _make_png(tmp_path / "managed.png", "age 19 portrait")
+    _obj, orig_compat, managed_id = add_library_item(db, managed_png, "png", "age 19 portrait")
+    named_compat = orig_compat.with_name("age 19_portrait.png")
+    orig_compat.rename(named_compat)
+
+    ext_dir = tmp_path / "external"
+    ext_dir.mkdir()
+    ext_file = ext_dir / "age 19_shot.png"
+    ext_bytes = _make_png(ext_file, "clean prompt")
+    ext_hash = hashlib.sha256(ext_bytes).hexdigest()
+
+    named_rel = named_compat.relative_to(db.parent).as_posix()
+    expected_new_rel = named_compat.with_name("adult_portrait.png").relative_to(db.parent).as_posix()
+
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE media_items SET file_path=?, original_filename=? WHERE id=?",
+            (named_rel, "age 19_portrait.png", managed_id),
+        )
+        ext_storage_id = conn.execute(
+            "INSERT INTO storage_objects(kind, external_path, expected_hash, file_size, state, created_at) "
+            "VALUES ('external', ?, ?, ?, 'available', ?) RETURNING id",
+            (str(ext_file), ext_hash, len(ext_bytes), timestamp),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO media_items(file_path, original_filename, file_hash, file_size, file_format, "
+            "width, height, megapixels, indexed_date, storage_object_id, extracted_prompt) "
+            "VALUES (?, ?, ?, ?, 'png', 2, 2, 0.000004, ?, ?, 'clean prompt')",
+            (str(ext_file), "age 19_shot.png", ext_hash, len(ext_bytes), timestamp, ext_storage_id),
+        )
+
+    plan = ReplacementPlan(
+        [Rule("age 19", "adult")],
+        ignore_case=True,
+        word_boundary=True,
+    )
+    dry = run_rewrite(data, plan, apply=False, console=_quiet_console())
+    assert dry.preflight_blockers == []
+
+    run_rewrite(data, plan, apply=True, console=_quiet_console())
+    new_compat = named_compat.with_name("adult_portrait.png")
+    new_ext = ext_dir / "adult_shot.png"
+    assert not named_compat.exists()
+    assert new_compat.exists()
+    assert not ext_file.exists()
+    assert new_ext.exists()
+
+    with closing(sqlite3.connect(db)) as conn:
+        managed_row = conn.execute(
+            "SELECT file_path, original_filename FROM media_items WHERE id=?", (managed_id,)
+        ).fetchone()
+        ext_storage_row = conn.execute(
+            "SELECT external_path FROM storage_objects WHERE id=?", (ext_storage_id,)
+        ).fetchone()
+        ext_media_row = conn.execute(
+            "SELECT file_path, original_filename FROM media_items WHERE storage_object_id=?",
+            (ext_storage_id,),
+        ).fetchone()
+    assert managed_row == (expected_new_rel, "adult_portrait.png")
+    assert ext_storage_row == (str(new_ext),)
+    assert ext_media_row == (str(new_ext), "adult_shot.png")
+
+
+def test_filename_rename_collision_rejected_in_preflight(managed_install, tmp_path):
+    data, db = managed_install
+    png_bytes = _make_png(tmp_path / "img.png", "clean prompt")
+    _obj, orig_compat, media_id = add_library_item(db, png_bytes, "png", "clean prompt")
+    src = orig_compat.with_name("age 19_dup.png")
+    orig_compat.rename(src)
+    existing_target = orig_compat.with_name("adult_dup.png")
+    existing_target.write_bytes(b"already here")
+
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE media_items SET file_path=? WHERE id=?",
+            (src.relative_to(db.parent).as_posix(), media_id),
+        )
+
+    plan = ReplacementPlan([Rule("age 19", "adult")], ignore_case=True, word_boundary=True)
+    dry = run_rewrite(data, plan, apply=False, console=_quiet_console())
+    assert any("already exists on disk" in b for b in dry.preflight_blockers)
+    with pytest.raises(RewriteError, match="already exists on disk"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+    assert src.exists()
+    assert existing_target.read_bytes() == b"already here"
