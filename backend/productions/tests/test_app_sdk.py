@@ -291,7 +291,7 @@ print(json.dumps({{"media_id": r.media_id}}))
         await session.commit()
     second = _payload(await _run(db_session, f"""\
 r = await stimma.video.save("video.py", like={asset_id}, slots={{"b": [{c}]}}, title="Two")
-stimma.show(r, role="final", artifact=True, title="Two")
+stimma.show(r.media_id, role="final", artifact=True)
 print(json.dumps({{"media_id": r.media_id, "text": str(r)}}))
 """, workspace, chat_id))
     assert "artifact=True" in second["text"] and "180x320" in second["text"]
@@ -304,3 +304,6 @@ print(json.dumps({{"media_id": r.media_id, "text": str(r)}}))
         assert (await session.get(AssetRevision, old.current_revision_id)).primary_media_id == first["media_id"]
         made = await session.get(MediaItem, second["media_id"])
         assert made.width and made.height and made.duration
+        # Shown without a title, it has the one it was saved under.
+        revision = await session.scalar(select(AssetRevision).where(AssetRevision.primary_media_id == second["media_id"]))
+        assert (await session.get(Asset, revision.asset_id)).title == "Two"

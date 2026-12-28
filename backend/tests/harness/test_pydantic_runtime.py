@@ -769,6 +769,27 @@ async def test_s04_s05_long_run_code_detaches_and_its_finish_wakes_the_chat(clie
     assert "slept 4" in fake.main_requests()[-1].raw
 
 
+async def test_work_that_ends_while_the_agent_is_busy_is_told_at_its_next_step(client, db_session, local_chat, events,
+                                                                               fake, monkeypatch):
+    """Its report comes with the next tool result, and does not open another turn about finished work."""
+    from agent_runtime import ledger
+
+    monkeypatch.setattr(ledger, "DETACH_AFTER_SECONDS", 1.0)
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=2), "background": True})]),
+                Reply(tool_calls=[ToolCall("run_code", {"code": "import asyncio\nawait asyncio.sleep(0.9)\nprint('looked')"})]),
+                Reply(tool_calls=[ToolCall("run_code", {"code": "import asyncio\nawait asyncio.sleep(0.9)\nprint('looked')"})]),
+                Reply(tool_calls=[ToolCall("run_code", {"code": "import asyncio\nawait asyncio.sleep(0.9)\nprint('looked')"})]),
+                Reply(text="All of it is done."),
+                Reply(text="A turn nobody needed."))
+    await send(client, local_chat, "start it and go on")
+    await turn_ends(events, local_chat)
+    sent = fake.main_requests()[-1].raw
+    assert "task-notification" in sent and "slept 2" in sent
+    await asyncio.sleep(1.5)
+    assert len(events.of("agent_started", local_chat)) == 1
+    assert replies(events, local_chat)[-1] == "All of it is done."
+
+
 async def test_s06_timer_fires_after_a_restart(client, db_session, local_chat, events, fake):
     from datetime import datetime, timedelta
 

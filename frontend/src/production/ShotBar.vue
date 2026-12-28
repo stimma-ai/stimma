@@ -5,7 +5,7 @@
       <span class="flex h-8 w-8 flex-none items-center justify-center rounded-md bg-selection text-accent-on">
         <component :is="kind.icon" class="h-icon-nav w-icon-nav" />
       </span>
-      <div v-if="it.kind !== 'text' || narrow || many" class="min-w-0 max-w-[9rem]" :class="narrow ? 'flex-1' : 'flex-none'">
+      <div v-if="!(it.kind === 'text' || (it.kind === 'audio' && isSpoken(it))) || narrow || many" class="min-w-0 max-w-[9rem]" :class="narrow ? 'flex-1' : 'flex-none'">
         <div class="truncate text-[13px] font-semibold leading-tight text-content" :title="many || itemLabel(it)" data-testid="production-bar-name">{{ many || itemLabel(it) }}</div>
         <div class="truncate text-[11px] text-content-tertiary">{{ many ? 'Change all' : kind.name }}</div>
       </div>
@@ -33,6 +33,8 @@
       <!-- Words are typed here, in reach of the picture they are on. -->
       <WordsField v-if="it.kind === 'text' && !narrow && !many" :item="it" inline class="max-w-[22rem] flex-[1_1_9rem]" />
 
+      <SpokenField v-if="it.kind === 'audio' && !narrow && !many && isSpoken(it)" :item="it" inline class="max-w-[28rem] flex-[1_1_12rem]" @ask="emit('ask', $event)" />
+
       <!-- As many as there is room for; the rest are in the panel. -->
       <div class="flex h-8 min-w-0 flex-1 flex-wrap gap-1.5 overflow-hidden coarse:h-11">
         <button v-for="v in values" :key="v.group + v.label" type="button" :class="[PILL, open === v.group && from === v.label ? 'bg-overlay-strong' : 'bg-overlay-light']" :aria-expanded="open === v.group" :data-group="v.group" @click="toggle(v, $event)">
@@ -56,9 +58,10 @@ import { AdjustmentsHorizontalIcon, ChatBubbleLeftEllipsisIcon } from '@heroicon
 import IconButton from '../components/ui/IconButton.vue'
 import OverflowButton from '../components/ui/OverflowButton.vue'
 import { MediaImage } from '../components/media'
-import { formatDb, formatSeconds, isFixedLength, itemChanges, itemLabel, manyLabel, rowsOf, transitionOf } from './timeline'
+import { formatDb, formatSeconds, isFixedLength, isSpoken, itemChanges, itemLabel, manyLabel, rowsOf, transitionOf } from './timeline'
 import { kindOf } from './kind'
 import WordsField from './WordsField.vue'
+import SpokenField from './SpokenField.vue'
 import { useEditor } from './useProductionEditor'
 import type { PanelGroup, VisualItem } from './types'
 
@@ -71,6 +74,8 @@ const emit = defineEmits<{
   open: [group: PanelGroup | null, at: HTMLElement]
   panel: []
   refer: []
+  /** A request about the selected part for the next message. */
+  ask: [text: string]
   menu: [at: { x: number; y: number; id: string }]
 }>()
 const PILL = 'inline-flex h-8 flex-none items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs text-content transition-colors duration-150 hover:bg-overlay-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-11'

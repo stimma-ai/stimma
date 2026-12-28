@@ -80,7 +80,7 @@ export interface AddedItem {
 export type OverrideKey = keyof Override
 
 /** The groups of properties a part can have, as the panel and the bar name them. */
-export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'sound'
+export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'sound' | 'words'
 
 export interface Edits {
   overrides: Record<string, Override>

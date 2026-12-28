@@ -111,6 +111,11 @@
           <InspectorRow label="Zoom" ratio :value="framing.zoom" :min="1" :max="8" :step="0.05" :format="formatTimes" :default-value="1" @update="setFrame({ zoom: round2($event) })" />
         </div>
 
+        <div v-if="shows('words') && !many && it.kind === 'audio' && isSpoken(it)" class="space-y-1">
+          <div :class="HEAD">Spoken words</div>
+          <SpokenField :item="it" @ask="emit('refer', { ...referenceFor(it, title), ask: $event })" />
+        </div>
+
         <!-- Sound -->
         <div v-if="shows('sound') && hasSound" data-testid="production-sound">
           <div :class="HEAD">Sound</div>
@@ -145,13 +150,14 @@ import Toggle from '../components/ui/Toggle.vue'
 import { MediaImage } from '../components/media'
 import InspectorRow from './InspectorRow.vue'
 import ClipWindow from './ClipWindow.vue'
+import SpokenField from './SpokenField.vue'
 import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import type { Edits, Framing, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, askedTransition, clipRoom, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake,
+  MIN_LENGTH, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
@@ -167,7 +173,7 @@ const props = defineProps<{
 }>()
 const shows = (group: PanelGroup) => !props.only || props.only === group
 const emit = defineEmits<{
-  refer: [reference: ReturnType<typeof referenceFor>]
+  refer: [reference: ReturnType<typeof referenceFor> & { ask?: string }]
   menu: [at: { x: number; y: number; id: string }]
 }>()
 

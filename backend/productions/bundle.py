@@ -374,6 +374,20 @@ async def asset_id_for_media(session: AsyncSession, media_id: int) -> int | None
 # ---------------------------------------------------------------------------
 
 
+def given_title(media: MediaItem | None) -> str | None:
+    """The name a video was saved under, for when it is shown without one."""
+    if media is None or media.tool_id != TOOL_ID:
+        return None
+    try:
+        found = json.loads(media.generation_metadata or "{}")
+        title = (found.get("parameters") or {}).get("title")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if isinstance(title, dict):
+        title = title.get("value")
+    return title.strip()[:200] or None if isinstance(title, str) else None
+
+
 def _take_number(take_id: Any) -> int:
     m = _TAKE_ID_RE.match(str(take_id or ""))
     return int(m.group(1)) if m else 0

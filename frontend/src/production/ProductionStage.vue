@@ -58,7 +58,7 @@
           </div>
         </div>
         <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle" @focusin="typingInBar = ($event.target as HTMLElement).tagName === 'TEXTAREA'" @focusout="typingInBar = false">
-          <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @menu="menu = $event" />
+          <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @ask="askAbout" @menu="menu = $event" />
         </div>
         <div v-if="panel !== 'below'" v-show="!cramped" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
           <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" @open="openPart" />
@@ -302,6 +302,11 @@ async function openPart(id: string) {
   await nextTick()
   const name = it.kind === 'audio' ? 'sound' : 'timing'
   openGroup(name, barRef.value?.querySelector<HTMLElement>(`[data-group="${name}"]`))
+}
+
+function askAbout(text: string) {
+  const it = editor.selectedItem.value
+  if (it) emit('refer', { ...referenceFor(it, props.title), ask: text })
 }
 
 function refer() {

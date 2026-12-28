@@ -802,7 +802,7 @@ class StimmaVideoAPI:
         provenance = {
             "tool_id": B.TOOL_ID,
             "task_type": B.TOOL_ID,
-            "parameters": {"program": filename, **params},
+            "parameters": {"program": filename, **params, **({"title": title} if title else {})},
             "source_inputs": source_inputs,
             "source_media_ids": input_ids,
         }

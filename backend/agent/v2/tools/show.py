@@ -239,7 +239,8 @@ async def show(
             role=role,
         )
         if artifact and normalized_media_ids and asset_ids and asset_ids[0] is not None:
-            from database import Asset, AssetRevision
+            from database import Asset, AssetRevision, MediaItem
+            from productions.bundle import given_title
 
             asset = await session.get(Asset, asset_ids[0])
             current_revision = (
@@ -250,8 +251,9 @@ async def show(
             if current_revision is not None:
                 # The display title is the artifact's natural name; the plain
                 # disposition path leaves Asset.title empty.
-                if asset is not None and not asset.title and title:
-                    asset.title = title
+                named = title or given_title(await session.get(MediaItem, current_revision.primary_media_id))
+                if asset is not None and not asset.title and named:
+                    asset.title = named
                     await session.flush()
                 artifact_info = {
                     "asset_id": asset.id,

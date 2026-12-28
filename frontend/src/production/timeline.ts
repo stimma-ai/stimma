@@ -70,6 +70,12 @@ export function packRows<T extends { start: number; duration: number }>(items: r
   return out
 }
 
+/** A spoken line, labeled with its words. */
+export const isSpoken = (a: AudioItem) => !isBed(a) && itemLabel(a).trim().split(/\s+/).length >= 3
+
+/** Music or a bed of sound, rather than a line or an effect. */
+export const isBed = (a: AudioItem) => (a.media_duration || a.duration) >= 12
+
 export function allItems(doc: Timeline | null | undefined): TimelineItem[] {
   return doc ? doc.tracks.flatMap(t => t.items) : []
 }

@@ -63,7 +63,7 @@
                 drag?.kind === 'move' && drag.id === it.id ? 'cursor-grabbing opacity-80 shadow-lg' : 'cursor-pointer',
               ]"
               :style="[blockStyle(it), { zIndex: drag?.kind === 'move' && drag.id === it.id ? 150 : isSelected(it) ? 100 : i + 1 }]"
-              :title="`${label(it)} · ${formatSeconds(place(it).duration)}`"
+              :title="`${label(it)} · ${formatSeconds(place(it).duration)}${frozen(it) > 0 ? `, its last frame held for ${formatSeconds(frozen(it))}` : ''}`"
               :aria-pressed="isSelected(it)"
               :data-item="it.id"
               @pointerdown="onBodyDown($event, it)"
@@ -254,7 +254,7 @@
 // rest of the video following live and the picture showing the edge frame;
 // dragging a shot's body moves it along the main track.
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Component } from 'vue'
-import { FilmIcon, MusicalNoteIcon, PlusIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
+import { FilmIcon, MusicalNoteIcon, PlusIcon, SpeakerWaveIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
 import { useMediaApi } from '../composables/useMediaApi'
 import { getDroppedMediaIds } from '../composables/useDragPreview'
 import { draggedMediaType } from '../stores/dragStore'
@@ -262,7 +262,7 @@ import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
   canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, packRows, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
-  sourceTime, transitionOf, type Layout, type Side, type SlidePlan, type TrimPlan,
+  isBed, sourceTime, transitionOf, type Layout, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
 import { fetchPeaks, framesUrl } from './api'
@@ -295,13 +295,15 @@ const frameHeight = computed(() => (props.tall ? 64 : 44))
 const lanes = computed(() => {
   const { text, overlay, main, audio } = rows.value
   // What overlaps gets a row each, so nothing hides behind something else.
-  const packed = (id: 'text' | 'overlay' | 'audio', name: string, icon: Component, height: number, items: TimelineItem[]) =>
-    packRows(items).map((row, i, all) => ({ id: i ? `${id}-${i + 1}` : id, kind: id as string, name, icon, height: all.length > 1 ? Math.min(height, 22) : height, items: row }))
+  const packed = (id: 'text' | 'overlay' | 'audio' | 'voice', name: string, icon: Component, height: number, items: TimelineItem[]) =>
+    packRows(items).map((row, i, all) => ({ id: i ? `${id}-${i + 1}` : id, kind: id === 'voice' ? 'audio' : id as string, name, icon, height: all.length > 1 ? Math.min(height, 22) : height, items: row }))
   return [
     ...packed('text', 'Text', TextIcon, props.tall ? 26 : 22, text),
     ...packed('overlay', 'Picture on top', Square3Stack3DIcon, props.tall ? 26 : 22, overlay),
     ...(main.length ? [{ id: 'main', kind: 'main', name: 'Shots', icon: FilmIcon as Component, height: BAR + frameHeight.value, items: main as TimelineItem[] }] : []),
-    ...packed('audio', 'Sound', MusicalNoteIcon, props.tall ? 34 : 28, audio),
+    // Music and lines keep rows of their own, so a row goes on meaning the same thing.
+    ...packed('audio', 'Music', MusicalNoteIcon, props.tall ? 34 : 28, audio.filter(isBed)),
+    ...packed('voice', 'Voices and effects', SpeakerWaveIcon, props.tall ? 34 : 28, audio.filter(a => !isBed(a))),
   ]
 })
 const byId = computed<Record<string, TimelineItem>>(() => Object.fromEntries(rows.value.main.map(m => [m.id, m])))

@@ -86,7 +86,7 @@ _KIND_NAMES = {
 #   3  sound that adds up to more than full scale is held just under it instead of clipping; a trimmed shot
 #      that plays its take whole keeps its length on a take of another length; sound and words written
 #      at a fixed time stay with the shot they start in when a shot is trimmed; a picture that fills
-#      another shape is cut around the faces in it
+#      another shape is cut around the faces in it; music in several stretches stays put when shots move
 RULES = 3
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
@@ -1428,7 +1428,7 @@ class Production:
             home = next((i for i, (a, b) in was.items() if a <= start < b and i in now), None)
             # Over a dissolve two shots share the time: the later one is what the words are for.
             home = next((i for i, (a, b) in reversed(was.items()) if a <= start < b and i in now), home)
-            if home is None:
+            if home is None or 2 * (was[home][1] - start) < length:
                 continue
             offset = _bmin(start - was[home][0], _bmax(0, now[home]["_nf"] - self._fr(0.2)))
             shift = now[home]["_sf"] + offset - start
@@ -1458,6 +1458,8 @@ class Production:
                     continue
                 ms, me = old[m["id"]]
                 inside = e <= me or (self._rules >= 2 and d["track"] == "audio" and s < me and 2 * (e - s) < old_end)
+                if self._rules >= 3 and d["track"] == "audio" and 2 * (_bmin(e, me) - _bmax(s, ms)) < e - s:
+                    inside = False  # music in stretches runs on under the next shots: it is not this one's
                 if ms <= s and inside and (best is None or ms > old[best][0]):
                     best = m["id"]
             attach[d["id"]] = best

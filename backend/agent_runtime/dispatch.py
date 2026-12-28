@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
@@ -130,6 +131,32 @@ def _with_active_jobs(receipt: Receipt, chat_id: int) -> Receipt:
     note = (f"Still running in the background in this chat: {names}. Each reports back with a notification "
             "when it finishes; don't issue the same work again.")
     return Receipt(content=[*receipt.content, {"type": "text", "text": note}], is_error=receipt.is_error)
+
+
+async def _with_finished_tasks(session, receipt: Receipt, chat_id: int) -> Receipt:
+    """The receipt, with what background tasks that ended meanwhile reported.
+
+    The agent is at work and hears it now. Left in the queue, each report would open a turn of its own
+    after this one, about work the agent has long used. Taken in the caller's transaction: a report is
+    in a receipt or in the queue, never both.
+    """
+    from . import inputs
+
+    told = []
+    for row in await inputs.queued(session, chat_id, kinds=("notification",)):
+        if not (row.input_uid or "").startswith("note-bg-"):
+            continue
+        try:
+            text = json.loads(row.payload or "{}").get("text")
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if not text:
+            continue
+        row.state, row.consumed_at = "consumed", datetime.utcnow()
+        told.append({"type": "text", "text": text})
+    if not told:
+        return receipt
+    return Receipt(content=[*receipt.content, *told], is_error=receipt.is_error)
 
 
 async def _enabled_skills(session, chat_id: int, *, manual: Optional[list[str]] = None) -> list[str]:
@@ -425,6 +452,8 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
             # In the transaction that saves the tool_result item: the receipt
             # and the chat's history never disagree, even across a crash.
             receipt, state, bg_id = _settle(name, result, grant.chat_id)
+            if state != "detached":
+                receipt = await _with_finished_tasks(session, receipt, grant.chat_id)
             stored = receipt
             if name == "view_image":
                 stored = Receipt([{"type": "view_image"} if c.get("type") == "image" else c

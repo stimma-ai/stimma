@@ -593,3 +593,16 @@ async def test_a_picture_cut_to_another_shape_keeps_its_faces():
     hand = {**tall, "overrides": {"x": {"frame": {"x": -1.0}}}}
     assert items(await run_program(program_source=src, slots=slots, edits=hand))["x"]["crop"]["x"] == 0.0
     assert items(await run_program(program_source=src, slots=slots, edits=tall, rules=2))["x"]["frame"]["x"] == 0.0
+
+
+async def test_music_in_stretches_stays_put_when_shots_are_reordered():
+    body = """
+        a = p.shot("a", "a", src=(0, 4))
+        b = p.shot("b", "b", src=(0, 4))
+        c = p.shot("c", "c", src=(0, 4))
+        p.audio("line", "m", at=b.start + 0.5, src=(0, 2))
+        p.audio("one", "m", at=0, src=(0, 7))
+        p.audio("two", "m", at=6.5, src=(0, 5.5))
+    """
+    it = items(await run({"order": ["a", "c", "b"]}, program(body)))
+    assert (it["line"]["start"], it["one"]["start"], it["two"]["start"]) == (8.5, 0.0, 6.5)
