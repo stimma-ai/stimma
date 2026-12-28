@@ -4,7 +4,7 @@ import test from 'node:test'
 import {
   packRows,
   askedTransition, cutPoints, dropIndex, formatClock, formatShort, frameFloor, gainAt, gainPoints, holdsTime, isEdited, itemChanges, layoutMain,
-  lengthEdit, moveTo, nextCut, orderEdit, planTrim, previewLayout, readableWarnings, referenceFor, rowsOf, rulerLabel, rulerStep,
+  growRoom, lengthEdit, moveTo, nextCut, orderEdit, planTrim, previewLayout, readableWarnings, referenceFor, rowsOf, rulerLabel, rulerStep, speedEdit,
   seekTarget, sharesTake, shotAt, snapToFrame, sourceTime, stepFrames, transitionOf, trimLimits,
 } from './timeline.ts'
 
@@ -263,4 +263,34 @@ test('what overlaps in time gets rows of its own', () => {
   const at = (id: string, start: number, duration: number) => ({ id, start, duration })
   const rows = packRows([at('music', 0, 10), at('v2', 3.6, 2), at('v1', 1, 3), at('v3', 4.5, 1)])
   assert.deepEqual(rows.map(r => r.map(i => i.id)), [['music'], ['v1', 'v2'], ['v3']])
+})
+
+// ---- cuts at set times -----------------------------------------------------------------
+
+const beatDoc = (last = 2) => ({
+  fps: 24, duration: 4 + last, order: { program: ['a', 'b', 'c'], hand: false }, tracks: [{ id: 'V1', kind: 'video', items: [
+    clip({ id: 'a', start: 0, duration: 2, src_in: 0, src_out: 2, media_duration: 5, until: true } as any),
+    clip({ id: 'b', start: 2, duration: 2, src_in: 0, src_out: 2, media_duration: 5, until: true } as any),
+    clip({ id: 'c', start: 4, duration: last, src_in: 0, src_out: last, media_duration: 5 } as any),
+  ] }],
+}) as any
+
+test('a slower shot keeps a cut at a set time and shows less of its clip', () => {
+  const d = beatDoc()
+  const [a, , c] = d.tracks[0].items
+  assert.deepEqual(speedEdit(d, a, 0.5), { speed: 0.5, out_delta: -1, trim_take: 't1' })
+  assert.deepEqual(speedEdit(d, a, 2), { speed: 2, out_delta: 2, trim_take: 't1' })
+  // Never past the end of the clip.
+  assert.equal(speedEdit(d, a, 4).out_delta, 3)
+  // Nothing after it is at a set time: its length follows, as ever.
+  assert.deepEqual(speedEdit(d, c, 0.5), { speed: 0.5 })
+})
+
+test('a longer shot does not squeeze the one that makes up for it', () => {
+  const d = beatDoc()
+  assert.equal(growRoom(d, 'a'), 1.5)
+  assert.equal(growRoom(d, 'c'), Infinity)
+  assert.equal(growRoom({ ...d, order: { program: ['a', 'b', 'c', 'new'], hand: true } }, 'new'), Infinity)
+  assert.equal(planTrim(d.tracks[0].items[0], 'end', 10, 24, 1.5).duration, 3.5)
+  assert.equal(planTrim(d.tracks[0].items[0], 'end', -1, 24, 1.5).duration, 1)
 })

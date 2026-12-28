@@ -268,7 +268,7 @@ import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
+  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, growRoom, isEdited, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
   isBed, sourceTime, transitionOf, type Layout, type RollPlan, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
@@ -549,12 +549,13 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
   const el = scrollerRef.value!
   const x0 = e.clientX + el.scrollLeft
   const edge0 = side === 'end' ? it.start + it.duration : it.start
+  const room = growRoom(doc, id)
   const update = (clientX: number) => {
     const dx = clientX + el.scrollLeft - x0
     let dt = dx / pps.value
     // Once it moves, the edge snaps to the playhead within a few pixels, and an end to the beats of the music.
     if (Math.abs(dx) >= 1) dt = snapped(edge0 + dt, side === 'end' ? [state.t, ...beatStops.value] : [state.t]) - edge0
-    const plan = planTrim(it, side, dt, doc.fps)
+    const plan = planTrim(it, side, dt, doc.fps, room)
     drag.value = { kind: 'trim', id, side, plan, layout: previewLayout(doc, { durations: { [id]: plan.duration } }) }
     showEdge(it, side, plan)
   }

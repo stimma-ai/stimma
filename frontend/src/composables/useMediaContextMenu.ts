@@ -17,6 +17,7 @@ export interface MediaContextMenuState {
   projectId?: number | null // The caller's project; null = explicit top level, omitted = active project
   memberOf?: ContainerMemberMenu | null // The item is shown as a member of a set, grid or built document
   onSelect?: () => void // Start selecting with this item (touch, which has no checkbox to hover)
+  settle?: () => Promise<number | null> // Save what is changed on screen first; the media to share or export, null when it could not be saved
 }
 
 /**
@@ -58,8 +59,9 @@ export function useMediaContextMenu() {
     projectId?: number | null
     memberOf?: ContainerMemberMenu | null
     onSelect?: () => void
+    settle?: MediaContextMenuState['settle']
   }) {
-    const { event, mediaId, assetId, fileHash, mediaIds, assetIds, selectedItems, inCollection, collectionSectionId, inProject, projectId, memberOf, onSelect } = options
+    const { event, mediaId, assetId, fileHash, mediaIds, assetIds, selectedItems, inCollection, collectionSectionId, inProject, projectId, memberOf, onSelect, settle } = options
 
     // Prevent default browser context menu
     event.preventDefault()
@@ -84,7 +86,8 @@ export function useMediaContextMenu() {
       inProject: inProject || false,
       projectId,
       memberOf: memberOf || null,
-      onSelect
+      onSelect,
+      settle
     }
   }
 
@@ -116,8 +119,9 @@ export function useMediaContextMenu() {
     collectionSectionId?: number
     inProject?: boolean
     projectId?: number | null
+    settle?: MediaContextMenuState['settle']
   }) {
-    const { x, y, bottomY, mediaId, assetId, fileHash, mediaIds, assetIds, selectedItems, inCollection, collectionSectionId, inProject, projectId } = options
+    const { x, y, bottomY, mediaId, assetId, fileHash, mediaIds, assetIds, selectedItems, inCollection, collectionSectionId, inProject, projectId, settle } = options
 
     state.value = {
       visible: true,
@@ -133,7 +137,8 @@ export function useMediaContextMenu() {
       inCollection: inCollection || false,
       collectionSectionId,
       inProject: inProject || false,
-      projectId
+      projectId,
+      settle
     }
   }
 

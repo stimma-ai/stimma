@@ -42,7 +42,7 @@
 // more or less. The picture follows along.
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { AudioItem, OverrideKey, VisualItem } from './types'
-import { clamp, formatSeconds, planSlip, planTrim } from './timeline'
+import { clamp, formatSeconds, growRoom, planSlip, planTrim } from './timeline'
 import { setOverride } from './edits'
 import { fetchPeaks, framesUrl } from './api'
 import { useEditor } from './useProductionEditor'
@@ -114,6 +114,7 @@ function start(e: PointerEvent, what: 'move' | 'start' | 'end') {
   const it = props.item
   const fps = editor.state.timeline?.fps || 24
   const x0 = e.clientX
+  const room = growRoom(editor.state.timeline, it.id)
   editor.player.value?.pause()
   hoverAt.value = null
   el.setPointerCapture?.(e.pointerId)
@@ -125,7 +126,7 @@ function start(e: PointerEvent, what: 'move' | 'start' | 'end') {
       drag.value = { from: plan.srcIn, to: plan.srcOut }
       edits = plan.changed ? plan.edits : null
     } else {
-      const plan = planTrim(it, what, ds / ((it as VisualItem).speed || 1), fps)
+      const plan = planTrim(it, what, ds / ((it as VisualItem).speed || 1), fps, room)
       drag.value = { from: plan.srcIn, to: plan.srcOut }
       edits = plan.changed ? { ...plan.edits, freeze: 0 } : null
     }

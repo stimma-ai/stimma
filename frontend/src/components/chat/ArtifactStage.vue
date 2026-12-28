@@ -696,6 +696,8 @@ function contextMenuTarget() {
     assetId: props.asset?.id,
     assetIds: props.asset?.id ? [props.asset.id] : [],
     projectId: chatProjectId.value,
+    // A video with hand edits not saved yet leaves as the version they become.
+    settle: production.value ? () => productionRef.value?.savedMedia() ?? Promise.resolve(mediaId) : undefined,
   }
 }
 
@@ -752,6 +754,14 @@ async function downloadRevision() {
       return
     }
   }
+  // A video's file is what is on screen, hand edits and all.
+  let format = rev.file_format
+  if (production.value && productionRef.value) {
+    const id = await productionRef.value.savedMedia()
+    if (id == null) return
+    if (id !== mediaId) format = 'mp4'
+    mediaId = id
+  }
   // A print's file is a preview; it exports at full size from its program.
   if (isScalableImage(rev)) {
     try {
@@ -762,7 +772,7 @@ async function downloadRevision() {
     return
   }
   // Under the name it has now, not the one its file was first given.
-  downloadUrl(getMediaFileUrl(mediaId), !props.asset?.title && rev.filename ? rev.filename : `${base}.${rev.file_format}`)
+  downloadUrl(getMediaFileUrl(mediaId), !props.asset?.title && rev.filename ? rev.filename : `${base}.${format}`)
 }
 const downloadingPackage = ref(false)
 

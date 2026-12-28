@@ -23,7 +23,7 @@
           <Button variant="secondary" size="sm" :loading="state.saving" :disabled="state.saving || !editor.dirty.value" data-testid="production-save" @click="save()">Save version</Button>
           <IconButton title="More ways to save" aria-label="More ways to save" :disabled="state.saving || !editor.dirty.value" data-testid="production-save-more" @click.stop="openSaveMenu"><ChevronDownIcon class="h-icon-inline w-icon-inline" /></IconButton>
         </template>
-        <Button v-if="session.editing" variant="primary" size="sm" title="Back to watching" data-testid="production-done" @click="setEditing(false)">Done</Button>
+        <Button v-if="session.editing" variant="primary" size="sm" :title="editor.dirty.value ? 'Save and go back to watching' : 'Back to watching'" :disabled="state.saving" data-testid="production-done" @click="done">Done</Button>
         <Button v-else variant="primary" size="sm" data-testid="production-edit" @click="setEditing(true)">Edit</Button>
       </div>
     </Teleport>
@@ -467,15 +467,34 @@ function openSaveMenu(e: MouseEvent) {
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
   saveMenu.value = { x: Math.max(8, r.right - 200), y: r.bottom + 4 }
 }
-async function save(asNew = false) {
+/** The save on its way: a download waits for it. */
+let saving: Promise<SavedVersion | null> | null = null
+function save(asNew = false): Promise<SavedVersion | null> {
+  if (saving) return saving
+  saving = saveNow(asNew).finally(() => { saving = null })
+  return saving
+}
+/** What was changed is kept as a version, and the video plays. */
+async function done() {
+  if (editor.dirty.value && !await save()) return
+  setEditing(false)
+}
+/** Everything on screen as a file: null when it could not be saved. */
+async function savedMedia(): Promise<number | null> {
+  if (saving) return (await saving)?.media_id ?? null
+  return editor.dirty.value ? (await save())?.media_id ?? null : props.mediaId
+}
+async function saveNow(asNew: boolean): Promise<SavedVersion | null> {
   try {
     const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew)
-    if (!saved) return
+    if (!saved) return null
     if (asNew) sessionFor(sessionKey(saved.asset_id, saved.media_id)).editing = true
     addToast(asNew ? 'Saved as a new video. The original is as it was.' : `Saved version ${saved.revision_number}`, 'success')
     emit('saved', saved)
+    return saved
   } catch (error: any) {
     addToast(error?.response?.data?.detail || "Couldn't save the version", 'error')
+    return null
   }
 }
 
@@ -585,5 +604,5 @@ onBeforeUnmount(() => {
   window.removeEventListener('keyup', onKeyup, true)
 })
 
-defineExpose({ togglePlayback: () => editor.togglePlayback() })
+defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia })
 </script>

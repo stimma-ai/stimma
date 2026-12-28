@@ -411,10 +411,12 @@ export interface TrimPlan {
  * What moving one edge of a main-track item by `dt` timeline seconds makes:
  * trims ripple, so the item keeps its start and changes length. A clip's ends
  * move its source window, an end past the clip holds its last frame, and
- * anything else changes its length. Lengths land on whole frames.
+ * anything else changes its length. Lengths land on whole frames. It gains no
+ * more than `room` seconds.
  */
-export function planTrim(item: TimelineItem, side: Side, dt: number, fps: number): TrimPlan {
+export function planTrim(item: TimelineItem, side: Side, dt: number, fps: number, room = Infinity): TrimPlan {
   const f = fps > 0 ? fps : 24
+  dt = side === 'end' ? Math.min(dt, room) : Math.max(dt, -room)
   const frame = 1 / f
   const D = item.duration
   const minLen = Math.min(D, Math.max(frame, snapToFrame(MIN_LENGTH, f)))
@@ -470,7 +472,10 @@ export function planRoll(out: TimelineItem, into: TimelineItem, dt: number, fps:
     return side === 'end' ? by - Math.max(0, plan.freeze - held(it)) : -by
   }
   let moved = reach(out, 'end', dt)
-  if ((into as VisualItem).until) return { moved, out: planTrim(out, 'end', moved, fps), into: null }
+  if ((into as VisualItem).until) {
+    moved = Math.min(moved, Math.max(0, into.duration - MIN_LENGTH))
+    return { moved, out: planTrim(out, 'end', moved, fps), into: null }
+  }
   const start = reach(into, 'start', moved)
   if (moved < 0 && start > moved + 1e-6) {
     // It is used from its first frame on: it makes up for it at its end, so that the next cut stays.
@@ -576,8 +581,36 @@ export function manyLabel(items: readonly TimelineItem[]): string {
 }
 
 /** The hand edits that make a main-track item `want` seconds long. */
-export function lengthEdit(item: TimelineItem, want: number, fps = 24): Override {
-  return planTrim(item, 'end', Math.max(MIN_LENGTH, want) - item.duration, fps).edits
+export function lengthEdit(item: TimelineItem, want: number, fps = 24, room = Infinity): Override {
+  return planTrim(item, 'end', Math.max(MIN_LENGTH, want) - item.duration, fps, room).edits
+}
+
+/** What a shot that makes up for the ones before it keeps, at least. */
+const LEAST_LEFT = 0.5
+
+/**
+ * How much longer a shot can get. A later shot that ends at a set time (on a
+ * beat) gives up what this one gains, and is not squeezed to a flash for it.
+ */
+export function growRoom(doc: Timeline | null | undefined, id: string): number {
+  const order = doc?.order?.program
+  const at = order ? order.indexOf(id) : -1
+  const main = new Map(rowsOf(doc).main.map(m => [m.id, m]))
+  // What was added by hand is laid after the rest, and moves no set time.
+  if (!order || at < 0 || main.get(id)?.added) return Infinity
+  const pays = order.slice(at + 1).map(i => main.get(i)).find(m => (m as VisualItem | undefined)?.until && !m?.added)
+  return pays ? Math.max(0, r6(pays.duration - LEAST_LEFT)) : Infinity
+}
+
+/**
+ * The hand edits that play a clip at another speed. Its length follows, unless
+ * cuts are at set times: then it shows more or less of the clip and they stay.
+ */
+export function speedEdit(doc: Timeline | null | undefined, item: VisualItem, speed: number): Override {
+  if (!item.until && growRoom(doc, item.id) === Infinity) return { speed }
+  const shown = Math.max(0, item.duration - (Number(item.freeze) || 0))
+  const out = Math.min(item.src_in + shown * speed, item.media_duration ?? Infinity)
+  return { speed, out_delta: r6(ownTrims(item).outDelta + out - item.src_out), trim_take: item.take }
 }
 
 // ---- reordering ----------------------------------------------------------------------

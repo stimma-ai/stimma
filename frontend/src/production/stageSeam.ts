@@ -23,7 +23,7 @@ export function useProductionHero(
   const isNamed = computed(() => assetId() != null && (production.value || plainVideo.value))
   const canEdit = computed(() => plainVideo.value && !editingPlain.value)
   function startEditing() { if (session.value) session.value.editing = true }
-  const productionRef = ref<{ togglePlayback: () => void } | null>(null)
+  const productionRef = ref<{ togglePlayback: () => void; savedMedia: () => Promise<number | null> } | null>(null)
   /** The place in the header for the editor's buttons. */
   const productionActions = ref<HTMLElement | null>(null)
   return { production, productionRef, productionActions, canEdit, isNamed, startEditing }

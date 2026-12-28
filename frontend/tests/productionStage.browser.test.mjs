@@ -1152,3 +1152,34 @@ test('parts are copied, looped and given their own sound', { timeout: 60000, ski
   await page.getByRole('button', { name: 'Loop', exact: true }).click()
   await expect(page.getByTestId('production-loop-range')).toHaveCount(0)
 })
+
+test('Done saves what was changed, and the file is always what is on screen', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  // Nothing changed: Done only goes back to watching.
+  await page.getByTestId('production-done').click()
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'watch')
+  assert.equal(calls.revisions.length, 0)
+
+  await page.getByTestId('production-edit').click()
+  await page.locator('[data-item="stalls"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.getByTestId('production-save')).toBeVisible()
+  const files = []
+  const asked = []
+  page.on('request', r => { asked.push(r.url()) })
+  await page.exposeFunction('fileAsked', url => { files.push(url) })
+  await page.evaluate(() => { HTMLAnchorElement.prototype.click = function () { window.fileAsked(this.href) } })
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await expect.poll(() => files.length).toBe(1)
+  assert.equal(calls.revisions.length, 1)
+  assert.ok([...files, ...asked].some(u => /media\/101\/file/.test(u)), files.join())
+
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+  await page.locator('[data-item="lantern"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.getByTestId('production-save')).toBeVisible()
+  await page.getByTestId('production-done').click()
+  await expect.poll(() => calls.revisions.length).toBe(2)
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'watch')
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+})
