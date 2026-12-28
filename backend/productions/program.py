@@ -83,7 +83,8 @@ _KIND_NAMES = {
 #   1  a trim made on another take is set aside; a sound moves with a shot only when it lies inside it
 #   2  a shot keeps its length when another take is chosen; a sound moves with the shot it starts in and
 #      ends with the video; words change over halfway through a dissolve instead of showing through each other
-#   3  sound that adds up to more than full scale is held just under it instead of clipping
+#   3  sound that adds up to more than full scale is held just under it instead of clipping; a trimmed shot
+#      that plays its take whole keeps its length on a take of another length
 RULES = 3
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
@@ -638,6 +639,11 @@ class Production:
             trims_ok = is_still or ov.get("trim_take") in (None, take.id)
         if self._rules >= 2 and not trims_ok and not hold and "out_delta" in applies:
             longer = _ov_num(ov, "out_delta") - _ov_num(ov, "in_delta")
+            if self._rules >= 3 and src is None:
+                # Played whole, the takes differ in length: the length it had is counted from the one it was trimmed on.
+                was = next((t for t in self._slots[slot].get("takes") or [] if t.get("id") == ov.get("trim_take")), None)
+                if was and was.get("duration"):
+                    longer += float(was["duration"]) - take.duration
             if longer:
                 src_out = _bmin(_bmax(src_out + longer, src_in + frame), take.duration)
                 edited.append("out_delta")

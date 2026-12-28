@@ -200,6 +200,35 @@ export function duplicateText(doc: Timeline, item: TextItem): { id: string; chan
   return { id, change: e => withItem(e, id, { kind: 'text', style, over: over.id, text: item.text }, ov) }
 }
 
+/** Seconds one repeat of a sound runs into the next. */
+const LAP = 0.8
+
+/** How often a sound has to be played again to last to the end of the video; 0 when it does already. */
+export function repeatsToEnd(doc: Timeline | null | undefined, item: TimelineItem | null | undefined): number {
+  if (!doc || item?.kind !== 'audio' || item.duration < 3) return 0
+  const left = doc.duration - item.start - item.duration
+  return left < 0.5 ? 0 : Math.min(40, Math.ceil(left / (item.duration - LAP)))
+}
+
+/** The sound played again and again to the end of the video, each time faded over from the one before; the last fades out. */
+export function repeatToEnd(doc: Timeline, item: AudioItem): Change {
+  const n = repeatsToEnd(doc, item)
+  const step = item.duration - LAP
+  return e => {
+    let next = setOverride(e, item.id, 'fade_out', LAP)
+    for (let i = 1; i <= n; i++) {
+      const at = item.start + i * step
+      const dur = Math.min(item.duration, doc.duration - at)
+      if (dur < 0.2) break
+      next = setAdded(next, 'added', newId('sound'), {
+        kind: 'audio', slot: item.slot, at: r6(at), src: [r6(item.src_in), r6(item.src_in + dur)], label: itemLabel(item),
+        ...(item.gain_db ? { gain_db: item.gain_db } : {}), fade_in: LAP, fade_out: i === n ? Math.min(1.5, r6(dur / 2)) : LAP,
+      })
+    }
+    return next
+  }
+}
+
 /** The same stretch of sound again, right behind itself; at the start when nothing is left behind it. */
 export function duplicateSound(doc: Timeline, item: AudioItem): { id: string; change: Change } {
   const id = newId('sound')

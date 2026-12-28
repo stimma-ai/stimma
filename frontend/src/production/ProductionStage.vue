@@ -38,7 +38,7 @@
     </div>
 
     <div class="flex-none bg-surface">
-      <ProductionTransport :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!session.editing || panel === 'below'" />
+      <ProductionTransport v-show="!cramped" :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!session.editing || panel === 'below'" />
       <template v-if="session.editing">
         <div v-if="flat" class="flex items-center gap-2 border-t border-edge-subtle px-3 py-1.5 text-xs text-content-secondary" data-testid="production-flat">
           <span class="min-w-0 flex-1 truncate">This clip has {{ flat.cuts.length + 1 }} shots in it.</span>
@@ -57,10 +57,10 @@
             <Button variant="ghost" size="sm" class="flex-none" @click="discardStray">Discard</Button>
           </div>
         </div>
-        <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle">
+        <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle" @focusin="typingInBar = ($event.target as HTMLElement).tagName === 'TEXTAREA'" @focusout="typingInBar = false">
           <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @menu="menu = $event" />
         </div>
-        <div v-if="panel !== 'below'" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
+        <div v-if="panel !== 'below'" v-show="!cramped" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
           <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" />
           <TimelineToolbar
             :can-zoom-in="stripRef?.canZoomIn ?? false"
@@ -229,11 +229,16 @@ const shape = computed(() => (aspect.value > 1.2 ? 'wide' : 'tall'))
 const panelOpen = computed(() => panelChoice[shape.value] ?? roomy.value)
 const panel = computed<'none' | 'closed' | 'beside' | 'below'>(() => {
   if (!session.editing || !state.timeline) return 'none'
+  // The bar stays while words are typed in it, whatever a keyboard leaves of the screen.
+  if (typingInBar.value) return 'closed'
   // Too narrow for both, it opens in the strip's place, and only for as long as it is wanted.
   if (box.width < PANEL + 280) return below.value ? 'below' : 'closed'
   return panelOpen.value ? 'beside' : 'closed'
 })
 const below = ref(false)
+const typingInBar = ref(false)
+/** A keyboard over the screen: the picture and the words being typed, and nothing else. */
+const cramped = computed(() => typingInBar.value && box.height < 420)
 function setPanel(open: boolean) {
   group.value = null
   if (box.width < PANEL + 280) below.value = open

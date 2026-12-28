@@ -471,3 +471,13 @@ async def test_look_color_and_font_by_hand():
     assert it["cap"]["look"] == "shadow" and len(tl["warnings"]) == 2
     src = program('a = p.shot("a", "a")\np.text("t", "Hi", over=a, look="outline")')
     assert items(await run(src=src))["t"]["look"] == "outline"
+
+
+async def test_a_trimmed_shot_keeps_its_length_on_a_take_of_another_length():
+    """Trimmed to 3 of 5 seconds, then swapped for a take of 4: it stays 3 seconds."""
+    slots = {"x": {"kind": "clip", "takes": [take("t1", 1, duration=5.0), take("t2", 2, duration=4.0)]}}
+    src = program('p.shot("x", "x")')
+    edits = {"overrides": {"x": {"out_delta": -2.0, "trim_take": "t1"}}, "takes": {"x": "t2"}}
+    new = await run_program(program_source=src, slots=slots, edits=edits)
+    old = await run_program(program_source=src, slots=slots, edits=edits, rules=2)
+    assert items(new)["x"]["duration"] == 3.0 and items(old)["x"]["duration"] == 2.0

@@ -45,14 +45,22 @@
 
     <!-- The review: it saves as you go; sending it is one step. -->
     <div
-      v-if="sheet.pendingCount.value && !sheet.readonly.value"
+      v-if="(sheet.pendingCount.value || liked.length) && !sheet.readonly.value"
       class="flex-none border-t border-edge-subtle bg-surface py-2.5 pb-safe"
     >
       <!-- Lined up with the sheet's column, so Send sits under the work on a wide stage. -->
       <div class="mx-auto flex max-w-[1120px] items-center gap-3 px-8 compact:px-4">
-        <span class="h-1.5 w-1.5 flex-none rounded-full bg-accent" />
-        <span class="min-w-0 flex-1 truncate text-[12.5px] text-content-secondary"><span class="text-content">Your review</span> · {{ pendingSummary }}</span>
-        <Button v-if="sheet.chatId.value != null" variant="primary" size="sm" :disabled="sheet.sending.value" @click="sheet.send()">
+        <template v-if="sheet.pendingCount.value">
+          <span class="h-1.5 w-1.5 flex-none rounded-full bg-accent" />
+          <span class="min-w-0 flex-1 truncate text-[12.5px] text-content-secondary"><span class="text-content">Your review</span> · {{ pendingSummary }}</span>
+        </template>
+        <span v-else class="min-w-0 flex-1 truncate text-[12.5px] text-content-secondary">{{ liked.length }} liked</span>
+        <!-- What was liked is a selection already: work with those from here. -->
+        <template v-if="liked.length && !sheet.selected.value.size">
+          <Button variant="ghost" size="sm" data-testid="sheet-select-liked" @click="sheet.select(liked)">Select {{ liked.length }} liked</Button>
+          <Button v-if="likedVideo.length" variant="secondary" size="sm" title="One video from the ones you liked, in the sheet's order" data-testid="sheet-video-from-liked" @click="makeVideoFrom([...likedVideo], videoEditHost)">Make a video</Button>
+        </template>
+        <Button v-if="sheet.pendingCount.value && sheet.chatId.value != null" variant="primary" size="sm" :disabled="sheet.sending.value" @click="sheet.send()">
           {{ sheet.sending.value ? 'Sending…' : 'Send to agent' }}
         </Button>
       </div>
@@ -184,16 +192,28 @@ function jumpToNew() {
 // The picked clips as one video, in the order they stand on the sheet.
 const videoEditHost = useVideoEditHost()
 const { getMediaItemsBatch } = useMediaApi()
+/** The clips and pictures of these tiles, in the sheet's order; none when they can't be one video. */
+async function videoFrom(tiles: readonly string[]): Promise<number[]> {
+  if (!canEditVideos.value || tiles.length < 2) return []
+  const place = (id: string) => [...(sheet.root.value?.querySelectorAll('[id]') || [])].findIndex(el => el.id === id)
+  const ids = [...new Set([...tiles].sort((a, b) => place(a) - place(b)).map(id => mediaIdOfRef(sheet.refOf(id))).filter((id): id is number => id != null))]
+  const items = await getMediaItemsBatch(ids)
+  const found = ids.map(id => items.get(id)).filter(Boolean)
+  return found.length === ids.length && canBeOneVideo(found) ? ids : []
+}
 const videoPicks = ref<number[]>([])
 watch(() => [...sheet.selected.value], async picked => {
   videoPicks.value = []
-  if (!canEditVideos.value || picked.length < 2) return
-  const place = (id: string) => [...(sheet.root.value?.querySelectorAll('[id]') || [])].findIndex(el => el.id === id)
-  const ids = [...new Set([...picked].sort((a, b) => place(a) - place(b)).map(id => mediaIdOfRef(sheet.refOf(id))).filter((id): id is number => id != null))]
-  const items = await getMediaItemsBatch(ids)
-  const found = ids.map(id => items.get(id)).filter(Boolean)
-  if (sheet.selected.value.size === picked.length && found.length === ids.length && canBeOneVideo(found)) videoPicks.value = ids
+  const ids = await videoFrom(picked)
+  if (sheet.selected.value.size === picked.length) videoPicks.value = ids
 })
+/** The pictures with a thumb up, or four stars and more. */
+const liked = sheet.liked
+const likedVideo = ref<number[]>([])
+watch(() => liked.value.join(), async key => {
+  const ids = await videoFrom(liked.value)
+  if (key === liked.value.join()) likedVideo.value = ids
+}, { immediate: true })
 function makeVideo() {
   const ids = [...videoPicks.value]
   sheet.clearSelection()

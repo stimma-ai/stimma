@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, matchTexts, split, splitAtCuts, splitTime, swapClip, unlikeTexts } from './adding.ts'
+import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, matchTexts, repeatToEnd, repeatsToEnd, split, splitAtCuts, splitTime, swapClip, unlikeTexts } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
 import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
@@ -144,4 +144,16 @@ test('one look goes to every caption, and only to captions', () => {
 test('a sound is copied right behind itself', () => {
   const { id, change } = duplicateSound(doc([clip()], [music]), music)
   assert.deepEqual(change(emptyEdits()).added?.[id], { kind: 'audio', slot: 'm', at: 5, src: [0.5, 4.5], label: 'music' })
+})
+
+test('music too short for the video is played again to its end', () => {
+  const d = { ...doc([clip()], [music]), duration: 11 }
+  assert.equal(repeatsToEnd(d, music), 2)
+  const e = repeatToEnd(d, music)(emptyEdits())
+  assert.deepEqual(e.overrides, { music: { fade_out: 0.8 } })
+  assert.deepEqual(Object.values(e.added || {}), [
+    { kind: 'audio', slot: 'm', at: 4.2, src: [0.5, 4.5], label: 'music', fade_in: 0.8, fade_out: 0.8 },
+    { kind: 'audio', slot: 'm', at: 7.4, src: [0.5, 4.1], label: 'music', fade_in: 0.8, fade_out: 1.5 },
+  ])
+  assert.equal(repeatsToEnd({ ...d, duration: 5.2 }, music), 0)
 })

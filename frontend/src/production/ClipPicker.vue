@@ -5,7 +5,10 @@
     :anchor-el="request.at"
     :show-drop-hint="false"
     :nearby="nearby"
+    :multiple="request.accept === 'image'"
+    :used-ids="used"
     @pick="done([$event])"
+    @pick-many="done"
     @browse="fileRef?.click()"
     @close="request = null"
   />
@@ -14,17 +17,22 @@
 
 <script setup lang="ts">
 // Picks media for the video from the library, or from files, which join the library.
-import { inject, ref } from 'vue'
+import { computed, inject, ref } from 'vue'
 import axios from 'axios'
 import MediaPickerPopover from '../components/generation/MediaPickerPopover.vue'
 import { useMediaApi } from '../composables/useMediaApi'
 import { fetchNearby } from './api'
 import { isProductionRevision } from './detect'
+import { allItems } from './timeline'
+import { useEditor } from './useProductionEditor'
 import { CHAT_CLIPS } from './openVideoEditor'
 import { addToast, reportActionError } from '../composables/useToasts'
 
 const props = defineProps<{ mediaId: number }>()
 const { getMediaItemsBatch } = useMediaApi()
+const editor = useEditor()
+/** The clips the video plays now. */
+const used = computed(() => allItems(editor.state.timeline).flatMap(i => ('media_id' in i ? [i.media_id] : [])))
 /** The chat's own clips, and what was made where this video's clips were; the library lists those only once they are kept. */
 const chatClips = inject(CHAT_CLIPS, null)
 const nearby = {

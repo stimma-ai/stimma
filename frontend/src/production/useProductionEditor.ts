@@ -415,6 +415,11 @@ export function createProductionEditor(opts: EditorOptions) {
     if (onMain) seek(side === 'start' ? it.start : Math.max(it.start, at - 1 / doc.fps))
   }
 
+  function repeatToEnd(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (state.timeline && it?.kind === 'audio') edit(adding.repeatToEnd(state.timeline, it))
+  }
+
   /** Give every other text of the same kind this one's look. */
   function matchTexts(id: string) {
     const it = allItems(state.timeline).find(i => i.id === id)
@@ -613,7 +618,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    trimmable, trimToPlayhead, matchTexts, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

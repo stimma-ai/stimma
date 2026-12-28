@@ -108,7 +108,7 @@
           <span v-else class="text-xs text-content-muted">{{ emptyHint }}</span>
         </div>
         <template v-else>
-          <div class="grid grid-cols-6 gap-1.5">
+          <div class="grid gap-1.5" :class="multiple ? 'grid-cols-4 compact:grid-cols-3' : 'grid-cols-6'">
             <button
               v-for="tile in tiles"
               :key="tile.mediaId"
@@ -116,6 +116,10 @@
               @click="onPick(tile)"
               class="relative aspect-square rounded-lg overflow-hidden border border-edge-subtle transition-all"
               :class="slotOf(tile.mediaId) != null ? 'cursor-default' : 'hover:border-edge-strong cursor-pointer'"
+              :aria-pressed="multiple ? picked.includes(tile.mediaId) : undefined"
+              @dblclick="onDouble(tile)"
+              @pointerenter="hovered = tile.mediaId"
+              @pointerleave="hovered = null"
               :aria-disabled="slotOf(tile.mediaId) != null || undefined"
               :title="tileTitle(tile)"
             >
@@ -137,8 +141,21 @@
               >
                 {{ slotOf(tile.mediaId) === targetIndex ? 'Replacing' : `In ${slotOf(tile.mediaId)! + 1}` }}
               </div>
+              <video
+                v-if="multiple && tile.kind === 'video' && playing === tile.mediaId"
+                :src="getMediaFileUrl(tile.mediaId)"
+                class="absolute inset-0 h-full w-full object-cover"
+                autoplay muted loop playsinline
+              />
+              <!-- Picks are numbered in the order they will follow each other. -->
+              <template v-if="multiple">
+                <div v-if="picked.includes(tile.mediaId)" class="pointer-events-none absolute inset-0 rounded-lg ring-2 ring-inset ring-selection" />
+                <span v-if="picked.includes(tile.mediaId)" class="pointer-events-none absolute right-1 top-1 flex h-5 min-w-5 items-center justify-center rounded bg-selection px-1 font-mono text-[11px] font-semibold tabular-nums text-accent-on">{{ picked.indexOf(tile.mediaId) + 1 }}</span>
+                <span v-else-if="usedIds.includes(tile.mediaId)" class="pointer-events-none absolute right-1 top-1 rounded bg-black/70 px-1.5 text-[10px] font-semibold leading-5 text-white">In the video</span>
+                <span v-if="tile.seconds" class="pointer-events-none absolute bottom-1 left-1 rounded bg-black/60 px-1 font-mono text-[10px] leading-4 tabular-nums text-white">{{ tile.seconds.toFixed(1) }} s</span>
+              </template>
               <div
-                v-if="tile.kind === 'video'"
+                v-if="tile.kind === 'video' && !(multiple && tile.seconds)"
                 class="absolute bottom-1 left-1 w-4 h-4 bg-black/60 rounded flex items-center justify-center pointer-events-none"
               >
                 <svg viewBox="0 0 24 24" fill="currentColor" class="w-2 h-2 text-white">
@@ -168,7 +185,8 @@
           Browse Files…
         </button>
         <span v-if="countText" class="text-[11px] text-content-muted tabular-nums">{{ countText }}</span>
-        <span v-if="intentLabel" class="ml-auto flex items-center gap-1.5 text-[11px] text-content-muted">
+        <Button v-if="multiple" variant="primary" size="sm" class="ml-auto" :disabled="!picked.length" data-testid="picker-add" @click="addPicked">{{ picked.length > 1 ? `Add ${picked.length}` : 'Add' }}</Button>
+        <span v-else-if="intentLabel" class="ml-auto flex items-center gap-1.5 text-[11px] text-content-muted">
           <ArrowsRightLeftIcon v-if="targetIndex != null" class="w-3.5 h-3.5" />
           <PlusIcon v-else class="w-3.5 h-3.5" />
           {{ intentLabel }}
@@ -191,6 +209,8 @@ import SearchField from '../ui/SearchField.vue'
 import SettingsDropdown from '../ui/SettingsDropdown.vue'
 import IconButton from '../ui/IconButton.vue'
 import Spinner from '../ui/Spinner.vue'
+import Button from '../ui/Button.vue'
+import { useMediaApi } from '../../composables/useMediaApi'
 import { useAssetApi } from '../../composables/useAssetApi'
 import { recentMediaInputs, type RecentInputKind } from '../../composables/useRecentMediaInputs'
 import { recordMediaPick, recentMediaPicks } from '../../composables/useRecentMediaPicks'
@@ -233,6 +253,10 @@ interface Props {
   showDropHint?: boolean
   /** Media close at hand that the library may not list (a chat's own clips), as a first tab. */
   nearby?: { label: string; load: () => Promise<any[]> } | null
+  /** Several at once: tiles are toggled, numbered in the order picked, and added together. */
+  multiple?: boolean
+  /** Media that is there already: marked, and still pickable. */
+  usedIds?: number[]
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -242,11 +266,14 @@ const props = withDefaults(defineProps<Props>(), {
   allowVideoFrames: true,
   showDropHint: true,
   nearby: null,
+  multiple: false,
+  usedIds: () => [],
 })
 const showNearby = ref(!!props.nearby)
 
 const emit = defineEmits<{
   (e: 'pick', mediaId: number): void
+  (e: 'pick-many', mediaIds: number[]): void
   (e: 'browse'): void
   (e: 'close'): void
 }>()
@@ -265,11 +292,13 @@ interface Tile {
   kind: RecentInputKind
   markers: TileMarker[]
   prompt?: string
+  seconds?: number
 }
 
 const PAGE_SIZE = 60
 
 const { fetchAssets } = useAssetApi()
+const { getMediaFileUrl } = useMediaApi()
 const { availableMarkers, isInitialized: markersLoaded, init: initMarkers } = useMarkers()
 initMarkers()
 
@@ -422,6 +451,7 @@ function toTile(item: any): Tile {
     kind: getMediaType(item) as RecentInputKind,
     markers: item.markers ?? [],
     prompt: item.extracted_prompt ?? undefined,
+    seconds: Number(item.duration) || undefined,
   }
 }
 
@@ -512,10 +542,17 @@ async function reload(restoreTop = 0) {
   loading.value = true
   try {
     if (showNearby.value && props.nearby) {
-      const items = (await props.nearby.load()).filter(item => acceptedKinds.value.includes(getMediaType(item) as RecentInputKind))
+      const items = (await props.nearby.load()).filter(item => {
+        const kind = getMediaType(item) as RecentInputKind
+        // A sound is what is looked for; clips that happen to have one would bury it.
+        if (!(props.accept === 'audio' ? kind === 'audio' : acceptedKinds.value.includes(kind))) return false
+        const query = state.query.trim().toLowerCase()
+        return (!state.markerIds.length || (item.markers ?? []).some((m: any) => state.markerIds.includes(m.id)))
+          && (!query || String(item.extracted_prompt ?? '').toLowerCase().includes(query))
+      })
       if (gen !== generation) return
       // Nothing here to pick from: go straight to the library.
-      if (!items.length && tabUntouched) { showNearby.value = false; return }
+      if (!items.length && tabUntouched && !narrowed.value) { showNearby.value = false; return }
       tiles.value = items.map(toTile)
       total.value = items.length
       exhausted.value = true
@@ -569,6 +606,7 @@ watch(
 const kindNoun = computed(() => {
   if (props.accept === 'audio') return ['audio file', 'audio files']
   if (props.accept === 'video') return ['video', 'videos']
+  if (props.multiple) return ['clip or picture', 'clips and pictures']
   return ['image', 'images']
 })
 
@@ -594,12 +632,47 @@ function tileTitle(tile: Tile): string {
   return tile.prompt?.slice(0, 200) || tile.fileFormat.toUpperCase()
 }
 
-function onPick(tile: Tile) {
-  if (slotOf(tile.mediaId) != null) return
+// --- Several at once ---
+const picked = ref<number[]>([])
+const pickedTiles = new Map<number, Tile>()
+const hovered = ref<number | null>(null)
+/** The clip under the pointer plays once it rests there. */
+const playing = ref<number | null>(null)
+watch(hovered, (id, _, onCleanup) => {
+  playing.value = null
+  if (id == null || !props.multiple) return
+  const timer = setTimeout(() => { playing.value = id }, 150)
+  onCleanup(() => clearTimeout(timer))
+})
+function addPicked() {
+  const ids = [...picked.value]
+  if (!ids.length) return
+  for (const id of ids) remember(pickedTiles.get(id)!)
+  flushState()
+  emit('pick-many', ids)
+}
+/** A double click is the quick way to add one. */
+function onDouble(tile: Tile) {
+  if (!props.multiple) return
+  if (!picked.value.includes(tile.mediaId)) onPick(tile)
+  addPicked()
+}
+
+function remember(tile: Tile) {
   recordMediaPick(
     { mediaId: tile.mediaId, fileHash: tile.fileHash, fileFormat: tile.fileFormat, kind: tile.kind },
     projectId.value,
   )
+}
+
+function onPick(tile: Tile) {
+  if (slotOf(tile.mediaId) != null) return
+  if (props.multiple) {
+    pickedTiles.set(tile.mediaId, tile)
+    picked.value = picked.value.includes(tile.mediaId) ? picked.value.filter(id => id !== tile.mediaId) : [...picked.value, tile.mediaId]
+    return
+  }
+  remember(tile)
   flushState()
   emit('pick', tile.mediaId)
 }
@@ -652,6 +725,11 @@ function onKeydown(e: KeyboardEvent) {
       return
     }
     emit('close')
+    return
+  }
+  if (e.key === 'Enter' && props.multiple && picked.value.length && !isTyping(e.target) && isTopmostEscapeLayer(panel.value)) {
+    e.preventDefault()
+    addPicked()
     return
   }
   if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !isTyping(e.target) && isTopmostEscapeLayer(panel.value)) {
