@@ -1,4 +1,4 @@
-"""Progressive-disclosure help for Stimma SDK code in run_code sandboxes."""
+"""The Stimma SDK's manual: files in ``.stimma/help/``, and ``stimma.help(topic)`` in run_code."""
 
 from __future__ import annotations
 
@@ -16,6 +16,106 @@ class SDKMethodHelp:
 
 
 SDK_HELP: dict[str, SDKMethodHelp] = {
+    "long-work": SDKMethodHelp(
+        name="long-work",
+        signature="Long-running work: loops, open-ended runs, and changing course",
+        summary="Patterns for steps that build on each other and for generating until the user says stop.",
+        details="""\
+Run all of these with background=true, once, then end your turn: the task goes on
+without you, results appear in the chat as they land, and the user can keep talking to
+you. Show each result as it's made instead of saving them for the end.
+
+## Until the user says stop, or until a time
+
+One task that keeps going: workers inside a stream. Each worker starts its next call as
+soon as its last one finishes, so no GPU waits for the slowest item of a batch. Never
+sleep between calls. Write next_prompt() so the work keeps moving: new ideas, not the
+same few prompts again.
+
+  n = await stimma.tasks.workers(<tool>)      # how many keep this tool's GPUs busy
+  async def worker():
+      while True:
+          r = await <tool>(prompt=next_prompt())
+          stimma.show(r, role="final", title="Noir portraits")
+  with stimma.stream("Noir portraits"):
+      async with asyncio.TaskGroup() as group:
+          for _ in range(n):
+              group.create_task(worker())
+
+When the user gave an end time, make it the loop's condition, so nothing new starts after
+it: end = time.time() + 6 * 3600, then while time.time() < end: in place of while True:.
+
+The loop needs no timer to keep going. Set one to come back yourself and look at the
+results; to steer, cancel the task and start a new version (see Changing course):
+  await stimma.timers.set(minutes, note, repeat=True)     # note: the goal and the end time
+  await stimma.timers.list() / await stimma.timers.cancel(id)
+Without repeat it fires once, which suits checking back on something later.
+
+## A fixed list of independent calls
+
+A video for each start frame, a set of prompts: one asyncio.gather. The queue runs them
+as GPUs free up, and the chat shows one card with a slot for each. Show the results with
+a title and that card takes it. Workers aren't needed: they'd hide the list from the
+card, which could then only count the calls started so far.
+
+## Each call needs the one before it
+
+A plain loop, inside a batch that says how many are coming, so the card and the progress
+bar can count.
+
+  with stimma.batch("Tide line, extended", total=n):
+      for i in range(n):
+          clip = await <tool>(...)            # built on the previous clip
+          stimma.show(clip, role="final", title="Tide line, extended")
+
+## Changing course
+
+await stimma.tasks.cancel(task_id) stops the task's code and whatever
+it has queued; then start the new version. stimma.tasks.list() gives the tasks and
+stimma.tasks.get(task_id) each generation's state, where it runs and how long it has been
+generating; cancel(task_id, items=[...]) stops just those. stimma.tasks.run_time(tool)
+says how long one call takes here.""",
+        group="core",
+        is_async=False,
+    ),
+    "writing-skills": SDKMethodHelp(
+        name="writing-skills",
+        signature="Writing and changing skills",
+        summary="Where skill files live, what goes in one, and how to change a built-in skill.",
+        details="""\
+Skills are plain files under skills/ in your workspace (the user's installed stimpacks).
+Edits are live on the next turn; there is no install step. Work with your file tools.
+
+A new skill is skills/<slug>/SKILL.md: YAML frontmatter, then a markdown body.
+  name            the slug
+  display_name
+  description     one sentence saying when it applies; this is how you'll find it later
+  author          agent
+  tags            optional
+  environments    optional: chat / flow booleans, and tool: true or
+                  tool: {task_types: [...]}. Leave it out for chat only.
+
+Write the body as a brief to a capable assistant: the exact tools, models, parameter
+values and order that made the work succeed, and what to avoid, without this
+conversation's one-off details. Reusable Python goes in skills/<slug>/lib/<module>.py
+with provides: [<module>] in the frontmatter; once the skill is invoked,
+`import <module>` works in run_code.
+
+Afterwards run skill(action="list"): it shows every skill with its path and any
+loading problems. Describe the skill to the user in a couple of sentences and offer to
+test it by invoking it on a fresh example. Refine it with edit_file. Read a skill's
+file before describing or changing it.
+
+Built-in skills (marked built-in in the list) are read-only. Before changing one, tell
+the user it would mean making their own copy, which stops getting updates to the
+built-in skill and may drift out of date, and ask first. Offer the alternatives: a new
+skill of their own alongside it, or a note in memory. If they still want their own
+version, copy the skill's folder to skills/<slug>/, keep the same name:, and edit the
+copy. A local skill with the same name takes precedence over the built-in one
+everywhere, and the list marks it as yours.""",
+        group="core",
+        is_async=False,
+    ),
     "generated_tools": SDKMethodHelp(
         name="generated_tools",
         signature="from stimma.tools.<category> import <tool_name>",
@@ -30,9 +130,9 @@ Workflow:
   4. Await it with flat keyword arguments.
 
 Example:
-  from stimma.tools.text_to_image import flux_schnell
+  from stimma.tools.text_to_image import <tool>   # a real name from .stimma/tools/text-to-image/
 
-  result = await flux_schnell(prompt="a cat in a garden", width=1024, height=1024)
+  result = await <tool>(prompt="a cat in a garden", width=1024, height=1024)
   stimma.show(result, role="final")
 
 Parallel execution:
@@ -922,6 +1022,9 @@ Sync call — no await needed.""",
 }
 
 
+# Topics that explain a way of working rather than one method.
+_GUIDES = frozenset({"long-work", "writing-skills"})
+
 _GROUP_ORDER = ["core", "display", "draw", "library", "contact_sheets", "packages", "image", "similarity"]
 _GROUP_LABELS = {
     "core": "Core",
@@ -946,15 +1049,16 @@ _GROUP_DESCRIPTIONS = {
 
 
 def get_sdk_overview() -> str:
-    """Compact group index for the retired sdk_help wrapper."""
+    """What ``stimma.help()`` prints: the method groups and the guides."""
     lines = ["stimma SDK - available method groups:", ""]
     for group in _GROUP_ORDER:
         label = _GROUP_LABELS[group]
         desc = _GROUP_DESCRIPTIONS.get(group, "")
         lines.append(f"  {label} - {desc}")
     lines.append("")
-    lines.append('Call sdk_help("<group>") to see methods in a group, e.g. sdk_help("core").')
-    lines.append('Call sdk_help("<method>") for method docs, e.g. sdk_help("generated_tools").')
+    lines.append('stimma.help("<group>") lists a group\'s methods; stimma.help("<method>") gives full docs, '
+                 'e.g. stimma.help("library.save").')
+    lines.append('Guides: stimma.help("long-work"), stimma.help("writing-skills").')
     return "\n".join(lines)
 
 
@@ -963,16 +1067,22 @@ def get_sdk_group_help(group: str, methods: list[SDKMethodHelp]) -> str:
     label = _GROUP_LABELS.get(group, group)
     lines = [f"{label} methods:", ""]
     for method in methods:
-        async_note = " (async)" if method.is_async else " (sync)"
-        lines.append(f"  {method.signature}{async_note}")
+        if method.name in _GUIDES:
+            lines.append(f'  Guide: stimma.help("{method.name}")')
+        else:
+            lines.append(f"  {method.signature}{' (async)' if method.is_async else ' (sync)'}")
         lines.append(f"    {method.summary}")
     lines.append("")
-    lines.append(f'Call sdk_help("<method>") for details, e.g. sdk_help("{methods[0].name}").')
+    lines.append(f'stimma.help("<method>") gives details, e.g. stimma.help("{methods[-1].name}").')
     return "\n".join(lines)
 
 
 def get_sdk_method_help(name: str) -> str:
-    """Return help for a method, group, or namespace prefix."""
+    """Return help for a method, guide, group, or namespace prefix."""
+    name = str(name).strip().removeprefix("stimma.").removesuffix("()")
+    if name.lower().replace("_", "-") in _GUIDES:
+        guide = SDK_HELP[name.lower().replace("_", "-")]
+        return f"{guide.signature}\n\n{guide.details}"
     if name in SDK_HELP:
         method = SDK_HELP[name]
         return f"{method.signature}\n\n{method.details}"
@@ -991,35 +1101,25 @@ def get_sdk_method_help(name: str) -> str:
     return f"Unknown SDK help topic: {name}. Groups: {groups}. Methods: {methods}"
 
 
+def help_pages() -> dict[str, str]:
+    """The manual as files for ``.stimma/help/``: one per guide and one per method group."""
+    pages = {f"{name}.md": f"# {SDK_HELP[name].signature}\n\n{SDK_HELP[name].details}\n" for name in sorted(_GUIDES)}
+    for group in _GROUP_ORDER:
+        methods = [m for m in SDK_HELP.values() if m.group == group and m.name not in _GUIDES]
+        body = "\n\n".join(f"## {m.name}\n\n{m.signature}\n\n{m.summary}\n\n{m.details}" for m in methods)
+        pages[f"{group.replace('_', '-')}.md"] = f"# stimma: {_GROUP_LABELS[group]}, in run_code\n\n{body}\n"
+    return pages
+
+
 def get_sdk_quick_ref() -> str:
-    """Minimal SDK reference appended to run_code errors for self-correction."""
+    """The short reminder appended to run_code errors for self-correction."""
     return """\
-stimma quick reference (inside run_code / run_file):
-  Generation tools are imported by their REAL function name from the catalog.
-  First inspect .stimma/tools/<category>/ with glob/read_file to get the exact name, then:
-    from stimma.tools.<category> import <name_from_catalog>
-    r = await <name_from_catalog>(prompt="a cat", width=1024)   # r.media_id, r.path, r.seed
-  stimma.show(r, role="final") commits+displays produced results ("intermediate" = display only); asyncio.gather() for parallel batches.
-  Prints: write a .py file with write_file (@dd.program), then await stimma.draw.preview('file.py') / .render('file.py', props={...}) / .rerender(id, props={...}) / .fetch(id, dest='file.py'); stimma.draw.fonts() / stimma.draw.help(topic) (sync).
-  Library: await stimma.library.schema() for fields; .query(filters, limit=20, offset=0)
-    returns items/total/has_more; .options('loras') discovers recorded names.
-    .inspect([ids]) reads metadata/history without copying files.
-    .lineage(media_ids=[ids], direction='ancestors') returns paginated source/output edges.
-  Contact sheets: sheet = stimma.contact_sheets.new(title) or await stimma.contact_sheets.open(); sheet.set_html(...) / add_section / add; await sheet.publish(note).
-  Existing package: pkg = await stimma.packages.open(media_id); inspect manifest() and preview(); replace_member()/rerun() for sources, replace_file(extra_ref, path) for extras.
-  Packages: pkg = stimma.packages.new(title); await pkg.add_member(x, role=..); await pkg.run(recipe, inputs, params);
-    await pkg.manifest() lists output paths; await pkg.preview() writes a workspace snapshot; pkg.set_cover('cover.html');
-    await pkg.preview_pdf() returns {draft, pdf, page_count, pages}; inspect the page PNGs with view_image before save.
-    In the next call, packages.open(preview_folder) resumes those unsaved edits; opening the original media id starts over.
-    media_id = await pkg.save(); stimma.show(media_id=media_id, role='final') is for a FIRST delivery.
-    For package revisions, show(..., role='final', revises=existing_asset_id, revision_note='What changed').
-    Same title alone creates a separate asset. Verify asset_id and revision number in the display receipt.
-    await stimma.packages.recipes() lists recipes.
-  Editable layout delivery: await stimma.export_layout_html(layout_id, out="application.html") embeds fonts/images; add that file to the package.
-  stimma.* also has: .library (search/browse/get/save), .show(), .detect_faces(),
-    face_similarity/find_faces_like (same person?), clip_similarity/find_similar/pairwise_similarity (looks alike?),
-    await stimma.ffmpeg(...) / stimma.ffprobe(...) for workspace-jailed video/audio processing.
-NOT available in run_code (use as agent tools outside run_code): create_layout, bash, view_image, ask_user, browse_web, skill"""
+In run_code / run_file:
+  Generation tools: from stimma.tools.<category> import <name>, with the real name from .stimma/tools/<category>/;
+    r = await <name>(prompt="...") returns a ToolResult (r.media_id, r.path, r.seed).
+  Display: stimma.show(r, role="final") for results, "intermediate" for viewing only (sync).
+  Everything else: .stimma/help/ has the SDK's manual by topic; print(stimma.help("draw.preview")) gives one call.
+  Agent tools such as create_layout, bash, view_image, ask_user, browse_web and skill are called outside run_code."""
 
 
 # Experimental video timeline (productions/SEAMS.md): mentions stimma.video only while it is switched on.

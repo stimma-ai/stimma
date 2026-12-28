@@ -201,7 +201,7 @@ async def test_delegate_runs_the_call_allowed_once_then_checks_the_next(db_sessi
         first, second = _call("c1", "bash", '{"command": "ls"}'), _call("c2", "bash", '{"command": "rm x"}')
         with pytest.raises(HumanActionRequired):
             await delegate._run_delegate_loop(
-                task="Tidy", context=None, specialist=None, max_turns=3, session=session,
+                task="Tidy", context=None, max_turns=3, session=session,
                 chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
                 interrupt_checker=lambda: False, parent_item_id=None,
                 ws_manager=MockWebSocketManager(), chat=chat,
@@ -248,7 +248,7 @@ async def test_delegate_answers_unusable_arguments_and_loads_skills_into_its_his
         session.add(chat)
         await session.commit()
         result, _ = await delegate._run_delegate_loop(
-            task="Brand it", context=None, specialist=None, max_turns=4, session=session,
+            task="Brand it", context=None, max_turns=4, session=session,
             chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
             interrupt_checker=lambda: False, ws_manager=MockWebSocketManager(), chat=None,
         )
@@ -290,7 +290,7 @@ async def test_a_delegated_task_runs_only_while_the_turn_it_started_in_runs(db_s
     try:
         async with db_session() as session:
             result, _ = await delegate._run_delegate_loop(
-                task="Do two steps", context=None, specialist=None, max_turns=4, session=session,
+                task="Do two steps", context=None, max_turns=4, session=session,
                 chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
                 interrupt_checker=lambda: False, ws_manager=MockWebSocketManager(), chat=None,
             )
@@ -328,7 +328,7 @@ async def test_a_task_whose_chat_is_gone_runs_nothing_that_could_need_permission
         session.add(chat)
         await session.commit()
         result, _ = await delegate._run_delegate_loop(
-            task="Check", context=None, specialist=None, max_turns=3, session=session, chat_id=chat.id,
+            task="Check", context=None, max_turns=3, session=session, chat_id=chat.id,
             workspace_dir=str(tmp_path), project_workspace_dir=None, interrupt_checker=lambda: False,
         )
     assert result == "Could not."
@@ -351,7 +351,7 @@ async def test_a_task_runs_a_workspace_command_the_way_the_chat_does(db_session,
         session.add(chat)
         await session.commit()
         result, _ = await delegate._run_delegate_loop(
-            task="Compute", context=None, specialist=None, max_turns=3, session=session, chat_id=chat.id,
+            task="Compute", context=None, max_turns=3, session=session, chat_id=chat.id,
             workspace_dir=str(tmp_path), project_workspace_dir=None, interrupt_checker=lambda: False, chat=chat,
         )
     assert result == "It is 42."
@@ -532,7 +532,7 @@ async def test_the_chat_delegate_pauses_with_the_arguments_that_run(db_session, 
         await session.commit()
         with pytest.raises(HumanActionRequired) as raised:
             await delegate._run_delegate_loop(
-                task="Make a lighthouse", context=None, specialist=None, max_turns=3, session=session,
+                task="Make a lighthouse", context=None, max_turns=3, session=session,
                 chat_id=chat.id, workspace_dir=str(tmp_path), project_workspace_dir=None,
                 interrupt_checker=lambda: False, chat=chat)
         saved = json.loads((await session.get(Chat, chat.id)).generation_settings)["_v2_pending"]

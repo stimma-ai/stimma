@@ -643,7 +643,7 @@ async def validate_hardcoded_refs(code: str, session) -> list[LintWarning]:
                     warnings.append(LintWarning(
                         line=line,
                         message=f"Tool '{value}' not found.",
-                        suggestion='Use list_tools() or get_schema() to find valid tool IDs.',
+                        suggestion='Find the tool in .stimma/tools/ and import it from there.',
                     ))
             except Exception:
                 pass  # registry not available, skip

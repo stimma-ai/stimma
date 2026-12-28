@@ -1,4 +1,4 @@
-"""Preprocess a reference image for controlnet workflows."""
+"""Control maps for ``stimma.preprocess_controlnet`` (generation tools take ``controlnet=`` directly)."""
 
 import os
 from pathlib import Path
@@ -6,8 +6,6 @@ from typing import Any, Dict, Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from ..tools_registry import tool, ToolParameter
 
 from core.logging import get_logger
 from utils.workspace_copy import copy_workspace_file
@@ -76,55 +74,3 @@ async def execute_preprocess_controlnet(
         "width": width,
         "height": height,
     }
-
-
-@tool(
-    name="preprocess_controlnet",
-    description=(
-        "Preprocess a reference image for controlnet (edge detection, depth, pose, etc.). "
-        "Returns a preprocessed control map to pass as input_images to call_tool."
-    ),
-    parameters=[
-        ToolParameter(
-            name="media_id",
-            type="integer",
-            description="Media ID of source image",
-        ),
-        ToolParameter(
-            name="preprocessor",
-            type="string",
-            description="Preprocessor type: canny, depth, lineart, lineart_realistic, lineart_anime, pose, pose_hands",
-            enum=["canny", "depth", "lineart", "lineart_realistic", "lineart_anime", "pose", "pose_hands"],
-        ),
-        ToolParameter(
-            name="params",
-            type="object",
-            description="Optional preprocessor params (e.g. {low: 100, high: 200} for canny)",
-            required=False,
-        ),
-    ],
-)
-async def preprocess_controlnet(
-    media_id: int,
-    preprocessor: str,
-    params: Optional[Dict[str, Any]] = None,
-    **kwargs,
-) -> str:
-    try:
-        result = await execute_preprocess_controlnet(
-            media_id=media_id,
-            preprocessor=preprocessor,
-            params=params,
-            **kwargs,
-        )
-    except Exception as e:
-        return f"Error: {e}"
-
-    return (
-        f"Preprocessed '{preprocessor}' control map from media_id={media_id}: "
-        f"{result['preprocessed_path']} ({result['width']}x{result['height']})\n"
-        f"Pass this path in `input_images` and set "
-        f"`_original_input_paths=[{media_id}]`, "
-        f"`_input_preprocessors=['{preprocessor}']` "
-        f"in the inputs to call_tool for correct lineage tracking."
-    )

@@ -15,11 +15,9 @@ from ._workspace_files import resolve_workspace_path
     name="run_file",
     description=(
         "Execute a Python file from the workspace in the same sandbox as run_code: "
-        "the `stimma` SDK is pre-injected and tools are callable via "
-        "`from stimma.tools.<task> import <tool>` (browse them under .stimma/tools/). "
+        "the same imports, `stimma` SDK and top-level `await`. "
         "Use run_file for substantial or reusable logic you wrote with write_file; use "
-        "run_code for quick one-liners so the workspace doesn't fill with throwaway scripts. "
-        "The file runs inside `async def` — use `await` at the top level, no asyncio.run()."
+        "run_code for quick one-liners so the workspace doesn't fill with throwaway scripts."
     ),
     parameters=[
         ToolParameter(

@@ -423,7 +423,7 @@ def _delegate_work(grant, job_id: int, continuation: dict):
                 project_dir = get_project_workspace(chat.project_id) if chat.project_id else None
                 try:
                     result, _usage = await _run_delegate_loop(
-                        task=state.get("task", ""), context=state.get("context"), specialist=state.get("specialist"),
+                        task=state.get("task", ""), context=state.get("context"),
                         max_turns=state.get("max_turns", 20), session=session, chat_id=chat.id,
                         workspace_dir=str(execution_workspace_dir(chat)),
                         project_workspace_dir=str(project_dir) if project_dir else None,

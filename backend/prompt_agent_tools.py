@@ -34,9 +34,9 @@ _PROMPT_TOOLS = [
         "set_prompt",
         "Replace the ENTIRE prompt text. Use for large rewrites, starting over, or ANY structural "
         "change that alters subject count, pronouns, composition, or <angle-bracketed> slot topology "
-        "(e.g., turning a solo <person> into <person 1: ...> and <person 2: ...> plus <pose>). "
+        "(e.g., turning a solo portrait into two people interacting). "
         "Each <angle-bracketed> slot draws one independent variant per image and supports `label: words` "
-        "syntax; never put a plural quantifier like 'two ' in front of a single <person> slot. "
+        "syntax. "
         "Preserve [bracketed] verbatim segments, <angle-bracketed> slots, {a|b|c} lists, saved "
         "wildcards/segments, and '#' comment lines unless asked to change them. "
         "An empty string clears the prompt.",
@@ -47,8 +47,7 @@ _PROMPT_TOOLS = [
         "edit_prompt",
         "Change part of the prompt by exact string replacement. Use for local wording, color, prop, "
         "or detail tweaks that preserve sentence structure and <angle-bracketed> slot topology (it "
-        "applies instantly). Do NOT use edit_prompt for structural changes like changing subject "
-        "count or prefixing 'two ' onto a single <person> slot — use set_prompt instead. old_string "
+        "applies instantly); a change in subject count is structural, so use set_prompt. old_string "
         "is ONLY the words that change, plus just enough neighbors to match once; new_string is what "
         "replaces them. Several separate local changes are several calls in one response. old_string "
         "must match the current prompt exactly (including whitespace). Replaces the first occurrence "
@@ -96,12 +95,8 @@ _PARAM_TOOLS = [
     ),
     _fn(
         "set_batch_size",
-        "Set the PERSISTENT batch size — the new default for how many images one click of Run "
-        "queues (same as the Run button's batch dropdown), and it stays that way across runs. Use "
-        "this only when the user wants the default to change ('always make 4', 'set batch to 4'). "
-        "For a one-off 'generate 4 images', use generate with count=4 instead — do not change this. "
-        "1 means a single generation. Each image is queued separately with its own seed, exactly "
-        "like pressing Run that many times.",
+        "Set how many images one click of Run queues from now on (the Run button's batch dropdown). "
+        "Each image gets its own seed. For a one-off count, use generate's count.",
         {"size": {"type": "integer", "description": "Images per run, 1-8.", "minimum": 1, "maximum": 8}},
         ["size"],
     ),
@@ -471,8 +466,8 @@ _NOTES_TOOLS = [
     _fn(
         "set_instructions",
         "Replace the ENTIRE Instructions — the user's standing notes for this tool: preferences and "
-        "rules that should shape your future edits (e.g. 'prefer portrait framing', 'whenever there's a "
-        "dog make it a great pyrenees', 'keep lighting soft'), plus anything the user asks you to "
+        "rules that should shape your future edits (e.g. 'prefer portrait framing', "
+        "'keep lighting soft'), plus anything the user asks you to "
         "remember or note here. Use for a full rewrite; empty string clears it; prefer "
         "edit_instructions for small changes. Recording a note does not touch the current prompt; if "
         "the user also wants this image changed now, edit the prompt too.",
@@ -499,12 +494,8 @@ _ACTION_TOOLS = [
     _fn(
         "generate",
         "Run generation with the current settings (same as clicking Run). Only do this on explicit "
-        "user intent, never as a side effect of an edit. Pass count to queue several images for "
-        "THIS run only — 'generate 4 images' is count=4. count is a one-off: it does NOT change the "
-        "persistent batch size, so the Run button's batch dropdown is left untouched. Only use "
-        "set_batch_size when the user wants a new DEFAULT that persists across runs.",
-        {"count": {"type": "integer", "description": "Images to queue for this run only, 1-8. "
-                                                     "Default 1. Does not change batch size.",
+        "user intent, never as a side effect of an edit.",
+        {"count": {"type": "integer", "description": "Images to queue for this run only, 1-8. Default 1.",
                    "minimum": 1, "maximum": 8},
          "draw_seed": {"type": "integer", "description": "Only when the prompt has choices (the editor state's prompt_choices). "
                                                          "Each image draws its choices fresh unless you pass a draw_seed: "

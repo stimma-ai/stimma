@@ -169,7 +169,7 @@ def _unloadable_dirs(packs: list[StimpackInfo], skills_root: Path | None) -> lis
         ToolParameter(
             name="name",
             type="string",
-            description="Skill name (required for invoke), e.g. product-photo or stimma-essentials/variations",
+            description="Skill name (required for invoke), e.g. variations or stimma-essentials/variations",
             required=False,
         ),
     ],

@@ -52,9 +52,9 @@ POLL_SECONDS = 0.5
 TASK_NOTE = (
     "## Delegated task\n\n"
     "The main agent handed you one task. Do it with Stimma's tools, then reply with a short summary of "
-    "what you did, listing the media_ids of anything you made. You can't ask the user anything, show "
-    "results or hand the work on: the main agent decides what to show. If something stops you, say what "
-    "and what you need."
+    "what you did, listing the media_ids of anything you made. You can't ask the user anything or hand the "
+    "work on. Leave presenting to the main agent: don't call stimma.show or publish a contact sheet. "
+    "If something stops you, say what and what you need."
 )
 GENERAL_DESCRIPTION = (
     "Does one self-contained piece of work with Stimma's tools (a batch of generations or edits, research, "
@@ -63,33 +63,11 @@ GENERAL_DESCRIPTION = (
 )
 
 
-def specialists() -> dict[str, str]:
-    """Specialist profiles (name -> instructions), the same ones the delegate tool loads."""
-    from agent.v2.tools.delegate import _SPECIALISTS_DIR, _load_specialist
-
-    found = {}
-    for path in sorted(_SPECIALISTS_DIR.glob("*.md")):
-        text = _load_specialist(path.stem)
-        if text:
-            found[path.stem] = text
-    return found
-
-
-def _first_line(text: str) -> str:
-    return next((line.strip() for line in text.splitlines() if line.strip()), "")
-
-
 def claude_subagents(base_prompt: str, tool_names: list[str]) -> dict[str, Subagent]:
-    """The subagents a Claude plan chat's session is given: a general one and one per specialist."""
+    """The subagents a Claude plan chat's session is given: one that does a task and reports back."""
     tools = tuple(n for n in tool_names if n not in TASK_HIDDEN)
-    prompt = f"{base_prompt}\n\n{TASK_NOTE}"
-    agents = {GENERAL: Subagent(description=GENERAL_DESCRIPTION, prompt=prompt, tool_names=tools,
-                                max_turns=MAX_TURNS)}
-    for name, text in specialists().items():
-        agents[name] = Subagent(
-            description=f"Like {GENERAL}, with a specialist's expertise: {_first_line(text)[:300]}",
-            prompt=f"{prompt}\n\n## Specialist: {name}\n\n{text}", tool_names=tools, max_turns=MAX_TURNS)
-    return agents
+    return {GENERAL: Subagent(description=GENERAL_DESCRIPTION, prompt=f"{base_prompt}\n\n{TASK_NOTE}",
+                              tool_names=tools, max_turns=MAX_TURNS)}
 
 
 # -- child sessions -------------------------------------------------------------------------
@@ -158,7 +136,7 @@ def _note(kind: str, error: Any) -> None:
 
 
 async def run_task(*, profile_id: str, chat_id: int, route: Route, task: str, context: Optional[str] = None,
-                   specialist: Optional[str] = None, max_turns: Optional[int] = None,
+                   max_turns: Optional[int] = None,
                    stopped: Callable[[], bool] = lambda: False) -> str:
     """Do ``task`` in a child session of the vendor's own agent on the chat's plan; its final reply.
 
@@ -172,12 +150,12 @@ async def run_task(*, profile_id: str, chat_id: int, route: Route, task: str, co
         if stopped():
             return "The delegated task was stopped before it started."
         _held(route.kind)   # a limit noted while it waited its turn
-        return await _run(profile_id, chat_id, route, task, context, specialist, max_turns, stopped)
+        return await _run(profile_id, chat_id, route, task, context, max_turns, stopped)
 
 
-async def _prompt(profile_id: str, chat_id: int, context: Optional[str], specialist: Optional[str]):
+async def _prompt(profile_id: str, chat_id: int, context: Optional[str]):
     """(system prompt, workspace, tool scope, generation) for a child session of this chat."""
-    from agent.v2.tools.delegate import _get_workspace_context, _load_specialist
+    from agent.v2.tools.delegate import _get_workspace_context
     from core.profile_context import ProfileScope
     from database import Chat
     from database_registry import get_database_registry
@@ -192,10 +170,6 @@ async def _prompt(profile_id: str, chat_id: int, context: Optional[str], special
                 raise TaskFailed("This chat is no longer available, so the task was not run.")
             workspace = str(execution_workspace_dir(chat))
             parts = [await system_prompt(session, chat), TASK_NOTE]
-            if specialist:
-                text = _load_specialist(specialist)
-                if text:
-                    parts.append(f"## Specialist: {specialist}\n\n{text}")
             if context:
                 parts.append(f"## Delegation Context\n\n{context}")
             files = await _get_workspace_context(session, chat_id, workspace)
@@ -204,7 +178,7 @@ async def _prompt(profile_id: str, chat_id: int, context: Optional[str], special
             return "\n\n".join(parts), workspace, tool_scope(chat)
 
 
-async def _run(profile_id, chat_id, route, task, context, specialist, max_turns, stopped) -> str:
+async def _run(profile_id, chat_id, route, task, context, max_turns, stopped) -> str:
     from core.listener import port
 
     from .mcp.grants import grants
@@ -212,7 +186,7 @@ async def _run(profile_id, chat_id, route, task, context, specialist, max_turns,
 
     from .actor import current_turn
 
-    prompt, workspace, scope = await _prompt(profile_id, chat_id, context, specialist)
+    prompt, workspace, scope = await _prompt(profile_id, chat_id, context)
     turn = current_turn(profile_id, chat_id)  # the task's calls are recorded under the turn it runs in
     token, grant = grants.issue_child(profile_id=profile_id, chat_id=chat_id, workspace_dir=workspace,
                                       tool_scope=scope, generation=getattr(turn, "generation", 0),

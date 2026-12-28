@@ -70,8 +70,26 @@ These are the failure modes that erode the agent over time. Recognizing them is 
 **What to do instead:**
 - Audit the system prompt regularly. If a section hasn't prevented a bug in weeks, consider removing it.
 - Move domain knowledge to stimpacks (loaded on demand).
-- Move tool documentation to `.stimma/tools` generated stubs and focused helper surfaces (loaded on demand).
-- Keep the system prompt under ~800 tokens of actual guidance (excluding dynamic sections like tool preferences and stimpack content).
+- Move tool documentation to `.stimma/tools` generated stubs, and SDK detail to `.stimma/help/` topics (`agent/v2/sdk_help.py`).
+- There is no token limit. Each sentence has to be worth reading in most chats; what only some work needs goes in a skill, a stub or a help topic.
+
+### Saying it more than once
+
+**The problem:** A rule didn't stick, so it gets repeated in the tool description, the skill and the error text. The copies drift apart, and the one incident they came from crowds out everything else.
+
+**What to do instead:** Give each rule one home: the system prompt if most chats need it, the tool's description if it is about one tool, the skill if it is about one craft. If a rule isn't followed where it lives, reword it there or enforce it in code.
+
+### Prescribing taste
+
+**The problem:** Guidance written as taste ("headlines should be enormous", "one accent color", "add atmosphere such as dust motes") shows up in every piece the agent makes, whatever the brief.
+
+**What to do instead:** Teach craft that holds for any look: hierarchy, legibility, measuring type, checking the render. The look comes from the brief, the brand and the content. Examples name the range, never one house style.
+
+### Routing the model
+
+**The problem:** Keyword lists and decision trees that tell the agent which tool to use were written for weaker models. Current ones choose well when each tool says plainly what it is for.
+
+**What to do instead:** Say what each tool is good at and let the agent and the user decide.
 
 ## Diagnosis Checklist
 
@@ -135,29 +153,37 @@ What this doesn't cover:
 
 ### Core Tool Surface
 
-| # | Tool | Purpose |
-|---|------|---------|
-| 1 | **run_code** | Execute Python in sandbox. Batch ops, PIL, loops, grids, and `.stimma/tools` STP calls. |
-| 2 | **view_image** | Send image pixels to LLM (multimodal). Agent sees with its own eyes. |
-| 3 | **show** | Display one or more media items to user in chat. Creates ChatItems. |
-| 4 | **library** | Search, get, save, browse, lineage. One tool, multiple actions. |
-| 5 | **bash** | Shell commands. Permission-gated. |
-| 6 | **web_search** | Search the web. Returns titles, URLs, and snippets. |
-| 7 | **web_fetch** | Fetch a URL and extract readable content. |
-| 8 | **ask_user** | Ask user for clarification, preferences, approval. Options can carry a picture (`media_id` or workspace `path`) so "which of these?" is answered from tiles. |
-| 9 | **stimpack** | Invoke a stimpack. Meta-tool that loads instructions into context. |
-| 10 | **delegate** | Spawn subagent for bulk/isolated work. |
+The schemas the model sees come from `agent/v2/tools/` through `get_tools_schema()`. The main ones:
+
+| Tool | Purpose |
+|------|---------|
+| **run_code**, **run_file** | Python with the `stimma` SDK: generation tools, the library, prints, batches. |
+| **read_file**, **write_file**, **edit_file**, **glob**, **grep** | Workspace files, including `.stimma/`, `skills/` and `memory/`. |
+| **view_image** | Image pixels into the agent's context. |
+| **show** | Display media in chat; `role="final"` also commits it as an Asset. |
+| **ask_user** | A decision the agent can't continue without, with a picture or full text where that's the question. |
+| **create_layout**, **create_svg** | HTML/CSS pages and vector marks. |
+| **library**, **media_info**, **element** | Find, organize and inspect saved work. |
+| **skill** | Load a skill's instructions. |
+| **delegate** | A subagent for bulk or isolated work. |
+| **bash**, **browse_web** | Shell commands (permission-gated) and the web. |
+
+Several results are presented in a contact sheet (`stimma.contact_sheets`), not one panel at a time.
 
 ### Progressive Disclosure for STP Tools
 
 The agent drills down as needed:
 
-1. **Task categories** in system prompt (~100 tokens): "text-to-image, image-to-image, ..."
+1. **Task categories** in the system prompt: "text-to-image, image-to-image, ..."
 2. **Browse `.stimma/tools/<task_type>/`** -> generated modules with tool names and one-line descriptions
 3. **Open a generated tool module** -> typed async function, parameter docs, and enum discovery hints
 4. **Use the helper named by the generated stub** -> search large enum values such as loras, checkpoints, and samplers
 
 Large enum parameters are NOT inlined in generated stubs. The stub points to the focused helper for finding values.
+
+### Progressive Disclosure for the SDK
+
+The SDK's manual is in the workspace as `.stimma/help/<topic>.md`, next to the tool stubs, because every model reads files reliably. `stimma.help("<topic>")` gives the same text inside `run_code`. It is generated from `agent/v2/sdk_help.py`. Two topics are guides rather than methods: `long-work` (loops, streams, changing course) and `writing-skills`. A new SDK feature gets an entry there; it needs a line in the system prompt only if the agent would otherwise not know to look.
 
 ### Code Execution (run_code)
 
@@ -179,9 +205,8 @@ await stimma.library.save("composite.png", tags=["composite"])
 media = await stimma.library.get(media_id=42)
 
 # Display to user
-stimma.show("result.png")
-stimma.show(["a.png", "b.png", "c.png"])
-stimma.show_grid(["a.png", "b.png", "c.png"], cols=3)
+stimma.show(result, role="final")
+stimma.show(["a.png", "b.png"], role="intermediate")
 ```
 
 **ToolResult:**
@@ -248,13 +273,9 @@ Stimpacks are markdown instruction documents that load into context on demand. S
 
 ### System Prompt
 
-Keep it compact. Three layers:
+What most chats need, in this order: who the agent is and how its workspace works, choosing a medium, making and presenting work, long-running work, the tool catalog, skills, memory.
 
-1. **Identity + boundaries** (~200 tokens): Who you are, what you can do, workspace model
-2. **Tool behavior guidance** (~300 tokens): When to use which tool, progressive disclosure strategy
-3. **Task categories** (~100 tokens): Just names of available task types and the `.stimma/tools` entry point
-
-**What stays OUT:** Workflow examples, tool parameter details, lora/model lists, prompt engineering advice, edge case handling. All of that is stimpacks territory or progressive disclosure.
+**What stays OUT:** Workflow examples, tool parameter details, lora/model lists, prompt engineering advice, edge case handling. All of that belongs in skills, stubs or help topics.
 
 
 ## The Flow Agent

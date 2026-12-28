@@ -137,7 +137,7 @@ def _copy_layout_to_workspace(bundle_path: Path, workspace_dir: str) -> str | No
 
 @tool(
     name="view_image",
-    description="View an image or layout — sends its pixels into your context so you can see it. Accepts a media_id (preferred after call_tool or create_layout) or a file path. Works with images, .stimmalayout bundles, and package covers (first viewport). For layouts, also copies the bundle into the workspace so you can read/edit the HTML source.",
+    description="View an image or layout — sends its pixels into your context so you can see it. Accepts a media_id (preferred for generated results and layouts) or a file path. Works with images, .stimmalayout bundles, and package covers (first viewport). For layouts, also copies the bundle into the workspace so you can read/edit the HTML source.",
     parameters=[
         ToolParameter(
             name="media_id",

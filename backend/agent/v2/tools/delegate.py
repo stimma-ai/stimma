@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import re
 import time
 import uuid
 from pathlib import Path
@@ -15,7 +14,7 @@ from llm_resolver import get_effective_llm_config, get_chat_llm_config
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..tools_registry import tool, ToolParameter, get_all_tools, tool_arguments_error
+from ..tools_registry import RETIRED_TOOLS, tool, ToolParameter, get_all_tools, get_tools_schema, tool_arguments_error
 from ..prompts import get_system_prompt
 from ..conversation import replayable_provider_state, replayable_tool_calls, response_reserve
 from ..llm_options import agent_llm_options
@@ -27,19 +26,6 @@ from ...hitl import HumanActionRequest, HumanActionRequired
 
 log = get_logger(__name__)
 
-_SPECIALISTS_DIR = Path(__file__).parent.parent / "specialists"
-
-
-def _load_specialist(name: str) -> Optional[str]:
-    """Load a specialist prompt from the specialists/ directory."""
-    # Sanitize: only allow simple names (no path traversal)
-    if not re.match(r"^[a-z0-9_-]+$", name):
-        return None
-    path = _SPECIALISTS_DIR / f"{name}.md"
-    if not path.is_file():
-        return None
-    return path.read_text(encoding="utf-8").strip()
-
 # Plans whose own agent runs delegated tasks (agent_runtime.delegation); Stimma's loop never runs on them.
 PLAN_KINDS = frozenset({"claude", "antigravity"})
 
@@ -49,13 +35,8 @@ _EXCLUDED_TOOLS = {"delegate", "ask_user", "show"}
 
 
 def _get_delegate_tools_schema() -> list[dict]:
-    """Get tool schemas for the subagent, excluding delegate and ask_user."""
-    tools = get_all_tools()
-    return [
-        t.to_openai_schema()
-        for name, t in tools.items()
-        if name not in _EXCLUDED_TOOLS
-    ]
+    """The chat's own tools, minus the ones only the main agent uses."""
+    return [t for t in get_tools_schema("agent") if t["function"]["name"] not in _EXCLUDED_TOOLS]
 
 
 @tool(
@@ -75,12 +56,6 @@ def _get_delegate_tools_schema() -> list[dict]:
             required=False,
         ),
         ToolParameter(
-            name="specialist",
-            type="string",
-            description="Name of a specialist profile to load (e.g. 'layout-design'). Adds domain-specific expertise to the subagent's prompt.",
-            required=False,
-        ),
-        ToolParameter(
             name="max_turns",
             type="integer",
             description="Maximum number of LLM turns for the subagent (default 20, max 30)",
@@ -91,7 +66,6 @@ def _get_delegate_tools_schema() -> list[dict]:
 async def delegate_tool(
     task: str,
     context: str | None = None,
-    specialist: str | None = None,
     max_turns: int | None = None,
     **kwargs,
 ) -> str:
@@ -114,7 +88,7 @@ async def delegate_tool(
     # On a Claude or Antigravity plan the vendor's own agent does the task, in a session of its own.
     route = await plan_route_for(chat_id)
     if route is not None:
-        return await run_plan_task(route, chat_id, task, context=context, specialist=specialist,
+        return await run_plan_task(route, chat_id, task, context=context,
                                    max_turns=effective_max_turns, stopped=_while_its_turn_runs(chat_id),
                                    interrupted=interrupt_checker)
 
@@ -150,7 +124,6 @@ async def delegate_tool(
         result, usage = await _run_delegate_loop(
             task=task,
             context=context,
-            specialist=specialist,
             max_turns=effective_max_turns,
             session=session,
             chat_id=chat_id,
@@ -214,7 +187,7 @@ async def _get_workspace_context(
                 f'{f["filename"]} (media_id={f["media_id"]})'
                 for f in workspace_files
             )
-            parts.append(f"User attached files: {file_list}. Use view_image to see them, or media_id for call_tool input_images.")
+            parts.append(f"User attached files: {file_list}. Use view_image to see them, or pass their media_id in a tool's input_images.")
 
     # 2. List actual files in the workspace directory
     try:
@@ -345,7 +318,7 @@ async def plan_route_for(chat_id: Optional[int]):
 
 
 async def run_plan_task(route, chat_id: int, task: str, *, context: str | None = None,
-                        specialist: str | None = None, max_turns: int | None = None, stopped=None,
+                        max_turns: int | None = None, stopped=None,
                         interrupted=None) -> str:
     """A delegated task on a plan: a child session of the vendor's own agent; its reply or what stopped it."""
     from agent_runtime.delegation import TaskFailed, run_task
@@ -355,7 +328,7 @@ async def run_plan_task(route, chat_id: int, task: str, *, context: str | None =
     halted = interrupted or (lambda: False)
     try:
         return await run_task(profile_id=get_current_profile(), chat_id=chat_id, route=route, task=task,
-                              context=context, specialist=specialist, max_turns=max_turns,
+                              context=context, max_turns=max_turns,
                               stopped=lambda: halted() or not owned())
     except TaskFailed as exc:
         return f"Subagent error: {exc}"
@@ -389,7 +362,6 @@ async def _run_delegate_loop(**kwargs) -> tuple[str, dict]:
 async def _run_delegate_loop_inner(
     task: str,
     context: str | None,
-    specialist: str | None,
     max_turns: int,
     session: AsyncSession,
     chat_id: int,
@@ -424,14 +396,9 @@ async def _run_delegate_loop_inner(
         if chat is not None and chat.deleted_at is not None:
             chat = None
 
-    # Build system prompt with optional specialist and context
-    system_prompt = get_system_prompt()
-    if specialist:
-        specialist_content = _load_specialist(specialist)
-        if specialist_content:
-            system_prompt += f"\n\n## Specialist: {specialist}\n\n{specialist_content}"
-        else:
-            log.warning(f"Specialist '{specialist}' not found, continuing without it")
+    from agent_runtime.delegation import TASK_NOTE
+
+    system_prompt = f"{get_system_prompt()}\n\n{TASK_NOTE}"
     if context:
         system_prompt += f"\n\n## Delegation Context\n\n{context}"
 
@@ -457,7 +424,7 @@ async def _run_delegate_loop_inner(
         ]
 
     tools_schema = _get_delegate_tools_schema()
-    all_tools = get_all_tools()
+    all_tools = {name: t for name, t in get_all_tools().items() if name not in RETIRED_TOOLS}
 
     last_text = ""
     persist = parent_item_id is not None and ws_manager is not None
@@ -624,7 +591,6 @@ async def _run_delegate_loop_inner(
                 remaining_tools = tool_calls_data[i + 1:]
                 delegate_state = {
                     "messages": messages,
-                    "specialist": specialist,
                     "max_turns": max_turns,
                     "delegate_turn": turn,
                     "created_media_ids": created_media_ids,
