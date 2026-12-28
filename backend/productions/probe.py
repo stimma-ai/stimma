@@ -161,3 +161,73 @@ async def find_cuts(path: Path, duration: float, *, timeout: float = 90.0) -> li
         if t - (cuts[-1] if cuts else 0.0) >= MIN_SHOT and duration - t >= MIN_SHOT:
             cuts.append(round(t, 4))
     return cuts
+
+
+# -- sound --------------------------------------------------------------------------------
+
+QUIET_DB = -45.0  # below this a stretch counts as silence
+SILENT_LUFS = -55.0  # a whole sound this quiet is as good as none
+_LUFS = re.compile(r"^\s*I:\s*(-?[0-9.]+|-inf|nan) LUFS", re.M)
+_PEAK = re.compile(r"^\s*Peak:\s*(-?[0-9.]+|-inf|nan) dBFS", re.M)
+_SILENCE = re.compile(r"silence_(start|end): (-?[0-9.]+)")
+_sound_cache: dict[tuple[str, int, int], dict] = {}
+
+
+def sound_from_log(log: str, duration: float | None) -> dict:
+    """{"lufs", "peak", "from", "to"} from ffmpeg's ebur128 and silencedetect output; lufs is None for silence."""
+    def last(pattern):
+        found = pattern.findall(log)
+        try:
+            v = float(found[-1]) if found else None
+        except ValueError:
+            return None
+        return v if v is not None and v == v and v != float("-inf") else None
+
+    lufs, peak = last(_LUFS), last(_PEAK)
+    end = duration or 0.0
+    start = 0.0
+    marks = [(kind, max(0.0, float(t))) for kind, t in _SILENCE.findall(log)]
+    if marks and marks[0][0] == "start" and marks[0][1] <= 0.05:
+        start = next((t for kind, t in marks if kind == "end"), end)
+    if marks and marks[-1][0] == "start":
+        end = marks[-1][1]
+    elif marks and duration and marks[-1][1] >= duration - 0.05 and len(marks) > 1:
+        end = marks[-2][1]
+    if lufs is None or lufs <= SILENT_LUFS:
+        return {"lufs": None, "peak": peak, "from": 0.0, "to": 0.0}
+    return {"lufs": round(lufs, 1), "peak": peak, "from": round(start, 2), "to": round(max(start, end), 2)}
+
+
+async def sound_facts(path: Path, duration: float | None = None, *, timeout: float = 60.0) -> dict | None:
+    """How loud a file sounds and which part of it is heard; None when that can't be measured."""
+    from productions.render import ffmpeg_path
+
+    ffmpeg = ffmpeg_path()
+    if not ffmpeg:
+        return None
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key in _sound_cache:
+        return _sound_cache[key]
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-i", str(path), "-map", "0:a:0", "-vn",
+        "-af", f"silencedetect=n={QUIET_DB:g}dB:d=0.25,ebur128=peak=sample:framelog=quiet", "-f", "null", "-",
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL)
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException as exc:
+        proc.kill()
+        await proc.wait()
+        if isinstance(exc, asyncio.TimeoutError):
+            return None
+        raise
+    if proc.returncode != 0:
+        return None
+    facts = sound_from_log((err or b"").decode("utf-8", "replace"), duration)
+    if len(_sound_cache) > 2000:
+        _sound_cache.clear()
+    _sound_cache[key] = facts
+    return facts

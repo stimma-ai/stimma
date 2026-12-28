@@ -217,3 +217,39 @@ print("AT", path)
         assert img.format == "JPEG" and img.width > 900
         r, g, blue = img.convert("RGB").getpixel((100, 150))
         assert r > 180 and g < 60 and blue < 60
+
+
+@pytest.mark.asyncio
+async def test_look_and_check_say_how_the_clips_sound(db_session, tmp_path, switch_on, fake_render):
+    """One call tells the agent what it would otherwise measure in a shell, and check says when levels jump."""
+    workspace, chat_id, (a, _, _) = await _setup(db_session, tmp_path, "look")
+    async with db_session() as session:
+        mute = (await clip_media(session, tmp_path, "look-mute", audio=False)).id
+        await session.commit()
+    (workspace / "two.py").write_text("""\
+@production(width=320, height=180, fps=24)
+def build(p):
+    p.shot("loud", "a")
+    p.shot("soft", "a", volume_db=-20)
+""", encoding="utf-8")
+    receipt = await _run(db_session, f"""\
+print(await stimma.video.look([{a}, {mute}]))
+print(await stimma.video.check("two.py", slots={{"a": [{a}]}}))
+""", workspace, chat_id)
+    assert f"media {a}: clip, 2.00 s, 320x180, 24 fps, sound -" in receipt
+    assert f"media {mute}: clip, 2.00 s, 320x180, 24 fps, no sound" in receipt
+    assert "own sound jumps in level: soft at" in receipt
+    name = receipt.split("view_image '")[1].split("'")[0]
+    from PIL import Image
+
+    with Image.open(workspace / name) as img:
+        assert img.format == "JPEG" and img.height > 380  # a row for each clip
+
+
+def test_when_a_sound_is_heard():
+    from productions.probe import sound_from_log
+
+    log = ("silence_start: 0\nsilence_end: 0.61 | silence_duration: 0.61\nsilence_start: 3.2\n"
+           "  Integrated loudness:\n    I:         -21.4 LUFS\n  Sample peak:\n    Peak:       -6.2 dBFS\n")
+    assert sound_from_log(log, 4.0) == {"lufs": -21.4, "peak": -6.2, "from": 0.61, "to": 3.2}
+    assert sound_from_log("    I:         -70.0 LUFS\n", 4.0)["lufs"] is None

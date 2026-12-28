@@ -28,6 +28,9 @@ Steps
      background when they take minutes). When the person asks for options,
      make several candidates ("takes") for a shot; each becomes a choice they
      can switch between by hand.
+     Then print(await stimma.video.look(clip1, clip2, voice1, ...)) once with
+     all of them: each one's length and size, how loud it is, when its sound
+     is heard, and one picture with frames of every clip for view_image.
   2. Write the program to a workspace file with write_file, e.g. video.py.
   3. print(await stimma.video.check("video.py", slots={...})) runs it and
      shows the timeline: length, each item's id, start, length and take, the
@@ -37,7 +40,10 @@ Steps
      renders and saves it. Printing r shows the timeline again.
      To see how a clip or the saved video looks, print(await
      stimma.video.frames(r)) and view_image the path it prints (times=[1.5, 4]
-     picks the moments). It needs no ffmpeg.
+     picks the moments).
+     Everything you need to know about clips, levels and the result comes from
+     look, check, save and frames. Do not run ffprobe or ffmpeg in a shell for
+     it: that stops the person with a question, and takes longer.
   5. stimma.show(r, role="final", artifact=True, title="Night market") shows
      it the first time.
      For every later version: stimma.show(r, role="final", revises=<asset id>,
@@ -196,6 +202,13 @@ Above the main track
       frame. Text over items fades in and out with their dissolves and dips;
       fade=seconds sets its fade in and out instead.
 
+Levels
+  check and save say how loud each part is (LUFS, louder is nearer 0) and when
+  a voice is heard. Aim for a voice at about -16, music under a voice at about
+  -30 and on its own at about -20, and a clip's own sound at about -24, lower
+  under a voice. Set volume_db and gain_db by the difference; one pass is
+  enough. Keep a voice inside its shot, and its caption up while it is heard.
+
 The end
   p.fade_out(seconds=1.0)
       fades the picture and the sound out at the end. A video that just stops
@@ -293,7 +306,7 @@ REMINDER = (
     "trim it or put words or sound on it, use base=<asset id> (stimma.video.fetch(asset_id=...) writes its "
     "program), and show the result with revises=<asset id>, so it stays the same video. The person can "
     "change any video by hand too.\n"
-    "Show work early: look at each new clip once, put it in the video and show it. Remake a clip on your own only "
+    "Show work early: look at the new clips once, together (stimma.video.look), put it in the video and show it. Remake a clip on your own only "
     "when it plainly fails the request, and once at most; then show what you have, say what is off, and let "
     "the person judge. They would rather pick between takes than wait for a perfect one.\n"
     "</system-reminder>"
@@ -301,7 +314,7 @@ REMINDER = (
 
 QUICK_REF_LINE = (
     "\n  Videos from several clips: write video.py (@production), then await stimma.video.check('video.py', slots={...}) / "
-    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .frames(video); print(stimma.video.help(topic)) (sync)."
+    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .look(*clips) / .frames(video); print(stimma.video.help(topic)) (sync)."
 )
 
 _METHODS = {
@@ -316,6 +329,10 @@ _METHODS = {
     "video.fetch": (
         "await stimma.video.fetch(*, asset_id, dest=None) -> dict",
         "Write a saved video's program back into the workspace; returns slots, takes, edits, draft and timeline.",
+    ),
+    "video.look": (
+        "await stimma.video.look(*clips, count=None) -> str",
+        "Length, size, loudness and frames of several clips and sounds at once; names one picture of them all for view_image.",
     ),
     "video.frames": (
         "await stimma.video.frames(video, *, count=6, times=None) -> str",
@@ -458,7 +475,7 @@ def gate_sdk_help(quick_ref, method_help, overview):
         if not productions_enabled_cached():
             return text
         marker = "\n  Library - "
-        line = "\n  Video - check, save, fetch, frames, help for videos built from clips with a program"
+        line = "\n  Video - look, check, save, fetch, frames, help for videos built from clips with a program"
         return text.replace(marker, line + marker, 1) if marker in text else text + line
 
     return get_sdk_quick_ref, get_sdk_method_help, get_sdk_overview
