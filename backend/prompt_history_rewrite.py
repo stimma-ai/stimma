@@ -160,15 +160,23 @@ RUNTIME_JSON_COLUMNS = frozenset({
     ("runtime_jobs", "receipt"),
     *RUNTIME_ARGS_COLUMNS,
 })
-_RUNTIME_ARGS_TEXT_KEYS = frozenset({
-    "caption", "col_headers", "content", "context", "description", "label",
-    "message", "message_text", "negative_prompt", "note", "original_prompt",
-    "prompt", "prompt_query", "query", "question", "question_plan",
-    "revision_note", "row_headers", "task", "tasks", "text", "title",
-})
-_RUNTIME_ARGS_CONTAINER_KEYS = frozenset({
-    "continuation", "delegate_state", "fn_arguments", "input", "items",
-    "options", "parameters", "params", "questions",
+_RUNTIME_ARGS_PROTECTED_KEYS = frozenset({
+    # Paths / files / URLs
+    "directory", "file_path", "folder", "folder_path", "image_path",
+    "image_paths", "input_images", "mask_path", "media_path", "media_paths",
+    "output_folder", "path", "paths", "reference_images", "script_path",
+    "source_file_path", "url", "urls", "workspace_files",
+    # Shell commands (can contain paths/executables)
+    "cmd", "command", "shell",
+    # Runtime control / tool / enum / identifier fields
+    "action", "args_hash", "asset_id", "binding", "chat_id", "checkpoint",
+    "ckpt_name", "collection_id", "decision", "driver", "file_format",
+    "fingerprint", "format", "full_tool_id", "hash", "id", "intent_id",
+    "job_id", "key", "kind", "lora", "lora_name", "loras", "media_id",
+    "mime_type", "mode", "model", "model_slug", "operation", "preset_id",
+    "project_id", "role", "sampler", "sampler_name", "scheduler", "scope",
+    "section_id", "slug", "sort_by", "state", "status", "tool_id",
+    "tool_name", "tool_use_id", "type", "uid", "unet_name", "vae_name",
 })
 COLUMN_ROW_FILTERS = {
     (
@@ -1033,7 +1041,7 @@ def _rewrite_normalized_vocabularies(
 
 
 def _rewrite_runtime_args_node(
-    value: object, plan: ReplacementPlan, *, allow_text: bool = False, depth: int = 0
+    value: object, plan: ReplacementPlan, *, depth: int = 0
 ) -> tuple[object, Counter[str]]:
     if isinstance(value, str):
         if not plan.may_match_text(value):
@@ -1050,7 +1058,7 @@ def _rewrite_runtime_args_node(
                     parsed = None
                 if isinstance(parsed, (dict, list)):
                     rewritten_node, counts = _rewrite_runtime_args_node(
-                        parsed, plan, allow_text=False, depth=depth + 1
+                        parsed, plan, depth=depth + 1
                     )
                     if counts:
                         start = len(value) - len(value.lstrip())
@@ -1060,17 +1068,13 @@ def _rewrite_runtime_args_node(
                         )
                         return f"{value[:start]}{serialized}{value[end:]}", counts
                     return value, Counter()
-        if allow_text:
-            return plan.replace(value)
-        return value, Counter()
+        return plan.replace(value)
     if isinstance(value, list):
         total: Counter[str] = Counter()
         changed = False
         items: list[object] = []
         for item in value:
-            new_item, counts = _rewrite_runtime_args_node(
-                item, plan, allow_text=allow_text, depth=depth
-            )
+            new_item, counts = _rewrite_runtime_args_node(item, plan, depth=depth)
             if counts:
                 total.update(counts)
                 changed = True
@@ -1080,25 +1084,50 @@ def _rewrite_runtime_args_node(
         total = Counter()
         changed = False
         out: dict[object, object] = {}
+        has_action = any(
+            isinstance(key, str) and key.lower() == "action" for key in value
+        )
         for k, item in value.items():
             lowered = k.lower() if isinstance(k, str) else ""
-            if lowered in _RUNTIME_ARGS_TEXT_KEYS:
-                new_item, counts = _rewrite_runtime_args_node(
-                    item, plan, allow_text=True, depth=depth
-                )
-            elif lowered in _RUNTIME_ARGS_CONTAINER_KEYS:
-                new_item, counts = _rewrite_runtime_args_node(
-                    item, plan, allow_text=False, depth=depth
-                )
-            else:
+            if lowered in _RUNTIME_ARGS_PROTECTED_KEYS or (
+                lowered == "name" and has_action
+            ):
                 out[k] = item
                 continue
+            new_item, counts = _rewrite_runtime_args_node(item, plan, depth=depth)
             if counts:
                 total.update(counts)
                 changed = True
             out[k] = new_item
         return (out, total) if changed else (value, total)
     return value, Counter()
+
+
+def _column_residual_check_text(
+    table_name: str, column_name: str, text: str
+) -> str:
+    """Normalize JSON for residual checking, excluding opaque base64 image blocks and raw \\u escapes."""
+    key = (table_name.lower(), column_name.lower())
+    stripped = text.strip()
+    if len(stripped) >= 2 and stripped[0] in '{["':
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            return text
+        if key == ("runtime_jobs", "receipt") and isinstance(parsed, dict):
+            content = parsed.get("content")
+            if isinstance(content, list):
+                text_blocks = [
+                    block["text"]
+                    for block in content
+                    if isinstance(block, dict)
+                    and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                ]
+                return "\n".join(text_blocks)
+        if isinstance(parsed, (dict, list, str)):
+            return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    return text
 
 
 def _rewrite_runtime_json(
@@ -1176,6 +1205,31 @@ def _column_text_has_match(
     return structured_text_has_match(text, plan)
 
 
+def _fts_phrase_query(term: str) -> str | None:
+    """Build an exact FTS5 phrase MATCH query for the word tokens in term."""
+    tokens = re.findall(r"[^\W_]+", term, flags=re.UNICODE)
+    if not tokens:
+        return None
+    return '"' + " ".join(tokens).replace('"', '""') + '"'
+
+
+def _media_text_search_hit_id(connection: sqlite3.Connection, term: str) -> int | None:
+    """Return the first active asset id whose media_text_search entry matches term as a phrase."""
+    phrase = _fts_phrase_query(term)
+    if phrase is None:
+        return None
+    row = connection.execute(
+        "SELECT a.id FROM assets a "
+        "JOIN asset_revisions r ON r.id = a.current_revision_id "
+        "JOIN media_items m ON m.id = r.primary_media_id "
+        "WHERE a.deleted_at IS NULL "
+        "AND m.id IN (SELECT rowid FROM media_text_search WHERE media_text_search MATCH ?) "
+        "LIMIT 1",
+        (phrase,),
+    ).fetchone()
+    return int(row[0]) if row is not None else None
+
+
 def _collect_media_text_search_blockers(
     connection: sqlite3.Connection,
     database: Path,
@@ -1183,33 +1237,22 @@ def _collect_media_text_search_blockers(
     *,
     db_label: str | None = None,
 ) -> list[str]:
-    """Return diagnostics for any rule that would still match media_text_search after rewrite."""
-    from sqlalchemy import select
-    from sqlalchemy.dialects import sqlite
-    from database import Asset, AssetRevision, MediaItem
-    from utils.query_builder import asset_text_predicate
-
+    """Return diagnostics for any rule that would still match media_text_search as a phrase after rewrite."""
     label = db_label or database.name
     candidates: dict[int, tuple[int, int, object, int, str | None, object, object]] = {}
     for rule in plan.rules:
-        if not any(character.isalnum() for character in rule.old):
+        phrase = _fts_phrase_query(rule.old)
+        if phrase is None:
             continue
-        query = (
-            select(
-                Asset.id,
-                Asset.current_revision_id,
-                Asset.title,
-                MediaItem.id,
-                MediaItem.file_format,
-                MediaItem.extracted_prompt,
-                MediaItem.generation_metadata,
-            )
-            .join(AssetRevision, AssetRevision.id == Asset.current_revision_id)
-            .join(MediaItem, MediaItem.id == AssetRevision.primary_media_id)
-            .where(Asset.deleted_at.is_(None), asset_text_predicate(rule.old, asset_join=True))
-            .compile(dialect=sqlite.dialect(), compile_kwargs={"render_postcompile": True})
-        )
-        for row in connection.execute(str(query), tuple(query.params[key] for key in query.positiontup)):
+        for row in connection.execute(
+            "SELECT a.id, a.current_revision_id, a.title, m.id, m.file_format, "
+            "m.extracted_prompt, m.generation_metadata "
+            "FROM assets a JOIN asset_revisions r ON r.id = a.current_revision_id "
+            "JOIN media_items m ON m.id = r.primary_media_id "
+            "WHERE a.deleted_at IS NULL "
+            "AND m.id IN (SELECT rowid FROM media_text_search WHERE media_text_search MATCH ?)",
+            (phrase,),
+        ):
             candidates[row[0]] = row
 
     def _decoded_text(raw: object) -> str | None:
@@ -1302,7 +1345,7 @@ def _collect_media_text_search_blockers(
                 ),
             )
         for rule in plan.rules:
-            hit_asset_id = _library_search_hit_id(mem, rule.old)
+            hit_asset_id = _media_text_search_hit_id(mem, rule.old)
             if hit_asset_id is not None:
                 hint = " (try --ignore-case)" if not plan.ignore_case else ""
                 detail = f"asset_id={hit_asset_id}"
@@ -1311,6 +1354,7 @@ def _collect_media_text_search_blockers(
                     media_id, new_title, new_extracted, new_metadata = rec
                     detail = f"asset_id={hit_asset_id}, media_id={media_id}"
                     ci_plan = ReplacementPlan([rule], ignore_case=True)
+                    matched_field = False
                     for fname, fval in (
                         ("title", new_title),
                         ("extracted_prompt", new_extracted),
@@ -1318,11 +1362,29 @@ def _collect_media_text_search_blockers(
                     ):
                         ftext = _decoded_text(fval)
                         if ftext is None:
-                            continue
+                            if isinstance(fval, bytes):
+                                ftext = fval.decode("utf-8", errors="replace")
+                            else:
+                                continue
                         found = _find_rule_snippet_in_text(ftext, ci_plan, rule_old=rule.old)
                         if found is not None:
                             detail += f", {fname}={found[1]}"
+                            matched_field = True
                             break
+                    if not matched_field:
+                        for fname, fval in (
+                            ("title", new_title),
+                            ("extracted_prompt", new_extracted),
+                            ("generation_metadata", new_metadata),
+                        ):
+                            if fval:
+                                preview = (
+                                    fval.decode("utf-8", errors="replace")
+                                    if isinstance(fval, bytes)
+                                    else str(fval)
+                                )
+                                detail += f", {fname}={_sanitize_excerpt(preview, 0, min(len(preview), 64), radius=0)}"
+                                break
                 blockers.append(
                     f"{label}: media_text_search would still return a target search hit after rewrite "
                     f"for {rule.old!r} ({detail}){hint}"
@@ -1423,10 +1485,10 @@ def _scan_preflight_table_chunk(
                 rewritten, _counts = _rewrite_column_text(
                     table_name, col_name, text, plan
                 )
-                if not _has_residual(rewritten):
+                check_text = _column_residual_check_text(table_name, col_name, rewritten)
+                if not _has_residual(check_text):
                     continue
                 kind = "preserved value"
-                check_text = rewritten
             matches = _matched_rule_snippets(check_text, plan)
             if not matches:
                 matches = [("<matched>", _sanitize_excerpt(check_text, 0, min(len(check_text), 48), radius=0))]
@@ -1610,13 +1672,16 @@ def _collect_preserved_db_blockers(
                         rewritten, _counts = _rewrite_column_text(
                             table_name, column_name, text, plan
                         )
-                        if _has_residual(rewritten):
+                        check_text = _column_residual_check_text(
+                            table_name, column_name, rewritten
+                        )
+                        if _has_residual(check_text):
                             _record_text_blocker(
                                 db_label,
                                 "preserved value",
                                 f"{table_name}.{column_name}",
                                 rowid,
-                                rewritten,
+                                check_text,
                             )
             if "media_text_search" in fts_tables(connection):
                 extra_blockers.extend(
@@ -2928,6 +2993,51 @@ def fts_tables(connection: sqlite3.Connection) -> list[str]:
     ]
 
 
+def _opaque_payload_contains_rule(
+    connection: sqlite3.Connection, rule_old: str, ignore_case: bool
+) -> bool:
+    """Return True if rule_old appears inside an opaque base64 image block or binary BLOB."""
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table'"
+        )
+    }
+    needle_str = rule_old.casefold() if ignore_case else rule_old
+    if "runtime_jobs" in tables:
+        cols = {row[1] for row in connection.execute("PRAGMA table_info(runtime_jobs)")}
+        if "receipt" in cols:
+            for (raw,) in connection.execute(
+                "SELECT receipt FROM runtime_jobs WHERE typeof(receipt) = 'text' AND instr(receipt, 'base64') > 0"
+            ):
+                try:
+                    parsed = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                for block in parsed.get("content") or ():
+                    if isinstance(block, dict) and block.get("type") == "image":
+                        source = block.get("source")
+                        data = source.get("data") if isinstance(source, dict) else None
+                        if isinstance(data, str):
+                            hay = data.casefold() if ignore_case else data
+                            if needle_str in hay:
+                                return True
+    needle_bytes = rule_old.encode("utf-8")
+    if ignore_case:
+        needle_bytes = needle_bytes.lower()
+    for table_name, column_name, _is_structural in _iter_classified_columns(connection):
+        qc = _quote(column_name)
+        qt = _quote(table_name)
+        for (blob,) in connection.execute(
+            f"SELECT {qc} FROM {qt} WHERE typeof({qc}) = 'blob' AND instr({qc}, x'00') > 0"
+        ):
+            hay_b = blob.lower() if ignore_case else blob
+            if needle_bytes in hay_b:
+                return True
+    return False
+
+
 def verify_database(
     path: Path, plan: ReplacementPlan, *, data_dir: Path | None = None
 ) -> None:
@@ -2941,7 +3051,7 @@ def verify_database(
             quoted = _quote(table)
             for rule in plan.rules:
                 if table == "media_text_search":
-                    hit_id = _library_search_hit_id(connection, rule.old)
+                    hit_id = _media_text_search_hit_id(connection, rule.old)
                     if hit_id is not None:
                         raise RewriteError(
                             f"{label}: {table} still returns a target search hit for {rule.old!r} "
@@ -2957,13 +3067,14 @@ def verify_database(
                             f"{label}: {table} still returns a target search hit for {rule.old!r} "
                             f"(rowid={found[0]})"
                         )
-    raw_hit = raw_match_detail(path, plan)
-    if raw_hit is not None:
-        rule_old, encoding, byte_offset, snippet = raw_hit
-        raise RewriteError(
-            f"{label}: target bytes remain after vacuum for {rule_old!r} "
-            f"({encoding} at offset {byte_offset}: {snippet}) (possibly a structural value)"
-        )
+        raw_hit = raw_match_detail(path, plan)
+        if raw_hit is not None:
+            rule_old, encoding, byte_offset, snippet = raw_hit
+            if not _opaque_payload_contains_rule(connection, rule_old, plan.ignore_case):
+                raise RewriteError(
+                    f"{label}: target bytes remain after vacuum for {rule_old!r} "
+                    f"({encoding} at offset {byte_offset}: {snippet}) (possibly a structural value)"
+                )
 
 
 def _library_search_hit_id(connection: sqlite3.Connection, term: str) -> int | None:

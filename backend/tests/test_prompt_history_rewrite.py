@@ -1398,3 +1398,115 @@ def test_diagnostics_report_per_rule_context_profiles_and_preflight_blockers(tmp
     assert "profile-a/stimma_v1.db:cached_provider_tools.parameter_schema" in rendered
     assert "Preflight blockers" in rendered
     assert "«sam»" in rendered
+
+
+def test_runtime_receipt_base64_image_and_unicode_escapes_do_not_block_rewrite(managed_install):
+    data, db = managed_install
+    timestamp = "2026-01-01 00:00:00"
+    receipt_json = json.dumps(
+        {
+            "content": [
+                {"type": "text", "text": "portrait — abcd studio"},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": "/9j/4AAQSkZJRgABAQAAAQABaBcD2014==",
+                    },
+                },
+            ],
+            "is_error": False,
+            "delivered": True,
+        },
+        ensure_ascii=True,
+    )
+    assert "\\u2014" in receipt_json
+    with closing(sqlite3.connect(db)) as conn, conn:
+        chat_id = conn.execute(
+            "INSERT INTO chats(name, created_at, updated_at) VALUES ('abcd chat', ?, ?) RETURNING id",
+            (timestamp, timestamp),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO runtime_jobs(chat_id, generation, tool_use_id, tool_name, args_hash, "
+            "intent_id, state, decision, args_json, receipt, started_at) "
+            "VALUES (?, 1, 'tu-1', 'view_image', 'h', 'int-1', 'done', 'none', '{}', ?, ?)",
+            (chat_id, receipt_json, timestamp),
+        )
+
+    # 'abcd' hits both text and base64 image data; '2014' matches raw '\\u2014' escape text only.
+    plan = ReplacementPlan([Rule("abcd", "wxyz"), Rule("2014", "9999")], ignore_case=True)
+    dry = run_rewrite(data, plan, apply=False, console=_quiet_console())
+    assert dry.preflight_blockers == []
+
+    run_rewrite(data, plan, apply=True, console=_quiet_console())
+    with closing(sqlite3.connect(db)) as conn:
+        stored = json.loads(conn.execute("SELECT receipt FROM runtime_jobs").fetchone()[0])
+    assert stored["content"][0]["text"] == "portrait — wxyz studio"
+    assert stored["content"][1]["source"]["data"] == "/9j/4AAQSkZJRgABAQAAAQABaBcD2014=="
+
+
+def test_media_text_search_phrase_check_ignores_split_words_and_trailing_s_false_positives(
+    managed_install, tmp_path
+):
+    data, db = managed_install
+    png_a = tmp_path / "a.png"
+    png_b = tmp_path / "b.png"
+    Image.new("RGB", (2, 2), "blue").save(png_a)
+    Image.new("RGB", (2, 2), "green").save(png_b)
+    # Contains split words ('johnathan' + 'blacksmith') and stem ('julep') — NOT 'John Smith' or 'Jules'.
+    add_library_item(db, png_a.read_bytes(), "png", "johnathan holding a blacksmith hammer and mint julep")
+    add_library_item(db, png_b.read_bytes(), "png", "portrait of John Smith and Jules")
+
+    plan = ReplacementPlan(
+        [Rule("John Smith", "Alex Doe"), Rule("Jules", "Sam")],
+        ignore_case=True,
+    )
+    dry = run_rewrite(data, plan, apply=False, console=_quiet_console())
+    assert dry.preflight_blockers == []
+
+    run_rewrite(data, plan, apply=True, console=_quiet_console())
+    with closing(sqlite3.connect(db)) as conn:
+        prompts = [
+            row[0] for row in conn.execute("SELECT extracted_prompt FROM media_items ORDER BY id")
+        ]
+    assert prompts == [
+        "johnathan holding a blacksmith hammer and mint julep",
+        "portrait of Alex Doe and Sam",
+    ]
+
+
+def test_terminal_runtime_args_rewrites_prompt_code_and_custom_parameters(managed_install):
+    data, db = managed_install
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        chat_id = conn.execute(
+            "INSERT INTO chats(name, created_at, updated_at) VALUES ('secretterm chat', ?, ?) RETURNING id",
+            (timestamp, timestamp),
+        ).fetchone()[0]
+        rows = [
+            (1, "tu-1", "run_code", "int-1", json.dumps({"code": "stimma.generate(prompt='secretterm portrait')"})),
+            (2, "tu-2", "call_tool", "int-2", json.dumps({"tool_id": "comfy:flux", "parameters": {"positive": "secretterm scene", "negative": "blurry"}})),
+            (3, "tu-3", "library", "int-3", json.dumps({"action": "tag", "tags": ["secretterm"], "collection_name": "secretterm set"})),
+        ]
+        for gen, tu_id, tool_name, intent_id, args_json in rows:
+            conn.execute(
+                "INSERT INTO runtime_jobs(chat_id, generation, tool_use_id, tool_name, args_hash, "
+                "intent_id, state, decision, args_json, started_at) "
+                "VALUES (?, ?, ?, ?, 'h', ?, 'done', 'none', ?, ?)",
+                (chat_id, gen, tu_id, tool_name, intent_id, args_json, timestamp),
+            )
+
+    plan = ReplacementPlan([Rule("secretterm", "cleanterm")], ignore_case=True)
+    dry = run_rewrite(data, plan, apply=False, console=_quiet_console())
+    assert dry.preflight_blockers == []
+
+    run_rewrite(data, plan, apply=True, console=_quiet_console())
+    with closing(sqlite3.connect(db)) as conn:
+        stored = [
+            json.loads(row[0])
+            for row in conn.execute("SELECT args_json FROM runtime_jobs ORDER BY generation")
+        ]
+    assert stored[0] == {"code": "stimma.generate(prompt='cleanterm portrait')"}
+    assert stored[1] == {"tool_id": "comfy:flux", "parameters": {"positive": "cleanterm scene", "negative": "blurry"}}
+    assert stored[2] == {"action": "tag", "tags": ["cleanterm"], "collection_name": "cleanterm set"}
