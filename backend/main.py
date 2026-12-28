@@ -200,6 +200,8 @@ async def root():
 from mcp_server.settings import router as mcp_settings_router
 from mcp_server.server import Gateway
 app.include_router(mcp_settings_router)
+from mcp_client.routes import router as mcp_servers_router
+app.include_router(mcp_servers_router)
 app.mount('/mcp', Gateway())
 from agent_runtime.mcp.endpoint import endpoint as agent_mcp_endpoint
 app.mount('/agent-mcp', agent_mcp_endpoint)

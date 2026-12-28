@@ -2501,6 +2501,9 @@ function getToolCallDisplayName(toolCallItem) {
     const displayName = args._display_name || (leaf ? formatToolId(leaf) : null)
     return displayName ? `Skill: ${displayName}` : 'Skill'
   }
+  if (toolCallItem.tool_name === 'mcp') {
+    return args.action === 'call' && args.tool ? `${args.tool} · ${args.server || 'MCP'}` : 'Looking up tools'
+  }
   if (toolCallItem.tool_name === 'delegate_task' && args.title) return `Delegating · ${args.title}`
   if (toolCallItem.tool_name === 'delegate') {
     if (args.specialist) return formatToolId(String(args.specialist))

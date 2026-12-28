@@ -45,6 +45,13 @@ async def _can_send(session, caller, target):
     for key in GATED_TOOLS:
         if rank[await get_permission_decision(key, caller, session)] < rank[await get_permission_decision(key, target, session)]:
             return False
+    # MCP tools allowed in one chat only.
+    def mcp_grants(chat):
+        granted = _load_json_config(chat.agent_tool_config).get("v2_permissions") or {}
+        return {key for key, value in granted.items() if key.startswith("mcp:") and value == "allow"}
+
+    if mcp_grants(target) - mcp_grants(caller):
+        return False
     # Profile defaults coincide. Only per-chat or project overrides can differ.
     keys = set()
     for chat in (caller, target):

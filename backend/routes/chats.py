@@ -3255,6 +3255,10 @@ async def apply_human_response(
                     from agent.v2.permissions import apply_stp_permission
                     await apply_stp_permission(tool_id, scope, approved, chat)
                     await session.commit()
+                elif tool_name == "mcp" and scope in ("chat", "always"):
+                    from mcp_client.service import apply_permission as apply_mcp_permission
+                    await apply_mcp_permission(session, chat, v2_args, scope, approved)
+                    await session.commit()
                 elif tool_name != "call_tool" and scope in ("chat", "always"):
                     # A shell call inside a delegated task's code: the chat's own grant.
                     from agent.v2.permissions import apply_permission

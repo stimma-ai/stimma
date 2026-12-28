@@ -166,6 +166,9 @@ def permission_request(name: str, args: dict, tool_use_id: str):
                 })
         except Exception:
             pass
+    if name == "mcp":
+        from mcp_client.service import display
+        shown.update(display(args))
     return HumanActionRequest(
         type="v2_tool_permission", prompt=_build_tool_prompt(name, shown), node_id=tool_use_id,
         tool_call_id=tool_use_id, v2_tool_args=shown,

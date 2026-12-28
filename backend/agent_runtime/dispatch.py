@@ -168,7 +168,8 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
     from database import Chat
     from database_registry import get_database_registry
 
-    from .tool_calls import execution_workspace_dir, needs_permission, normalize_tool_args, tool_scope
+    from .tool_calls import (bind_tool_arguments, execution_workspace_dir, needs_permission, normalize_tool_args,
+                             parse_tool_args, tool_scope)
 
     db = get_database_registry().get_database(grant.profile_id)
     chat_key = grant.chat_key
@@ -238,6 +239,9 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                         return Receipt.text(admission.PAUSED_TEXT, is_error=True)
 
                     workspace_dir = str(execution_workspace_dir(chat))
+                    if name == "mcp":
+                        args_json = await bind_tool_arguments(name, args_json, chat, session)
+                        args = parse_tool_args(args_json)
                     pause_kind = None
                     if name == "ask_user":
                         pause_kind = "ask_user"

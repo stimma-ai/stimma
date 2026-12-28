@@ -52,7 +52,7 @@
         class="text-[11px] leading-tight"
         :class="isStimmaCloud ? 'stimma-cloud-text' : 'text-content-muted'"
       >
-        {{ providerName }}<span v-if="isCallTool" class="text-content-muted">{{ isStimmaCloud ? ' · uses credits' : providerGrantable ? ' · runs on your computer' : '' }}</span>
+        <template v-if="isMcp">MCP server · </template>{{ providerName }}<span v-if="isCallTool" class="text-content-muted">{{ isStimmaCloud ? ' · uses credits' : providerGrantable ? ' · runs on your computer' : '' }}</span>
       </div>
     </div>
 
@@ -139,9 +139,11 @@
           <button
             v-if="!providerGrantable"
             @click="handleAllow('once')"
-            class="w-full px-3 py-2 text-left text-sm text-content hover:bg-overlay-light transition-colors"
+            class="w-full px-3 py-2 text-left text-sm text-content transition-colors flex items-center justify-between"
+            :class="defaultScope === 'once' ? 'bg-accent/20 hover:bg-accent/30' : 'hover:bg-overlay-light'"
           >
             Allow Once
+            <span v-if="defaultScope === 'once'" class="text-[10px] text-accent">Default</span>
           </button>
           <button
             @click="handleAllow('chat')"
@@ -154,10 +156,11 @@
           <button
             v-if="allowGlobal && !providerGrantable"
             @click="handleAllow('always')"
-            class="w-full px-3 py-2 text-left text-sm text-content bg-accent/20 hover:bg-accent/30 transition-colors flex items-center justify-between"
+            class="w-full px-3 py-2 text-left text-sm text-content transition-colors flex items-center justify-between"
+            :class="defaultScope === 'always' ? 'bg-accent/20 hover:bg-accent/30' : 'hover:bg-overlay-light'"
           >
             Always allow this tool
-            <span class="text-[10px] text-accent">Default</span>
+            <span v-if="defaultScope === 'always'" class="text-[10px] text-accent">Default</span>
           </button>
         </div>
         </Teleport>
@@ -284,10 +287,12 @@ const generationParams = computed<Record<string, any>>(() => {
 // "Always Allow" (a global/profile grant) only applies to per-tool trust for call_tool.
 // Shell (bash) tops out at chat scope — there is no persistent global shell grant — so its
 // default and broadest option is "For this Chat".
-const allowGlobal = computed(() => isCallTool.value)
+// A tool on the user's own MCP server acts outside Stimma, so its plain Allow is for the one call.
+const isMcp = computed(() => args.value._v2_tool_name === 'mcp')
+const allowGlobal = computed(() => isCallTool.value || isMcp.value)
 const providerGrantable = computed(() => isCallTool.value && args.value._provider_grantable === true)
 const defaultScope = computed<PermissionScope>(() => (
-  providerGrantable.value ? 'provider' : isCallTool.value ? 'always' : 'chat'
+  providerGrantable.value ? 'provider' : isCallTool.value ? 'always' : isMcp.value ? 'once' : 'chat'
 ))
 
 const v2ToolLabels: Record<string, string> = {
@@ -312,8 +317,9 @@ const displayName = computed(() => {
 })
 
 const rawProviderName = computed(() => args.value._provider_name || '')
-const isStimmaCloud = computed(() => isStimmaCloudTool({ provider_name: rawProviderName.value }))
-const providerName = computed(() => toolProviderDisplayName({ provider_name: rawProviderName.value }, ''))
+// An MCP server's name is whatever the user typed: it's shown as is and never as Stimma's own.
+const isStimmaCloud = computed(() => !isMcp.value && isStimmaCloudTool({ provider_name: rawProviderName.value }))
+const providerName = computed(() => isMcp.value ? rawProviderName.value : toolProviderDisplayName({ provider_name: rawProviderName.value }, ''))
 const codeBlockClass = computed(() => isLight.value
   ? 'border-edge bg-surface-raised text-content'
   : 'border-edge-subtle bg-black/30 text-zinc-100'
@@ -398,6 +404,7 @@ const hasCodeReview = computed(() => isRunCode.value || isBash.value)
 
 const toolArgsPreview = computed(() => {
   if (hasCodeReview.value) return null
+  if (isMcp.value) return JSON.stringify(args.value.arguments ?? {}, null, 2)
   if (args.value.command) return args.value.command
   if (args.value.query) return args.value.query
   if (args.value.url) return args.value.url

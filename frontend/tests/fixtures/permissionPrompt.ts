@@ -11,7 +11,7 @@ import V2PermissionPrompt from '../../src/components/hitl/V2PermissionPrompt.vue
       h('div', { 'data-card': '', style: 'content-visibility: auto; contain-intrinsic-size: auto 80px' }, [
         h(V2PermissionPrompt, {
           completed: !!response.value, response: response.value,
-          onRespond: value => { response.value = value },
+          onRespond: value => { response.value = value; (window as any).lastResponse = value },
           action: { type: 'v2_tool_permission', prompt, node_id: 'call-1', tool_call_id: 'call-1', v2_tool_args: args },
         }),
       ]),

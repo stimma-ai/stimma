@@ -80,6 +80,9 @@ async def record(session, ws_manager, chat, pause, request_item_id: Optional[int
         scope = response.get("scope") or "once"
         if pause.tool_name == "call_tool" and args.get("tool_id"):
             await apply_stp_permission(args["tool_id"], scope, approved, chat)
+        elif pause.tool_name == "mcp":
+            from mcp_client.service import apply_permission as apply_mcp_permission
+            await apply_mcp_permission(session, chat, args, scope, approved)
         else:
             await apply_permission(pause.tool_name, scope, approved, chat)
         if approved:

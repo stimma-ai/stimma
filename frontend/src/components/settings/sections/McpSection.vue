@@ -7,14 +7,21 @@
         <a href="https://docs.stimma.ai/mcp/" target="_blank" rel="noopener noreferrer" class="ml-auto shrink-0 text-sm text-accent-hi hover:text-accent" @click.prevent="openGuide">Learn more ↗</a>
       </div>
       <p class="mt-2 text-sm leading-relaxed text-content-secondary">
-        Stimma’s built-in agent is the first choice for most creative work. Use MCP (Model Context Protocol)
-        to bring this profile’s library and creative tools into another agent’s environment, such as a coding
-        agent or an assistant connected to your other systems.
-      </p>
-      <p class="mt-2 text-sm leading-relaxed text-content-secondary">
+        MCP (Model Context Protocol) connects Stimma with other tools and agents, in both directions.
         We’re still learning how this works for people. Please let us know how it goes and where you get stuck.
       </p>
     </header>
+
+    <McpServersBlock />
+
+    <div>
+      <h4 class="text-sm font-semibold text-content">Let other agents use Stimma</h4>
+      <p class="mt-1 text-xs leading-relaxed text-content-tertiary">
+        Stimma’s built-in agent is the first choice for most creative work. Turn this on to bring this profile’s
+        library and creative tools into another agent, such as a coding agent or an assistant connected to your
+        other systems.
+      </p>
+    </div>
 
     <p v-if="error" role="alert" class="text-sm text-red-400">{{ error }}</p>
 
@@ -177,6 +184,7 @@ import { copyToClipboard } from '../../../utils/clipboard'
 import Button from '../../ui/Button.vue'
 import Modal from '../../ui/Modal.vue'
 import SettingsDropdown from '../../ui/SettingsDropdown.vue'
+import McpServersBlock from './McpServersBlock.vue'
 
 const props = defineProps({ hasMultipleProfiles: Boolean })
 const enableLabel = computed(() => `Enable MCP Server${props.hasMultipleProfiles ? ' for this profile' : ''}`)
