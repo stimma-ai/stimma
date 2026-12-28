@@ -27,7 +27,11 @@ Get to a first version fast. Do not work out the timing beforehand: write the
 program, let check say how it falls, and adjust once. The person would rather
 see a rough cut in two minutes than wait for a careful one.
 
-Making a plan takes a minute, not ten:
+Making a plan takes a minute, not ten, for a long video too: write the list of
+shots with their lines, then start all the clips. The rest is fitted together
+afterwards by the program; how, is all in this guide, so do not look into the
+SDK or its files for more. A word of what you are making, before the first long
+step, tells the person that it has begun.
   - Length: a narrator says about two and a half words a second. A narrated
     video of N seconds with a title and an end card has room for about 1.8 x N
     words (30 s: some 55 words in all).
@@ -276,11 +280,14 @@ Sound
       line put at= at its shot's start, so the line goes with the shot, and make
       label= the words spoken: it is how the person tells the lines apart.
   p.music(id, slot, *, level=-20, under=-30, quiet_over=(), at=0.0,
-          fade_in=0.5, fade_out=1.5, label=None)
+          until=None, fade_in=0.5, fade_out=1.5, label=None)
       music from at to the end of the video, whatever its length: repeated when
       the recording is too short, faded out at the end, and brought down to
       under while a p.audio line is heard. quiet_over= are shots in which
-      somebody speaks. One call does all of it.
+      somebody speaks. One call does all of it. For other music from some shot
+      on, end the first there and start the second, giving the shot itself:
+        p.music("winter", "winter", until=spring)
+        p.music("summer", "summer", at=spring)
   p.beats(slot, *, at=0.0)
       the times in the video of the beats of that music, laid with
       p.music(id, slot, at=at). look says whether music has a steady beat. To

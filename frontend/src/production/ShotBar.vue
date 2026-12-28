@@ -32,6 +32,7 @@
 
       <!-- Words are typed here, in reach of the picture they are on. -->
       <WordsField v-if="it.kind === 'text' && !narrow && !many" :item="it" inline class="max-w-[22rem] flex-[1_1_9rem]" />
+      <Button v-if="toSay && !many" variant="primary" size="sm" class="flex-none" title="The narrator still says the old words" data-testid="production-say-caption" @click="emit('say', toSay, it.kind === 'text' ? it.text : '')">Say it too</Button>
 
       <SpokenField v-if="it.kind === 'audio' && !narrow && !many && isSpoken(it)" :item="it" inline class="max-w-[28rem] flex-[1_1_12rem]" @ask="emit('ask', $event)" />
 
@@ -55,15 +56,16 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { AdjustmentsHorizontalIcon, ChatBubbleLeftEllipsisIcon } from '@heroicons/vue/24/outline'
+import Button from '../components/ui/Button.vue'
 import IconButton from '../components/ui/IconButton.vue'
 import OverflowButton from '../components/ui/OverflowButton.vue'
 import { MediaImage } from '../components/media'
-import { formatDb, formatSeconds, isFixedLength, isSpoken, itemChanges, itemLabel, manyLabel, rowsOf, transitionOf } from './timeline'
+import { formatDb, formatSeconds, isFixedLength, isSpoken, itemChanges, itemLabel, lineToSay, manyLabel, rowsOf, transitionOf } from './timeline'
 import { kindOf } from './kind'
 import WordsField from './WordsField.vue'
 import SpokenField from './SpokenField.vue'
 import { useEditor } from './useProductionEditor'
-import type { PanelGroup, VisualItem } from './types'
+import type { AudioItem, PanelGroup, VisualItem } from './types'
 
 const props = defineProps<{
   open: PanelGroup | null
@@ -76,12 +78,15 @@ const emit = defineEmits<{
   refer: []
   /** A request about the selected part for the next message. */
   ask: [text: string]
+  /** The narrator is to say what a caption says now. */
+  say: [line: AudioItem, words: string]
   menu: [at: { x: number; y: number; id: string }]
 }>()
 const PILL = 'inline-flex h-8 flex-none items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs text-content transition-colors duration-150 hover:bg-overlay-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-11'
 
 const editor = useEditor()
 const it = editor.selectedItem
+const toSay = computed(() => lineToSay(editor.state.timeline, it.value))
 const kind = computed(() => kindOf(editor.state.timeline, it.value))
 const slot = computed(() => (it.value && 'slot' in it.value ? editor.state.timeline?.slots?.[it.value.slot] || null : null))
 const takes = computed(() => slot.value?.takes || [])

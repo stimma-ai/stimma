@@ -749,3 +749,23 @@ async def test_music_goes_down_under_voices_and_not_under_effects():
         slots = {**SLOTS, "fx": {"kind": "audio", "takes": [{**fx, **({"effect": True} if effect else {})}]}}
         tl = items(await run({}, program(body), slots=slots))
         assert any(p["db"] < 0 for p in tl["music"]["envelope"]) is dips
+
+
+async def test_music_changes_where_a_shot_begins():
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        b = p.shot("b", "b", src=(0, 4))
+        p.shot("c", "c", src=(0, 4))
+        p.music("one", "m", until=b)
+        p.music("two", "m2", at=b)
+    """
+    slots = {**SLOTS, "m2": {"kind": "audio", "takes": [take("n1", 7, duration=60.0, width=None, height=None, fps=None)]}}
+
+    async def spans(edits):
+        tl = items(await run(edits, program(body), slots=slots))
+        assert not any(p["db"] < 0 for i in ("one", "two") for p in tl[i]["envelope"])  # music is no voice
+        return [(tl[i]["start"], round(tl[i]["start"] + tl[i]["duration"], 1)) for i in ("one", "two")]
+
+    assert await spans({}) == [(0.0, 4.8), (4.0, 12.0)]
+    # With the shots before it trimmed, the change goes along.
+    assert await spans({"overrides": {"a": {"out_delta": -2.0, "trim_take": "a1"}}}) == [(0.0, 2.8), (2.0, 10.0)]

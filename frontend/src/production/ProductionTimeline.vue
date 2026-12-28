@@ -268,7 +268,7 @@ import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
+  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
   isBed, sourceTime, transitionOf, type Layout, type RollPlan, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
@@ -649,20 +649,24 @@ function onBodyDown(e: PointerEvent, it: TimelineItem) {
   const x0 = e.clientX + el.scrollLeft
   const ids = rows.value.main.map(m => m.id)
   const base = rows.value.main.map(m => ({ id: m.id, start: m.start, duration: m.duration }))
+  // Picked together, they move together.
+  const group = state.picked.includes(it.id) ? ids.filter(id => state.picked.includes(id)) : [it.id]
   listen(target, e.pointerId, ev => {
     const dx = ev.clientX + el.scrollLeft - x0
     if (!drag.value && Math.abs(dx) < 4) return
     if (!drag.value) {
       editor.player.value?.pause()
-      editor.select(it.id)
+      if (group.length < 2) editor.select(it.id)
     }
     // Near either end of the strip, it scrolls along.
     const r = el.getBoundingClientRect()
     if (ev.clientX > r.right - 24) el.scrollLeft += 8
     else if (ev.clientX < r.left + 24) el.scrollLeft -= 8
     const dt = (ev.clientX + el.scrollLeft - x0) / pps.value
-    const index = dropIndex(base, it.id, it.start + it.duration / 2 + dt)
-    const order = moveTo(ids, it.id, index)
+    const index = group.length > 1
+      ? dropIndex(base.filter(m => !group.includes(m.id)), '', it.start + it.duration / 2 + dt)
+      : dropIndex(base, it.id, it.start + it.duration / 2 + dt)
+    const order = moveManyTo(ids, group, index)
     const changed = order.some((id, i) => id !== ids[i])
     drag.value = { kind: 'move', id: it.id, dt, index, order: changed ? order : null, layout: previewLayout(doc, { order }) }
   }, () => {
@@ -670,8 +674,8 @@ function onBodyDown(e: PointerEvent, it: TimelineItem) {
     endDrag()
     if (!d || d.kind !== 'move') return
     swallowClick()
-    editor.select(it.id)
-    if (d.order) editor.moveItem(it.id, d.index)
+    if (group.length < 2) editor.select(it.id)
+    if (d.order) editor.moveItem(it.id, d.index, group)
     else editor.revealItem(it.id)
   })
 }
@@ -1004,6 +1008,8 @@ const handles = computed(() => {
     const next = main[i + 1]
     const start = x(p.start)
     const end = x(p.start + p.duration)
+    // Too narrow to aim at an end, a shot is there to be moved: zoomed in, or selected, it can be trimmed.
+    if (end - start < 26 && drag.value?.id !== it.id && !(isSelected(it) && state.picked.length < 2 && end - start > 12)) return
     const narrow = Math.max(2, Math.min(HANDLE, (end - start) / 3))
     // Start: at a join where the two edges are close, it sits just after the join's middle.
     if (prev) {
@@ -1026,7 +1032,9 @@ const markers = computed(() => {
   const main = rows.value.main
   // On the way to another place, the joins are in flux.
   if (d?.kind === 'move') return []
-  return main.slice(1).map(it => {
+  // Between shots drawn too narrow, the buttons of plain cuts would be all there is to take hold of.
+  const wide = (m: TimelineItem) => place(m).duration * pps.value > 28
+  return main.slice(1).filter((it, i) => d || joinSelected(it.id) || transitionOf(it).kind !== 'cut' || isSelected(it) || isSelected(main[i]) || (wide(it) && wide(main[i]))).map(it => {
     const p = place(it)
     const tr = d && d.kind === 'trim' ? (d.layout.main.find(m => m.id === it.id)?.transition || transitionOf(it)) : transitionOf(it)
     const kinds: Record<string, string> = { cut: 'Cut', dissolve: 'Dissolve', wipe: 'Wipe', dip: 'Dip' }

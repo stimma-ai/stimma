@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, isBed, isSpoken, itemEnd, moveTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
+import { allItems, frameFloor, holdsTime, isBed, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -336,12 +336,12 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   /** Move a main-track item to `index` in the order (an index among the others). */
-  function moveItem(id: string, index: number) {
+  function moveItem(id: string, index: number, group: readonly string[] = [id]) {
     const doc = state.timeline
     if (!doc) return
     const ids = rowsOf(doc).main.map(m => m.id)
     if (!ids.includes(id)) return
-    const next = moveTo(ids, id, index)
+    const next = moveManyTo(ids, group, index)
     if (next.every((x, i) => x === ids[i])) return
     const order = orderEdit(doc, next, state.draft.order !== undefined)
     edit(e => setOrder(e, order), { reveal: id })

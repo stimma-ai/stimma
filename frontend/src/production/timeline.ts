@@ -73,6 +73,16 @@ export function packRows<T extends { start: number; duration: number }>(items: r
 /** A spoken line, labeled with its words. */
 export const isSpoken = (a: AudioItem) => !isBed(a) && !/ \(sound\)$/.test(itemLabel(a)) && itemLabel(a).trim().split(/\s+/).length >= 3
 
+/** The spoken line a caption showed the words of, when the caption says something else now. */
+export function lineToSay(doc: Timeline | null | undefined, text: TimelineItem | null | undefined): AudioItem | null {
+  if (text?.kind !== 'text') return null
+  const plain = (s: unknown) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+  const made = plain((text.base as { text?: string } | null | undefined)?.text)
+  const now = plain(text.text)
+  if (!made || !now || made === now) return null
+  return rowsOf(doc).audio.find(a => isSpoken(a) && plain(itemLabel(a)) === made && a.start < text.start + text.duration && a.start + a.duration > text.start) || null
+}
+
 /** Music or a bed of sound, rather than a line or an effect. */
 export const isBed = (a: AudioItem) => (a.media_duration || a.duration) >= 12
 
@@ -577,6 +587,13 @@ export function moveTo(ids: readonly string[], id: string, index: number): strin
   const rest = ids.filter(x => x !== id)
   const i = clamp(Math.round(index), 0, rest.length)
   return [...rest.slice(0, i), id, ...rest.slice(i)]
+}
+
+/** The order with `group`, kept together in its own order, put in at `index` among the others. */
+export function moveManyTo(ids: readonly string[], group: readonly string[], index: number): string[] {
+  const rest = ids.filter(x => !group.includes(x))
+  const i = clamp(Math.round(index), 0, rest.length)
+  return [...rest.slice(0, i), ...ids.filter(x => group.includes(x)), ...rest.slice(i)]
 }
 
 /** Where a dragged item lands: before the first other item whose middle is past `center`. */

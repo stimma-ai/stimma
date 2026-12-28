@@ -1255,8 +1255,9 @@ class Production:
         self._decl.append(d)
         return Item(d)
 
-    def music(self, id, slot, *, level=-20.0, under=-30.0, quiet_over=(), at=0.0, fade_in=0.5, fade_out=1.5, label=None):
-        """Music from `at` to the end of the video: repeated when it is too short, and lower under voices.
+    def music(self, id, slot, *, level=-20.0, under=-30.0, quiet_over=(), at=0.0, until=None, fade_in=0.5, fade_out=1.5,
+              label=None):
+        """Music from `at` to `until`, or to the end of the video: repeated when it is too short, and lower under voices.
 
         `level` and `under` are LUFS, alone and under a voice; `quiet_over` are shots in which somebody speaks.
         """
@@ -1271,21 +1272,32 @@ class Production:
             "id": id, "slot": slot, "line": line, "label": label or _id_label(id), "hidden": ov.get("hidden") is True,
             "level": _num(level, f"'{id}' level", minimum=-70.0, maximum=0.0),
             "under": _num(under, f"'{id}' under", minimum=-70.0, maximum=0.0),
-            "over": [i.id for i in shots], "at": _num(at, f"'{id}' at", minimum=0.0),
+            "over": [i.id for i in shots], "at": self._moment(at, f"'{id}' at"),
+            "until": None if until is None else self._moment(until, f"'{id}' until"),
             "fade_in": _num(fade_in, f"'{id}' fade_in", minimum=0.0),
             "fade_out": _num(fade_out, f"'{id}' fade_out", minimum=0.0),
         })
 
+    def _moment(self, value, what):
+        """A time in the video, or the item whose start it is: that one is looked up once everything has its place."""
+        return value.id if isinstance(value, Item) else _num(value, what, minimum=0.0)
+
     def _lay_music(self, frames):
         """Put the music under the finished video."""
-        end = frames / self._F
+        starts = {i["id"]: i["start"] for t in ("V1", "V2", "text", "audio") for i in self._items[t]}
         for m in self._music:
+            end = frames / self._F
+            m = {**m, "at": starts.get(m["at"], 0.0) if isinstance(m["at"], str) else m["at"]}
+            until = starts.get(m["until"], end) if isinstance(m["until"], str) else m["until"]
+            if until is not None:
+                end = _bmin(end, until + MUSIC_LAP)  # under the start of what follows it
             if m["hidden"] or m["at"] >= end:
                 continue
             take = self.take(m["slot"])
             a, b = take.heard or (0.0, take.duration)
             spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
-                      if i["duration"] >= 0.6 and i["slot"] != m["slot"] and not self.take(i["slot"]).effect]
+                      if i["duration"] >= 0.6 and i["slot"] != m["slot"] and not i.get("_music")
+                      and not self.take(i["slot"]).effect]
             spoken += [(i["start"], i["start"] + i["duration"]) for i in self._items["V1"] if i["id"] in m["over"]]
             env = _dips(spoken, _bmin(0.0, m["under"] - m["level"]))
             step = _bmax(1.0, (b - a) - MUSIC_LAP)
@@ -1316,6 +1328,7 @@ class Production:
                            label=m["label"])
                 self._ids[name] = self._items["audio"][-1]["line"] = m["line"]
                 d = self._items["audio"][-1]
+                d["_music"] = True
                 if d["ov"].get("hidden") is True:
                     self._items["audio"].pop()
 
@@ -1329,7 +1342,7 @@ class Production:
                     d["edited"].append("duck")
                 continue
             spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
-                      if i is not d and i["slot"] != d["slot"] and i["duration"] >= 0.6 and not self.take(i["slot"]).effect
+                      if i is not d and i["slot"] != d["slot"] and i["duration"] >= 0.6 and not i.get("_music") and not self.take(i["slot"]).effect
                       and not _ov_num(i["ov"], "duck") and (i.get("media_duration") or 0) < 20]
             for i in self._items["V1"]:
                 if i["kind"] != "clip" or i.get("mute") or i["hold"] or not i.get("has_audio"):

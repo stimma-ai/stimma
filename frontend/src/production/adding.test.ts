@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
-import { beatTimes, canSlide, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import { beatTimes, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
 
 const clip = (over: Partial<VisualItem> = {}): VisualItem => ({
@@ -276,4 +276,14 @@ test('a cut moves by itself', () => {
   assert.equal(planRoll(a, { ...b, until: true }, 0.5, 24).into, null)
   // No further than the clip goes.
   assert.equal(planRoll(a, { ...b, src_in: 0, src_out: 5, duration: 5 }, -0.5, 24).moved, 0)
+})
+
+test('several shots move together, and a changed caption knows the line it was for', () => {
+  assert.deepEqual(moveManyTo(['a', 'b', 'c', 'd'], ['c', 'b'], 0), ['b', 'c', 'a', 'd'])
+  assert.deepEqual(moveManyTo(['a', 'b', 'c', 'd'], ['a', 'b'], 2), ['c', 'd', 'a', 'b'])
+  const line = { ...music, id: 'l', label: 'Neighbors dig the beds.', start: 2, duration: 2, media_duration: 2 }
+  const d = doc([clip()], [line])
+  const cap = (text: string) => words({ start: 2, duration: 2, text, base: { text: 'Neighbors dig the beds' } as any })
+  assert.equal(lineToSay(d, cap('Neighbors dig the beds over')), line)
+  assert.equal(lineToSay(d, cap('neighbors dig the beds!')), null)
 })
