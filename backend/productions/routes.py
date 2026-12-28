@@ -167,6 +167,27 @@ async def cuts_in_clip(media_id: int, session: AsyncSession = Depends(get_db_ses
     return {"cuts": _cuts_cache[key]}
 
 
+@router.get("/loudness")
+async def loudness(media_ids: str, session: AsyncSession = Depends(get_db_session)):
+    """How loud each clip's or sound file's own sound is, in LUFS; null for one with nothing to hear."""
+    from productions import probe
+
+    try:
+        ids = list(dict.fromkeys(int(i) for i in media_ids.split(",") if i.strip()))[:200]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="media_ids are numbers")
+    rows = await session.execute(select(MediaItem.id, MediaItem.file_path).where(
+        MediaItem.id.in_(ids), MediaItem.deleted_at.is_(None)))
+    gate = asyncio.Semaphore(4)
+
+    async def one(media_id: int, path: str | None):
+        async with gate:
+            facts = await probe.sound_facts(Path(path)) if path else None
+        return str(media_id), (facts or {}).get("lufs")
+
+    return {"levels": dict(await asyncio.gather(*(one(i, p) for i, p in rows.all())))}
+
+
 @router.get("/media/{media_id}/program")
 async def program_source(media_id: int, session: AsyncSession = Depends(get_db_session)):
     stored = await _bundle(session, media_id)

@@ -21,6 +21,12 @@ export async function fetchCuts(mediaId: number): Promise<number[]> {
   return Array.isArray(data?.cuts) ? data.cuts.map(Number) : []
 }
 
+/** How loud each clip's own sound is (LUFS), by media id; null where nothing is heard. */
+export async function fetchLoudness(mediaIds: number[]): Promise<Record<string, number | null>> {
+  const { data } = await axios.get(`${base()}/loudness`, { params: { media_ids: mediaIds.join(',') } })
+  return data?.levels || {}
+}
+
 /** Media made in the same chats as this video's clips, newest first. */
 export async function fetchNearby(mediaId: number): Promise<number[]> {
   const { data } = await axios.get(`${base()}/media/${mediaId}/nearby`)

@@ -415,6 +415,15 @@ export function createProductionEditor(opts: EditorOptions) {
     if (onMain) seek(side === 'start' ? it.start : Math.max(it.start, at - 1 / doc.fps))
   }
 
+  /** Even out the shots' own sound; says how many it changed. */
+  async function evenSound(): Promise<number> {
+    const levels = await api.fetchLoudness([...new Set(adding.heardShots(state.timeline).map(m => m.media_id))])
+    if (!state.timeline) return 0
+    const { count, change } = adding.evenSound(state.timeline, levels)
+    if (count) edit(change)
+    return count
+  }
+
   function repeatToEnd(id: string) {
     const it = allItems(state.timeline).find(i => i.id === id)
     if (state.timeline && it?.kind === 'audio') edit(adding.repeatToEnd(state.timeline, it))
@@ -618,7 +627,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    trimmable, trimToPlayhead, matchTexts, repeatToEnd, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

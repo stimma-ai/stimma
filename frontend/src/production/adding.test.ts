@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, matchTexts, repeatToEnd, repeatsToEnd, split, splitAtCuts, splitTime, swapClip, unlikeTexts } from './adding.ts'
+import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, matchTexts, repeatToEnd, repeatsToEnd, split, splitAtCuts, splitTime, swapClip, unlikeTexts } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
 import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
@@ -156,4 +156,14 @@ test('music too short for the video is played again to its end', () => {
     { kind: 'audio', slot: 'm', at: 7.4, src: [0.5, 4.1], label: 'music', fade_in: 0.8, fade_out: 1.5 },
   ])
   assert.equal(repeatsToEnd({ ...d, duration: 5.2 }, music), 0)
+})
+
+test('the shots\' own sound is brought to one level, lower under music', () => {
+  const heard = (id: string, media_id: number, over = {}) => clip({ id, media_id, has_audio: true, ...over })
+  const main = [heard('quiet', 1), heard('loud', 2), heard('silent', 3), heard('off', 4, { mute: true }), heard('right', 5)]
+  const levels = { 1: -45, 2: -14.2, 3: null, 4: -10, 5: -20 }
+  const alone = evenSound(doc(main), levels)
+  assert.equal(alone.count, 2)
+  assert.deepEqual(alone.change(emptyEdits()).overrides, { quiet: { volume_db: 12 }, loud: { volume_db: -6 } })
+  assert.deepEqual(evenSound(doc(main, [music]), levels).change(emptyEdits()).overrides.loud, { volume_db: -12 })
 })

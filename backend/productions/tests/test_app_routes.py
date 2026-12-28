@@ -13,6 +13,7 @@ from productions.tests.app_support import (  # noqa: F401  (fixtures)
     FAILING_PROGRAM,
     PROGRAM,
     client,
+    clip_media,
     db_session,
     delete_worker_test_lifetime,
     event_loop,
@@ -398,3 +399,14 @@ async def test_changes_can_be_saved_as_a_video_of_their_own(client, db_session, 
         assert await B.get_draft(session, asset_id) is None
     live = (await client.post(f"/api/productions/media/{new['media_id']}/timeline", json={})).json()["timeline"]
     assert "b" not in _items(live)
+
+
+@pytest.mark.asyncio
+async def test_loudness_of_clips(client, db_session, tmp_path):
+    async with db_session() as session:
+        tone = (await clip_media(session, tmp_path, "loud-tone")).id
+        none = (await clip_media(session, tmp_path, "loud-none", audio=False)).id
+        await session.commit()
+    levels = (await client.get("/api/productions/loudness", params={"media_ids": f"{tone},{none},999999"})).json()["levels"]
+    assert -30 < levels[str(tone)] < -10 and levels[str(none)] is None and len(levels) == 2
+    assert (await client.get("/api/productions/loudness", params={"media_ids": "x"})).status_code == 422

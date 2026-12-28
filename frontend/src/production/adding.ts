@@ -200,6 +200,22 @@ export function duplicateText(doc: Timeline, item: TextItem): { id: string; chan
   return { id, change: e => withItem(e, id, { kind: 'text', style, over: over.id, text: item.text }, ov) }
 }
 
+/** The shots whose own sound is heard. */
+export const heardShots = (doc: Timeline | null | undefined) =>
+  rowsOf(doc).main.filter((m): m is VisualItem => m.kind === 'clip' && !!m.has_audio && !m.hold && !m.mute)
+
+/** Bring the shots' own sound to one level: lower when music or a voice runs over it. `levels` is how loud each clip is by itself. */
+export function evenSound(doc: Timeline, levels: Readonly<Record<string, number | null | undefined>>): { count: number; change: Change } {
+  const want = rowsOf(doc).audio.length ? -26 : -20
+  const next = heardShots(doc).flatMap(m => {
+    const level = levels[m.media_id]
+    if (level == null) return []
+    const db = Math.round(Math.min(12, Math.max(-40, want - level)) * 2) / 2
+    return Math.abs(db - (m.volume_db || 0)) < 0.5 ? [] : [[m.id, db] as const]
+  })
+  return { count: next.length, change: e => next.reduce((n, [id, db]) => setOverride(n, id, 'volume_db', db), e) }
+}
+
 /** Seconds one repeat of a sound runs into the next. */
 const LAP = 0.8
 
