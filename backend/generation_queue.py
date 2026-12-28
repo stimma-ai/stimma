@@ -18,8 +18,13 @@ from database import Asset, GenerationJob, MediaItem, ChatItem, ControlFlag, Med
 from database_registry import get_database_registry
 from utils.schema_media import coerce_media_ref
 from utils.background_tasks import clear_auto_delete_for_media, generation_input_media_ids
-from utils.lineage import record_lineage_from_inputs, propagate_tool_lineage
-from generation_metadata import build_generation_metadata, build_parameters
+from utils.lineage import (
+    build_inherited_lineage_trace, decode_metadata, existing_media_ids, propagate_tool_lineage,
+    record_lineage_from_inputs, scrub_lineage,
+)
+from generation_metadata import (
+    BATCH_KEYS, build_generation_metadata, build_parameters, compact_job_parameters, result_inputs,
+)
 from core.profile_context import get_current_profile, set_current_profile, set_thread_profile, ProfileScope
 from core.logging import get_logger
 from providers import ProviderRegistry
@@ -42,13 +47,6 @@ MAX_DISCONNECT_RETRIES = 2  # Three execution attempts, including the first.
 FAILED_JOB_RETENTION = timedelta(hours=1)
 CANCELLED_JOB_RETENTION = timedelta(minutes=5)
 TERMINAL_JOB_CLEANUP_INTERVAL_SECONDS = 60
-_BATCH_BOOKKEEPING_PARAM_KEYS = (
-    "_batch_output_title",
-    "_batch_input_set_ids",
-    "_batch_presentation_only",
-    "_batch_index",
-    "_batch_pending_settlement",
-)
 
 
 def _scrubbed_batch_parameters(raw_params: Optional[str]) -> str:
@@ -61,7 +59,7 @@ def _scrubbed_batch_parameters(raw_params: Optional[str]) -> str:
         except (json.JSONDecodeError, TypeError):
             parsed = None
         if isinstance(parsed, dict):
-            for k in _BATCH_BOOKKEEPING_PARAM_KEYS:
+            for k in BATCH_KEYS:
                 if k in parsed and parsed[k] is not None:
                     kept[k] = parsed[k]
     return json.dumps(kept, separators=(",", ":"))
@@ -118,6 +116,9 @@ def _scrub_cancelled_job_parameters(job: GenerationJob) -> str:
     For the first job of an active batch (carrying ``batch_total``), keep only
     the minimal non-prompt batch settlement keys until the batch settles.
     """
+    if job.output_disposition == "ephemeral":
+        params = decode_metadata(job.parameters)
+        return json.dumps({"_scrubbed": True, "_ephemeral_run_id": params.get("_ephemeral_run_id")})
     if job.batch_id and job.batch_total is not None:
         return _scrubbed_batch_parameters(job.parameters)
     return '{"_scrubbed":true}'
@@ -175,6 +176,19 @@ PROMPT_WARM_POOL_TTL = 30  # seconds
 PROMPT_WARM_POOL_MAX_CONCURRENCY = 8  # sane ceiling regardless of client input
 
 
+def _uploaded_mask(value) -> Path | None:
+    """Only private mask uploads are disposable. A tool can also take a real file."""
+    if not isinstance(value, str) or not value:
+        return None
+    from config import get_settings
+    try:
+        resolved = Path(value).resolve(strict=False)
+        resolved.relative_to(Path(get_settings().get_upload_directory()).resolve(strict=False))
+    except (ValueError, OSError, RuntimeError):
+        return None
+    return resolved if resolved.name.startswith("mask_") else None
+
+
 def resolve_recorded_seed(requested_seed, actual_seed):
     """Prefer the provider's actual seed, but fall back when it is absent."""
     return actual_seed if actual_seed is not None else requested_seed
@@ -195,6 +209,53 @@ def preserve_remote_output_suffix(output_path: str, metadata: Dict[str, Any]) ->
     if remote_suffix not in _REMOTE_OUTPUT_SUFFIXES:
         return output_path
     return str(Path(output_path).with_suffix(remote_suffix))
+
+
+async def projected_job_parameters(session, jobs, media=()) -> dict[int, str]:
+    """Recover completed requests in a batch, reusing joined result metadata.
+
+    A chain points result_media_id at the final filter. Its original generation
+    still owns the recipe and is first in result_media_ids. If all original
+    outputs were deleted, never substitute another tool's recipe.
+    """
+    from utils.sql_chunks import sql_in_chunks
+
+    projected = {}
+    pending = {}
+    for job in jobs:
+        projected[job.id] = job.parameters
+        if job.status != "completed" or not job.parameters or '"_result_keys"' not in job.parameters:
+            continue
+        params = decode_metadata(job.parameters)
+        keys = params.get("_result_keys")
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            continue  # Legacy requests may contain the marker text in a prompt.
+        del params["_result_keys"]
+        try:
+            ids = json.loads(job.result_media_ids or "[]")
+        except (TypeError, ValueError):
+            ids = []
+        if not isinstance(ids, list) or (ids and type(ids[0]) is not int):
+            ids = []
+        pending[job.id] = (ids[0] if ids else None, params, keys)
+    metadata = {m.id: m.generation_metadata for m in media if m is not None}
+    missing = {mid for mid, _, _ in pending.values() if mid is not None and mid not in metadata}
+    for chunk in sql_in_chunks(missing):
+        rows = await session.execute(
+            select(MediaItem.id, MediaItem.generation_metadata).where(MediaItem.id.in_(chunk))
+        )
+        metadata.update(rows.all())
+    for job_id, (mid, params, keys) in pending.items():
+        inputs = result_inputs(decode_metadata(metadata.get(mid)))
+        params.update({key: inputs[key] for key in keys if key in inputs})
+        projected[job_id] = json.dumps(params)
+    return projected
+
+
+async def generation_job_detail(session, job: GenerationJob, asset: Asset | None) -> dict:
+    payload = generation_job_payload(job, asset)
+    payload["parameters"] = (await projected_job_parameters(session, [job]))[job.id]
+    return payload
 
 
 def generation_job_payload(job: GenerationJob, asset: Asset | None = None) -> dict:
@@ -1581,7 +1642,7 @@ class GenerationQueue:
 
         Returns dict with:
         - source_inputs: List of direct input references (media_id, file_path, role)
-        - lineage_trace: Full generation history inherited from parents
+        - lineage_trace: Ordered references to the parents that contribute history
         """
         source_inputs = []
         lineage_trace = []
@@ -1939,43 +2000,12 @@ class GenerationQueue:
     COMPOSITE_TASK_TYPES = {'set-creation', 'batch-output', 'grid-creation'}
 
     async def _get_inherited_lineage(self, session: AsyncSession, parent_media_id: int) -> list:
-        """
-        Get inherited lineage trace from a parent media item.
-
-        Returns the parent's lineage_trace with the parent added as the last entry.
-        Filters out grouping operations (set-creation, batch-output, grid-creation)
-        since these don't transform the media and shouldn't pollute the lineage.
-        """
-        result = await session.execute(
-            select(MediaItem).where(MediaItem.id == parent_media_id)
-        )
-        parent_media = result.scalar_one_or_none()
-
-        if not parent_media:
+        """Grouping operations are inputs but not generation steps."""
+        parent = await session.get(MediaItem, parent_media_id)
+        if not parent:
             return []
-
-        trace = []
-        parent_meta = None
-
-        # Parse parent's generation_metadata to get its lineage
-        if parent_media.generation_metadata:
-            try:
-                parent_meta = json.loads(parent_media.generation_metadata)
-                # Copy parent's existing lineage trace, filtering out grouping operations
-                raw_trace = parent_meta.get('lineage_trace', [])
-                trace = [
-                    entry for entry in raw_trace
-                    if entry.get('task_type') not in self.COMPOSITE_TASK_TYPES
-                ]
-            except json.JSONDecodeError:
-                pass
-
-        # Add the parent itself as the last entry in the trace (if not a grouping operation)
-        parent_task_type = parent_meta.get('task_type') if parent_meta else None
-        if parent_task_type not in self.COMPOSITE_TASK_TYPES:
-            trace.append(self._build_lineage_entry(parent_media_id, parent_meta, parent_media.created_date))
-
-        return trace
+        trace = build_inherited_lineage_trace(parent)
+        return [] if trace[0]["task_type"] in self.COMPOSITE_TASK_TYPES else trace
 
     @staticmethod
     def _merge_lineage_traces(existing: list, new: list) -> list:
@@ -1990,52 +2020,6 @@ class GenerationQueue:
             elif not mid:
                 merged.append(entry)
         return merged
-
-    def _build_lineage_entry(self, media_id: int, gen_meta: Optional[dict], created_date) -> dict:
-        """Build a lineage trace entry with full metadata for history display."""
-        entry = {
-            "media_id": media_id,
-            "task_type": gen_meta.get('task_type') if gen_meta else None,
-            "generated_at": created_date.isoformat() + 'Z' if created_date else None,
-        }
-
-        # Include full metadata for complete history display
-        if gen_meta:
-            if gen_meta.get('model'):
-                entry['model'] = gen_meta['model']
-            if gen_meta.get('generator'):
-                entry['generator'] = gen_meta['generator']
-            if gen_meta.get('prompt'):
-                entry['prompt'] = gen_meta['prompt']
-            # Check both top-level and parameters dict for backward compatibility
-            neg_prompt = gen_meta.get('negative_prompt') or gen_meta.get('parameters', {}).get('negative_prompt')
-            if neg_prompt:
-                entry['negative_prompt'] = neg_prompt
-            # Include full parameters
-            if gen_meta.get('parameters'):
-                entry['parameters'] = dict(gen_meta['parameters'])
-            if gen_meta.get('seed') is not None:
-                entry['seed'] = gen_meta['seed']
-                entry.setdefault('parameters', {})
-                entry['parameters'].setdefault('seed', gen_meta['seed'])
-            # Include source_inputs so we can show input images for each step
-            if gen_meta.get('source_inputs'):
-                entry['source_inputs'] = gen_meta['source_inputs']
-            # Include tool_id for proper tool name resolution in history display
-            if gen_meta.get('tool_id'):
-                entry['tool_id'] = gen_meta['tool_id']
-
-        return entry
-
-    def _get_task_type_from_metadata(self, media: MediaItem) -> Optional[str]:
-        """Extract task_type from a media item's generation_metadata."""
-        if not media.generation_metadata:
-            return None
-        try:
-            meta = json.loads(media.generation_metadata)
-            return meta.get('task_type')
-        except json.JSONDecodeError:
-            return None
 
     async def _record_lineage(self, media_id: int, source_inputs: list, task_type: str, session: AsyncSession):
         """
@@ -2481,7 +2465,7 @@ class GenerationQueue:
                     .where(GenerationJob.id == job_id)
                 )
                 row = result.one_or_none()
-                return generation_job_payload(*row) if row else None
+                return await generation_job_detail(session, *row) if row else None
         else:
             # Search all profile databases
             for pid, db in self._get_all_jobs_dbs():
@@ -2493,7 +2477,7 @@ class GenerationQueue:
                     )
                     row = result.one_or_none()
                     if row:
-                        return generation_job_payload(*row)
+                        return await generation_job_detail(session, *row)
             return None
 
     async def list_jobs(
@@ -2595,8 +2579,10 @@ class GenerationQueue:
 
             # Build response with inline media data
             jobs_list = []
+            parameters = await projected_job_parameters(session, (j for j, _, _ in rows), (m for _, m, _ in rows))
             for job, media, asset in rows:
                 job_dict = generation_job_payload(job, asset)
+                job_dict["parameters"] = parameters[job.id]
 
                 # Add inline media data if media exists
                 if media:
@@ -2958,12 +2944,17 @@ class GenerationQueue:
                     # zero active jobs AND all expected batch_total children have been created
                     # and reached a terminal state. Preserve internal settlement bookkeeping
                     # keys so queued completion handlers still see batch flags.
-                    batch_rows = list(
-                        await session.scalars(
-                            select(GenerationJob).where(
-                                GenerationJob.batch_id.is_not(None)
-                            )
-                        )
+                    # Only materialize siblings of failures still needing a scrub,
+                    # not the entire completed history on every timer tick.
+                    params = GenerationJob.parameters
+                    candidates = select(GenerationJob.batch_id).where(
+                        GenerationJob.status.in_(("failed", "cancelled")),
+                        GenerationJob.batch_id.is_not(None),
+                        func.json_type(func.iif(func.json_valid(params), params, "{}"), "$._scrubbed")
+                        .is_distinct_from("true"),
+                    )
+                    batch_rows = await session.scalars(
+                        select(GenerationJob).where(GenerationJob.batch_id.in_(candidates))
                     )
                     by_batch: dict[str, list[GenerationJob]] = {}
                     for row in batch_rows:
@@ -4442,18 +4433,8 @@ class GenerationQueue:
         if not isinstance(params, dict):
             return
         mask_val = params.get("mask")
-        if not isinstance(mask_val, str) or not mask_val:
-            return
-        from config import get_settings
-
-        upload_root = Path(get_settings().get_upload_directory()).resolve(strict=False)
-        mask_path = Path(mask_val)
-        try:
-            resolved = mask_path.resolve(strict=False)
-            resolved.relative_to(upload_root)
-        except (ValueError, OSError):
-            return
-        if not resolved.name.startswith("mask_") or not resolved.is_file():
+        resolved = _uploaded_mask(mask_val)
+        if resolved is None or not resolved.is_file():
             return
 
         # Keep the file if this job was re-queued (e.g., transient disconnect) or
@@ -4462,7 +4443,7 @@ class GenerationQueue:
             active_params = list(
                 await session.scalars(
                     select(GenerationJob.parameters).where(
-                        GenerationJob.status.in_(["pending", "queued", "running"]),
+                        GenerationJob.status.in_(["pending", "queued", "assigned", "processing", "running"]),
                         GenerationJob.id != job_id,
                     )
                 )
@@ -4470,10 +4451,10 @@ class GenerationQueue:
             own_status = await session.scalar(
                 select(GenerationJob.status).where(GenerationJob.id == job_id)
             )
-        if own_status in ("pending", "queued"):
+        if own_status in ("pending", "queued", "assigned"):
             return
         for raw in active_params:
-            if raw and (mask_val in raw or str(resolved) in raw):
+            if _uploaded_mask(decode_metadata(raw).get("mask")) == resolved:
                 return
         try:
             resolved.unlink(missing_ok=True)
@@ -4598,6 +4579,8 @@ class GenerationQueue:
         # job params minus internal keys, plus the resolved seed and wall time.
         # See generation_metadata.py for why this is centralized.
         original_params = dict(params)
+        if _uploaded_mask(original_params.get("mask")):
+            original_params.pop("mask")
 
         inspired_by = None
         _inspired_by_id = params.get('inspired_by_media_id')
@@ -4608,7 +4591,7 @@ class GenerationQueue:
                 inspired_by = None
 
         from media_sidecars import input_usage_note
-        generation_metadata_json = json.dumps(build_generation_metadata(
+        metadata = build_generation_metadata(
             task_type=task_type,
             tool_id=job.tool_id,
             generator=job.backend_name or job.generator_name,
@@ -4633,7 +4616,8 @@ class GenerationQueue:
                 "prompt_program": original_params.get("prompt_program"),
                 "prompt_direct": original_params.get("prompt_direct"),
             }.items() if v} or None,
-        ))
+        )
+        generation_metadata_json = json.dumps(metadata)
         log.debug(f"Job {job.id}: Built generation_metadata for {provider.provider_id}")
 
         # One-shot flow-as-tool: this generation's media is ephemeral — keep it out of
@@ -4703,6 +4687,20 @@ class GenerationQueue:
                         generation_metadata=generation_metadata_json,
                         ephemeral_run_id=ephemeral_run_id,
                     )
+                    # The source may have been purged while the provider ran.
+                    # Check after the insert holds the write transaction, so a
+                    # late result cannot restore a deleted path or reference.
+                    inputs = metadata["source_inputs"]
+                    refs = {coerce_media_ref(s.get("media_id")) for s in inputs}
+                    if inspired_by:
+                        refs.add(inspired_by["media_id"])
+                    refs.discard(None)
+                    missing = refs - await existing_media_ids(session, refs)
+                    if missing:
+                        paths = {s["file_path"] for s in inputs if isinstance(s.get("file_path"), str)
+                                 and coerce_media_ref(s.get("media_id")) in missing}
+                        scrub_lineage(metadata, {mid: {} for mid in missing}, paths)
+                        generation_metadata_json = media_item.generation_metadata = json.dumps(metadata)
                 log.debug(f"Job {job.id}: TIMING - _insert_generated_file: {(_time.time() - _t0)*1000:.0f}ms")
                 log.debug(f"Job {job.id}: Inserted media item {media_item.id} directly (chat_item_id={chat_item_id}, profile_id={profile_id})")
 
@@ -4745,11 +4743,7 @@ class GenerationQueue:
 
                 # Record inspiration lineage if inspired_by_media_id is present
                 # This adds an additional row (not replacing derived lineage) to track inspiration source
-                inspired_by_media_id = params.get('inspired_by_media_id')
-                if inspired_by_media_id and not ephemeral_run_id:
-                    from utils.lineage import existing_media_ids
-                    if int(inspired_by_media_id) not in await existing_media_ids(session, [int(inspired_by_media_id)]):
-                        inspired_by_media_id = None
+                inspired_by_media_id = metadata.get('inspired_by', {}).get('media_id')
                 if inspired_by_media_id and not ephemeral_run_id:
                     session.add(MediaLineage(
                         media_id=media_item.id,
@@ -4803,7 +4797,7 @@ class GenerationQueue:
 
                 # The invocation, not the tool, decides whether this output is a
                 # durable Asset or provisional/context/container-owned Media.
-                persistent_job = await session.get(GenerationJob, job.id)
+                persistent_job = await session.get(GenerationJob, job.id, populate_existing=True)
                 if persistent_job is None:
                     raise RuntimeError(f"Generation job {job.id} disappeared before finalization")
                 from result_disposition_service import finalize_generation_output
@@ -4856,6 +4850,9 @@ class GenerationQueue:
 
                 # Outputs and completion commit together, and only while the row is
                 # still this execution attempt (a cancel may have won meanwhile).
+                request = json.loads(persistent_job.parameters)
+                if _uploaded_mask(request.get("mask")):
+                    request.pop("mask")
                 claimed = await session.execute(
                     update(GenerationJob)
                     .where(*_same_attempt(job))
@@ -4865,6 +4862,7 @@ class GenerationQueue:
                         auto_delete_at=None,  # Legacy inert; Asset.expires_at is canonical
                         result_media_id=media_item.id,
                         result_media_ids=json.dumps(output_media_ids),
+                        parameters=compact_job_parameters(request, metadata),
                     )
                     .execution_options(synchronize_session=False)
                 )

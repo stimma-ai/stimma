@@ -82,6 +82,7 @@ from utils.query_builder import (
     media_is_imported,
     path_has_prefix,
 )
+from utils.lineage import expand_media_lineage
 from utils.sql_chunks import sql_in_chunks
 from utils.websocket import ws_manager
 
@@ -209,6 +210,7 @@ async def _browser_projections(session: AsyncSession, rows) -> list[dict]:
             }
         )
         result.append(item)
+    await expand_media_lineage(session, result)
     return result
 
 
@@ -373,8 +375,10 @@ async def list_assets(
     ).all()
     from media_sidecars import summaries_by_media
     companions = await summaries_by_media(session, [media.id for _, _, media in rows])
+    items = [_projection(*row, sidecars=companions.get(row[2].id, [])) for row in rows]
+    await expand_media_lineage(session, (item["media"] for item in items))
     return {
-        "items": [_projection(*row, sidecars=companions.get(row[2].id, [])) for row in rows],
+        "items": items,
         "total": total or 0,
         "limit": limit,
         "offset": offset,
@@ -2206,6 +2210,7 @@ async def list_contextual_media(
         if media.id in scores:
             item["similarity_score"] = scores[media.id]
         grouped[(owner.root_kind, owner.root_id)].append(item)
+    await expand_media_lineage(session, (item for group in grouped.values() for item in group))
     return {
         "groups": [
             {"root_kind": kind, "root_id": root_id, "items": items}
@@ -2298,7 +2303,9 @@ async def get_asset(asset_id: int, session: AsyncSession = Depends(get_db_sessio
     from media_sidecars import companions_for_media
     from core.profile_context import get_current_profile
     companions = await companions_for_media(session, row[2].id, get_current_profile(), include_paths=False)
-    return _projection(*row, sidecars=companions)
+    item = _projection(*row, sidecars=companions)
+    await expand_media_lineage(session, [item["media"]])
+    return item
 
 
 def _revision_entry(revision: AssetRevision, media: MediaItem) -> dict:
@@ -2348,6 +2355,8 @@ async def list_asset_revisions(
 
     media_ids = [media.id for _, media in rows]
     sidecars_map = await summaries_by_media(session, media_ids) if media_ids else {}
+    media_by_id = {media.id: media.to_dict() for _, media in rows}
+    await expand_media_lineage(session, media_by_id.values())
     # Counts every row, hidden autosaves included, as commit_revision does.
     highest_number = await session.scalar(
         select(func.max(AssetRevision.revision_number)).where(
@@ -2364,7 +2373,7 @@ async def list_asset_revisions(
         "items": [
             {
                 **revision.to_dict(),
-                "media": {**media.to_dict(), "sidecars": sidecars_map.get(media.id, [])},
+                "media": {**media_by_id[media.id], "sidecars": sidecars_map.get(media.id, [])},
             }
             for revision, media in rows
         ],

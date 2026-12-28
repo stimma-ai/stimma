@@ -1380,6 +1380,9 @@ async def get_media_for_workspace(
         filename = os.path.basename(item.file_path) if item.file_path else None
 
     generation_metadata = _parse_generation_metadata(item)
+    if generation_metadata:
+        from utils.lineage import expand_lineage
+        await expand_lineage(session, {item.id: generation_metadata})
     history = _build_generation_history(item, generation_metadata)
     top_history_step = history[0] if history else {}
 

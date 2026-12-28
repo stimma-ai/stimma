@@ -320,7 +320,7 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
     try:
         async with db.async_session_maker() as session:
             result = await session.execute(
-                select(PostProcessingChainRun).where(PostProcessingChainRun.id == run_id)
+                select(PostProcessingChainRun).where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
             )
             run = result.scalar_one_or_none()
             if not run:
@@ -473,9 +473,9 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
         # poll for "completed", so this status must mean the final media is
         # ready to read.
         async with db.async_session_maker() as session:
-            await session.execute(
+            finished = await session.execute(
                 update(PostProcessingChainRun)
-                .where(PostProcessingChainRun.id == run_id)
+                .where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
                 .values(
                     status="completed",
                     final_media_id=current_media_id,
@@ -486,6 +486,9 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
                 )
             )
             await session.commit()
+
+            if not finished.rowcount:
+                return
 
         # The base job IS the result-strip item: point it at the chain's final
         # output and re-broadcast it, so its tile becomes the final image (the
@@ -515,7 +518,7 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
             async with db.async_session_maker() as session:
                 await session.execute(
                     update(PostProcessingChainRun)
-                    .where(PostProcessingChainRun.id == run_id)
+                    .where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
                     .values(status="paused", error=str(e), updated_at=datetime.utcnow())
                 )
                 await session.commit()
@@ -566,7 +569,7 @@ async def _save_progress(
     async with db.async_session_maker() as session:
         await session.execute(
             update(PostProcessingChainRun)
-            .where(PostProcessingChainRun.id == run_id)
+            .where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
             .values(
                 step_index=step_index,
                 step_results=json.dumps(step_results),
@@ -585,7 +588,7 @@ async def _broadcast(websocket_manager, db, run_id: int, profile_id: str, job_in
     try:
         async with db.async_session_maker() as session:
             result = await session.execute(
-                select(PostProcessingChainRun).where(PostProcessingChainRun.id == run_id)
+                select(PostProcessingChainRun).where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
             )
             run = result.scalar_one_or_none()
         if not run:

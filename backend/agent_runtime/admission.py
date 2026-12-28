@@ -97,8 +97,7 @@ async def close_deleted(session, chat_id: int, items: list) -> None:
             except (TypeError, ValueError):
                 continue
             if isinstance(card, dict) and card.get("tool_call_id") == pause.tool_use_id:
-                pause.state = "resolved"
-                pause.resolved_at = datetime.utcnow()
+                pause.resolve()
                 return
 
 
@@ -199,6 +198,7 @@ async def record_pause(session, ws_manager, chat, *, kind: str, tool_use_id: str
     content = args.get("content") if kind == "ask_user" else None
     content = content.strip() if isinstance(content, str) else ""
     job = Ledger.new_row(chat.id, generation, tool_use_id, name, args, state="paused")
+    job.args_json = "{}"  # Only the open pause needs the arguments.
     job.receipt = Receipt.text(ASK_TEXT if kind == "ask_user" else PERMISSION_TEXT).to_json()
     added = [pause, item, job]
     if kind == "ask_user":

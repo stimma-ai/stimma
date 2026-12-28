@@ -25,10 +25,10 @@ import uuid
 from contextvars import ContextVar
 from typing import Iterator, Optional
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import MediaItem
+from database import GenerationJob, MediaItem, RuntimeIntent
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,18 @@ def ephemeral_run(run_id: str) -> Iterator[str]:
         _ephemeral_run_id.reset(token)
 
 
+TERMINAL = ("completed", "failed", "cancelled")
+
+
+def _job_field(key):
+    params = GenerationJob.parameters
+    return func.json_extract(func.iif(func.json_valid(params), params, "{}"), f"$.{key}")
+
+
+def ephemeral_job_run_id():
+    return _job_field("_ephemeral_run_id")
+
+
 async def purge_ephemeral_run(session: AsyncSession, run_id: str) -> int:
     """Hard-delete every media item (file + DB row) for one ephemeral run.
 
@@ -85,7 +97,26 @@ async def purge_ephemeral_run(session: AsyncSession, run_id: str) -> int:
             select(MediaItem).where(MediaItem.ephemeral_run_id == run_id)
         )
     ).scalars().all()
+    # A failed run may have no media at all. Keep evidence needed to
+    # reconcile a submitted generation after a crash or a concurrent Stop.
+    from agent_runtime.intents import OPEN
+    open_intent = select(RuntimeIntent.id).where(
+        RuntimeIntent.deleted_at.is_(None),
+        RuntimeIntent.state.in_((*OPEN, "cancelling")),
+        (RuntimeIntent.generation_job_id == GenerationJob.id)
+        | (RuntimeIntent.intent_id == _job_field("_runtime_intent")),
+    ).exists()
+    removed = await session.execute(
+        delete(GenerationJob).where(
+            GenerationJob.output_disposition == "ephemeral",
+            ephemeral_job_run_id() == run_id,
+            GenerationJob.status.in_(TERMINAL),
+            ~open_intent,
+        ).execution_options(synchronize_session=False)
+    )
     if not rows:
+        if removed.rowcount:
+            await session.commit()
         return 0
 
     from media_sidecars import purge_ephemeral_sidecars

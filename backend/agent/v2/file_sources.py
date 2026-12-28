@@ -330,25 +330,6 @@ def _kind(fmt: str | None) -> str:
     return "image"
 
 
-def _trace_entry(media_id: int, gen: dict) -> dict[str, Any]:
-    parameters = dict(gen.get("parameters") or {})
-    if parameters.get("seed") is None and gen.get("seed") is not None:
-        parameters["seed"] = gen["seed"]
-    return {
-        "media_id": media_id,
-        "task_type": gen.get("task_type"),
-        "tool_id": gen.get("tool_id"),
-        "model": gen.get("model"),
-        "generator": gen.get("generator"),
-        "prompt": gen.get("prompt"),
-        "negative_prompt": gen.get("negative_prompt"),
-        "parameters": parameters,
-        "generated_at": gen.get("generated_at"),
-        "source_inputs": gen.get("source_inputs") if isinstance(gen.get("source_inputs"), list) else [],
-        "seed": gen.get("seed"),
-    }
-
-
 async def build_edit_provenance(session, source_media_ids: list[int], *, output_format: str | None = None,
                                 base: int | None = None) -> dict[str, Any]:
     """Provenance for a file made in agent code from library media.
@@ -387,14 +368,9 @@ async def build_edit_provenance(session, source_media_ids: list[int], *, output_
     lineage_trace: list[dict] = []
     base_item = source_items.get(base) if base is not None else None
     if base_item is not None:
-        base_gen: dict = {}
-        if base_item.generation_metadata:
-            try:
-                base_gen = json.loads(base_item.generation_metadata)
-            except (TypeError, json.JSONDecodeError):
-                pass
-        lineage_trace = [e for e in (base_gen.get("lineage_trace") or []) if isinstance(e, dict) and e.get("media_id") != base]
-        lineage_trace.append(_trace_entry(base, base_gen))
+        from utils.lineage import build_inherited_lineage_trace, decode_metadata
+        base_gen = decode_metadata(base_item.generation_metadata)
+        lineage_trace = build_inherited_lineage_trace(base_item)
         # An edit carries its source's tool, for tool lineage propagation.
         if base_gen.get("tool_id"):
             provenance["tool_id"] = base_gen["tool_id"]

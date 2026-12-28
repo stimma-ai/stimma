@@ -8,90 +8,236 @@ a new media item (e.g., for image-to-image generation, grids, sets, documents).
 
 import json
 import logging
-from typing import Any
+from collections.abc import Collection
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import MediaItem, MediaLineage, MediaToolLineage
+from generation_metadata import IMAGE_PREPARATION_KEYS
+from utils.schema_media import coerce_media_ref
 
 log = logging.getLogger(__name__)
 
 
-def build_inherited_lineage_trace(parent_media: Any) -> list[dict]:
-    """Return a parent's full history with the parent as the newest ancestor.
+def decode_metadata(raw) -> dict:
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
-    ``lineage_trace`` never contains the current output. Producers that derive
-    a new Media item must inherit the parent's existing trace and then append a
-    snapshot of the parent itself. Keeping this here beside the relational
-    lineage helpers prevents one-off producers from accidentally inventing a
-    synthetic step or pointing an ancestor entry at the child.
+
+def build_inherited_lineage_trace(parent_media: MediaItem) -> list[dict]:
+    """Store only the immediate parent. An edit never owns a copy of its history."""
+    meta = decode_metadata(parent_media.generation_metadata)
+    return [{"media_id": parent_media.id, "task_type": meta.get("task_type"), "_lineage_parent": True}]
+
+
+def _history_step(mid: int, meta: dict, created_date) -> dict:
+    """The public history shape, without the parent's own trace or private fields."""
+    step = {key: meta.get(key) for key in (
+        "task_type", "tool_id", "model", "generator", "prompt", "negative_prompt", "generated_at",
+    )}
+    step["media_id"] = mid
+    params = meta.get("parameters")
+    step["parameters"] = dict(params) if isinstance(params, dict) else {}
+    if meta.get("seed") is not None:
+        step["seed"] = meta["seed"]
+        if step["parameters"].get("seed") is None:
+            step["parameters"]["seed"] = meta["seed"]
+    if not step["negative_prompt"]:
+        step["negative_prompt"] = step["parameters"].get("negative_prompt")
+    if not step["generated_at"] and created_date:
+        step["generated_at"] = created_date.isoformat() + "Z"
+    step["source_inputs"] = meta["source_inputs"] if isinstance(meta.get("source_inputs"), list) else []
+    return step
+
+
+def _trace(meta: dict) -> list[dict]:
+    trace = meta.get("lineage_trace")
+    return [entry for entry in trace if isinstance(entry, dict)] if isinstance(trace, list) else []
+
+
+async def expand_lineage(session: AsyncSession, metadata: dict[int, dict]) -> None:
+    """Expand direct references on decoded response copies only.
+
+    Load all requested histories together. UNION visits each parent once even
+    in diamonds or cycles. Old snapshots are already complete and stay inline.
     """
-    parent_meta: dict = {}
-    raw_metadata = getattr(parent_media, "generation_metadata", None)
-    if raw_metadata:
-        try:
-            parsed = json.loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
-            if isinstance(parsed, dict):
-                parent_meta = parsed
-        except (TypeError, json.JSONDecodeError):
-            pass
-
-    trace = [
-        dict(entry)
-        for entry in (parent_meta.get("lineage_trace") or [])
-        if isinstance(entry, dict)
-    ]
-
-    parent_id = getattr(parent_media, "id", None)
-    if parent_id is None:
-        return trace
-
-    # A few legacy producers stored seed at the top level. Preserve it in both
-    # places so old and new history consumers render the same facts.
-    parameters = dict(parent_meta.get("parameters") or {})
-    if parameters.get("seed") is None and parent_meta.get("seed") is not None:
-        parameters["seed"] = parent_meta["seed"]
-
-    created_date = getattr(parent_media, "created_date", None)
-    generated_at = parent_meta.get("generated_at")
-    if generated_at is None and created_date is not None:
-        generated_at = created_date.isoformat() + "Z"
-
-    parent_entry = {
-        "media_id": parent_id,
-        "task_type": parent_meta.get("task_type"),
-        "tool_id": parent_meta.get("tool_id"),
-        "model": parent_meta.get("model"),
-        "generator": parent_meta.get("generator"),
-        "prompt": parent_meta.get("prompt"),
-        "negative_prompt": parent_meta.get("negative_prompt"),
-        "parameters": parameters,
-        "generated_at": generated_at,
-        "source_inputs": (
-            parent_meta.get("source_inputs")
-            if isinstance(parent_meta.get("source_inputs"), list)
-            else []
-        ),
+    roots = {
+        entry["media_id"] for meta in metadata.values() for entry in _trace(meta)
+        if entry.get("_lineage_parent") is True and type(entry.get("media_id")) is int
     }
-    if parent_meta.get("seed") is not None:
-        parent_entry["seed"] = parent_meta["seed"]
+    if not roots:
+        return
+    ancestors = text("""
+        WITH RECURSIVE parents(id) AS (
+            SELECT value FROM json_each(:roots)
+            UNION
+            SELECT json_extract(entry.value, '$.media_id')
+            FROM parents p JOIN media_items m ON m.id = p.id,
+                 json_each(iif(json_valid(m.generation_metadata), m.generation_metadata, '{}'), '$.lineage_trace') entry
+            WHERE m.deletion_pending_at IS NULL AND m.ephemeral_run_id IS NULL
+              AND CASE WHEN entry.type = 'object' THEN
+                  json_type(entry.value, '$._lineage_parent') = 'true'
+                  AND json_type(entry.value, '$.media_id') = 'integer' END
+        )
+        SELECT id FROM parents
+    """)
+    rows = await session.execute(
+        select(MediaItem.id, MediaItem.generation_metadata, MediaItem.created_date).where(
+            MediaItem.id.in_(ancestors.bindparams(roots=json.dumps(list(roots)))),
+            MediaItem.deletion_pending_at.is_(None),
+            MediaItem.ephemeral_run_id.is_(None),
+        )
+    )
+    parents = {mid: (decode_metadata(raw), date) for mid, raw, date in rows}
+    for root, meta in metadata.items():
+        trace = _trace(meta)
+        if not any(e.get("_lineage_parent") for e in trace):
+            continue
+        # Postorder, first occurrence wins, just like the former write-time merge.
+        history = []
+        seen = {root}
+        stack = [(entry, False) for entry in reversed(trace)]
+        while stack:
+            entry, expanded = stack.pop()
+            if expanded:
+                history.append(entry)
+                continue
+            mid = coerce_media_ref(entry.get("media_id"))
+            if mid is not None:
+                if mid in seen:
+                    continue
+                seen.add(mid)
+            if entry.get("_lineage_parent") is not True:
+                history.append(entry)
+            elif mid not in parents:
+                history.append({"deleted": True, "task_type": entry.get("task_type")})
+            else:
+                parent, date = parents[mid]
+                step = _history_step(mid, parent, date)
+                # Insert the step after its parents, without recursing in Python.
+                stack.append((step, True))
+                stack.extend((e, False) for e in reversed(_trace(parent)))
+        meta["lineage_trace"] = history
 
-    # Malformed historical rows may already mention the parent. Replace that
-    # snapshot instead of showing the same Media twice in a derived history.
-    trace = [entry for entry in trace if entry.get("media_id") != parent_id]
-    trace.append(parent_entry)
-    return trace
+
+async def expand_media_lineage(session: AsyncSession, items) -> None:
+    """Restore the wire format without assigning expanded JSON to ORM objects."""
+    pending = []
+    metadata = {}
+    for item in items:
+        raw = item.get("generation_metadata")
+        if raw and '"_lineage_parent"' in raw:
+            mid = item.get("media_id") or item["id"]
+            meta = decode_metadata(raw)
+            if meta:
+                metadata[mid] = meta
+                pending.append((item, mid))
+    await expand_lineage(session, metadata)
+    for item, mid in pending:
+        item["generation_metadata"] = json.dumps(metadata[mid])
 
 
-def _as_media_id(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    return None
+def scrub_media_parameters(obj, deleted: Collection[int], paths: set[str]) -> bool:
+    """Remove explicit input references from requests and older recipes.
+
+    Numeric values are IDs only in media fields. Seeds, weights and other
+    tool-specific numbers can legitimately coincide with a deleted ID.
+    """
+    def matches(value, media_field=False):
+        if isinstance(value, dict):
+            mid = value.get("media_id") or value.get("mediaId")
+            if mid is None and media_field:
+                mid = value.get("media", value.get("id"))
+            path = value.get("path") or value.get("file_path") or value.get("source_path")
+            return coerce_media_ref(mid) in deleted or (isinstance(path, str) and path in paths)
+        return (isinstance(value, str) and value in paths) or (media_field and coerce_media_ref(value) in deleted)
+
+    changed = False
+    # Prepared copies can have completely different paths. Drop the same
+    # positions from the input, its IDs and its transforms so a retry never
+    # attaches one source's crop or identity to another. Audio IDs are sparse.
+    for field, ids, companions in (
+        ("input_images", "input_media_ids", IMAGE_PREPARATION_KEYS),
+        ("input_videos", "input_video_media_ids", ()),
+    ):
+        values = obj.get(field)
+        if not isinstance(values, list) or not values:
+            continue
+        slots = {k: obj[k] for k in (field, ids, *companions)
+                 if isinstance(obj.get(k), list) and len(obj[k]) == len(values)}
+        removed = {i for k in (field, ids, "_original_input_paths")
+                   for i, v in enumerate(slots.get(k, ())) if matches(v, True)}
+        if removed:
+            for k, entries in slots.items():
+                obj[k] = [v for i, v in enumerate(entries) if i not in removed]
+            changed = True
+    for key, value in obj.items():
+        if isinstance(value, list):
+            media_list = key.endswith("_media_ids") or key in (
+                "media_ids", "input_images", "input_videos", "input_audios",
+                "_original_input_paths", "_batch_input_set_ids", "keyframes",
+            )
+            kept = [v for v in value if not matches(v, media_list)]
+            if len(kept) != len(value):
+                obj[key] = kept
+                changed = True
+            for entry in kept:
+                if isinstance(entry, dict):
+                    changed |= scrub_media_parameters(entry, deleted, paths)
+        elif matches(value, key in ("media_id", "mediaId", "mask", "set_id") or key.endswith("_media_id")):
+            obj[key] = None
+            changed = True
+        elif isinstance(value, dict):
+            changed |= scrub_media_parameters(value, deleted, paths)
+    return changed
+
+
+def scrub_lineage(meta: dict, deleted: dict[int, dict], paths: set[str]) -> bool:
+    """Tombstone references, including inputs inside historical snapshots.
+
+    When removing a direct parent, carry its earlier steps across the gap so
+    a surviving grandparent still appears in history. Walk only the removed
+    part of the chain, including when several steps are deleted together.
+    """
+    changed = False
+    visited = set()
+    pending = list(reversed(_trace(meta)))
+    trace = []
+    while pending:
+        entry = pending.pop()
+        mid = coerce_media_ref(entry.get("media_id"))
+        if mid not in deleted:
+            trace.append(entry)
+            continue
+        changed = True
+        if entry.get("_lineage_parent") and mid not in visited:
+            visited.add(mid)
+            pending.append({"deleted": True, "task_type": entry.get("task_type")})
+            pending.extend(reversed(_trace(deleted[mid])))
+        else:
+            trace.append({"deleted": True, "task_type": entry.get("task_type")})
+    if changed:
+        meta["lineage_trace"] = trace
+
+    for step in [meta, *trace]:
+        params = step.get("parameters")
+        if isinstance(params, dict):
+            changed |= scrub_media_parameters(params, deleted, paths)
+        inputs = step.get("source_inputs")
+        if isinstance(inputs, list):
+            for i, inp in enumerate(inputs):
+                if isinstance(inp, dict) and coerce_media_ref(inp.get("media_id")) in deleted:
+                    inputs[i] = {"deleted": True, "role": inp.get("role")}
+                    changed = True
+        inspired = step.get("inspired_by")
+        if isinstance(inspired, dict) and coerce_media_ref(inspired.get("media_id")) in deleted:
+            step["inspired_by"] = {"deleted": True}
+            changed = True
+    return changed
 
 
 async def existing_media_ids(session: AsyncSession, media_ids) -> set[int]:
@@ -101,10 +247,12 @@ async def existing_media_ids(session: AsyncSession, media_ids) -> set[int]:
     tool's reference slot still remembers it), so lineage writers keep only the
     sources that still exist instead of failing the finished output.
     """
-    ids = {i for i in map(_as_media_id, media_ids) if i is not None}
+    ids = {i for i in map(coerce_media_ref, media_ids) if i is not None}
     if not ids:
         return set()
-    rows = await session.scalars(select(MediaItem.id).where(MediaItem.id.in_(ids)))
+    rows = await session.scalars(select(MediaItem.id).where(
+        MediaItem.id.in_(ids), MediaItem.deletion_pending_at.is_(None),
+    ))
     return set(rows)
 
 
@@ -138,7 +286,7 @@ async def record_lineage(
     )
 
     present = await existing_media_ids(session, source_media_ids)
-    source_media_ids = [i for i in map(_as_media_id, source_media_ids) if i in present]
+    source_media_ids = [i for i in map(coerce_media_ref, source_media_ids) if i in present]
     for i, source_id in enumerate(source_media_ids):
         lineage = MediaLineage(
             media_id=media_id,
@@ -185,7 +333,7 @@ async def record_lineage_from_inputs(
     # external file, rather than pointing at a Media row that is gone.
     present = await existing_media_ids(session, [s.get('media_id') for s in source_inputs])
     for i, source in enumerate(source_inputs):
-        source_id = _as_media_id(source.get('media_id'))
+        source_id = coerce_media_ref(source.get('media_id'))
         if source_id not in present:
             source_id = None
         lineage = MediaLineage(

@@ -66,7 +66,10 @@ class Receipt:
             data = json.loads(raw)
         except (TypeError, ValueError):
             return None
-        return cls(content=list(data.get("content") or []), is_error=bool(data.get("is_error")),
+        if (not isinstance(data, dict) or not isinstance(data.get("content"), list)
+                or not all(isinstance(block, dict) for block in data["content"])):
+            return None
+        return cls(content=data["content"], is_error=bool(data.get("is_error")),
                    delivered=bool(data.get("delivered")))
 
     @classmethod
@@ -129,11 +132,18 @@ class Ledger:
 
     @staticmethod
     async def write_receipt(session: AsyncSession, job_id: int, receipt: Receipt, state: str,
-                            bg_id: Optional[str] = None) -> None:
+                            bg_id: Optional[str] = None, *, clear_args: bool = False) -> None:
         from database import RuntimeJob
         values: dict[str, Any] = {"receipt": receipt.to_json(), "state": state}
         if state in FINAL:
             values["settled_at"] = datetime.utcnow()
+        if clear_args:
+            # A normal call already has a tool_call item. An approval is also
+            # an execution claim and can be a saved delegate continuation.
+            from sqlalchemy import case
+            values["args_json"] = case(
+                (RuntimeJob.tool_use_id.endswith(":approved"), RuntimeJob.args_json), else_="{}",
+            )
         if bg_id:
             values["bg_id"] = bg_id
         await session.execute(update(RuntimeJob).where(RuntimeJob.id == job_id).values(**values))

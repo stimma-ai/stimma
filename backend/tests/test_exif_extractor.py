@@ -1,8 +1,21 @@
 """EXIF prompt extraction: camera boilerplate and Windows XPComment."""
 
-from PIL import Image
+import json
 
-from exif_extractor import extract_prompt_from_exif
+from PIL import Image, PngImagePlugin
+
+from exif_extractor import extract_prompt_from_exif, extract_stimma_metadata
+
+
+def test_imported_lineage_cannot_reference_local_history(tmp_path):
+    info = PngImagePlugin.PngInfo()
+    snapshot = {"media_id": 5, "prompt": "portable history"}
+    info.add_text("stimma", json.dumps({
+        "lineage_trace": [snapshot, {"media_id": 7, "_lineage_parent": True}],
+    }))
+    path = tmp_path / "import.png"
+    Image.new("RGB", (8, 8)).save(path, pnginfo=info)
+    assert json.loads(extract_stimma_metadata(path))["lineage_trace"] == [snapshot]
 
 
 def _jpeg_with(tmp_path, **tags):

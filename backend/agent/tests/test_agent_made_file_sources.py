@@ -111,8 +111,12 @@ async def test_each_file_of_a_batch_lists_only_its_own_source(studio):
         meta = await _meta(session, media_id)
         assert meta["task_type"] == "agent_edit"
         assert [(s["media_id"], s["role"]) for s in meta["source_inputs"]] == [(result, "source_image")]
-        # One line of history: the photo, then the tool's result, then this edit.
-        assert [e["media_id"] for e in meta["lineage_trace"]] == [photo, result]
+        # Only the result is stored here. Library inspection still follows
+        # the full history, including the result's old inline snapshot.
+        assert [e["media_id"] for e in meta["lineage_trace"]] == [result]
+        from agent.v2.library_graph import inspect_media
+        detail = (await inspect_media(session, [media_id]))["items"][0]
+        assert [e["media_id"] for e in detail["history"]] == [media_id, result, photo]
 
 
 async def test_load_everything_then_save_everything_keeps_each_source(studio):

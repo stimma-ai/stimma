@@ -349,6 +349,19 @@ def _extract_from_png_info(info: dict) -> Optional[str]:
     return None
 
 
+def _imported_metadata(raw: str) -> str:
+    """An embedded file cannot point into the importing profile's history."""
+    try:
+        meta = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    trace = meta.get("lineage_trace") if isinstance(meta, dict) else None
+    if isinstance(trace, list) and any(isinstance(e, dict) and "_lineage_parent" in e for e in trace):
+        meta["lineage_trace"] = [e for e in trace if not isinstance(e, dict) or "_lineage_parent" not in e]
+        return json.dumps(meta)
+    return raw
+
+
 def extract_stimma_metadata(file_path: Path) -> Optional[str]:
     """
     Extract 'stimma' generation metadata from image.
@@ -381,7 +394,7 @@ def extract_stimma_metadata(file_path: Path) -> Optional[str]:
                             try:
                                 parsed = json.loads(metadata_json)
                                 if isinstance(parsed, dict) and parsed.get("source") in ("stimmer", "stimma"):
-                                    return metadata_json
+                                    return _imported_metadata(metadata_json)
                             except json.JSONDecodeError:
                                 pass
             except Exception as e:
@@ -391,9 +404,9 @@ def extract_stimma_metadata(file_path: Path) -> Optional[str]:
             # Check both new 'stimma' and old 'stimmer' keys
             if suffix == '.png' and hasattr(img, 'info'):
                 if 'stimma' in img.info:
-                    return img.info['stimma']
+                    return _imported_metadata(img.info['stimma'])
                 elif 'stimmer' in img.info:
-                    return img.info['stimmer']
+                    return _imported_metadata(img.info['stimmer'])
 
         return None
 

@@ -84,7 +84,7 @@ async def _wait_for_job_result_media(session_factory, job_id: int, expected_medi
 
 
 class TestChainExecutorFilters:
-    async def test_filter_chain_runs_to_completion(self, generation_app, generation_db_session, mock_ws, tmp_path):
+    async def test_filter_chain_runs_to_completion(self, generation_app, generation_client, generation_db_session, mock_ws, tmp_path):
         base = await _make_base_media(generation_db_session, tmp_path, "chain_base.png")
 
         steps = [
@@ -143,9 +143,12 @@ class TestChainExecutorFilters:
         assert "image-editor" not in (final.generation_metadata or "")
         assert meta.get("tool_id") == "builtin:filter"
         assert meta["parameters"].get("filter") == "mono"
-        # The trace inherits the input's history: base, then the intermediate.
-        trace_ids = [e.get("media_id") for e in meta["lineage_trace"]]
-        assert trace_ids == [base.id, intermediate_id]
+        # Only the direct parent is stored. Readers still see the whole chain.
+        assert [e["media_id"] for e in meta["lineage_trace"]] == [intermediate_id]
+        detail = await generation_client.get(f"/api/media/{final.id}")
+        assert detail.status_code == 200, detail.text
+        history = json.loads(detail.json()["generation_metadata"])["lineage_trace"]
+        assert [e["media_id"] for e in history] == [base.id, intermediate_id]
 
     async def test_final_media_generation_time_includes_full_chain(self, generation_app, generation_db_session, mock_ws, tmp_path):
         # The result-tile duration must reflect base generation + every
@@ -340,6 +343,32 @@ class TestChainExecutorFilters:
 
         resp = await generation_client.post(f"/api/postprocessing/runs/{run_id}/retry")
         assert resp.status_code == 409
+
+    async def test_dismiss_discards_retry_data_even_if_progress_arrives_late(
+        self, generation_app, generation_client, generation_db_session,
+    ):
+        from database_registry import get_database_registry
+        from postprocessing.executor import _save_progress
+
+        async with generation_db_session() as session:
+            run = PostProcessingChainRun(
+                job_id=9000, base_media_id=9001, last_good_media_id=9002,
+                chain='[{"prompt":"discard"}]', step_count=1, status="paused",
+                step_results='[{"error":"discard"}]', error="discard",
+            )
+            session.add(run)
+            await session.commit()
+
+        url = f"/api/postprocessing/runs/{run.id}"
+        assert (await generation_client.delete(url)).status_code == 200
+        await _save_progress(get_database_registry().get_database("default"), run.id, 0,
+                             [{"error": "late"}], "paused", 9002, error="late")
+        assert (await generation_client.get(url)).status_code == 404
+        async with generation_db_session() as session:
+            saved = await session.get(PostProcessingChainRun, run.id)
+            assert saved.deleted_at and saved.chain == "[]"
+            assert saved.step_results is None and saved.error is None
+            assert saved.last_good_media_id is None
 
     async def test_runs_listing_endpoint(self, generation_app, generation_client, generation_db_session, mock_ws, tmp_path):
         resp = await generation_client.get("/api/postprocessing/runs?status=paused,running")

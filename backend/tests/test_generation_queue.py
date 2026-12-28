@@ -1667,6 +1667,76 @@ async def test_multi_output_finalization_preserves_independent_companions_and_re
         assert len(rows) == 2
 
 
+async def test_source_deleted_while_running_cannot_return_in_output_history(
+    generation_queue, generation_db_session, tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+    from PIL import Image
+    from database import MediaLineage
+    from delete_operations import _batch_scrub_references
+    from providers.base import ExecutionResult
+    from sqlalchemy import select
+
+    path = tmp_path / "finished.png"
+    Image.new("RGB", (16, 16), "green").save(path)
+    result = ExecutionResult(success=True, output_data=path.read_bytes(), metadata={})
+    async with generation_db_session() as session:
+        source = await create_media_item(session, file_path=tmp_path / "removed-source.png")
+        job = await create_generation_job(session, status="processing")
+        params = {"input_images": [source.id], "inspired_by_media_id": source.id, "prompt": "new output"}
+        job.parameters = json.dumps(params)
+        await session.commit()
+    lineage = await generation_queue._resolve_lineage(params, "image-to-image", "default")
+    assert "removed-source" in str(lineage)
+    async with generation_db_session() as session:
+        await _batch_scrub_references(session, [source.id])
+        await session.delete(await session.get(MediaItem, source.id))
+        await session.commit()
+    monkeypatch.setattr(generation_queue, "_update_grid_with_media_id", AsyncMock())
+    await generation_queue._finalize_job(job, "default", result, str(path), params, "image-to-image", lineage,
+                                         result, SimpleNamespace(provider_id="test"), datetime.utcnow())
+    async with generation_db_session() as session:
+        saved = await session.get(GenerationJob, job.id)
+        assert saved.status == "completed"
+        media = await session.get(MediaItem, saved.result_media_id)
+        assert "removed-source" not in media.generation_metadata
+        meta = json.loads(media.generation_metadata)
+        assert meta["source_inputs"] == [{"deleted": True, "role": "input_image"}]
+        assert meta["lineage_trace"][0]["deleted"] and meta["inspired_by"]["deleted"]
+        edge = await session.scalar(select(MediaLineage).where(MediaLineage.media_id == media.id))
+        assert edge.source_media_id is None and edge.source_file_path is None
+
+
+async def test_completed_job_parameters_follow_the_original_outputs(generation_db_session):
+    from delete_operations import _scrub_generation_jobs
+    from generation_metadata import compact_job_parameters
+    from generation_queue import projected_job_parameters
+
+    request = {
+        "prompt": "requested", "prompt_program": {"template": "source"},
+        "seed": -1, "width": 512, "steps": 20, "_batch_index": 2,
+    }
+    meta = {"prompt": request["prompt"], "prompt_program": request["prompt_program"],
+            "parameters": {"seed": 321, "width": 640, "steps": 20}}
+    async with generation_db_session() as session:
+        a, b = [await create_media_item(session, generation_metadata=json.dumps(meta)) for _ in range(2)]
+        final = await create_media_item(session, generation_metadata=json.dumps({"prompt": "filter"}))
+        job = await create_generation_job(session, status="completed", result_media_id=final.id)
+        job.result_media_ids = json.dumps([a.id, b.id])
+        job.parameters = compact_job_parameters(request, meta)
+        legacy = await create_generation_job(session, status="completed", prompt="_result_keys")
+        await session.flush()
+        assert "requested" not in job.parameters and "source" not in job.parameters
+        result = await projected_job_parameters(session, [job, legacy], [final])
+        assert json.loads(result[job.id]) == request
+        assert result[legacy.id] == legacy.parameters
+        await _scrub_generation_jobs(session, {a.id}, set())
+        assert json.loads((await projected_job_parameters(session, [job]))[job.id]) == request
+        await _scrub_generation_jobs(session, {b.id}, set())
+        kept = json.loads((await projected_job_parameters(session, [job]))[job.id])
+        assert kept == {"seed": -1, "width": 512, "_batch_index": 2}
+
+
 # =============================================================================
 # Profile scoping, wake-ups, and batch settlement
 # =============================================================================

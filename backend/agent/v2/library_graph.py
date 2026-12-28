@@ -26,6 +26,10 @@ async def inspect_media(session, media_ids, *, detailed=True):
     rows = (await session.scalars(select(MediaItem).where(MediaItem.id.in_(ids)))).all()
     by_id = {item.id: item for item in rows}
     assets = await _asset_ids_for_media(session, ids)
+    if detailed:
+        from utils.lineage import expand_lineage
+        metadata = {item.id: _parse_generation_metadata(item) for item in rows}
+        await expand_lineage(session, {mid: meta for mid, meta in metadata.items() if meta})
     items = []
     for mid in ids:
         item = by_id.get(mid)
@@ -41,7 +45,7 @@ async def inspect_media(session, media_ids, *, detailed=True):
             continue
         result = {**_media_summary(item, assets.get(mid)), "status": status}
         if detailed:
-            meta = _parse_generation_metadata(item)
+            meta = metadata[mid]
             result.update(
                 generation_metadata=meta,
                 history=_build_generation_history(item, meta),

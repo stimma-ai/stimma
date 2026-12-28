@@ -825,6 +825,13 @@ async def test_queue_recall_state_and_check_ids_reconciliation(
         ws_events = broadcasts.of("chat_queue_updated", chat_id)
         assert "recalled_id" not in ws_events[-1]
 
+        assert del_recall.json()["deleted"]["text"] == "Will recall"
+        async with db_session() as session:
+            payloads = dict((await session.execute(select(RuntimeInput.input_uid, RuntimeInput.payload).where(
+                RuntimeInput.chat_id == chat_id, RuntimeInput.input_uid.in_([uid_recall, uid_drop])))).all())
+            assert json.loads(payloads[uid_recall]) == {"_recall_token": "tok-abc"}
+            assert json.loads(payloads[uid_drop]) == {}
+
         # Let turn 1 finish and drain uid_consume so it becomes consumed.
         turn1_gate.set()
         await broadcasts.wait(lambda: len(broadcasts.of("agent_stopped", chat_id)) >= 2, timeout=10)

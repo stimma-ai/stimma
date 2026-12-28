@@ -392,13 +392,14 @@ class TestA4LocalDiskCachesAndWorkspaces:
         assert not out_ephemeral.exists()
 
     @pytest.mark.asyncio
-    async def test_consumed_mask_upload_cleaned_up_only_when_unreferenced(self, db_session, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("status", ["queued", "assigned", "processing"])
+    async def test_consumed_mask_upload_cleaned_up_only_when_unreferenced(self, db_session, tmp_path, monkeypatch, status):
         from generation_queue import GenerationQueue
 
         upload_dir = tmp_path / "uploads"
         upload_dir.mkdir(parents=True, exist_ok=True)
         mask_free = upload_dir / "mask_free.png"
-        mask_busy = upload_dir / "mask_busy.png"
+        mask_busy = upload_dir / "mask_busy_é.png"
         mask_free.write_bytes(b"mask1")
         mask_busy.write_bytes(b"mask2")
 
@@ -407,7 +408,7 @@ class TestA4LocalDiskCachesAndWorkspaces:
 
         async with db_session() as session:
             active_job = GenerationJob(
-                status="queued",
+                status=status,
                 task_type="inpaint",
                 generator_type="jsonrpc",
                 generator_name="test",
@@ -562,6 +563,23 @@ class TestA5ReceiptCleanup:
 
 
 class TestA6AndA8DatabaseScrubbing:
+    def test_input_cleanup_preserves_slot_alignment_and_unrelated_numbers(self):
+        from utils.lineage import scrub_media_parameters
+
+        params = {
+            "input_media_ids": [12, 23], "input_images": ["prepared.png", "kept.png"],
+            "_original_input_paths": ["old.png", "kept.png"],
+            "_input_crops": [{"x": 8}, {"x": 12}],
+            "keyframes": [{"media": "media:12", "at": 1}, {"media": 23, "at": 12}],
+            "seed": 12, "loras": [{"id": 12}],
+        }
+        assert scrub_media_parameters(params, {12}, {"old.png"})
+        assert params["input_images"] == params["_original_input_paths"] == ["kept.png"]
+        assert params["input_media_ids"] == [23] and params["_input_crops"] == [{"x": 12}]
+        assert params["keyframes"] == [{"media": 23, "at": 12}]
+        assert params["seed"] == 12 and params["loras"] == [{"id": 12}]
+        assert not scrub_media_parameters(params, {12}, {"old.png"})
+
     @pytest.mark.asyncio
     async def test_multi_output_jobs_chain_runs_media_actions_and_tool_state_scrubbed(self, db_session, tmp_path):
         from delete_operations import _batch_scrub_references
@@ -603,7 +621,12 @@ class TestA6AndA8DatabaseScrubbing:
                 parameters=json.dumps({
                     "prompt": "keep prompt",
                     "source_media_id": m1.id,
+                    "inspired_by_media_id": str(m1.id),
+                    "seed": m1.id,
+                    "input_videos": [m1.id, str(m1.id), m_keep.id],
+                    "input_video_media_ids": [str(m1.id), m_keep.id],
                     "input_images": [
+                        m1.id, str(m1.id),
                         {"media_id": m1.id, "path": str(f1)},
                         {"media_id": m_keep.id, "path": str(f_keep)},
                     ],
@@ -666,6 +689,9 @@ class TestA6AndA8DatabaseScrubbing:
             sj = await session.get(GenerationJob, surv_id)
             params = json.loads(sj.parameters)
             assert params.get("source_media_id") is None
+            assert params["inspired_by_media_id"] is None
+            assert params["seed"] == m1_id
+            assert params["input_videos"] == params["input_video_media_ids"] == [m_keep_id]
             assert len(params["input_images"]) == 1
             assert params["input_images"][0]["media_id"] == m_keep_id
 

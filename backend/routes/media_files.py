@@ -3065,6 +3065,11 @@ async def get_media_lineage(
                 })
         result["descendants"] = descendants_data
 
+    from utils.lineage import expand_media_lineage
+    await expand_media_lineage(session, (
+        entry["media"] for group in ("sources", "derivatives", "ancestors", "descendants")
+        for entry in result.get(group, []) if "media" in entry
+    ))
     return result
 
 

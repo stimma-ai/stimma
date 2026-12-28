@@ -634,8 +634,17 @@ class TestSaveEdit:
 
         async with db_session() as session:
             edited = await session.get(MediaItem, response.json()["media_id"])
-            metadata = json.loads(edited.generation_metadata)
+            assert "portrait in natural light" not in edited.generation_metadata
+            assert "4165798563" not in edited.generation_metadata
 
+        detail = await client.get(f"/api/media/{edited.id}")
+        assert detail.status_code == 200, detail.text
+        metadata = json.loads(detail.json()["generation_metadata"])
+        asset = (await client.get(f"/api/assets/{asset_id}")).json()
+        versions = (await client.get(f"/api/assets/{asset_id}/revisions")).json()
+        revision = next(r for r in versions["items"] if r["media"]["id"] == edited.id)
+        for payload in (asset, revision):
+            assert json.loads(payload["media"]["generation_metadata"]) == metadata
         assert metadata["task_type"] == "image-to-image"
         assert metadata["tool_id"] == "builtin:stimma:image-editor"
         assert metadata["source_inputs"] == [{

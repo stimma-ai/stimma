@@ -227,6 +227,8 @@ async def media_compatibility_projections(
                 }
             )
         projections.append(item)
+    from utils.lineage import expand_media_lineage
+    await expand_media_lineage(session, projections)
     return projections
 
 

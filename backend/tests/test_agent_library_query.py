@@ -239,6 +239,31 @@ async def test_recursive_cycles_diamonds_roots_and_pagination(db_session):
         )
 
 
+async def test_compact_history_orders_shared_ancestors_once_and_stops_at_cycles(db_session):
+    from utils.lineage import build_inherited_lineage_trace as parent
+
+    async with db_session() as session:
+        root = await media(session, prompt="original", seed=10)
+        left = await media(session, prompt="left", lineage_trace=parent(root))
+        right = await media(session, prompt="right", lineage_trace=parent(root))
+        final = await media(session, prompt="final", lineage_trace=parent(left) + parent(right))
+        missing = {"media_id": 99999999, "task_type": "lost", "_lineage_parent": True}
+        root.generation_metadata = json.dumps({
+            "prompt": "original", "seed": 10, "lineage_trace": [*parent(final), missing],
+        })
+        await session.commit()
+        result = await call(session, "inspect", media_ids=[final.id, root.id])
+        trace = result["items"][0]["generation_metadata"]["lineage_trace"]
+        assert trace[0] == {"deleted": True, "task_type": "lost"}
+        assert [step["prompt"] for step in trace[1:]] == ["original", "left", "right"]
+        assert trace[1]["parameters"]["seed"] == 10
+        assert [s.get("prompt") for s in result["items"][1]["generation_metadata"]["lineage_trace"]] == [
+            "left", "right", "final", None,
+        ]
+        assert "_lineage_parent" not in json.dumps(result)
+        assert "original" not in final.generation_metadata
+
+
 async def test_unavailable_sources_and_large_history_remain_valid_json(db_session):
     async with db_session() as session:
         source = await media(session, asset=False)

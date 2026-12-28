@@ -32,26 +32,31 @@ class CleanupService:
         Ephemeral media (``ephemeral_run_id`` set) are normally hard-deleted by the
         one-shot runner in a ``finally`` block at run end. If a run crashes hard (or the
         process dies mid-run) its rows + files can be left behind. This sweeper reclaims
-        them: every ``ephemeral_run_id`` whose oldest row is older than the grace period
-        is purged (files + DB rows) via ``purge_ephemeral_run``.
-
-        The cutoff is by ``indexed_date`` (creation time) so an in-flight run — whose
-        media are all recent — is never swept out from under it.
+        them once the newest media or job in the run is past the grace period
+        and no generation is still active.
 
         Returns the number of media rows hard-deleted.
         """
-        from flow_runtime.ephemeral import purge_ephemeral_run
+        from sqlalchemy import case
+        from database import GenerationJob
+        from flow_runtime.ephemeral import TERMINAL, ephemeral_job_run_id, purge_ephemeral_run
 
         cutoff = datetime.utcnow() - timedelta(minutes=older_than_minutes)
 
-        # Distinct run ids whose ENTIRE set of rows predates the cutoff. Using max()
-        # of indexed_date per run guarantees we never touch a run with any recent
-        # (possibly in-flight) media.
+        # Count job-only orphans too. Any active job or recent output protects
+        # its entire run, even if the first intermediate is hours old.
+        activity = select(
+            MediaItem.ephemeral_run_id.label("run_id"), MediaItem.indexed_date.label("last_activity")
+        ).where(MediaItem.ephemeral_run_id.isnot(None)).union_all(
+            select(
+                ephemeral_job_run_id(),
+                case((GenerationJob.status.in_(TERMINAL),
+                      func.coalesce(GenerationJob.completed_at, GenerationJob.created_at)),
+                     else_=datetime.utcnow()),
+            ).where(GenerationJob.output_disposition == "ephemeral")
+        ).subquery()
         result = await session.execute(
-            select(MediaItem.ephemeral_run_id)
-            .where(MediaItem.ephemeral_run_id.isnot(None))
-            .group_by(MediaItem.ephemeral_run_id)
-            .having(func.max(MediaItem.indexed_date) < cutoff)
+            select(activity.c.run_id).group_by(activity.c.run_id).having(func.max(activity.c.last_activity) < cutoff)
         )
         run_ids = [rid for (rid,) in result.all() if rid]
 

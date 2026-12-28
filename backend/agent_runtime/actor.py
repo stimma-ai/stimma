@@ -558,14 +558,10 @@ class ChatActor:
                     if not inputs.is_editable_followup(row) or row.input_uid == self._reserved_uid:
                         raise QueueItemConflict("Queued message has already been picked up")
                     deleted_item = inputs.serialize_queue_item(row)
-                    if recall:
-                        row.state = "recalled"
-                        if recall_token:
-                            data = inputs.payload(row)
-                            data["_recall_token"] = recall_token
-                            row.payload = json.dumps(data, default=str)
-                    else:
-                        row.state = "dropped"
+                    row.state = "recalled" if recall else "dropped"
+                    # The response still returns the original message. Only the
+                    # token is used for reconciliation after a lost response.
+                    row.payload = json.dumps({"_recall_token": recall_token} if recall and recall_token else {})
                     row.deleted_at = datetime.utcnow()
                     await session.commit()
                     queue_items = await inputs.queue_snapshot(session, self.chat_id)
@@ -1942,8 +1938,7 @@ class ChatActor:
             RuntimePause.chat_id == self.chat_id, RuntimePause.state == "open"))).scalars().all()
         created = []
         for pause in open_rows:
-            pause.state = "resolved"
-            pause.resolved_at = datetime.utcnow()
+            pause.resolve()
             request = (await session.execute(select(ChatItem.id).where(
                 ChatItem.chat_id == self.chat_id, ChatItem.item_type == "hitl_request")
                 .order_by(ChatItem.id.desc()).limit(1))).scalar_one_or_none()
@@ -2041,13 +2036,17 @@ async def _undelivered_receipts(session, chat_id: int, exclude=frozenset()) -> t
     They count as delivered once the turn that carries them is taken in.
     """
     from database import RuntimeJob
-    from sqlalchemy import select
+    from sqlalchemy import func, select
 
     from .ledger import Receipt
 
-    rows = (await session.execute(select(RuntimeJob).where(
-        RuntimeJob.chat_id == chat_id, RuntimeJob.receipt.is_not(None), RuntimeJob.deleted_at.is_(None),
-        RuntimeJob.state.in_(("done", "failed", "detached", "cancelled"))).order_by(RuntimeJob.id))).scalars().all()
+    raw = RuntimeJob.receipt
+    rows = await session.execute(select(
+        RuntimeJob.id, RuntimeJob.tool_name, RuntimeJob.tool_use_id, raw,
+    ).where(
+        RuntimeJob.chat_id == chat_id, raw.is_not(None), RuntimeJob.deleted_at.is_(None),
+        func.json_extract(func.iif(func.json_valid(raw), raw, "{}"), "$.delivered").is_distinct_from(1),
+        RuntimeJob.state.in_(("done", "failed", "detached", "cancelled"))).order_by(RuntimeJob.id))
     lines, told = [], []
     for row in rows:
         receipt = Receipt.from_json(row.receipt)

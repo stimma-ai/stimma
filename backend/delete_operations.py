@@ -39,6 +39,8 @@ from database import (
 from database_registry import get_database_registry
 from deletion_epoch import bump_deletion_epoch, get_deletion_epoch
 from trash_service import TrashService
+from utils.lineage import decode_metadata, scrub_lineage, scrub_media_parameters
+from utils.schema_media import coerce_media_ref
 from utils.sql_chunks import SQL_IN_CHUNK_SIZE, sql_in_chunks  # noqa: F401 (re-exported)
 from utils.websocket import ws_manager
 
@@ -2420,81 +2422,6 @@ async def _process_profile_scoped(profile_id: str) -> bool:
 
 
 
-def _scrub_job_params(
-    obj: Any,
-    deleted_ids: set[int],
-    deleted_paths: set[str],
-) -> bool:
-    """Scrub references to deleted media IDs or file paths inside GenerationJob.parameters."""
-    changed = False
-    if isinstance(obj, dict):
-        for key in list(obj.keys()):
-            val = obj[key]
-            if (
-                key in ("source_media_id", "media_id", "input_media_id", "reference_media_id")
-                and isinstance(val, int)
-                and val in deleted_ids
-            ):
-                obj[key] = None
-                changed = True
-            elif (
-                key in ("media_ids", "input_media_ids", "source_media_ids")
-                and isinstance(val, list)
-            ):
-                filtered = [v for v in val if not (isinstance(v, int) and v in deleted_ids)]
-                if filtered != val:
-                    obj[key] = filtered
-                    changed = True
-            elif isinstance(val, str) and deleted_paths and val in deleted_paths:
-                obj[key] = None
-                changed = True
-            elif isinstance(val, list):
-                new_list = []
-                list_changed = False
-                for entry in val:
-                    if isinstance(entry, str) and deleted_paths and entry in deleted_paths:
-                        list_changed = True
-                        continue
-                    if isinstance(entry, int) and key in ("_original_input_paths",) and entry in deleted_ids:
-                        list_changed = True
-                        continue
-                    if isinstance(entry, dict):
-                        entry_mid = entry.get("media_id")
-                        if entry_mid is None:
-                            entry_mid = entry.get("mediaId")
-                        if entry_mid is None:
-                            entry_mid = entry.get("id")
-                        entry_path = entry.get("path") or entry.get("file_path") or entry.get("source_path")
-                        if (isinstance(entry_mid, int) and entry_mid in deleted_ids) or (
-                            isinstance(entry_path, str) and entry_path in deleted_paths
-                        ):
-                            list_changed = True
-                            continue
-                        if _scrub_job_params(entry, deleted_ids, deleted_paths):
-                            list_changed = True
-                    new_list.append(entry)
-                if list_changed:
-                    obj[key] = new_list
-                    changed = True
-            elif isinstance(val, dict):
-                entry_mid = val.get("media_id")
-                if entry_mid is None:
-                    entry_mid = val.get("mediaId")
-                entry_path = val.get("path") or val.get("file_path") or val.get("source_path")
-                if (isinstance(entry_mid, int) and entry_mid in deleted_ids) or (
-                    isinstance(entry_path, str) and entry_path in deleted_paths
-                ):
-                    obj[key] = None
-                    changed = True
-                elif _scrub_job_params(val, deleted_ids, deleted_paths):
-                    changed = True
-    elif isinstance(obj, list):
-        for entry in obj:
-            if _scrub_job_params(entry, deleted_ids, deleted_paths):
-                changed = True
-    return changed
-
-
 async def _scrub_generation_jobs(
     session,
     deleted_ids: set[int],
@@ -2546,7 +2473,7 @@ async def _scrub_generation_jobs(
             parsed = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
             continue
-        if _scrub_job_params(parsed, deleted_ids, deleted_paths):
+        if isinstance(parsed, dict) and scrub_media_parameters(parsed, deleted_ids, deleted_paths):
             job.parameters = json.dumps(parsed)
 
 
@@ -2773,7 +2700,7 @@ async def _batch_scrub_references(session, media_ids: list[int]) -> None:
     }
 
     # Tombstone lineage data FIRST — before we sever the MediaLineage links
-    await _tombstone_descendant_lineage(session, media_ids)
+    await _tombstone_descendant_lineage(session, media_ids, deleted_paths)
 
     # Now sever the links
     await session.execute(
@@ -2803,7 +2730,7 @@ async def _batch_scrub_references(session, media_ids: list[int]) -> None:
     # "permanent delete leaves no trace." Strip them here.
     from chat_attachment_cleanup import scrub_chat_attachments
     await scrub_chat_attachments(session, deleted_set)
-    await _scrub_chat_item_references(session, media_ids)
+    await _scrub_chat_item_references(session, media_ids, deleted_paths)
 
 
 async def prescrub_delete_operation_items(
@@ -3112,7 +3039,7 @@ def _tombstone_media_refs(obj: Any, deleted_set: set[int]) -> bool:
     if isinstance(obj, dict):
         if any(
             (key == "media_id" or key.endswith("_media_id"))
-            and value in deleted_set
+            and coerce_media_ref(value) in deleted_set
             for key, value in obj.items()
         ):
             obj.clear()
@@ -3125,7 +3052,7 @@ def _tombstone_media_refs(obj: Any, deleted_set: set[int]) -> bool:
                 filtered = [
                     item
                     for item in ids
-                    if not (isinstance(item, int) and item in deleted_set)
+                    if coerce_media_ref(item) not in deleted_set
                 ]
                 if filtered != ids:
                     obj[key] = filtered
@@ -3140,7 +3067,7 @@ def _tombstone_media_refs(obj: Any, deleted_set: set[int]) -> bool:
     return changed
 
 
-async def _scrub_chat_item_references(session, media_ids: list[int]) -> None:
+async def _scrub_chat_item_references(session, media_ids: list[int], deleted_paths: set[str]) -> None:
     """Strip references to permanently-deleted media from ChatItem JSON columns.
 
     The ``media_id`` FK column is nulled by the surrounding scrub; this rewrites
@@ -3168,6 +3095,10 @@ async def _scrub_chat_item_references(session, media_ids: list[int]) -> None:
         )
     )
 
+    # Older view_image results carry the exact registered snapshot path
+    # instead of a Media id. The calling job may also contain inline pixels.
+    snapshots = set(await session.scalars(select(MediaThumbnailCache.cache_path).where(
+        MediaThumbnailCache.media_id.in_(media_ids)))) | deleted_paths
     json_fields = ("item_metadata", "tool_args", "tool_result", "grid_layout")
     for item in result.scalars().all():
         if item.media_ids:
@@ -3177,7 +3108,7 @@ async def _scrub_chat_item_references(session, media_ids: list[int]) -> None:
                 item.media_ids = "[]"
                 ids = None
             if isinstance(ids, list):
-                filtered = [i for i in ids if not (isinstance(i, int) and i in deleted_set)]
+                filtered = [i for i in ids if coerce_media_ref(i) not in deleted_set]
                 if filtered != ids:
                     item.media_ids = json.dumps(filtered)
 
@@ -3190,97 +3121,65 @@ async def _scrub_chat_item_references(session, media_ids: list[int]) -> None:
             except (json.JSONDecodeError, TypeError):
                 setattr(item, field, None)
                 continue
-            if _tombstone_media_refs(parsed, deleted_set):
+            if (field == "tool_result" and isinstance(parsed, dict) and parsed.get("__view_image__")
+                    and any(isinstance(parsed.get(k), str) and parsed[k] in snapshots for k in ("path", "source_path"))):
+                item.tool_result = json.dumps({"deleted": True})
+                if item.tool_call_id:
+                    from agent_runtime.ledger import Receipt
+                    from database import RuntimeJob
+
+                    for job in await session.scalars(select(RuntimeJob).where(
+                        RuntimeJob.chat_id == item.chat_id,
+                        RuntimeJob.tool_name == "view_image",
+                        RuntimeJob.tool_use_id.in_([item.tool_call_id, f"{item.tool_call_id}:approved"]),
+                        RuntimeJob.receipt.is_not(None),
+                    )):
+                        old = Receipt.from_json(job.receipt)
+                        unavailable = Receipt.text("Image no longer available.", is_error=True)
+                        unavailable.delivered = bool(old and old.delivered)
+                        job.receipt = unavailable.to_json()
+                        job.args_json = "{}"
+            elif _tombstone_media_refs(parsed, deleted_set):
                 setattr(item, field, json.dumps(parsed))
 
 
-async def _tombstone_descendant_lineage(session, deleted_media_ids: list[int]) -> None:
-    """
-    Find all descendants of deleted media via MediaLineage and rewrite their
-    generation_metadata to replace deleted ancestors with tombstones.
-    Uses a recursive CTE — no table scans.
-    """
+async def _tombstone_descendant_lineage(session, deleted_media_ids: list[int], paths: set[str]) -> None:
+    """Scrub live paths and paths disconnected by an earlier permanent delete."""
     if not deleted_media_ids:
         return
 
-    deleted_set = set(deleted_media_ids)
-
-    # Recursive CTE: walk MediaLineage to find all descendants
-    id_list = ",".join(str(int(mid)) for mid in deleted_media_ids)
-    result = await session.execute(text(f"""
-        WITH RECURSIVE descendants AS (
-            SELECT media_id FROM media_lineage WHERE source_media_id IN ({id_list})
+    # Severed edges still have their child and an indexed NULL source. Include
+    # those subtrees as well: old snapshots can mention a grandparent even
+    # when its only path to this child was cut by a previous delete.
+    descendants = text("""
+        WITH RECURSIVE descendants(media_id) AS (
+            SELECT media_id FROM media_lineage
+            WHERE source_media_id IN (SELECT value FROM json_each(:ids))
+               OR (source_media_id IS NULL AND source_file_path IS NULL)
             UNION
             SELECT ml.media_id FROM media_lineage ml
             JOIN descendants d ON ml.source_media_id = d.media_id
         )
-        SELECT DISTINCT media_id FROM descendants
-    """))
-    descendant_ids = [row[0] for row in result.all()]
-
-    if not descendant_ids:
-        return
-
-    # Exclude any descendants that are themselves being deleted
-    descendant_ids = [mid for mid in descendant_ids if mid not in deleted_set]
-    if not descendant_ids:
-        return
-
-    media_result = await session.execute(
-        select(MediaItem).where(
-            MediaItem.id.in_(descendant_ids),
+        SELECT media_id FROM descendants
+    """).bindparams(ids=json.dumps(deleted_media_ids))
+    deleted = {
+        mid: decode_metadata(raw) for mid, raw in await session.execute(
+            select(MediaItem.id, MediaItem.generation_metadata).where(MediaItem.id.in_(deleted_media_ids))
+        )
+    }
+    rows = await session.execute(
+        select(MediaItem.id, MediaItem.generation_metadata).where(
+            MediaItem.id.in_(descendants),
+            MediaItem.id.not_in(deleted_media_ids),
             MediaItem.generation_metadata.is_not(None),
         )
     )
-    items = media_result.scalars().all()
-
-    for item in items:
-        try:
-            meta = json.loads(item.generation_metadata)
-        except (json.JSONDecodeError, TypeError):
-            continue
-
-        changed = False
-
-        # Tombstone lineage_trace entries for deleted ancestors
-        if "lineage_trace" in meta and isinstance(meta["lineage_trace"], list):
-            new_trace = []
-            for entry in meta["lineage_trace"]:
-                if isinstance(entry, dict) and entry.get("media_id") in deleted_set:
-                    new_trace.append({
-                        "deleted": True,
-                        "task_type": entry.get("task_type"),
-                    })
-                    changed = True
-                else:
-                    new_trace.append(entry)
-            meta["lineage_trace"] = new_trace
-
-        # Tombstone source_inputs entries
-        if "source_inputs" in meta and isinstance(meta["source_inputs"], list):
-            new_inputs = []
-            for inp in meta["source_inputs"]:
-                if isinstance(inp, dict) and inp.get("media_id") in deleted_set:
-                    new_inputs.append({
-                        "deleted": True,
-                        "role": inp.get("role"),
-                    })
-                    changed = True
-                else:
-                    new_inputs.append(inp)
-            meta["source_inputs"] = new_inputs
-
-        # Tombstone inspired_by
-        inspired = meta.get("inspired_by")
-        if isinstance(inspired, dict) and inspired.get("media_id") in deleted_set:
-            meta["inspired_by"] = {"deleted": True}
-            changed = True
-
-        if changed:
-            item.generation_metadata = json.dumps(meta)
-
-    if descendant_ids:
-        log.info("DELETE OPS: tombstoned lineage in %d descendants", len(descendant_ids))
+    for mid, raw in rows:
+        meta = decode_metadata(raw)
+        if scrub_lineage(meta, deleted, paths):
+            await session.execute(
+                update(MediaItem).where(MediaItem.id == mid).values(generation_metadata=json.dumps(meta))
+            )
 
 
 async def get_delete_operation(session, operation_id: int) -> DeleteOperation | None:
