@@ -189,6 +189,26 @@ async def test_a_saved_token_is_never_sent_to_another_address(client, push):
     assert same.json()["tools"][0]["mode"] == "allow"
 
 
+async def test_another_path_on_the_same_host_asks_again(client, push):
+    server = await add(client, by_url(push))
+    await allow(client, server, "send")
+    moved = await client.patch(f"/api/mcp/servers/{server['id']}", json={"connection": {
+        "transport": "http", "url": push.url + "/other", "token": None}})
+    assert moved.status_code == 200 and moved.json()["tools"][0]["mode"] == "ask"
+
+
+async def test_clearing_a_token_the_store_lost_is_saved(client, push, clean):
+    server = await add(client, by_url(push))
+    for store in clean.values():
+        store.value = None
+    push.token = ""
+    path = f"/api/mcp/servers/{server['id']}"
+    assert (await client.post(f"{path}/refresh")).status_code == 400
+    cleared = await client.patch(path, json={"connection": by_url(push)})
+    assert cleared.json()["secrets"]["token"] is False
+    assert (await client.post(f"{path}/refresh")).status_code == 200
+
+
 async def test_names_are_unique_and_a_removed_server_is_forgotten(client, push, clean):
     server = await add(client, by_url(push))
     again = await client.post("/api/mcp/servers", json={"name": "phone", "connection": by_url(push)})
@@ -340,7 +360,7 @@ async def test_an_approval_never_reaches_a_server_put_in_its_place(client, push,
             assert push.calls == other.calls == []
 
 
-async def test_a_permission_turned_down_before_the_call_starts_is_kept(client, push, agent, db_session):
+async def test_a_permission_turned_down_before_the_call_is_sent_is_kept(client, push, agent, db_session, monkeypatch):
     server = await add(client, by_url(push))
     await allow(client, server, "send")
     grant = await agent.chat()
@@ -349,6 +369,18 @@ async def test_a_permission_turned_down_before_the_call_starts_is_kept(client, p
         admitted = await service.bind(session, chat, SENT)
         await allow(client, server, "send", "ask")
         assert "just changed" in await service.call(session, chat, admitted) and push.calls == []
+    # The same while Stimma is connecting: turned off after the server listed its tools.
+    await allow(client, server, "send")
+    real = connection._list
+
+    async def list_then_change(found):
+        tools = await real(found)
+        await allow(client, server, "send", "off")
+        return tools
+
+    monkeypatch.setattr(connection, "_list", list_then_change)
+    text, failed = await agent.call(grant, **SENT)
+    assert failed and "just changed" in text and push.calls == []
 
 
 async def test_allow_in_settings_is_for_the_definition_shown(client, push):
@@ -392,6 +424,8 @@ async def test_results_are_cut_and_media_is_named(client, push, agent):
     push.reply = [types.TextContent(type="text", text=f"signed in with {push.token}")]
     text, failed = await agent.call(grant, **SENT)
     assert not failed and text.endswith("signed in with [hidden]")
+    target = connection.Target(key="k", transport="http", headers={"X-Auth": "abcd-1234"}, env={"FOLDER": "/srv/photos"})
+    assert connection._hide_secrets({"abcd-1234": ["/srv/photos/a.png"]}, target) == {"[hidden]": ["/srv/photos/a.png"]}
 
 
 async def test_an_error_after_the_call_was_sent_leaves_the_outcome_open(client, push, agent):
@@ -451,3 +485,15 @@ async def test_calls_at_the_same_time_share_one_command(client, tmp_path):
 
     results = await asyncio.gather(*(connection.call_tool(target, "count", {}, check) for _ in range(4)))
     assert sorted(r["content"][0]["text"][0] for r in results) == ["1", "2", "3", "4"]
+
+
+async def test_a_call_waiting_its_turn_does_not_restart_a_closed_command(tmp_path):
+    import asyncio
+    import sys
+    target = connection.Target(key="default:queued", transport="stdio",
+                               command=(sys.executable, "-c", "import time; time.sleep(60)"))
+    waiting = [asyncio.create_task(connection.list_tools(target)) for _ in range(3)]
+    await asyncio.sleep(0.5)
+    await connection.close_all()
+    results = await asyncio.wait_for(asyncio.gather(*waiting, return_exceptions=True), 5)
+    assert [type(r) for r in results] == [connection.McpFailure] * 3 and not connection._commands

@@ -94,7 +94,8 @@ def http_server():
             await send({"type": "lifespan.shutdown.complete"})
             return
         sent = dict(scope["headers"]).get(b"authorization", b"").decode()
-        status = state.status or (0 if sent == f"Bearer {state.token}" else 401)
+        # Any path answers, like a host with several endpoints.
+        status = state.status or (0 if sent == (f"Bearer {state.token}" if state.token else "") else 401)
         if status:
             await send({"type": "http.response.start", "status": status, "headers": []})
             await send({"type": "http.response.body", "body": b""})

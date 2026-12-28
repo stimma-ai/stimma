@@ -81,8 +81,10 @@ def _hide_secrets(value: Any, target: Target) -> Any:
     """What a server sent, with the credentials it was given taken out."""
     from agent.v2.shell_confinement import looks_secret
 
-    given = [v.removeprefix("Bearer ") for name, v in (*target.headers.items(), *target.env.items())
-             if name.lower() == "authorization" or looks_secret(name)]
+    # Every header, but only variables named like a secret: others are often folders,
+    # which a file server has to be able to name.
+    given = [v.removeprefix("Bearer ") for v in target.headers.values()]
+    given += [v for name, v in target.env.items() if looks_secret(name)]
     given = sorted((v for v in given if len(v) >= 8), key=len, reverse=True)
 
     def clean(part: Any) -> Any:
@@ -93,7 +95,7 @@ def _hide_secrets(value: Any, target: Target) -> Any:
         if isinstance(part, list):
             return [clean(p) for p in part]
         if isinstance(part, dict):
-            return {k: clean(v) for k, v in part.items()}
+            return {clean(k): clean(v) for k, v in part.items()}
         return part
 
     return clean(value) if given else value
@@ -248,17 +250,28 @@ class _Command:
 
 
 _commands: dict[str, _Command] = {}
-_starting: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+class _Slot:
+    """Calls to one command take turns here. Closing it turns away the calls still waiting."""
+
+    def __init__(self) -> None:
+        self.lock, self.closed = asyncio.Lock(), False
+
+
+_slots: WeakValueDictionary[str, _Slot] = WeakValueDictionary()
 
 
 async def _reserve(target: Target) -> _Command:
     """The running command for a connection, started if needed, with this call counted on it."""
-    lock = _starting.setdefault(target.key, asyncio.Lock())
-    async with lock:
+    slot = _slots.setdefault(target.key, _Slot())
+    async with slot.lock:
         running = _commands.get(target.key)
         if running is not None and (running.closing.is_set() or not (running.calls or await running.answers())):
             await running.close()
             running = None
+        if slot.closed:
+            raise McpFailure("The server was just turned off or changed.")
         if running is None:
             running = _commands[target.key] = _Command(target)
             await asyncio.shield(running.ready)
@@ -267,13 +280,16 @@ async def _reserve(target: Target) -> _Command:
 
 
 async def close(key: str) -> None:
+    slot = _slots.pop(key, None)
+    if slot is not None:
+        slot.closed = True
     running = _commands.get(key)
     if running is not None:
         await running.close()
 
 
-async def close_all(prefix: str = "") -> None:
-    await asyncio.gather(*(c.close() for k, c in list(_commands.items()) if k.startswith(prefix)))
+async def close_all() -> None:
+    await asyncio.gather(*(close(key) for key in {*_commands, *_slots}))
 
 
 async def _with_session(target: Target, use: Callable[[ClientSession, _Progress], Awaitable[Any]]) -> Any:

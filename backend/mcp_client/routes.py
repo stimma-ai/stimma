@@ -144,10 +144,12 @@ async def _apply(server: McpServer, new: Connection) -> dict:
         raise _bad("Header values can't contain special characters.")
     if len(json.dumps(secrets).encode()) > service.SECRET_LIMIT:
         raise _bad("The token and keys are too long to save.")
-    if not same_place:
+    same_endpoint = same_place and (not http or server.url == url)
+    if not same_endpoint:
         server.permissions_json = "{}"
-    unchanged = same_place and (not http or server.url == url) and all(
-        (saved.get(key) or empty) == secrets[key] for key, empty in (("token", ""), ("headers", {}), ("env", {})))
+    unchanged = (same_endpoint and json.loads(server.secret_names_json or "{}") == service.secret_names(secrets)
+                 and all((saved.get(key) or empty) == secrets[key]
+                         for key, empty in (("token", ""), ("headers", {}), ("env", {}))))
     if not unchanged:
         server.connection_id = uuid.uuid4().hex
     server.transport = new.transport
