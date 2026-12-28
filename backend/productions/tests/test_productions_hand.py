@@ -578,3 +578,18 @@ async def test_music_goes_down_under_speech_by_hand():
     assert [(e["t"], e["db"]) for e in it["bed"]["envelope"]][:3] == [(0.0, -12.0), (4.0, -12.0), (4.5, 0.0)]
     assert "duck" in it["bed"]["edited"]
     assert items(await voiced(body))["bed"]["envelope"] == []
+
+
+async def test_a_picture_cut_to_another_shape_keeps_its_faces():
+    slots = {"x": {"kind": "clip", "takes": [{**take("t1", 1, duration=4.0, width=1280, height=720), "focus": [0.8, 0.3]}]}}
+    src = program('p.shot("x", "x")')
+    tall = {"params": {"@shape": [720, 1280]}}
+    it = items(await run_program(program_source=src, slots=slots, edits=tall))["x"]
+    # The face, at 0.8 of the picture, ends up in the middle of what shows, as near as the picture reaches.
+    assert it["crop"]["x"] < 0.8 < it["crop"]["x"] + it["crop"]["w"]
+    assert abs((0.8 - it["crop"]["x"]) / it["crop"]["w"] - 0.5) < 0.2
+    # As made, nothing is cut away and nothing moves; placed by hand it stays there.
+    assert items(await run_program(program_source=src, slots=slots, edits=None))["x"]["frame"]["x"] == 0.0
+    hand = {**tall, "overrides": {"x": {"frame": {"x": -1.0}}}}
+    assert items(await run_program(program_source=src, slots=slots, edits=hand))["x"]["crop"]["x"] == 0.0
+    assert items(await run_program(program_source=src, slots=slots, edits=tall, rules=2))["x"]["frame"]["x"] == 0.0

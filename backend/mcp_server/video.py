@@ -117,7 +117,7 @@ async def _prepare(caller, args, session):
             media = await media_row(caller, entry["ref"], session)
             new.append((media, entry.get("label"), entry.get("marks")))
         try:
-            slots[name] = await B.add_takes(slots.get(name), new, replace=isinstance(spec, dict))
+            slots[name] = await B.add_takes(slots.get(name), new, replace=isinstance(spec, dict), session=session)
         except ValueError as exc:
             raise McpError("invalid_arguments", f"Use a playable clip, still or sound in slot {name!r}.") from exc
     B.drop_stale_take_choices(edits, slots)

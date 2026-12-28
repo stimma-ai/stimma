@@ -85,7 +85,8 @@ _KIND_NAMES = {
 #      ends with the video; words change over halfway through a dissolve instead of showing through each other
 #   3  sound that adds up to more than full scale is held just under it instead of clipping; a trimmed shot
 #      that plays its take whole keeps its length on a take of another length; sound and words written
-#      at a fixed time stay with the shot they start in when a shot is trimmed
+#      at a fixed time stay with the shot they start in when a shot is trimmed; a picture that fills
+#      another shape is cut around the faces in it
 RULES = 3
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
@@ -254,6 +255,9 @@ class Take:
         self.marks = dict(data.get("marks") or {})
         self.media_id = data.get("media_id")
         self.media_hash = data.get("media_hash")
+        # The middle of the faces in it, as fractions of the picture; None when there are none.
+        focus = data.get("focus")
+        self.focus = (float(focus[0]), float(focus[1])) if isinstance(focus, (list, tuple)) and len(focus) == 2 else None
         # How loud it is by itself (LUFS) and the part of it where anything is heard; None when unknown or silent.
         sound = data.get("sound") or {}
         self.lufs = _maybe_float(sound.get("lufs"))
@@ -562,6 +566,15 @@ class Production:
         edited.append("frame")
         return frame
 
+    @staticmethod
+    def _keep_faces(take, area, frame, hand):
+        """Where a good part of the picture is cut away, cut it around the people in it, unless it was placed by hand."""
+        s = _bmax(area["w"] / take.width, area["h"] / take.height) * frame["zoom"]
+        for key, size, room, at, want in (("x", take.width * s, area["w"], take.focus[0], 0.5),
+                                          ("y", take.height * s, area["h"], take.focus[1], 0.42)):
+            if hand.get(key) is None and size - room > 0.15 * room:
+                frame[key] = _r(_bmin(_bmax(2 * (at * size - want * room) / (size - room) - 1, -1.0), 1.0), 4)
+
     def _place_picture(self, crop, take, area, frame):
         """(box, crop, picture): the cropped picture fitted to or filling `area`, then zoomed and moved.
 
@@ -780,6 +793,8 @@ class Production:
         area = {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)} if box is None \
             else self._in_frame(_box(box, f"'{id}' box"))
         framing = self._framing(id, ov, applies, fit, edited)
+        if self._rules >= 3 and take.focus and framing["mode"] == "fill" and crop == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}:
+            self._keep_faces(take, area, framing, ov.get("frame") if isinstance(ov.get("frame"), dict) else {})
         out_box, out_crop, picture = self._place_picture(crop, take, area, framing)
         d.update(crop=out_crop, box=out_box, area={k: _r(area[k], 2) for k in ("x", "y", "w", "h")},
                  frame=framing, source_crop=dict(crop), picture=picture)

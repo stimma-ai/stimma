@@ -634,7 +634,7 @@ class StimmaVideoAPI:
                 replace, spec = True, spec["replace"]
             entries = list(spec) if isinstance(spec, (list, tuple)) else [spec]
             resolved = [await self._resolve_take(entry) for entry in entries]
-            out[name] = await B.add_takes(out.get(name), resolved, replace=replace)
+            out[name] = await B.add_takes(out.get(name), resolved, replace=replace, session=self._sdk.session)
         return out
 
     @staticmethod

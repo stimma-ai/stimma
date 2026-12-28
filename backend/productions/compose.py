@@ -33,7 +33,7 @@ async def compose_bundle(session: AsyncSession, media_ids: list[int]) -> dict[st
         media = await session.get(MediaItem, media_id)
         if media is None or media.deleted_at is not None:
             raise ValueError("One of the clips is no longer available.")
-        take = await B.take_record(media, take_id="t1", label=None, marks=None)
+        take = await B.take_record(media, take_id="t1", label=None, marks=None, session=session)
         if take["kind"] not in ("clip", "still") or not take["width"] or not take["height"]:
             raise ValueError("A video can be made from videos and pictures.")
         name = f"shot-{n}"
