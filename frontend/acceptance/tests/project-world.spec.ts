@@ -316,8 +316,20 @@ test.describe('project world', () => {
 
   test('an asset deep link from Q to a P-only asset switches to P', async ({ page }) => {
     const { p, q } = await twoProjects(page);
+    // A reference without an Asset separates the ID sequences in a fresh sandbox.
+    const profileId = await page.evaluate(() => localStorage.getItem('profileId'));
+    const reference = await page.request.post('/api/generate/upload-reference', {
+      headers: { 'X-Profile-ID': profileId! },
+      multipart: {
+        file: { name: 'lineage-reference.png', mimeType: 'image/png', buffer: await readFile(fixturePath) },
+        materialize_asset: 'false',
+      },
+    });
+    await expect(reference).toBeOK();
     const media = await generateMedia(page, `world deep link ${stamp()}`, p.id);
-    const assetId = media.asset_id ?? media.id;
+    const assetId = media.asset_id;
+    expect(assetId).toBeDefined();
+    expect(assetId).not.toBe(media.id);
 
     await page.goto(`/projects/${q.id}/assets`);
     await expectContext(page, q.name);
@@ -327,11 +339,17 @@ test.describe('project world', () => {
     await page.getByRole('button', { name: 'Show sidebar', exact: true }).click();
     await expectContext(page, p.name);
 
-    // An asset that Q also holds keeps Q.
+    // An asset that Q also holds keeps Q. Lineage opens its Media Item.
     await addMediaToProject(page, q.id, [media.id]);
     await page.goto(`/projects/${q.id}/assets`);
     await expectContext(page, q.name);
-    await page.goto(`/lineage/${assetId}`);
+    const [membership] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === `/api/media/${media.id}/projects`),
+      page.goto(`/lineage/${media.id}`),
+    ]);
+    expect(membership.status()).toBe(200);
+    const projects: Array<{ id: number }> = await membership.json();
+    expect(projects.map(project => project.id)).toContain(q.id);
     await expectContext(page, q.name);
   });
 
