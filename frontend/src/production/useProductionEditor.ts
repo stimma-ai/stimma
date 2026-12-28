@@ -212,6 +212,8 @@ export function createProductionEditor(opts: EditorOptions) {
         if (disposed) return
         // Edits made before the saved draft arrived win over it.
         state.draft = mergeEdits(fetched, editedDuringLoad)
+        // Somebody else, the agent mostly, made a version since: the steps before it have nothing left to take back.
+        if (session.draftMedia != null && opts.mediaId() > session.draftMedia && !hasEdits(state.draft)) session.history = emptyHistory()
         session.draft = state.draft
         session.draftMedia = opts.mediaId()
       }
