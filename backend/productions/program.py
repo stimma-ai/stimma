@@ -64,7 +64,7 @@ _APPLIES = {
                   "trim_take", "freeze", "speed", "hidden", "slot", "adjust", "move"},
     "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden", "slot", "adjust", "move"},
     "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden", "slot", "adjust", "move"},
-    "card": {"dur_delta", "transition", "hidden"},
+    "card": {"dur_delta", "transition", "hidden", "color"},
     "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden", "adjust", "place", "opacity",
                    "from_delta", "to_delta", "slot"},
     "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden", "adjust", "place", "opacity",
@@ -74,7 +74,7 @@ _APPLIES = {
     "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
                 "color", "font"},
-    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck", "on",
+    "audio": {"in_delta", "out_delta", "gain_db", "mute", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck", "on",
               "slot"},
 }
 _KIND_NAMES = {
@@ -282,6 +282,7 @@ class Take:
         # The middle of the faces in it, as fractions of the picture; None when there are none.
         focus = data.get("focus")
         self.focus = (float(focus[0]), float(focus[1])) if isinstance(focus, (list, tuple)) and len(focus) == 2 else None
+        self.by_hand = data.get("by_hand") is True  # put into its slot by the person
         # How loud it is by itself (LUFS) and the part of it where anything is heard; None when unknown or silent.
         sound = data.get("sound") or {}
         self.lufs = _maybe_float(sound.get("lufs"))
@@ -1030,7 +1031,9 @@ class Production:
             d["edited"].append("hidden")
         d["track"] = "V1"
         # A shot nobody named is called by its place, which is only known once the order is.
-        d["_unnamed"] = d["kind"] != "card" and not label and _names_nothing(d["id"])
+        # Nor is one by the name of what it showed before another clip was swapped in.
+        swapped = d["kind"] != "card" and (d["id"] not in self._added or ov.get("slot")) and self.take(d["slot"]).by_hand
+        d["_unnamed"] = swapped or (d["kind"] != "card" and not label and _names_nothing(d["id"]))
         d["label"] = "Shot" if d["_unnamed"] else label or _id_label(d["id"])
         prev = self._last_main._d if self._last_main is not None else None
         self._cursor = self._lay(d, prev, self._cursor, warn=False)
@@ -1099,6 +1102,12 @@ class Production:
             if dd:
                 dur = _bmax(1.0 / self._F, dur + dd)
                 edited.append("dur_delta")
+        if isinstance(ov.get("color"), str):
+            try:
+                color = _color(ov["color"], "color")
+                edited.append("color")
+            except ProgramError:
+                self._warnings.append(f"'{id}': the hand-picked color is not valid and was set aside")
         nf = _bmax(1, self._fr(dur))
         d = {"id": id, "kind": "card", "color": color, "duration": self._sec(nf), "_nf": nf, "opacity": 1.0,
              "edited": edited, "base": base, "line": line, "ov": ov, "_role": "card"}
@@ -1355,6 +1364,9 @@ class Production:
              "fade_out": _r(_bmin(fade_out, length)), "envelope": env, "_fades": (fade_in, fade_out),
              "media_duration": take.duration, "edited": edited, "base": base, "line": line, "ov": ov,
              "_at": asked, "_sf": sf, "_nf": nf}
+        if ov.get("mute") is True:
+            d["mute"] = True
+            edited.append("mute")
         self._items["audio"].append(d)
         self._decl.append(d)
         return Item(d)
@@ -1400,7 +1412,7 @@ class Production:
             take = self.take(m["slot"])
             a, b = take.heard or (0.0, take.duration)
             spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
-                      if i["duration"] >= 0.6 and i["slot"] != m["slot"] and not i.get("_music")
+                      if i["duration"] >= 0.6 and i["slot"] != m["slot"] and not i.get("_music") and not i.get("mute")
                       and not self.take(i["slot"]).effect]
             spoken += [(i["start"], i["start"] + i["duration"]) for i in self._items["V1"] if i["id"] in m["over"]]
             env = _dips(spoken, _bmin(0.0, m["under"] - m["level"]))
@@ -1446,7 +1458,7 @@ class Production:
                     d["edited"].append("duck")
                 continue
             spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
-                      if i is not d and i["slot"] != d["slot"] and i["duration"] >= 0.6 and not i.get("_music") and not self.take(i["slot"]).effect
+                      if i is not d and i["slot"] != d["slot"] and i["duration"] >= 0.6 and not i.get("_music") and not i.get("mute") and not self.take(i["slot"]).effect
                       and not _ov_num(i["ov"], "duck") and (i.get("media_duration") or 0) < 20]
             for i in self._items["V1"]:
                 if i["kind"] != "clip" or i.get("mute") or i["hold"] or not i.get("has_audio"):

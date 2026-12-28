@@ -1,11 +1,28 @@
 <template>
   <div class="flex min-w-0 select-none gap-1.5" data-testid="production-timeline">
     <!-- What each track holds. -->
-    <div class="flex w-6 flex-none flex-col items-center gap-1 text-content-tertiary" aria-hidden="true">
+    <div class="flex w-6 flex-none flex-col items-center gap-1 text-content-tertiary">
       <div class="flex-none" :style="{ height: RULER + 'px' }" />
-      <div v-for="lane in lanes" :key="lane.id" class="flex w-full flex-none items-center justify-center" :style="{ height: lane.height + 'px' }" :title="lane.name">
-        <component :is="lane.icon" class="h-icon-nav w-icon-nav" />
-      </div>
+      <template v-for="lane in lanes" :key="lane.id">
+        <button
+          v-if="soundOf(lane).length"
+          type="button"
+          class="flex w-full flex-none flex-col items-center justify-center gap-1.5 rounded-md hover:bg-overlay-light hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+          :class="isSilent(lane) ? 'text-content' : ''"
+          :style="{ height: lane.height + 'px' }"
+          :title="muteLabel(lane)"
+          :aria-label="muteLabel(lane)"
+          :aria-pressed="isSilent(lane)"
+          :data-mute="lane.id"
+          @click="muteLane(lane)"
+        >
+          <FilmIcon v-if="lane.id === 'main'" class="h-icon-nav w-icon-nav" />
+          <component :is="isSilent(lane) ? SpeakerXMarkIcon : lane.id === 'main' ? SpeakerWaveIcon : lane.icon" class="h-icon-nav w-icon-nav" />
+        </button>
+        <div v-else class="flex w-full flex-none items-center justify-center" :style="{ height: lane.height + 'px' }" :title="lane.name">
+          <component :is="lane.icon" class="h-icon-nav w-icon-nav" />
+        </div>
+      </template>
     </div>
 
     <div
@@ -200,9 +217,19 @@
                 <path :d="beatMarks(it)!.d" stroke="currentColor" stroke-width="1" fill="none" vector-effect="non-scaling-stroke" />
               </svg>
               <!-- How far down it goes, where: under a voice, for one. -->
-              <svg v-if="levelLine(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on' : 'text-content'" :viewBox="`0 0 ${levelLine(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-level>
+              <svg v-if="levelLine(it) && !isSelected(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on' : 'text-content'" :viewBox="`0 0 ${levelLine(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-level>
                 <path :d="levelLine(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" vector-effect="non-scaling-stroke" />
               </svg>
+              <!-- Volume: the line is dragged up and down. -->
+              <span
+                v-if="it.kind === 'audio' && isSelected(it) && !state.picked.length"
+                class="absolute inset-x-2 z-10 h-3 -translate-y-1/2 cursor-ns-resize touch-none coarse:hidden"
+                :style="{ top: levelY(gainNow(it), lane.height) + 'px' }"
+                title="Drag for volume"
+                data-volume-line
+                @pointerdown.stop.prevent="onVolumeDown($event, it as AudioItem, lane.height)"
+                @click.stop
+              ><i class="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 rounded-full bg-accent-on/80" /><em v-if="volumeDrag?.id === it.id" class="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded bg-matte px-1 font-mono text-[10px] not-italic text-content">{{ formatDb(volumeDrag.db) }}</em></span>
               <span class="relative flex h-full items-center gap-1.5 px-2 text-[11px] font-medium">
                 <span class="truncate">{{ label(it) }}</span>
                 <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />
@@ -259,14 +286,14 @@
 // rest of the video following live and the picture showing the edge frame;
 // dragging a shot's body moves it along the main track.
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Component } from 'vue'
-import { FilmIcon, MusicalNoteIcon, PlusIcon, SpeakerWaveIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
+import { FilmIcon, MusicalNoteIcon, PlusIcon, SpeakerWaveIcon, SpeakerXMarkIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
 import { useMediaApi } from '../composables/useMediaApi'
 import { getDroppedMediaIds } from '../composables/useDragPreview'
 import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, isLayer, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
+  beatTimes, canSlide, dropIndex, formatClock, formatDb, formatSeconds, frameFloor, isEdited, isLayer, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
   isBed, sourceTime, transitionOf, type Layout, type RollPlan, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
@@ -311,6 +338,20 @@ const lanes = computed(() => {
     ...packed('voice', 'Voices and effects', SpeakerWaveIcon, props.tall ? 34 : 28, audio.filter(a => !isBed(a))),
   ]
 })
+type Lane = (typeof lanes.value)[number]
+/** What is heard of a track: its sounds, or the shots' own. */
+const soundOf = (lane: Lane) => lane.items.filter((i): i is AudioItem | VisualItem => i.kind === 'audio' || (lane.id === 'main' && i.kind === 'clip' && !!i.has_audio && !i.hold))
+const isSilent = (lane: Lane) => soundOf(lane).every(i => i.mute)
+const muteLabel = (lane: Lane) => `${isSilent(lane) ? 'Unmute' : 'Mute'} ${lane.id === 'main' ? "the shots' own sound" : lane.name.toLowerCase()}`
+// What was silent before all of it was stays so when the rest is heard again.
+const quietBefore = session.quietBefore
+function muteLane(lane: Lane) {
+  const on = !isSilent(lane)
+  const items = soundOf(lane)
+  if (on) quietBefore.set(lane.id, new Set(items.filter(i => i.mute).map(i => i.id)))
+  const keep = on ? null : quietBefore.get(lane.id)
+  editor.edit(e => items.filter(i => !keep?.has(i.id)).reduce((next, i) => setOverride(next, i.id, 'mute', on), e))
+}
 const byId = computed<Record<string, TimelineItem>>(() => Object.fromEntries(rows.value.main.map(m => [m.id, m])))
 const fps = computed(() => state.timeline?.fps || 24)
 const duration = computed(() => Math.max(0.1, state.timeline?.duration || 0.1))
@@ -527,6 +568,7 @@ function listen(el: HTMLElement, pointerId: number, move: (e: PointerEvent) => v
 function endDrag() {
   release?.()
   drag.value = null
+  volumeDrag.value = null
   editor.player.value?.setPreview(null)
 }
 
@@ -989,6 +1031,29 @@ function levelLine(it: TimelineItem): { w: number; d: string } | null {
   const y = (db: number) => (3 + Math.min(1, -db / 24) * 20).toFixed(1)
   const pts = it.envelope.map(p => ({ x: (p.t - it.start) * pps.value, y: y(p.db) }))
   return { w, d: `M-2 ${pts[0].y}${pts.map(p => `L${p.x.toFixed(1)} ${p.y}`).join('')}L${w + 2} ${pts[pts.length - 1].y}` }
+}
+
+/** How high up a sound's volume is drawn, over the range Properties has. */
+const QUIETEST = -40
+const LOUDEST = 12
+const levelY = (db: number, height: number) => 3 + ((LOUDEST - Math.max(QUIETEST, Math.min(LOUDEST, db))) / (LOUDEST - QUIETEST)) * (height - 6)
+const volumeDrag = ref<{ id: string; db: number } | null>(null)
+const gainNow = (it: TimelineItem) => (volumeDrag.value?.id === it.id ? volumeDrag.value.db : (it as AudioItem).gain_db || 0)
+function onVolumeDown(e: PointerEvent, it: AudioItem, height: number) {
+  if (e.button !== 0) return
+  const from = it.gain_db || 0
+  const perPixel = (LOUDEST - QUIETEST) / (height - 6)
+  let moved = false
+  listen(e.currentTarget as HTMLElement, e.pointerId, ev => {
+    const dy = ev.clientY - e.clientY
+    if (!moved && Math.abs(dy) < 2) return
+    moved = true
+    volumeDrag.value = { id: it.id, db: Math.round(Math.max(QUIETEST, Math.min(LOUDEST, Math.min(LOUDEST, from) - dy * perPixel)) * 2) / 2 }
+  }, () => {
+    const to = volumeDrag.value
+    volumeDrag.value = null
+    if (moved && to) editor.edit(e2 => setOverride(e2, it.id, 'gain_db', to.db), { reveal: it.id })
+  })
 }
 
 /** Where two close edges part their handles: at the selected shot's own edge, else halfway. */

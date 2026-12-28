@@ -584,7 +584,7 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
     for item in _track(timeline, "audio"):
         if float(item["start"]) >= D:
             continue
-        if item.get("media_id") is None:
+        if item.get("media_id") is None or item.get("mute"):
             continue
         snd = _audio_item(g, item, media(item))
         if snd:

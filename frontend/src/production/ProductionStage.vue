@@ -31,9 +31,9 @@
     <div class="flex min-h-[120px] min-w-0 flex-1">
       <ProductionViewer class="flex-1" />
       <div v-if="panel === 'beside'" ref="panelRef" class="custom-scrollbar w-80 flex-none overflow-y-auto overflow-x-hidden border-l border-edge-subtle bg-surface" data-testid="production-panel">
-        <PanelHead @close="setPanel(false)" />
-        <div class="px-4 pb-4"><SelectionPanel :title="title" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
-        <div class="border-t border-edge-subtle px-4 py-4"><WholeVideo :media-id="mediaId" /></div>
+        <PanelHead :tab="tab" :tabs="tabs" @tab="wantedTab = $event" @close="setPanel(false)" />
+        <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
+        <div v-else class="px-4 py-3"><WholeVideo :media-id="mediaId" /></div>
       </div>
     </div>
 
@@ -66,7 +66,9 @@
             :can-zoom-in="stripRef?.canZoomIn ?? false"
             :can-zoom-out="stripRef?.canZoomOut ?? false"
             :narrow="box.width < 460"
+            :wide="box.width >= 700"
             @add="openAdd"
+            @swap="swapSelected"
             @zoom="stripRef?.zoomBy($event)"
             @fit="stripRef?.fitAll()"
           />
@@ -76,9 +78,9 @@
 
     <!-- With no room beside the picture, the panel takes the strip's place and the picture stays in view. -->
     <div v-if="panel === 'below'" ref="panelRef" class="custom-scrollbar h-1/2 flex-none overflow-y-auto overflow-x-hidden border-t border-edge-subtle bg-surface" data-testid="production-panel">
-      <PanelHead @close="setPanel(false)" />
-      <div class="px-4 pb-4"><SelectionPanel :title="title" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
-      <div class="border-t border-edge-subtle px-4 py-4"><WholeVideo :media-id="mediaId" /></div>
+      <PanelHead :tab="tab" :tabs="tabs" @tab="wantedTab = $event" @close="setPanel(false)" />
+      <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
+      <div v-else class="px-4 py-3"><WholeVideo :media-id="mediaId" /></div>
     </div>
 
     <!-- One group of properties, over the value in the bar that opened it. -->
@@ -126,6 +128,7 @@ import ShotBar from './ShotBar.vue'
 import ClipPicker from './ClipPicker.vue'
 import TakePeek from './TakePeek.vue'
 import WholeVideo from './WholeVideo.vue'
+import { tabOf, tabsFor, type PanelTab } from './panelTabs'
 import { panelChoice, rememberPanel } from './panelChoice'
 import { sessionFor, sessionKey, videoEditorOnScreen } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
@@ -133,7 +136,7 @@ import { discardOrphans } from './edits'
 import { canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, PanelGroup, TimelineItem } from './types'
-import { allItems, isSpoken, manyLabel, referenceFor, rowsOf } from './timeline'
+import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
 
 const props = defineProps<{
   mediaId: number
@@ -250,6 +253,10 @@ const panel = computed<'none' | 'closed' | 'beside' | 'below'>(() => {
   if (box.width < PANEL + 280) return below.value ? 'below' : 'closed'
   return panelOpen.value ? 'beside' : 'closed'
 })
+// The panel keeps the tab it is on from part to part, where the next one has it too.
+const wantedTab = ref<PanelTab>('part')
+const tabs = computed(() => tabsFor(editor.selectedItem.value, (state.timeline?.removed?.length || 0) + readableWarnings(state.timeline).length))
+const tab = computed<PanelTab>(() => (tabs.value.some(t => t.value === wantedTab.value) ? wantedTab.value : tabs.value[0].value))
 const below = ref(false)
 const typingInBar = ref(false)
 /** A keyboard over the screen: the picture and the words being typed, and nothing else. */
@@ -300,8 +307,11 @@ useLightDismiss({
   // The press goes on to what it was meant for: another shot, or play.
   consume: false,
 })
-watch(() => [state.selected, state.focus] as const, async ([, focus]) => {
+watch(() => [state.selected, state.focus] as const, async ([, focus], [was]) => {
   group.value = null
+  if (focus === 'transition') wantedTab.value = 'part'
+  // A part picked while the whole video's settings were open is what is wanted now.
+  else if (wantedTab.value === 'video' && state.selected !== was) wantedTab.value = 'part'
   // A join picked on the strip shows its transition.
   if (focus !== 'transition' || panel.value !== 'closed') return
   await nextTick()
@@ -314,7 +324,7 @@ async function openPart(id: string) {
   if (!it) return
   editor.select(id)
   if (it.kind === 'text') { state.typing = id; return }
-  if (panel.value !== 'closed') { panelRef.value?.scrollTo({ top: 0 }); return }
+  if (panel.value !== 'closed') { wantedTab.value = tabOf(it, it.kind === 'audio' ? 'sound' : 'timing'); panelRef.value?.scrollTo({ top: 0 }); return }
   await nextTick()
   const name = it.kind === 'audio' ? 'sound' : 'timing'
   openGroup(name, barRef.value?.querySelector<HTMLElement>(`[data-group="${name}"]`))
@@ -367,7 +377,7 @@ const menuActions = computed(() => {
   const main = rowsOf(state.timeline).main
   const at = main.findIndex(m => m.id === id)
   const remove = { id: 'remove', label: 'Remove from the video', shortcut: 'Del', danger: true, action: () => editor.remove(id) }
-  const swap = 'slot' in it ? [{ id: 'swap', label: it.kind === 'audio' ? 'Swap in another sound…' : 'Swap in another clip…', action: () => pickClips(it.kind === 'audio' ? 'audio' : 'video', ids => editor.swapClip(id, ids[0])) }] : []
+  const swap = 'slot' in it ? [{ id: 'swap', label: swapLabel(it), action: () => swapPart(it) }] : []
   const refer = { id: 'refer', label: 'Refer in chat', action: () => emit('refer', referenceFor(it, props.title)) }
   // A message ready to send, about this part.
   const ask = (label: string, text: string) => ({ id: 'ask', label, action: () => { emit('refer', { ...referenceFor(it, props.title), ask: text }) } })
@@ -417,7 +427,17 @@ function openAdd(at: HTMLElement) {
   addedFrom = at
   adding.value = { x: r.left, y: r.top - 8, at }
 }
-function pickClips(accept: 'image' | 'video' | 'audio', done: (mediaIds: number[]) => void, one = false) {
+function swapSelected(at: HTMLElement) {
+  const it = editor.selectedItem.value
+  if (!it || !('slot' in it)) return
+  addedFrom = at
+  swapPart(it)
+}
+/** Another of its kind in its place. */
+function swapPart(it: TimelineItem) {
+  pickClips(it.kind === 'audio' ? 'audio' : it.kind === 'still' ? 'still' : 'video', ids => editor.swapClip(it.id, ids[0]))
+}
+function pickClips(accept: 'image' | 'video' | 'audio' | 'still', done: (mediaIds: number[]) => void, one = false) {
   pickerRef.value?.open(accept, addedFrom && document.contains(addedFrom) ? addedFrom : rootRef.value, done, one)
 }
 const addActions = computed(() => [
@@ -426,7 +446,7 @@ const addActions = computed(() => [
   { id: 'layer', label: 'Picture on top…', action: () => pickClips('image', ids => editor.addLayer(ids[0]), true) },
   { id: 'title', label: 'Title', action: () => editor.addWords('title') },
   { id: 'caption', label: 'Caption', action: () => editor.addWords('caption') },
-  { id: 'end', label: editor.state.timeline?.end_fade ? 'No fade at the end' : 'Fade out at the end', action: () => { editor.setEndFade(editor.state.timeline?.end_fade ? 0 : 1); editor.goTo(Math.max(0, (state.timeline?.duration || 0) - 1)) } },
+  ...(editor.state.timeline?.end_fade ? [] : [{ id: 'end', label: 'Fade out at the end', action: () => { editor.setEndFade(1); editor.goTo(Math.max(0, (state.timeline?.duration || 0) - 1)) } }]),
   { id: 'ask-music', label: 'Ask for music', action: () => emit('refer', { ask: 'Make some music that fits this video and put it under it.' }) },
   { id: 'sound', label: 'Music or sound…', action: () => pickClips('audio', ids => editor.addSound(ids[0])) },
 ])

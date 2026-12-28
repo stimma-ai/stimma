@@ -344,6 +344,8 @@ async function colorAt(page, fx = 0.15, fy = 0.4) {
     return [...g.getImageData(Math.floor(bitmap.width * fx), Math.floor(bitmap.height * fy), 1, 1).data.slice(0, 3)]
   }, { b64: shot.toString('base64'), fx, fy })
 }
+/** A tab of the open panel: part, look, sound or video. */
+const openTab = (page, name) => page.getByTestId('production-tabs').locator(`[data-segment="${name}"]`).click()
 const near = (rgb, want, tol = 60) => rgb.every((v, i) => Math.abs(v - want[i]) <= tol)
 const timeNow = async page => {
   const text = await page.getByTestId('production-time').innerText()
@@ -444,6 +446,7 @@ test('hand edits update the draft and ask for the timeline again', { timeout: 60
   assert.equal(await timeNow(page), watching)
 
   // Knobs: a toggle and a number.
+  await openTab(page, 'video')
   const controls = page.getByTestId('production-controls')
   before = requests()
   await controls.locator('[data-param="music"] [role="switch"]').click()
@@ -618,6 +621,7 @@ test('while playing, a picked take plays from its start', { timeout: 60000, skip
 test('a slider in the panel edits, and undo works right after it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
   const { page, calls } = await boot(t)
   await page.locator('[data-item="arrive"]').click()
+  await openTab(page, 'sound')
   const volume = page.getByTestId('production-sound').locator('input[type="range"]')
   await volume.scrollIntoViewIfNeeded()
   const vb = await volume.boundingBox()
@@ -806,6 +810,7 @@ test('undo and redo take back every hand edit, one gesture at a time', { timeout
   await page.locator('[data-item="arrive"]').click()
   await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -40)
   await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta < 0).toBe(true)
+  await openTab(page, 'sound')
   await page.getByTestId('production-sound').locator('[role="switch"]').click()
   await expect.poll(() => lastEdits(calls).overrides.arrive?.mute).toBe(true)
   const mod = process.platform === 'darwin' ? 'Meta' : 'Control'
@@ -891,6 +896,7 @@ test('the keys move through the video, never while typing', { timeout: 60000, sk
   await page.keyboard.press('Delete')
   await expect.poll(() => lastEdits(calls).overrides.stalls?.hidden).toBe(true)
   await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await openTab(page, 'video')
   await expect(page.getByTestId('production-removed')).toContainText('Stalls')
   await page.getByTestId('production-removed').getByRole('button', { name: 'Put back' }).click()
   await expect.poll(() => lastEdits(calls).overrides.stalls?.hidden).toBe(undefined)
@@ -988,6 +994,7 @@ test('the picture and the words can be dragged into place in the viewer', { time
 
   // Zoomed in, a shot's picture moves with the pointer.
   await page.locator('[data-item="arrive"]').click()
+  await openTab(page, 'look')
   await page.getByTestId('production-picture').locator('[role="button"]').click()
   const input = page.locator('.editor-picker input[type="text"]')
   await input.fill('2')
@@ -1043,6 +1050,7 @@ test('a transition keeps its length through a cut and back, and says when it was
   await expect(page.getByTestId('production-shortened')).toContainText('too short for a dip')
   await page.locator('[data-join="stalls"]').click()
   await expect(page.getByTestId('production-shortened')).toContainText('Shortened to fit')
+  await openTab(page, 'video')
   await expect(page.getByTestId('production-warnings')).toContainText('“Lantern”')
 })
 
@@ -1141,11 +1149,13 @@ test('words have a look, and the video a shape', { timeout: 60000, skip: !hasFfm
   await page.getByTestId('production-look').locator('[data-font="Bangers-Regular"]').click()
   await expect.poll(() => lastEdits(calls).overrides.caption).toMatchObject({ look: 'box', font: 'Bangers-Regular' })
   await page.getByTestId('production-panel-open').click()
+  await openTab(page, 'video')
   await page.locator('[data-shape="9:16"]').click()
   await expect.poll(() => lastEdits(calls).params['@shape']).toEqual([180, 320])
   // Larger, in the shape it has now, and that size stays when the shape goes back.
   await page.locator('[data-size="1080"]').click()
   await expect.poll(() => lastEdits(calls).params['@shape']).toEqual([1080, 1920])
+  await openTab(page, 'video')
   await page.locator('[data-shape="16:9"]').click()
   await expect.poll(() => lastEdits(calls).params['@shape']).toEqual([1920, 1080])
   await page.locator('[data-size="180"]').click()
@@ -1265,6 +1275,7 @@ test('a shot moves over its picture and has its colors adjusted, for one shot or
   const { page, calls } = await boot(t, { width: 1100 })
   await page.locator('[data-item="lantern"]').click()
   const panel = page.getByTestId('production-panel')
+  await openTab(page, 'look')
   await panel.getByRole('button', { name: 'Zoom in', exact: true }).click()
   await expect.poll(() => lastEdits(calls).overrides.lantern?.move).toEqual({ kind: 'in' })
   await expect(panel.getByRole('slider', { name: 'How far' })).toHaveAttribute('aria-valuetext', '15%')
@@ -1320,4 +1331,38 @@ test('a picture on top is dragged to its place, sized by a corner and trimmed in
   await expect.poll(() => pip().from_delta).toBeGreaterThan(0.1)
   await page.getByRole('button', { name: 'Whole frame', exact: true }).click()
   await expect.poll(() => pip().place).toEqual({ full: true })
+})
+
+test('tools are in reach: trims in the bar, a track muted at its glyph, volume on the sound itself', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { width: 1100 })
+  const bar = page.getByTestId('production-toolbar')
+  await page.locator('[data-item="arrive"]').click()
+  await expect(bar.locator('[data-tool="trim-end"]')).toBeDisabled()
+  await seekTo(page, 2.5)
+  await bar.locator('[data-tool="trim-end"]').click()
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta).toBeLessThan(-0.5)
+
+  const shots = page.locator('[data-mute="main"]')
+  await shots.click()
+  await expect.poll(() => ['arrive', 'stalls'].every(id => lastEdits(calls).overrides[id]?.mute === true)).toBe(true)
+  await expect(shots).toHaveAttribute('aria-pressed', 'true')
+  await shots.click()
+  await expect.poll(() => ['arrive', 'stalls'].some(id => lastEdits(calls).overrides[id]?.mute === true)).toBe(false)
+  // One that was silent by itself stays so.
+  await openTab(page, 'sound')
+  await page.getByTestId('production-sound').getByRole('switch', { name: 'Mute' }).click()
+  await shots.click()
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.mute).toBe(true)
+  await shots.click()
+  await expect.poll(() => [lastEdits(calls).overrides.arrive?.mute, !!lastEdits(calls).overrides.stalls?.mute]).toEqual([true, false])
+
+  await page.locator('[data-item="music"]').click()
+  const line = await page.locator('[data-volume-line]').boundingBox()
+  await page.mouse.move(line.x + line.width / 2, line.y + line.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(line.x + line.width / 2, line.y + line.height / 2 + 6, { steps: 4 })
+  await page.mouse.up()
+  await expect.poll(() => lastEdits(calls).overrides.music?.gain_db).toBeLessThan(-4)
+  // A sound has no picture: its panel says what it has.
+  await expect(page.getByTestId('production-tabs').locator('[role="radio"]')).toHaveCount(2)
 })

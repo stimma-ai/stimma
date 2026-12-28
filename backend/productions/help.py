@@ -241,7 +241,8 @@ The main track (one item after another)
       adjust= changes how the picture looks, each from -1 to 1 with 0 for as it
       is: {"brightness": 0.2, "contrast": 0.1, "saturation": -0.3, "warmth":
       0.2}. Small steps (0.1 to 0.3) go a long way; use it to match clips that
-      were made separately.
+      were made separately, or for a look asked for. Don't grade the pictures
+      themselves: the person can change adjust= afterward, not that.
       Times snap to whole frames.
   p.card(id, *, dur=None, last=None, color="#000000", transition=None,
          label=None)

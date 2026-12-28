@@ -587,6 +587,8 @@ export function clipRoom(item: TimelineItem): number {
   return (item.media_duration - item.src_in) / (item.speed || 1)
 }
 
+export const swapLabel = (item: TimelineItem) => `Swap in another ${item.kind === 'audio' ? 'sound' : item.kind === 'still' ? 'picture' : 'clip'}…`
+
 /** Several parts by one name: "5 shots", "2 captions". */
 export function manyLabel(items: readonly TimelineItem[]): string {
   const kind = items.every(i => i.kind === 'text') ? 'texts' : items.every(i => i.kind === 'audio') ? 'sounds' : 'shots'
