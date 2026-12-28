@@ -7,6 +7,8 @@ ordinary media and every version is an ordinary mp4, so nothing is stranded.
 
 ## Backend
 
+- `backend/mcp_server/video.py` and the video branches of `server.py`, `content.py`, `documents.py` and `workspace.py` expose program help, checks, rendering and inspection behind the profile switch. Clip previews also use the frame sprite route. The wire tests are in `backend/tests/test_mcp_creative.py`.
+
 - `backend/scalable_image_bundle.py` — adds `"production.source"` to `SCALABLE_INTERNAL_FORMATS` — keeps the program sidecar away from providers, portable manifests and imports, and carries it (with its take pins) when an older version is restored.
 - `backend/agent/v2/code_runtime.py` (`StimmaSDK.__init__`) — `self.video = StimmaSDK.NAMESPACES["video"](self)` — gives agent code `stimma.video`.
 - `backend/agent/v2/code_runtime.py` (end of module) — `import productions.sdk` — the module registers `StimmaVideoAPI` in `StimmaSDK.NAMESPACES` (code linter, SDK bridge).

@@ -143,6 +143,17 @@ async def mutate(caller, name, key, args, fn):
             return value
 
 
+async def prepare_references(caller, session, references):
+    from .workspace import media_row
+
+    pinned, notes = [], []
+    for reference in references:
+        row = await media_row(caller, reference["ref"], session)
+        pinned.append(access.ref(caller, "media", row.id))
+        notes.append(f"Media {row.id}: {reference.get('role', 'reference')} {reference.get('note', '')}")
+    return pinned, "\n".join(notes)
+
+
 async def accept(caller, name, key, args):
     db = get_database_registry().get_database(caller.profile_id)
     async with lock_for(caller.profile_id):
@@ -152,21 +163,28 @@ async def accept(caller, name, key, args):
                 return envelope(caller, old)
             payload = dict(args)
             from .workspace import (
-                media_row,
                 tool_descriptor,
                 tool_version,
                 tool_parameters,
+                task_types,
             )
 
-            if name == "content_update" and args.get("source_ref"):
-                source = await media_row(caller, args["source_ref"], session)
-                payload["source_ref"] = access.ref(caller, "media", source.id)
-            if name == "content_update" and "source_refs" in args:
-                payload["source_refs"] = [
-                    access.ref(caller, "media", (await media_row(caller, ref, session)).id)
-                    for ref in args["source_refs"]
-                ]
+            if name == "content_update":
+                from .content import prepare_job
+
+                payload = await prepare_job(caller, args, session)
             if name == "tools_run":
+                if "target_asset_ref" in args:
+                    from container_service import CONTAINER_TYPES
+                    from .content import revision_target
+
+                    if not args.get("expected_current_revision") or len(args.get("batch", [])) > 1:
+                        raise McpError("invalid_arguments", "Saving a version requires one result and expected_current_revision.")
+                    target = await revision_target(caller, args, session)
+                    if target.asset_type in CONTAINER_TYPES:
+                        raise McpError("invalid_arguments", "Use content_update to revise a container.")
+                elif "expected_current_revision" in args or "note" in args:
+                    raise McpError("invalid_arguments", "Supply target_asset_ref for a version.")
                 if "batch" not in args and "parameters" not in args:
                     raise McpError("invalid_arguments", "Supply parameters for one run, or batch containing complete parameter objects.")
                 if args.get("batch") and args.get("parameters"):
@@ -182,60 +200,31 @@ async def accept(caller, name, key, args):
                     {
                         "tool_ref": args["tool_ref"],
                         "schema_version": args["schema_version"],
+                        "task_type": args.get("task_type"),
                         "parameters": p,
                     }
                     for p in (payload.get("batch") or [payload["parameters"]])
                 ] + payload.get("chain", [])
                 for step in steps:
                     _, _, descriptor = await tool_descriptor(caller, step["tool_ref"])
+                    if step.get("task_type") is not None and step["task_type"] not in task_types(descriptor):
+                        raise McpError("invalid_arguments", "Use a task_type listed by tools_inspect.")
                     if tool_version(descriptor) != step["schema_version"]:
                         raise McpError(
                             "schema_changed",
                             "This tool's schema changed. Call tools_inspect again and use the new schema_version.",
                         )
-                    for field, schema in descriptor.parameter_schema.get(
-                        "properties", {}
-                    ).items():
-                        if "x-accept-media" in schema and field in step["parameters"]:
-                            value = step["parameters"][field]
-                            many = isinstance(value, list)
-                            pinned = [
-                                access.ref(
-                                    caller,
-                                    "media",
-                                    (await media_row(caller, ref, session)).id,
-                                )
-                                for ref in (value if many else [value])
-                            ]
-                            step["parameters"][field] = pinned if many else pinned[0]
-                    if not step.get("input_from_previous"):
-                        await tool_parameters(
-                            caller, descriptor, step["parameters"], session
-                        )
-            if (
-                name == "content_update"
-                and args.get("target_asset_ref")
-                and not args.get("expected_current_revision")
-            ):
-                raise McpError(
-                    "invalid_arguments",
-                    "Revising an Asset requires expected_current_revision.",
-                )
+                    pinned = await tool_parameters(
+                        caller, descriptor, step["parameters"], session, pin=True,
+                        from_previous=step.get("input_from_previous"),
+                    )
+                    step["parameters"].update(pinned)
             if args.get("references") or args.get("media_refs"):
                 refs = [
                     *args.get("references", []),
                     *[{"ref": ref} for ref in args.get("media_refs", [])],
                 ]
-                pinned = []
-                notes = []
-                for reference in refs:
-                    row = await media_row(caller, reference["ref"], session)
-                    pinned.append(access.ref(caller, "media", row.id))
-                    notes.append(
-                        f"Media {row.id}: {reference.get('role', 'reference')} {reference.get('note', '')}"
-                    )
-                payload["media_refs"] = pinned
-                payload["_reference_notes"] = "\n".join(notes)
+                payload["media_refs"], payload["_reference_notes"] = await prepare_references(caller, session, refs)
             for skill in args.get("skills", []):
                 from agent.v2.stimpacks import find_skill
 
@@ -244,15 +233,9 @@ async def accept(caller, name, key, args):
                         "not_found", "A requested skill is unavailable in this profile."
                     )
             # Ordinary chats inherit real project/profile model and tool policy.
-            from database import Project
+            from .workspace import live_project_id
 
-            project_id = (
-                int(access.resolve(caller, args["project_ref"], "project"))
-                if args.get("project_ref")
-                else None
-            )
-            if project_id and not await session.get(Project, project_id):
-                raise McpError("not_found", "Project is unavailable.")
+            project_id = await live_project_id(caller, args.get("project_ref"), session)
             chat = Chat(
                 name=args.get("title", args.get("brief", name))[:80],
                 project_id=project_id,
@@ -341,9 +324,39 @@ async def pending_interaction(session, chat_id):
         default=0,
     )
     return next(
-        (row for row in requests if row.id not in exact and row.id > generic_after),
+        (row for row in requests if row.id not in exact and row.id > generic_after
+         and not json.loads(row.item_metadata or "{}").get("closed")),
         None,
     )
+
+
+def interaction_answer(pending, response):
+    """Translate the advertised choices into the same text the app submits."""
+    card = json.loads(pending.item_metadata or "{}")
+    if card.get("type") == "v2_tool_permission":
+        if "approved" not in response or "answer" in response or "choice_indices" in response:
+            raise McpError("invalid_arguments", "Relay the user's decision with approved true or false.")
+        return {"approved": response["approved"], "scope": "once"}
+    if card.get("type") != "ask_user":
+        raise McpError("invalid_arguments", "This interaction requires the Stimma app.")
+    if "approved" in response or ("choice_indices" in response) == ("answer" in response):
+        raise McpError("invalid_arguments", "Supply answer text or one choice index per question.")
+    if "answer" in response:
+        if not response["answer"].strip():
+            raise McpError("invalid_arguments", "Supply a nonempty answer.")
+        return {"answer": response["answer"]}
+    grouped = card.get("ask_questions")
+    questions = grouped or [{"options": card.get("ask_options")}]
+    if len(questions) != len(response["choice_indices"]):
+        raise McpError("invalid_arguments", "Supply one zero-based choice index per question in order.")
+    lines = []
+    for question, index in zip(questions, response["choice_indices"]):
+        options = question.get("options") or []
+        if index >= len(options):
+            raise McpError("invalid_arguments", "Choice index out of range. Use answer text for a free-form response.")
+        label = options[index]["label"]
+        lines.append(f"{question['question']}: {label}" if grouped else label)
+    return {"answer": "\n".join(lines)}
 
 
 async def run(caller, job_id, *, response=None, message=None):
@@ -543,7 +556,7 @@ async def get(caller, job_ref, after=0):
     db = get_database_registry().get_database(caller.profile_id)
     async with db.async_session_maker() as session:
         job = await session.get(McpOperation, job_id)
-        if not job or job.deleted_at:
+        if not job or job.deleted_at or job.client_id != caller.client_id:
             raise McpError("not_found", "Job is unavailable.")
         if (
             job.state in ("queued", "running", "input_required")
@@ -560,7 +573,7 @@ async def get(caller, job_ref, after=0):
             )
             await session.commit()
         output = envelope(caller, job)
-        if job.chat_id:
+        if job.chat_id and job.state != "control_changed" and job.operation in ("agent_start", "tools_run"):
             from .operations import present
 
             items = list(
@@ -613,8 +626,10 @@ async def get(caller, job_ref, after=0):
                 "control_changed",
             ):
                 output["state"] = "input_required"
+                ref = access.ref(caller, "interaction", pending.id)
                 output["interaction"] = {
-                    "ref": access.ref(caller, "interaction", pending.id),
+                    "ref": ref,
+                    "interaction_ref": ref,
                     "version": 1,
                     "request": present(
                         caller, json.loads(pending.item_metadata or "{}")
@@ -624,7 +639,7 @@ async def get(caller, job_ref, after=0):
 
 
 async def control(
-    caller, job_ref, version, key, message=None, interaction_ref=None, response=None
+    caller, job_ref, version, key, message=None, interaction_ref=None, response=None, references=None
 ):
     job_id = access.resolve(caller, job_ref, "job")
     args = {
@@ -633,6 +648,7 @@ async def control(
         "message": message,
         "interaction_ref": interaction_ref,
         "response": response,
+        **({"references": references} if references is not None else {}),
     }
     db = get_database_registry().get_database(caller.profile_id)
     async with lock_for(caller.profile_id):
@@ -641,7 +657,7 @@ async def control(
             if old:
                 return json.loads(old.result_json)
             job = await session.get(McpOperation, job_id)
-            if not job or job.deleted_at:
+            if not job or job.deleted_at or job.client_id != caller.client_id:
                 raise McpError("not_found", "Job is unavailable.")
             if job.controller_version != version or job.state in (
                 "control_changed",
@@ -653,7 +669,7 @@ async def control(
                     "The job changed since you last read it. Call jobs_get and use the new controller_version.",
                 )
             pending = await pending_interaction(session, job.chat_id)
-            if interaction_ref:
+            if interaction_ref is not None:
                 interaction_id = int(
                     access.resolve(caller, interaction_ref, "interaction")
                 )
@@ -662,6 +678,7 @@ async def control(
                         "control_changed",
                         "This question has already been answered or replaced.",
                     )
+                response = interaction_answer(pending, response)
             elif pending:
                 raise McpError(
                     "input_required", "This job is waiting on a question; answer it with interaction_respond first."
@@ -675,10 +692,9 @@ async def control(
                 else None
             )
             if inprocess:
-                from agent.v2.tool_permission_gate import _PENDING
+                from agent.v2.tool_permission_gate import is_pending_permission
 
-                future = _PENDING.get(inprocess)
-                if future is None or future.done():
+                if not is_pending_permission(inprocess):
                     raise McpError(
                         "control_changed",
                         "This question is no longer waiting for an answer.",
@@ -694,6 +710,9 @@ async def control(
                 )
             if message:
                 payload = json.loads(job.input_json)
+                payload["media_refs"], notes = await prepare_references(caller, session, references or [])
+                if notes:
+                    message += "\n" + notes
                 payload["_turn_start_after"] = await session.scalar(
                     select(func.coalesce(func.max(ChatItem.id), 0)).where(ChatItem.chat_id == job.chat_id)
                 )
@@ -724,26 +743,15 @@ async def control(
                     result_json=json.dumps(result),
                 )
             )
-            await session.commit()
             if inprocess:
-                from agent.v2.tool_permission_gate import resolve_pending_permission
+                from routes.chats import apply_human_response, HITLResponseRequest
 
-                if not resolve_pending_permission(inprocess, response):
-                    raise McpError(
-                        "execution_outcome_unknown",
-                        "The waiting execution is no longer available.",
-                    )
-                session.add(
-                    ChatItem(
-                        chat_id=job.chat_id,
-                        item_type="hitl_response",
-                        item_metadata=json.dumps(
-                            {**response, "_mcp_interaction_id": pending.id}
-                        ),
-                    )
-                )
-                await session.commit()
+                # The app commits the card response and our receipt together
+                # before waking the blocked call. A rejected card commits neither.
+                await apply_human_response(job.chat_id, HITLResponseRequest(
+                    **response, request_item_id=pending.id), session, wait=True)
             else:
+                await session.commit()
                 _revoked.discard(caller.key)
                 if response is not None and pending:
                     # Answer the exact request the caller was shown.
@@ -757,7 +765,7 @@ async def cancel(caller, job_ref):
     db = get_database_registry().get_database(caller.profile_id)
     async with db.async_session_maker() as session:
         job = await session.get(McpOperation, job_id)
-        if not job:
+        if not job or job.deleted_at or job.client_id != caller.client_id:
             raise McpError("not_found", "Job is unavailable.")
         if job.state == "control_changed":
             raise McpError("control_changed", "The user took over this chat in Stimma; you can no longer drive it.")
@@ -834,7 +842,7 @@ async def retry(caller, job_ref, key):
     db = get_database_registry().get_database(caller.profile_id)
     async with db.async_session_maker() as session:
         old = await session.get(McpOperation, access.resolve(caller, job_ref, "job"))
-        if not old or old.operation != "tools_run" or old.state != "failed":
+        if not old or old.deleted_at or old.client_id != caller.client_id or old.operation != "tools_run" or old.state != "failed":
             raise McpError(
                 "retry_unavailable",
                 "Only known failed tool items can be retried. Unknown outcomes need review.",

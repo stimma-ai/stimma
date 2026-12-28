@@ -3,10 +3,21 @@
 import asyncio
 import json
 from pathlib import Path
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from database import Asset, AssetRevision
 from .access import access, McpError
 from .workspace import media_row
+
+
+def sdk_for(session, chat, folder):
+    from agent.v2.code_runtime import StimmaSDK
+    from .jobs import check_execution
+
+    return StimmaSDK(
+        session=session, chat_id=chat.id, workspace_dir=folder,
+        project_workspace_dir=None, interrupt_checker=check_execution,
+        project_id=chat.project_id,
+    )
 
 
 async def build(caller, args, session, chat, folder):
@@ -75,17 +86,7 @@ async def build(caller, args, session, chat, folder):
         path.write_text(json.dumps(doc))
         return None, path
     if kind == "package":
-        from agent.v2.code_runtime import StimmaSDK
-        from .jobs import check_execution
-
-        sdk = StimmaSDK(
-            session=session,
-            chat_id=chat.id,
-            workspace_dir=folder,
-            project_workspace_dir=None,
-            interrupt_checker=check_execution,
-            project_id=chat.project_id,
-        )
+        sdk = sdk_for(session, chat, folder)
         draft = sdk.packages.new(args.get("title", "Package"))
         async with draft._builder as builder:
             if args.get("source_ref"):
@@ -128,20 +129,16 @@ async def build(caller, args, session, chat, folder):
             media, _ = await builder.save()
             return media.id, None
     if kind == "export":
-        from agent.v2.code_runtime import StimmaSDK
-        from .jobs import check_execution
-
         source = await media_row(caller, args["source_ref"], session)
         output = args["output_format"]
         path = folder / ("export." + output)
-        sdk = StimmaSDK(
-            session=session,
-            chat_id=chat.id,
-            workspace_dir=folder,
-            project_workspace_dir=None,
-            interrupt_checker=check_execution,
-            project_id=chat.project_id,
-        )
+        sdk = sdk_for(session, chat, folder)
+        if output == "print-pdf":
+            options = {k: args[k] for k in ("bleed", "crop_marks", "dpi") if k in args}
+            paths = await sdk.library.export(source.id, output, **options)
+            return None, Path(paths[0])
+        if "bleed" in args or "crop_marks" in args:
+            raise McpError("invalid_arguments", "Only print-pdf supports bleed and crop_marks.")
         if source.file_format == "stimmasprite.json":
             from sprite_export import (
                 load_sprite_source,
@@ -163,7 +160,7 @@ async def build(caller, args, session, chat, folder):
             elif output == "png":
                 await sdk.rasterize_layout(source.id, out=path, dpi=args.get("dpi"))
             else:
-                raise McpError("invalid_arguments", "Layouts export as html or png.")
+                raise McpError("invalid_arguments", "Layouts export as html, png or print-pdf.")
         elif source.file_format == "stimmapackage":
             bundle = Path(source.file_path)
             if output == "html":
@@ -225,6 +222,14 @@ async def file_source(caller, entry, session, folder):
 
 
 async def inspect(caller, args, session):
+    if args.get("action") == "print_help":
+        from .prints import print_help
+
+        return print_help(args.get("topic"))
+    if args.get("action") in ("video_help", "video_check"):
+        from .video import check
+
+        return await check(caller, args, session)
     if args.get("action") == "recipes":
         from packages.recipes import list_recipes
 
@@ -246,9 +251,12 @@ async def inspect(caller, args, session):
         "format": media.file_format,
     }
     if revision:
+        asset = await session.get(Asset, revision.asset_id)
         result.update(
             asset_ref=access.ref(caller, "asset", revision.asset_id),
             revision_ref=access.ref(caller, "revision", revision.id),
+            current_revision_ref=access.ref(caller, "revision", asset.current_revision_id),
+            title=asset.title,
         )
     if args.get("action") == "revisions":
         if not revision:
@@ -258,6 +266,7 @@ async def inspect(caller, args, session):
             .where(
                 AssetRevision.asset_id == revision.asset_id,
                 AssetRevision.deleted_at.is_(None),
+                or_(AssetRevision.autosave.is_(False), AssetRevision.id == asset.current_revision_id),
             )
             .order_by(AssetRevision.revision_number.desc())
         )
@@ -269,11 +278,35 @@ async def inspect(caller, args, session):
                     "media_ref": access.ref(caller, "media", r.primary_media_id),
                     "number": r.revision_number,
                     "note": r.note,
+                    "created_at": r.created_at.isoformat(),
+                    "parent_revision_ref": access.ref(caller, "revision", r.parent_revision_id) if r.parent_revision_id else None,
                 }
                 for r in versions
             ],
         }
-    if media.file_format in ("stimmaset.json", "stimmagrid.json"):
+    from elements.lineage import elements_used_by
+    from .operations import present
+
+    made_with = await elements_used_by(session, media.id)
+    if made_with:
+        result["made_with"] = present(caller, made_with)
+    if media.file_format == "stimmaelement" and revision:
+        from .elements import describe
+
+        result.update(await describe(caller, media, revision, session))
+    elif media.file_format == "stimmasheet.html":
+        from .sheets import describe
+
+        result.update(await describe(caller, media, revision, session))
+    elif media.file_format == "png":
+        from .prints import describe
+
+        result.update(await describe(caller, media, session))
+    elif media.file_format == "mp4":
+        from .video import describe
+
+        result.update(await describe(caller, media, session))
+    elif media.file_format in ("stimmaset.json", "stimmagrid.json"):
         from container_service import resolve_container_members
 
         content = json.loads(media.raw_metadata or "{}")
@@ -293,8 +326,7 @@ async def inspect(caller, args, session):
         )
         result["members"] = []
         if revision:
-            owner = await session.get(Asset, revision.asset_id)
-            result["title"] = owner.title if owner else result.get("title")
+            result["title"] = asset.title or result.get("title")
             for item in await resolve_container_members(
                 session, revision_id=revision.id
             ):

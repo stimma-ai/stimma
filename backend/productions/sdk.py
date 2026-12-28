@@ -409,18 +409,22 @@ class StimmaVideoAPI:
         tags: list[str] | None = None,
     ) -> VideoResult:
         """Run the program, render the video and save it with its program and takes."""
+        await self._require_on()
+        source, filename = _read_program(self._sdk, file)
+        async with self._db_lock:
+            state = await self._prepare(slots=slots, base=base, choose=choose)
+        timeline = await self._run(source, filename, state["slots"], state["edits"])
+        return await self._save_prepared(source, filename, state, timeline, title=title, tags=tags)
+
+    async def _save_prepared(self, source, filename, state, timeline, *, title, tags) -> VideoResult:
+        """Render and persist a checked timeline, including its editable source and take pins."""
         from agent.v2.draw_sdk import _write_bytes_confined
         from agent.v2.tools.library import save_workspace_file
         from productions import render
         from scalable_image_worker import close_confined_root, open_confined_root_fd, run_with_dup_fd, unlink_confined_path
 
-        await self._require_on()
-        source, filename = _read_program(self._sdk, file)
         session = self._sdk.session
-        async with self._db_lock:
-            state = await self._prepare(slots=slots, base=base, choose=choose)
         slots_now, edits = state["slots"], state["edits"]
-        timeline = await self._run(source, filename, slots_now, edits)
         B.drop_program_order(edits, timeline)
         await B.fill_text_images(timeline)
         used = B.used_take_media(timeline)

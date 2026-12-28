@@ -10,7 +10,7 @@ from urllib.parse import unquote
 from starlette.responses import FileResponse, JSONResponse
 from database_registry import get_database_registry
 from .access import access, Caller, McpError
-from .workspace import media_row
+from .workspace import live_project_id, media_row
 
 MAX_UPLOAD = 512 * 1024 * 1024
 # Agents run for hours; a link handed out at the start of a job should still
@@ -84,6 +84,7 @@ def upload_link(caller):
 HOW_TO_UPLOAD = (
     "POST the file body to upload_url, no key or headers needed beyond the filename: "
     "curl -X POST --data-binary @<file> -H 'X-Filename: <name.ext>' '<upload_url>'. "
+    "Add X-Stimma-Project-Ref with a project_ref to put a new asset in that project. "
     "For an edit or composite, add -H 'X-Stimma-Stage: true' to retain the upload without creating a library asset. "
     "Then call content_update with format file, source_ref set to the returned media_ref, source_refs naming the original library inputs, and a note. "
     "Add target_asset_ref and expected_current_revision to revise an existing asset. Without the stage header, uploads create a new asset immediately. "
@@ -116,6 +117,9 @@ async def _store_upload(caller, db, request):
     stage = request.headers.get("x-stimma-stage", "false").lower()
     if stage not in ("true", "false"):
         raise McpError("invalid_arguments", "X-Stimma-Stage must be true or false.")
+    project_ref = request.headers.get("x-stimma-project-ref")
+    if project_ref is not None and stage == "true":
+        raise McpError("invalid_arguments", "For a staged upload, set project_ref on content_update when saving.")
     from upload_service import UploadService, UploadError
 
     service = UploadService(caller.profile_id)
@@ -129,15 +133,22 @@ async def _store_upload(caller, db, request):
             raise McpError("upload_too_large", "Upload exceeds 512 MiB.")
         content.extend(chunk)
     access.require(caller)
-    media, _ = await service.upload_file(bytes(content), filename, materialize_asset=stage != "true")
+    async with db.async_session_maker() as session:
+        project_id = await live_project_id(caller, project_ref, session)
+    media, _ = await service.upload_file(bytes(content), filename, project_id=project_id, materialize_asset=stage != "true")
     async with db.async_session_maker() as session:
         from asset_service import create_asset_from_media
 
         asset = None if stage == "true" else await create_asset_from_media(session, media_id=media.id)
         await session.commit()
+        if asset and project_id is not None:
+            from project_service import broadcast_project_assets_changed
+            await broadcast_project_assets_changed(project_id, asset_ids=[asset.id], media_ids=[media.id], action="added")
         return JSONResponse(
             {
-                **({"asset_ref": access.ref(caller, "asset", asset.id)} if asset else {}),
+                **({"asset_ref": access.ref(caller, "asset", asset.id),
+                    "revision_ref": access.ref(caller, "revision", asset.current_revision_id)} if asset else {}),
+                **({"project_ref": project_ref} if project_id is not None else {}),
                 "media_ref": access.ref(caller, "media", media.id),
                 "sha256": media.file_hash,
             }
