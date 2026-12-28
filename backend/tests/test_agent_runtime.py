@@ -136,6 +136,18 @@ async def test_admission_refuses_calls_while_a_pause_is_open(db_session):
         assert not (workspace / "x.txt").exists()
         again = await dispatch.call(grant, "toolu_ask", "ask_user", {"question": "Which one?"})
         assert again.content == asked.content, "a retried pause call gets its receipt"
+
+        from agent_runtime import admission, answers
+        async with db_session() as session:
+            pause = await admission.open_pause(session, chat_id)
+            assert json.loads(pause.args_json)["question"] == "Which one?"
+            await answers.record(session, _Quiet(), await session.get(Chat, chat_id), pause, None,
+                                 {"answer": "The second one"})
+            await session.refresh(pause)
+            assert pause.state == "resolved" and pause.answer is None and pause.args_json == "{}"
+            result = await session.scalar(select(ChatItem.tool_result).where(
+                ChatItem.chat_id == chat_id, ChatItem.tool_call_id == "toolu_ask", ChatItem.item_type == "tool_result"))
+            assert "The second one" in result
     finally:
         grants.revoke_chat("default", chat_id)
 
@@ -688,6 +700,35 @@ async def test_a_crash_right_after_the_result_is_saved_keeps_its_receipt(db_sess
         retried = await dispatch.call(grant, "toolu_crash", "write_file", {"file_path": "crash.txt", "content": "one"})
         assert not retried.is_error and retried.summary() in results[0].tool_result
         assert (workspace / "crash.txt").read_text() == "changed by the user", "the retry didn't run it again"
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
+async def test_image_receipt_replays_snapshot_without_storing_pixels_or_rerunning(db_session):
+    from PIL import Image
+    from agent_runtime import dispatch
+    from agent_runtime.mcp.grants import grants
+
+    chat_id = await _chat(db_session)
+    workspace, grant = await _workspace_grant(chat_id)
+    args = {"path": "view.png"}
+    try:
+        Image.new("RGB", (64, 64), "red").save(workspace / "view.png")
+        first = await dispatch.call(grant, "toolu_view", "view_image", args)
+        image = next(block for block in first.content if block["type"] == "image")
+        job, results = await _job_and_result(db_session, chat_id, "toolu_view")
+        assert image["data"] not in job.receipt
+        assert json.loads(job.args_json) == {}
+        assert await dispatch.confirm_delivered(grant, "toolu_view", first.summary())
+        # A duplicate call must never re-open the mutable workspace source.
+        Image.new("RGB", (64, 64), "blue").save(workspace / "view.png")
+        again = await dispatch.call(grant, "toolu_view", "view_image", args)
+        assert again.delivered and again.content == first.content
+        Path(json.loads(results[0].tool_result)["path"]).unlink()
+        gone = await dispatch.call(grant, "toolu_view", "view_image", args)
+        assert gone.is_error and gone.delivered and "no longer available" in gone.summary()
+        saved, results = await _job_and_result(db_session, chat_id, "toolu_view")
+        assert len(results) == 1 and image["data"] not in saved.receipt
     finally:
         grants.revoke_chat("default", chat_id)
 

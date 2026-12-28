@@ -135,7 +135,8 @@ def check_blocklist(texts: list[str]) -> BlocklistResult:
     return BlocklistResult(blocked=False)
 
 
-def gather_texts_for_blocklist(
+async def gather_texts_for_blocklist(
+    session,
     media_item: MediaItem,
     title: str | None = None,
     description: str | None = None,
@@ -151,9 +152,12 @@ def gather_texts_for_blocklist(
         texts.append(media_item.extracted_prompt)
 
     # Extract prompts from generation_metadata (includes lineage_trace)
-    if hasattr(media_item, "generation_metadata") and media_item.generation_metadata:
+    metadata = getattr(media_item, "generation_metadata", None)
+    if metadata:
         try:
-            gen_meta = json.loads(media_item.generation_metadata) if isinstance(media_item.generation_metadata, str) else media_item.generation_metadata
+            from utils.lineage import decode_metadata, expand_lineage
+            gen_meta = decode_metadata(metadata)
+            await expand_lineage(session, {media_item.id: gen_meta})
             # Direct prompt on the item
             if gen_meta.get("prompt"):
                 texts.append(gen_meta["prompt"])

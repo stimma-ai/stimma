@@ -99,6 +99,27 @@ def receipt_from_result(name: str, result: str) -> Receipt:
     return Receipt.text(str(result), is_error=is_error)
 
 
+async def _replay(session, job, receipt: Receipt) -> Receipt:
+    """Only a resend needs pixels. The chat item owns the immutable snapshot."""
+    if not any(block.get("type") == "view_image" for block in receipt.content):
+        return receipt  # Includes older inline image receipts.
+    from sqlalchemy import select
+    from database import ChatItem
+
+    marker = await session.scalar(select(ChatItem.tool_result).where(
+        ChatItem.chat_id == job.chat_id, ChatItem.tool_call_id == job.tool_use_id,
+        ChatItem.item_type == "tool_result",
+    ).order_by(ChatItem.id.desc()).limit(1))
+    built = receipt_from_result(job.tool_name, marker) if marker else None
+    image = next((c for c in built.content if c.get("type") == "image"), None) if built else None
+    if image is None:
+        unavailable = Receipt.text("Image no longer available.", is_error=True)
+        unavailable.delivered = receipt.delivered
+        return unavailable
+    receipt.content = [image if c.get("type") == "view_image" else c for c in receipt.content]
+    return receipt
+
+
 def _with_active_jobs(receipt: Receipt, chat_id: int) -> Receipt:
     from agent.v2 import background as bg
 
@@ -198,7 +219,7 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
                     if receipt is None and running is not None:
                         pass  # waited for below, outside the lock
                     elif receipt is not None:
-                        return receipt
+                        return await _replay(session, existing, receipt)
                     else:
                         return Receipt.text("Error: This call was interrupted before it finished; check its effects "
                                             "before issuing it again.", is_error=True)
@@ -399,7 +420,12 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
             # In the transaction that saves the tool_result item: the receipt
             # and the chat's history never disagree, even across a crash.
             receipt, state, bg_id = _settle(name, result, grant.chat_id)
-            await ledger.write_receipt(session, job_id, receipt, state, bg_id=bg_id)
+            stored = receipt
+            if name == "view_image":
+                stored = Receipt([{"type": "view_image"} if c.get("type") == "image" else c
+                                  for c in receipt.content], is_error=receipt.is_error)
+            await ledger.write_receipt(session, job_id, stored, state, bg_id=bg_id,
+                                       clear_args=state == "done" and not approved)
             written.append(receipt)
 
         try:

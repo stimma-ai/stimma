@@ -1486,6 +1486,8 @@ async def get_generate_more_tools(
 
             # If not found or tool doesn't exist, search lineage_trace
             if not original_tool_id:
+                from utils.lineage import expand_lineage
+                await expand_lineage(session, {media_item.id: gen_meta})
                 lineage_trace = gen_meta.get("lineage_trace", [])
                 for entry in reversed(lineage_trace):
                     entry_task_type = entry.get("task_type")

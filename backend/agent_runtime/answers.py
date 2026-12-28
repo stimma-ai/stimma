@@ -52,15 +52,13 @@ async def record(session, ws_manager, chat, pause, request_item_id: Optional[int
         item = ChatItem(chat_id=chat.id, item_type="hitl_response", item_metadata=json.dumps(data))
         session.add(item)
         await session.flush()  # its id: a Stop before the approved call starts marks this card
-    pause.answer = json.dumps(response)
     starts_turn = True
     replaced = None
     if pause.kind == "ask_user":
         answer = response.get("answer")
         if answer is None and response.get("selected_media_ids"):
             answer = f"(selected media {response['selected_media_ids']})"
-        pause.state = "resolved"
-        pause.resolved_at = datetime.utcnow()
+        pause.resolve()
         result_text = f"The user answered: {answer or ''}"
         call_id = select(func.max(ChatItem.id)).where(
             ChatItem.chat_id == chat.id, ChatItem.item_type == "tool_call",
@@ -95,14 +93,14 @@ async def record(session, ws_manager, chat, pause, request_item_id: Optional[int
                 session.add(job)
             await session.flush()
             pause.job_id = job.id
+            pause.args_json = "{}"
             card = {"response_item_id": item.id} if item is not None else {}
             session.add(inputs.new(chat.id, "answer", f"answer-{pause.id}",
                                    {"pause_id": pause.id, "job_id": job.id, "approved": True, **card,
                                     **(carry or {})}))
         else:
             # Declining ends the run, as it always has.
-            pause.state = "resolved"
-            pause.resolved_at = datetime.utcnow()
+            pause.resolve()
             starts_turn = False
     await session.commit()
     if item is not None:
@@ -188,8 +186,7 @@ async def _run_approved_call(grant, input_row, *, in_history: bool = False) -> s
             receipt = Receipt.text("The approved call was interrupted before it finished; check its effects "
                                    "before issuing it again.", is_error=True)
         await session.refresh(job)
-        pause.state = "resolved"
-        pause.resolved_at = datetime.utcnow()
+        pause.resolve()
         await session.commit()
     if job.state == "cancelled" and run is None:
         if receipt.summary() == admission.STOPPED_TEXT:
@@ -219,8 +216,7 @@ async def mark_not_run(session, chat_id: int, job_ids: list[int]) -> list:
     pauses = (await session.execute(select(RuntimePause).where(
         RuntimePause.chat_id == chat_id, RuntimePause.job_id.in_(job_ids)))).scalars().all()
     for pause in pauses:
-        pause.state = "resolved"
-        pause.resolved_at = datetime.utcnow()
+        pause.resolve()
         answer = (await session.execute(select(RuntimeInput).where(
             RuntimeInput.chat_id == chat_id, RuntimeInput.input_uid == f"answer-{pause.id}"))).scalar_one_or_none()
         item_id = inputs.payload(answer).get("response_item_id") if answer is not None else None
@@ -388,8 +384,7 @@ async def _resume_delegate(grant, data: dict, *, in_history: bool = False) -> st
         await session.refresh(job)
         await session.refresh(pause)
         if pause.state == "claimed":
-            pause.state = "resolved"
-            pause.resolved_at = datetime.utcnow()
+            pause.resolve()
         await session.commit()
     if job.state == "cancelled" and run is None:
         if receipt.summary() == admission.STOPPED_TEXT:

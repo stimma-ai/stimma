@@ -30,6 +30,24 @@ from typing import Any, Optional
 # Bump only with a coordinated migration; consumers branch on this.
 GENERATION_METADATA_VERSION = 3
 
+# Preparation details are already recorded per slot in source_inputs. These
+# arrays, upload plumbing and retry counters have no reader after success.
+IMAGE_PREPARATION_KEYS = (
+    "_original_input_paths", "_original_input_hashes",
+    "_input_preprocessors", "_input_preprocessor_params", "_input_paint_layers",
+    "_input_extend_padding", "_input_extend_bg_colors", "_input_scales",
+    "_input_flips", "_input_crops",
+)
+
+EXECUTION_ONLY_KEYS = frozenset({
+    *IMAGE_PREPARATION_KEYS, "_disconnect_retries", "_media_sidecars", "_elements", "auto_marker_ids",
+})
+
+BATCH_KEYS = (
+    "_batch_output_title", "_batch_input_set_ids", "_batch_presentation_only",
+    "_batch_index", "_batch_pending_settlement",
+)
+
 # Keys that are generation INPUTS or transport/internal plumbing — they never
 # belong in the flat ``parameters`` dict that describes how the output was made.
 # Mirrors (and replaces) the per-branch ``internal_keys`` sets that used to drift.
@@ -39,7 +57,10 @@ INTERNAL_PARAM_KEYS = frozenset({
     "prompt_metadata",
     "prompt_program",
     "prompt_direct",
-    "auto_marker_ids",
+    *EXECUTION_ONLY_KEYS,
+    *BATCH_KEYS,
+    "_runtime_intent",
+    "_is_retry",
     "mask_image",
     "input_images",
     "input_videos",
@@ -47,9 +68,7 @@ INTERNAL_PARAM_KEYS = frozenset({
     "input_video_media_ids",
     "inspired_by_media_id",
     "_ephemeral_run_id",
-    "_media_sidecars",
     "_run_id",
-    "_elements",
 })
 
 # Top-level keys every canonical metadata dict carries (excludes the optional
@@ -105,6 +124,37 @@ def build_parameters(
     if extra:
         out.update({k: v for k, v in extra.items() if v is not None})
     return out
+
+
+_TOP_LEVEL_INPUTS = ("prompt", "negative_prompt", "prompt_metadata", "prompt_program", "prompt_direct")
+
+
+def result_inputs(meta: dict) -> dict:
+    """Only fields that came from a request can be projected back onto a job."""
+    params = meta.get("parameters")
+    return {
+        **(params if isinstance(params, dict) else {}),
+        **{k: meta[k] for k in _TOP_LEVEL_INPUTS if k in meta},
+    }
+
+
+def compact_job_parameters(request: dict, meta: dict) -> str:
+    """Reference identical request values on the result. Keep job-specific
+    values (including requested vs. actual seed/size) and settlement flags.
+    """
+    inputs = result_inputs(meta)
+    kept = {}
+    keys = []
+    for key, value in request.items():
+        if key in EXECUTION_ONLY_KEYS:
+            continue
+        if key in inputs and type(inputs[key]) is type(value) and inputs[key] == value:
+            keys.append(key)
+        else:
+            kept[key] = value
+    if keys:
+        kept["_result_keys"] = keys
+    return json.dumps(kept, separators=(",", ":"))
 
 
 def build_generation_metadata(

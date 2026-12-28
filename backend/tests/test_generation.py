@@ -910,6 +910,9 @@ class TestJobProcessing:
             # Verify metadata structure
             meta = json.loads(media.generation_metadata)
             assert meta["prompt"] == "media creation test"
+            stored = await session.get(GenerationJob, job_id)
+            assert "media creation test" not in stored.parameters
+            assert "prompt" not in json.loads(stored.parameters)
             assert meta["tool_id"] == "test:text-to-image:test-model"
             assert meta["task_type"] == "text-to-image"
 
@@ -919,6 +922,17 @@ class TestJobProcessing:
             assert asset is not None
             revision = await session.get(AssetRevision, asset.current_revision_id)
             assert revision.primary_media_id == media.id
+
+        # Job detail, polling, history and result lookup all recover the request.
+        status = await generation_client.get(f"/api/generate/jobs/status?ids={job_id}")
+        history = await generation_client.get("/api/generate/jobs")
+        by_media = await generation_client.get(f"/api/generate/api/media/{media.id}/generation-job")
+        listed = next(j for j in history.json()["jobs"] if j["id"] == job_id)
+        for payload in (job, status.json()[0], listed, by_media.json()):
+            parameters = json.loads(payload["parameters"])
+            assert parameters["prompt"] == "media creation test"
+            assert parameters["seed"] == 456
+            assert "generation_time" not in parameters
 
     async def test_failed_job_records_error(
         self,

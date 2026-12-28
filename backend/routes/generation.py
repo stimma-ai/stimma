@@ -3446,6 +3446,8 @@ async def get_job_statuses(
             return None
 
     # Return status for each job with full details for info/error modals
+    from generation_queue import projected_job_parameters
+    parameters = await projected_job_parameters(session, (j for j, _, _ in rows), (m for _, m, _ in rows))
     return [
         {
             "id": job.id,
@@ -3460,7 +3462,7 @@ async def get_job_statuses(
             ),
             "error": job.error,
             "model_name": job.model_name,
-            "parameters": job.parameters,
+            "parameters": parameters[job.id],
             "created_at": job.created_at.isoformat() if job.created_at else None,
             "expires_at": asset.expires_at.isoformat() if asset and asset.expires_at else None,
             # Transitional alias; the canonical deadline belongs to the Asset.
@@ -3645,7 +3647,7 @@ async def retry_generation_job(job_id: int, session: AsyncSession = Depends(get_
 async def get_media_generation_job(media_id: int, session: AsyncSession = Depends(get_db_session)):
     """Get the generation job that created this media item."""
     from database import Asset, GenerationJob
-    from generation_queue import generation_job_payload
+    from generation_queue import generation_job_detail
 
     # Find the generation job for this media item
     result = await session.execute(
@@ -3658,7 +3660,7 @@ async def get_media_generation_job(media_id: int, session: AsyncSession = Depend
     if not row:
         return None
 
-    return generation_job_payload(*row)
+    return await generation_job_detail(session, *row)
 
 
 # Helper functions for LoRA matching

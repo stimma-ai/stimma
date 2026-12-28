@@ -4,13 +4,14 @@
 normal library media untouched.
 """
 
+import json
 from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import delete, select
 
 from cleanup_service import CleanupService
-from database import MediaItem
+from database import Chat, GenerationJob, MediaItem, RuntimeIntent
 from flow_runtime.ephemeral import (
     current_ephemeral_run_id,
     ephemeral_run,
@@ -85,6 +86,44 @@ async def test_purge_ephemeral_run_hard_deletes_only_the_run(db_session, tmp_pat
         # don't leak the survivor into other module-scoped tests
         await session.execute(delete(MediaItem).where(MediaItem.id == keep_id))
         await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_purge_clears_terminal_jobs_without_media_and_protects_in_flight_work(db_session):
+    run = new_ephemeral_run_id()
+    other = new_ephemeral_run_id()
+    old = datetime.utcnow() - timedelta(hours=2)
+
+    def job(status, rid=run, **extra):
+        return GenerationJob(
+            status=status, generator_type="test", generator_name="test", model_name="test",
+            folder_path="", output_disposition="ephemeral", created_at=old,
+            parameters=json.dumps({"_ephemeral_run_id": rid, "prompt": "internal", **extra}),
+        )
+
+    async with db_session() as session:
+        active, finished, failure, orphan = job("processing"), job("completed"), job("failed"), job("completed", other)
+        protected = job("completed", _runtime_intent="pending-flow")
+        chat = Chat(name="Pending")
+        session.add_all([active, finished, failure, orphan, protected, chat])
+        await session.flush()
+        intent = RuntimeIntent(chat_id=chat.id, intent_id="pending-flow", state="submitted")
+        session.add(intent)
+        await session.commit()
+        ids = {j.id for j in (active, finished, failure, orphan, protected)}
+        assert await purge_ephemeral_run(session, run) == 0
+        assert set(await session.scalars(select(GenerationJob.id).where(GenerationJob.id.in_(ids)))) == {
+            active.id, orphan.id, protected.id,
+        }
+        await CleanupService().cleanup_ephemeral_media(session)
+        assert set(await session.scalars(select(GenerationJob.id).where(GenerationJob.id.in_(ids)))) == {
+            active.id, protected.id,
+        }
+        intent.state = "done"
+        active.status = "cancelled"
+        await session.commit()
+        await purge_ephemeral_run(session, run)
+        assert not list(await session.scalars(select(GenerationJob.id).where(GenerationJob.id.in_(ids))))
 
 
 @pytest.mark.asyncio

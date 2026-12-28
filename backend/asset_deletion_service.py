@@ -35,6 +35,7 @@ from delete_operations import (
     create_delete_operation,
     populate_delete_operation,
     prepare_asset_delete_queue,
+    tagged_result_media_id,
 )
 
 
@@ -316,6 +317,10 @@ async def _scrub_chat_asset_references(
         for field in ("item_metadata", "tool_args", "tool_result", "grid_layout"):
             raw = getattr(item, field)
             if not raw:
+                continue
+            # Tagged tool results identify Media, which can outlive the
+            # Asset. The Media scrub handles the tag if that output is purged.
+            if field == "tool_result" and tagged_result_media_id(raw) is not None:
                 continue
             try:
                 metadata = json.loads(raw)

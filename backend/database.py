@@ -667,6 +667,13 @@ class RuntimePause(Base):
 
     __table_args__ = {'sqlite_autoincrement': True}
 
+    def resolve(self):
+        """The card and any execution claim now own the question and answer."""
+        self.state = "resolved"
+        self.resolved_at = datetime.utcnow()
+        self.args_json = "{}"
+        self.answer = None
+
 
 class RuntimeInput(Base):
     """One input for a chat's actor: a message, steer, answer, notification or wake."""

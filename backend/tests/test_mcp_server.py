@@ -319,6 +319,14 @@ async def test_synchronous_create_receipt_is_atomic_and_retryable(mcp_http):
     assert not result.get("isError"), result
     assert body(result)["name"] == "MCP retry collection"
 
+    from database_registry import get_database_registry
+    from mcp_server.models import McpOperation
+    db = get_database_registry().get_database("default")
+    async with db.async_session_maker() as session:
+        stored = await session.scalar(select(McpOperation).where(
+            McpOperation.request_key.endswith(":collection-retry")))
+        assert stored.input_hash and stored.input_json == "{}"
+
 
 async def test_query_and_catalog_schema(mcp_http):
     await rpc(mcp_http, "access_open")
@@ -1252,6 +1260,13 @@ async def test_five_country_batch_retry_and_external_edit(mcp_http, monkeypatch,
     retry_item = retried["result"]["items"][0]
     assert (retry_item["label"], retry_item["original_index"]) == ("Japan", 2)
     assert retried["result"]["retry_of"] == result["job_ref"]
+    assert retried["progress"]["total"] == retried["progress"]["completed"] == 1
+    from database_registry import get_database_registry
+    from mcp_server.models import McpOperation
+    async with get_database_registry().get_database("default").async_session_maker() as session:
+        stored = await session.scalar(select(McpOperation).where(
+            McpOperation.request_key.endswith(":five-country-retry")))
+        assert stored.input_json == "{}"
     source = items[0]["output"]
     original = await mcp_http.get(body(await rpc(mcp_http, "media_export", {"ref": source["media_ref"]}))["download_url"])
     import io
@@ -1616,3 +1631,10 @@ async def test_tools_run_prompt_handling_applies_to_each_item_and_reports_choice
     output = result["result"]["items"][0]["output"]
     assert output["choices"] == {"outfit": "a nun's habit"} and output["draw_seed"] == 81723
     assert output["sent_prompt"] == "a nun in a cloister"
+
+    # Takeover changes state after the request payload has been retired.
+    from mcp_server import jobs
+    await jobs.takeover("default", int(access.resolve(caller, result["chat_ref"], "chat")))
+    taken = await wait_job(mcp_http, result)
+    assert taken["state"] == "control_changed"
+    assert taken["progress"]["total"] == taken["progress"]["completed"] == 2

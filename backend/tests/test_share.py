@@ -293,6 +293,21 @@ def test_webp_exif_is_stripped(root):
 
 # Payload builders ─────────────────────────────────────────────────────────────
 
+async def test_share_checks_prompts_from_compact_history(db_session, root):
+    from utils.lineage import build_inherited_lineage_trace
+
+    async with db_session() as session:
+        source = await _media(session, root / "source.png", generation_metadata=json.dumps({
+            "prompt": "source prompt", "negative_prompt": "source negative",
+        }))
+        edit = await _media(session, root / "edited.png", generation_metadata=json.dumps({
+            "lineage_trace": build_inherited_lineage_trace(source), "prompt": "edit prompt",
+        }))
+        texts, _ = await share_route._moderation_texts(session, edit, "image", None, None)
+        assert {"source prompt", "source negative", "edit prompt"} <= set(texts)
+        assert "source prompt" not in edit.generation_metadata
+
+
 async def test_image_payload_strips_metadata(db_session, root):
     path = root / "image" / "render.png"
     _png_with_secrets(path, str(root))

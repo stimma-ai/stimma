@@ -392,7 +392,7 @@ async def _moderation_texts(
         return await _gather_composite_moderation_data(session, media_item, media_type, title, description)
     if media_type == "layout":
         return await _gather_layout_moderation_data(media_item, title, description)
-    texts = gather_texts_for_blocklist(media_item, title, description)
+    texts = await gather_texts_for_blocklist(session, media_item, title, description)
     if media_type == "text":
         texts.append(_markdown_text(media_item))
     return texts, []

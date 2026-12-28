@@ -3,7 +3,7 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dependencies import get_db_session
@@ -81,7 +81,13 @@ async def dismiss_chain_run_endpoint(
     # A live in-flight task records its own cancelled chain_executed /
     # pipeline-settle outcome from its CancelledError handler.
     cancel_chain_run(chain_run_id, get_current_profile())
-    run.deleted_at = datetime.utcnow()
+    # Keep the row's identity so a late worker cannot target a reused id.
+    # Explicitly overwrite even fields that were empty before cancellation.
+    await session.execute(
+        update(PostProcessingChainRun).where(PostProcessingChainRun.id == chain_run_id)
+        .values(deleted_at=datetime.utcnow(), chain="[]", step_results=None, error=None,
+                last_good_media_id=None, final_media_id=None)
+    )
     await session.commit()
 
     from telemetry import get_telemetry_client

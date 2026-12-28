@@ -3,6 +3,7 @@ media-type validation, pause-on-failure, and Retry."""
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,24 +68,8 @@ async def _wait_for_run(session_factory, run_id: int, statuses=("completed", "pa
     raise TimeoutError(f"Chain run {run_id} did not reach {statuses} in {timeout}s (status={run.status if run else 'missing'})")
 
 
-async def _wait_for_job_result_media(session_factory, job_id: int, expected_media_id: int, timeout=15.0):
-    # The base job is repointed at the chain's final media AFTER the run flips to
-    # "completed" (see executor._finalize_base_job), in a separate commit. Poll for
-    # that follow-up write instead of racing it.
-    deadline = asyncio.get_event_loop().time() + timeout
-    refreshed = None
-    while asyncio.get_event_loop().time() < deadline:
-        async with session_factory() as session:
-            result = await session.execute(select(GenerationJob).where(GenerationJob.id == job_id))
-            refreshed = result.scalar_one()
-        if refreshed.result_media_id == expected_media_id:
-            return refreshed
-        await asyncio.sleep(0.05)
-    return refreshed
-
-
 class TestChainExecutorFilters:
-    async def test_filter_chain_runs_to_completion(self, generation_app, generation_db_session, mock_ws, tmp_path):
+    async def test_filter_chain_runs_to_completion(self, generation_app, generation_client, generation_db_session, mock_ws, tmp_path):
         base = await _make_base_media(generation_db_session, tmp_path, "chain_base.png")
 
         steps = [
@@ -143,9 +128,12 @@ class TestChainExecutorFilters:
         assert "image-editor" not in (final.generation_metadata or "")
         assert meta.get("tool_id") == "builtin:filter"
         assert meta["parameters"].get("filter") == "mono"
-        # The trace inherits the input's history: base, then the intermediate.
-        trace_ids = [e.get("media_id") for e in meta["lineage_trace"]]
-        assert trace_ids == [base.id, intermediate_id]
+        # Only the direct parent is stored. Readers still see the whole chain.
+        assert [e["media_id"] for e in meta["lineage_trace"]] == [intermediate_id]
+        detail = await generation_client.get(f"/api/media/{final.id}")
+        assert detail.status_code == 200, detail.text
+        history = json.loads(detail.json()["generation_metadata"])["lineage_trace"]
+        assert [e["media_id"] for e in history] == [base.id, intermediate_id]
 
     async def test_final_media_generation_time_includes_full_chain(self, generation_app, generation_db_session, mock_ws, tmp_path):
         # The result-tile duration must reflect base generation + every
@@ -220,8 +208,8 @@ class TestChainExecutorFilters:
         assert run.status == "completed"
         assert run.final_media_id != base.id
 
-        refreshed = await _wait_for_job_result_media(generation_db_session, job_id, run.final_media_id)
-        assert refreshed.result_media_id == run.final_media_id
+        async with generation_db_session() as session:
+            assert (await session.get(GenerationJob, job_id)).result_media_id == run.final_media_id
 
     async def test_incompatible_step_is_skipped_not_failed(self, generation_app, generation_db_session, mock_ws, tmp_path):
         base = await _make_base_media(generation_db_session, tmp_path, "chain_skip.png")
@@ -340,6 +328,98 @@ class TestChainExecutorFilters:
 
         resp = await generation_client.post(f"/api/postprocessing/runs/{run_id}/retry")
         assert resp.status_code == 409
+
+    async def test_late_progress_cannot_restore_a_deleted_step(self, generation_db_session, tmp_path):
+        from database_registry import get_database_registry
+        from delete_operations import _scrub_postprocessing_chain_runs
+        from postprocessing.executor import _save_progress
+
+        db = get_database_registry().get_database("default")
+        base = await _make_base_media(generation_db_session, tmp_path, "base.png")
+        middle = await _make_base_media(generation_db_session, tmp_path, "middle.png", (48, 32))
+        final = await _make_base_media(generation_db_session, tmp_path, "final.png", (24, 16))
+        stale = [{"status": "done", "media_id": middle.id}, {"status": "running"}]
+        async with generation_db_session() as session:
+            run = PostProcessingChainRun(
+                job_id=9010, base_media_id=base.id, last_good_media_id=middle.id,
+                chain="[{},{}]", step_count=2, step_index=1, step_results=json.dumps(stale),
+            )
+            session.add(run)
+            await session.flush()
+            await _scrub_postprocessing_chain_runs(session, {middle.id})
+            await session.delete(middle)
+            await session.commit()
+
+        await _save_progress(db, run, 1, stale, "running", middle.id)
+        async with generation_db_session() as session:
+            saved = await session.get(PostProcessingChainRun, run.id)
+            assert saved.last_good_media_id is None
+            assert json.loads(saved.step_results)[0] == {"status": "done", "deleted": True}
+
+        stale[1] = {"status": "done", "media_id": final.id}
+        await _save_progress(db, run, 2, stale, "completed", final.id)
+        async with generation_db_session() as session:
+            saved = await session.get(PostProcessingChainRun, run.id)
+            assert saved.final_media_id == saved.last_good_media_id == final.id
+            assert json.loads(saved.step_results) == [{"status": "done", "deleted": True}, stale[1]]
+
+    async def test_deleted_base_cannot_start_a_chain_or_overwrite_a_new_run(
+        self, generation_db_session, monkeypatch, tmp_path,
+    ):
+        from database_registry import get_database_registry
+        from delete_operations import _scrub_postprocessing_chain_runs
+        from postprocessing import executor
+
+        monkeypatch.setattr(executor, "_spawn", lambda *args: None)
+        base = await _make_base_media(generation_db_session, tmp_path, "base.png")
+        kept = await _make_base_media(generation_db_session, tmp_path, "kept.png", (40, 20))
+        async with generation_db_session() as session:
+            old = PostProcessingChainRun(job_id=9000, base_media_id=base.id, chain="[{}]", step_count=1)
+            session.add(old)
+            await session.flush()
+            await _scrub_postprocessing_chain_runs(session, {base.id})
+            await session.delete(base)
+            await session.commit()
+            # Chain IDs, unlike Media IDs, may be reused by SQLite.
+            session.add(PostProcessingChainRun(id=old.id, job_id=9001, base_media_id=kept.id,
+                                               chain="[{}]", step_count=1))
+            await session.commit()
+
+        db = get_database_registry().get_database("default")
+        assert not await executor._save_progress(db, old, 0, [{"status": "failed"}], "paused", base.id)
+        assert await start_chain_for_job(_fake_job(), base.id, [{}], "default", None) is None
+        # A delayed task may not even have loaded its first step yet.
+        from unittest.mock import AsyncMock
+        dispatch = AsyncMock(return_value=kept.id)
+        monkeypatch.setattr(executor, "_run_tool_step", dispatch)
+        await executor._run_chain(old.id, "default", None, None, old.created_at)
+        dispatch.assert_not_awaited()
+
+    async def test_dismiss_discards_retry_data_even_if_progress_arrives_late(
+        self, generation_app, generation_client, generation_db_session,
+    ):
+        from database_registry import get_database_registry
+        from postprocessing.executor import _save_progress
+
+        async with generation_db_session() as session:
+            run = PostProcessingChainRun(
+                job_id=9000, base_media_id=9001, last_good_media_id=9002,
+                chain='[{"prompt":"discard"}]', step_count=1, status="paused",
+                step_results='[{"error":"discard"}]', error="discard",
+            )
+            session.add(run)
+            await session.commit()
+
+        url = f"/api/postprocessing/runs/{run.id}"
+        assert (await generation_client.delete(url)).status_code == 200
+        await _save_progress(get_database_registry().get_database("default"), run, 0,
+                             [{"error": "late"}], "paused", 9002, error="late")
+        assert (await generation_client.get(url)).status_code == 404
+        async with generation_db_session() as session:
+            saved = await session.get(PostProcessingChainRun, run.id)
+            assert saved.deleted_at and saved.chain == "[]"
+            assert saved.step_results is None and saved.error is None
+            assert saved.last_good_media_id is None
 
     async def test_runs_listing_endpoint(self, generation_app, generation_client, generation_db_session, mock_ws, tmp_path):
         resp = await generation_client.get("/api/postprocessing/runs?status=paused,running")
@@ -636,8 +716,8 @@ async def test_chain_tasks_are_keyed_by_profile():
     original = executor._run_chain
     executor._run_chain = fake_run
     try:
-        executor._spawn(7, "p1", None, None)
-        executor._spawn(7, "p2", None, None)
+        executor._spawn(7, "p1", None, None, datetime.utcnow())
+        executor._spawn(7, "p2", None, None, datetime.utcnow())
         assert executor.cancel_chain_run(7, "p1") is True
         await asyncio.sleep(0)
         await asyncio.sleep(0)
