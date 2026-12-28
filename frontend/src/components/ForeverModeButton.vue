@@ -115,6 +115,7 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import { useLightDismiss } from '../composables/useLightDismiss'
+import { FOREVER_CONCURRENCY_AUTO } from '../composables/useGenerationPreferences'
 
 interface Props {
   isActive: boolean
@@ -149,6 +150,7 @@ watch(() => props.idleLimit, (newVal) => {
 
 const concurrencyOptions = computed(() => {
   const options = [
+    { label: 'Auto', value: FOREVER_CONCURRENCY_AUTO },
     { label: 'Unlimited', value: 0 },
   ]
   for (let i = 1; i <= 10; i++) {
