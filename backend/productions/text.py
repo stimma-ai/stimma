@@ -61,6 +61,8 @@ def text_key(item: dict, width: int, height: int) -> str:
         spec["look"] = item["look"]
     if item.get("lit"):
         spec["lit"] = True
+    if item.get("even"):
+        spec["even"] = True
     return hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
 
 
@@ -207,6 +209,25 @@ def wrap_lines(text: str, name: str, size: int, max_width: float) -> list[str]:
     return lines
 
 
+def even_lines(text: str, name: str, size: int, max_width: float) -> list[str]:
+    """The same number of lines, as alike in length as they can be: no last word alone on its line."""
+    lines: list[str] = []
+    for paragraph in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        best = wrap_lines(paragraph, name, size, max_width)
+        if len(best) > 1:
+            low, high = max_width / len(best) * 0.8, max_width
+            while high - low > size * 0.1:
+                middle = (low + high) / 2
+                trial = wrap_lines(paragraph, name, size, middle)
+                # Narrower than its longest word, a line would break inside it.
+                if len(trial) == len(best) and " ".join(trial).split() == paragraph.split():
+                    best, high = trial, middle
+                else:
+                    low = middle
+        lines += best
+    return lines
+
+
 def _rgb(color: str) -> tuple[int, int, int]:
     s = (color or "#FFFFFF").lstrip("#")
     if len(s) == 3:
@@ -227,7 +248,7 @@ def _layout(item: dict, width: int, height: int):
     align = item.get("align") or "center"
     margin = MARGIN_X * width
     max_width = max(size, width - 2 * margin)
-    lines = wrap_lines(item.get("text") or "", name, size, max_width)
+    lines = (even_lines if item.get("even") else wrap_lines)(item.get("text") or "", name, size, max_width)
     line_h = size * LINE_HEIGHT
     widths = [_width(line, name, size) for line in lines]
     block_w = max(widths or [0.0])

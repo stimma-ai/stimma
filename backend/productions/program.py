@@ -87,7 +87,8 @@ _KIND_NAMES = {
 #   3  sound that adds up to more than full scale is held just under it instead of clipping; a trimmed shot
 #      that plays its take whole keeps its length on a take of another length; sound and words written
 #      at a fixed time stay with the shot they start in when a shot is trimmed; a picture that fills
-#      another shape is cut around the faces in it; dark words have a light glow for a shadow; music in several stretches stays put when shots move
+#      another shape is cut around the faces in it; dark words have a light glow for a shadow; music in several stretches stays put when shots move;
+#      wrapped words are spread evenly over their lines
 RULES = 3
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
@@ -1161,6 +1162,8 @@ class Production:
              "edited": edited, "base": base, "line": line, "ov": ov}
         if self._rules >= 3 and look == "shadow" and _is_dark(color):
             d["lit"] = True  # a dark shadow under dark words only smears them
+        if self._rules >= 3:
+            d["even"] = True
         self._items["text"].append(d)
         self._decl.append(d)
         return Item(d)

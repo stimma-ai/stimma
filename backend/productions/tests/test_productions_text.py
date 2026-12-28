@@ -94,3 +94,16 @@ def test_looks_change_the_picture_and_only_when_asked_for():
     assert box.getpixel(edge) == (12, 12, 14, 255) and dark.getpixel(edge) == (255, 255, 255, 255)
     outline = render_text_image({**plain, "look": "outline"}, 640, 360)
     assert outline.getbbox()[0] < render_text_image({**plain, "look": "shadow"}, 640, 360).getbbox()[0] + 6
+
+
+def test_wrapped_words_leave_none_alone():
+    from productions.text import DEFAULT_FONT, even_lines, wrap_lines
+
+    words = "Neighbors share the harvest in the shade of the old apple tree."
+    greedy = wrap_lines(words, DEFAULT_FONT, 37, 1056)
+    even = even_lines(words, DEFAULT_FONT, 37, 1056)
+    assert greedy[-1] == "tree." and len(even) == len(greedy) == 2 and len(even[1].split()) > 3
+    assert " ".join(even) == words
+    # What fits stays on its line, own line breaks stay, and a long word is not cut for it.
+    assert even_lines("Short\nand sweet", DEFAULT_FONT, 37, 1056) == ["Short", "and sweet"]
+    assert even_lines("Slow Donaudampfschifffahrt", DEFAULT_FONT, 60, 760)[-1] == "Donaudampfschifffahrt"
