@@ -6625,10 +6625,6 @@ function extractMediaBatchConstantInputs(parameters: Record<string, any>, batchF
 // Forever mode
 async function startForeverMode(concurrency: number) {
   if (!tool.value) return
-  if (concurrency === FOREVER_CONCURRENCY_AUTO) {
-    await refreshProviderMaxConcurrent()
-    if (!tool.value) return
-  }
   concurrency = resolveForeverConcurrency(concurrency)
   if (uiState.value.generateForeverMode) {
     await stopForeverMode()
