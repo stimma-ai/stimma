@@ -2,13 +2,14 @@
   <div class="space-y-1.5" data-testid="production-window">
     <div class="flex min-h-6 items-center justify-between gap-2 text-xs">
       <span class="font-semibold text-content">Part of the {{ item.kind === 'audio' ? 'recording' : 'clip' }}</span>
-      <span class="font-mono tabular-nums text-content-tertiary">{{ now.from.toFixed(1) }}–{{ now.to.toFixed(1) }} of {{ formatSeconds(length) }}</span>
+      <span class="font-mono tabular-nums text-content-tertiary">{{ hoverAt != null && !drag ? formatSeconds(hoverAt) : `${now.from.toFixed(1)}–${now.to.toFixed(1)} of ${formatSeconds(length)}` }}</span>
     </div>
-    <div ref="trackRef" class="relative touch-none select-none overflow-hidden rounded-md bg-matte" :style="{ height: H + 'px' }" @pointerdown="onTrack">
+    <div ref="trackRef" class="relative touch-none select-none overflow-hidden rounded-md bg-matte" :style="{ height: H + 'px' }" @pointerdown="onTrack" @pointermove="onHover" @pointerleave="offHover">
       <div v-if="item.kind === 'clip'" class="pointer-events-none absolute inset-0 flex" aria-hidden="true"><i v-for="(tile, i) in tiles" :key="i" class="h-full flex-none" :style="tile" /></div>
       <svg v-if="outline" class="pointer-events-none absolute inset-x-0 bottom-0 w-full" :class="item.kind === 'clip' ? 'bg-black/45 text-white/85' : 'text-accent/70'" :style="{ height: (item.kind === 'clip' ? 16 : H) + 'px' }" viewBox="0 0 400 20" preserveAspectRatio="none" aria-hidden="true"><path :d="outline" fill="currentColor" /></svg>
       <i class="pointer-events-none absolute inset-y-0 left-0 bg-matte/70" :style="{ width: pct(now.from) }" />
       <i class="pointer-events-none absolute inset-y-0 right-0 bg-matte/70" :style="{ width: pct(length - now.to) }" />
+      <i v-if="hoverAt != null && !drag" class="pointer-events-none absolute inset-y-0 z-10 w-px bg-content" :style="{ left: pct(hoverAt) }" />
       <!-- Slide it to play another part, for as long. -->
       <div
         class="absolute inset-y-0 rounded-md border-2 border-selection focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
@@ -60,7 +61,7 @@ onMounted(() => {
   observer = new ResizeObserver(() => { if (el.clientWidth) width.value = el.clientWidth })
   observer.observe(el)
 })
-onBeforeUnmount(() => { observer?.disconnect(); if (drag.value) editor.player.value?.setPreview(null) })
+onBeforeUnmount(() => { observer?.disconnect(); if (drag.value || hoverAt.value != null) editor.player.value?.setPreview(null) })
 
 const length = computed(() => Math.max(0.1, props.item.media_duration || props.item.src_out))
 const drag = shallowRef<{ from: number; to: number } | null>(null)
@@ -114,6 +115,7 @@ function start(e: PointerEvent, what: 'move' | 'start' | 'end') {
   const fps = editor.state.timeline?.fps || 24
   const x0 = e.clientX
   editor.player.value?.pause()
+  hoverAt.value = null
   el.setPointerCapture?.(e.pointerId)
   let edits: Record<string, unknown> | null = null
   const move = (ev: PointerEvent) => {
@@ -142,6 +144,18 @@ function start(e: PointerEvent, what: 'move' | 'start' | 'end') {
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', done)
   el.addEventListener('pointercancel', done)
+}
+/** Moving along the clip shows its moments, large, before anything is changed. */
+const hoverAt = ref<number | null>(null)
+function onHover(e: PointerEvent) {
+  if (e.buttons || drag.value || editor.state.playing || props.item.kind !== 'clip' || e.pointerType !== 'mouse' || !trackRef.value) return
+  hoverAt.value = clamp(((e.clientX - trackRef.value.getBoundingClientRect().left) / width.value) * length.value, 0, length.value - 0.02)
+  editor.player.value?.setPreview({ id: props.item.id, src: hoverAt.value })
+}
+function offHover() {
+  if (hoverAt.value == null) return
+  hoverAt.value = null
+  if (!drag.value) editor.player.value?.setPreview(null)
 }
 /** A press beside the frame brings it there. */
 function onTrack(e: PointerEvent) {

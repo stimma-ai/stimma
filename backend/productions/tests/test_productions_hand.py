@@ -528,9 +528,12 @@ async def test_music_runs_to_the_end_and_goes_down_under_a_voice():
     tl = await voiced(body)
     sound = [i for i in items(tl).values() if i["slot"] == "m"]
     assert [(i["id"], round(i["start"], 1), i["label"]) for i in sound] == [
-        ("music", 0.0, "Bossa"), ("music~2", 5.2, "Bossa"), ("music~3", 10.4, "Bossa")]
-    assert round(sound[-1]["start"] + sound[-1]["duration"], 2) == tl["duration"] == 12.0
-    assert sound[0]["gain_db"] == -8.0 and sound[1]["fade_out"] == 0.8
+        ("music", 0.0, "Bossa"), ("music~2", 5.2, "Bossa")]
+    # All but a second of the video: it ends there rather than starting over for a moment.
+    nearly = await voiced('p.shot("a", "x")\np.shot("b", "x", last=3)\np.music("music", "m")')
+    assert [i["id"] for i in items(nearly).values() if i["slot"] == "m"] == ["music"]
+    assert tl["duration"] == 12.0 and tl["duration"] - sound[-1]["start"] - sound[-1]["duration"] < 1.5
+    assert sound[0]["gain_db"] == -8.0 and sound[0]["fade_out"] == 0.8 and sound[1]["fade_out"] == 1.5
     assert {(e["t"], e["db"]) for e in sound[0]["envelope"]} == {(3.7, 0.0), (4.0, -10.0), (9.0, -10.0), (9.5, 0.0)}
     # A shot taken out by hand: the music still ends with the video, and can be turned or taken out itself.
     short = await voiced(body, {"overrides": {"c": {"hidden": True}, "music": {"gain_db": -3}}})

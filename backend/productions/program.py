@@ -101,6 +101,7 @@ MIN_TEXT = 0.2
 VOICE_AIR = 0.6
 SLOWEST = 0.8
 MUSIC_LAP = 0.8
+MUSIC_LEAST = 4.0
 # A shot whose own sound comes out louder than this (LUFS) is taken for somebody speaking.
 SPEAKING = -26.0
 # Limits of the hand edits that take a number.
@@ -1217,6 +1218,16 @@ class Production:
                 if t + (b - a) >= end - 0.05:
                     break
                 t, n = t + step, n + 1
+            # A second of the song again at the very end is worse than a second of quiet, and a short
+            # stretch of it than an earlier change-over.
+            if len(pieces) > 1 and pieces[-1][1] < MUSIC_LEAST:
+                before, length = pieces[-2][0], pieces[-1][1]
+                if end - (before + pieces[-2][1]) <= 1.5:
+                    pieces.pop()
+                elif pieces[-2][1] > 2 * MUSIC_LEAST:
+                    more = MUSIC_LEAST - length
+                    pieces[-2] = (before, pieces[-2][1] - more)
+                    pieces[-1] = (pieces[-1][0] - more, MUSIC_LEAST)
             for n, (t, length) in enumerate(pieces):
                 first, last = n == 0, n == len(pieces) - 1
                 name = m["id"] if first else f"{m['id']}~{n + 1}"

@@ -309,7 +309,7 @@ const LAP = 0.8
 export function repeatsToEnd(doc: Timeline | null | undefined, item: TimelineItem | null | undefined): number {
   if (!doc || item?.kind !== 'audio' || item.duration < 3) return 0
   const left = doc.duration - item.start - item.duration
-  return left < 0.5 ? 0 : Math.min(40, Math.ceil(left / (item.duration - LAP)))
+  return left < 1.5 ? 0 : Math.min(40, Math.ceil(left / (item.duration - LAP)))
 }
 
 /** The sound played again and again to the end of the video, each time faded over from the one before; the last fades out. */
