@@ -2782,7 +2782,7 @@ async def delete_chat_item(
     removed = await admission.close_deleted(session, item.chat_id, [item])
     await session.delete(item)
     await session.commit()
-    await chat_tasks.removed_pause(session, item.chat_id, removed)
+    await chat_tasks.removed_pause(session, item.chat_id, removed, items=[item])
 
     return {"success": True}
 
@@ -2882,7 +2882,7 @@ async def delete_items_from_here(
     dropped_steers = await runtime_inputs.drop_from(session, chat_id, item_id, earliest_created_at)
 
     await session.commit()
-    await chat_tasks.removed_pause(session, chat_id, removed)
+    await chat_tasks.removed_pause(session, chat_id, removed, items=doomed)
     queue_items = await runtime_inputs.queue_snapshot(session, chat_id)
     queue_version = runtime_inputs.bump_queue_version(chat_id)
 
@@ -3273,7 +3273,11 @@ async def apply_human_response(
                     "chat_id": chat_id,
                     "item": resp_item.to_dict(),
                 })
-                # Both decisions resume the parked call. When it belongs to a turn,
+                if not approved and chat.parent_chat_id:
+                    from agent_runtime import chat_tasks
+                    if await chat_tasks.removed_pause(session, chat_id, None, "Permission declined.", items=[hitl_item]):
+                        return {"success": True}
+                # Other decisions resume the parked call. When it belongs to a turn,
                 # restore the running controls before releasing it, so a fast
                 # completion cannot be followed by a stale agent_started event that
                 # leaves the UI running forever. A call parked by background work

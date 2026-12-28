@@ -289,16 +289,18 @@ async def _has_work(session, chat_id):
 
 async def background_stopped(session, chat_id, row):
     """A stopped generation saves its receipt without waking the chat that ran it."""
-    task = await current(session, chat_id)
-    if not task or task.status != "waiting_for_children":
+    chat = await session.get(Chat, chat_id)
+    if not chat or not chat.parent_chat_id:
         return
     # This receipt stays in the transcript. Don't leave a queued turn that
     # would keep the next cancellation waiting or fire on a server restart.
     row.state = "dropped"
+    task = await current(session, chat_id)
+    if not task or task.status != "waiting_for_children":
+        return
     if await _has_work(session, chat_id) or any(r.id != row.id for r in await inputs.queued(session, chat_id)):
         return
-    await _finish(session, await session.get(Chat, chat_id), task, "cancelled",
-                  {"summary": "The user stopped background work."})
+    await _finish(session, chat, task, "cancelled", {"summary": "The user stopped background work."})
 
 
 async def _settle(session, chat, task, *, error=None, recovering=False):
@@ -360,16 +362,21 @@ async def turn_over(actor, turn):
                     await _settle(session, chat, task, error=error.message if error else None)
 
 
-async def removed_pause(session, chat_id, pause_id, reason="The pending request was deleted."):
+async def removed_pause(session, chat_id, pause_id, reason="The pending request was deleted.", *, items=()):
+    from agent.v2.tool_permission_gate import pending_card
     from . import chats
-    if pause_id is None:
-        return
+
+    card = next((item for item in items if item.chat_id == chat_id and pending_card(item)), None)
+    if pause_id is None and card is None:
+        return False
     task = await current(session, chat_id)
-    if task and task.pause_id in (None, pause_id):
-        await chats.actor(chat_id).stop(keep_generating=False, assignment_id=task.id,
-                                        cancel_reason=reason, stop_marker=False)
-        return True
-    return False
+    if not task or task.pause_id not in (None, pause_id):
+        return False
+    if card and (card.id <= task.start_item_id or card.created_at < task.created_at):
+        return False  # A late answer to an older card must not stop a later assignment.
+    await chats.actor(chat_id).stop(keep_generating=False, assignment_id=task.id,
+                                    cancel_reason=reason, stop_marker=False)
+    return True
 
 
 async def stop_before_clear(session, chat_id):

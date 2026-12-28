@@ -69,6 +69,19 @@ def is_pending_permission(request_id: str) -> bool:
     return fut is not None and not fut.done()
 
 
+def pending_card(item: ChatItem) -> bool:
+    """A live request parked inside code, scoped to the card's original chat."""
+    if item.item_type != "hitl_request":
+        return False
+    try:
+        args = json.loads(item.item_metadata or "{}").get("v2_tool_args") or {}
+        request_id = args.get("_inprocess_request_id")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return (isinstance(request_id, str) and request_id.startswith(_request_id(item.chat_id, ""))
+            and is_pending_permission(request_id))
+
+
 def waiting_for_permission(chat_id: int) -> bool:
     prefix = _request_id(chat_id, "")
     return any(key.startswith(prefix) and not future.done() for key, future in _PENDING.items())
