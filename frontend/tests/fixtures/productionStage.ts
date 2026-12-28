@@ -15,6 +15,7 @@ const height = ref(700)
 const generation = ref(0)
 const referred: unknown[] = []
 const saved: unknown[] = []
+const showAfter = ref(80)
 const revision = (id: number, mediaId: number) => ({
   id, media_id: mediaId, media_hash: `hash-${mediaId}`, file_format: 'mp4', revision_number: id, width: 320, height: 180,
   sidecars: [{ format: 'production.source', status: 'available' }],
@@ -23,7 +24,7 @@ const revisions = ref([revision(1, 100)])
 const viewed = ref(revisions.value[0])
 const refs = useFlowReferences(1)
 ;(window as any).stage = {
-  width, height, referred, saved,
+  width, height, referred, saved, showAfter,
   message: () => formatReferencesForMessage(refs.items.value),
   remount: () => { generation.value++ },
 }
@@ -41,8 +42,11 @@ void loadProductionsPreference().then(() => createApp({
         onControlsSaved: (r: any) => {
           saved.push(r)
           const next = revision(r.revision_id, r.media_id)
-          revisions.value = [...revisions.value, next]
-          viewed.value = next
+          // The chat fetches the version before it shows it.
+          setTimeout(() => {
+            revisions.value = [...revisions.value, next]
+            viewed.value = next
+          }, showAfter.value)
         },
       }),
     ]),

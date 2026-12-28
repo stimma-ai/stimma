@@ -142,28 +142,6 @@ function stableJson(v: unknown): string {
   return JSON.stringify(v)
 }
 
-/**
- * What `current` adds over `submitted`: the hand edits made while a version was
- * being saved, which the new version does not have yet.
- */
-export function editsSince(current: Edits, submitted: Edits): Edits {
-  const overrides: Record<string, Override> = {}
-  for (const [id, ov] of Object.entries(current.overrides)) {
-    const before = (submitted.overrides[id] || {}) as Record<string, unknown>
-    const changed = Object.fromEntries(Object.entries(ov).filter(([k, v]) => stableJson(v) !== stableJson(before[k])))
-    if (Object.keys(changed).length) overrides[id] = changed as Override
-  }
-  const takes = Object.fromEntries(Object.entries(current.takes).filter(([k, v]) => submitted.takes[k] !== v))
-  const params = Object.fromEntries(Object.entries(current.params).filter(([k, v]) => stableJson(v) !== stableJson(submitted.params[k])))
-  const out: Edits = { overrides, takes, params }
-  for (const key of HAND_ADDED) {
-    const added = Object.fromEntries(Object.entries(current[key] || {}).filter(([k, v]) => stableJson(v) !== stableJson((submitted[key] || {})[k])))
-    if (Object.keys(added).length) out[key] = added as any
-  }
-  if (current.order !== undefined && stableJson(current.order) !== stableJson(submitted.order)) out.order = current.order
-  return out
-}
-
 // ---- paths: one stored value each --------------------------------------------------------
 
 /** One stored value in a draft: an item's property, a slot's take, a knob, an added item, a slot's added clips, or the order. */

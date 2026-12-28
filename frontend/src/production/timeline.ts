@@ -470,7 +470,11 @@ export function planRoll(out: TimelineItem, into: TimelineItem, dt: number, fps:
     return side === 'end' ? by - Math.max(0, plan.freeze - held(it)) : -by
   }
   let moved = reach(out, 'end', dt)
-  if ((into as VisualItem).until) return { moved, out: planTrim(out, 'end', moved, fps), into: null }
+  if ((into as VisualItem).until) {
+    // It makes up for it, down to half a second.
+    moved = Math.min(moved, Math.max(0, Math.floor((into.duration - 0.5) * fps + EPS) / fps))
+    return { moved, out: planTrim(out, 'end', moved, fps), into: null }
+  }
   const start = reach(into, 'start', moved)
   if (moved < 0 && start > moved + 1e-6) {
     // It is used from its first frame on: it makes up for it at its end, so that the next cut stays.
@@ -578,6 +582,17 @@ export function manyLabel(items: readonly TimelineItem[]): string {
 /** The hand edits that make a main-track item `want` seconds long. */
 export function lengthEdit(item: TimelineItem, want: number, fps = 24): Override {
   return planTrim(item, 'end', Math.max(MIN_LENGTH, want) - item.duration, fps).edits
+}
+
+/**
+ * The hand edits that play a clip at another speed. One trimmed by hand whose
+ * end is at a set time stays as long as it was trimmed to: a trim is kept in
+ * seconds of the clip, so it is written anew for the new speed.
+ */
+export function speedEdit(item: VisualItem, speed: number): Override {
+  const { inDelta, outDelta } = ownTrims(item)
+  if (!item.until || inDelta === outDelta) return { speed }
+  return { speed, out_delta: r6(inDelta + (outDelta - inDelta) * (speed / (item.speed || 1))), trim_take: item.take }
 }
 
 // ---- reordering ----------------------------------------------------------------------

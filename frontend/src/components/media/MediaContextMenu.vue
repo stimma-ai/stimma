@@ -2663,19 +2663,28 @@ const exportLabel = computed(() => {
 })
 const nativeShareMediaId = ref<number | null>(null)
 
-function handleNativeShare() {
+/** The one item as it leaves the app: with changes on screen that are not saved yet, the version they become. */
+async function settledItem(): Promise<{ id: number; item: any } | null> {
   const id = targetMediaIds.value[0]
-  if (!id) return
-  nativeShareMediaId.value = id
+  const item = mediaItem.value
+  const settle = contextMenu.state.value.settle
   contextMenu.hide()
+  if (!id) return null
+  const now = settle ? await settle() : id
+  if (now == null) return null
+  return { id: now, item: now === id ? item : null }
+}
+
+async function handleNativeShare() {
+  const it = await settledItem()
+  if (it) nativeShareMediaId.value = it.id
 }
 
 const shareDialog = useShareDialog()
 
-function handleShareLink() {
-  const id = targetMediaIds.value[0]
-  contextMenu.hide()
-  if (id) shareDialog.open(mediaItem.value?.id === id ? mediaItem.value : id)
+async function handleShareLink() {
+  const it = await settledItem()
+  if (it) shareDialog.open(it.item?.id === it.id ? it.item : it.id)
 }
 
 async function handleExplode() {
@@ -2830,12 +2839,19 @@ async function handlePermanentDelete() {
   }
 }
 
-function handleDownload() {
-  const ids = targetMediaIds.value
-  const items = selectedItems.value.length > 0
+async function handleDownload() {
+  let ids = targetMediaIds.value
+  let items = selectedItems.value.length > 0
     ? selectedItems.value.map(item => ({ ...item, id: mediaIdOf(item) }))
     : (mediaItem.value ? [{ ...mediaItem.value, id: mediaIdOf(mediaItem.value) }] : [])
-  contextMenu.hide()
+  if (contextMenu.state.value.settle) {
+    const it = await settledItem()
+    if (!it) return
+    if (it.id !== ids[0]) items = items.map(item => ({ ...item, id: it.id, file_format: 'mp4' }))
+    ids = [it.id]
+  } else {
+    contextMenu.hide()
+  }
 
   if (ids.length > 0) {
     trackTelemetry('export_used')

@@ -6,7 +6,7 @@
 // outlast this editor.
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
-import { END_FADE, SHAPE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
+import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
 import { allItems, frameFloor, holdsTime, isBed, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
@@ -196,6 +196,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   // ---- the draft -----------------------------------------------------------------------
 
+  let savedAs: number | null = null
   let draftTimer: ReturnType<typeof setTimeout> | null = null
   let editedDuringLoad: Edits | null = null
 
@@ -283,7 +284,8 @@ export function createProductionEditor(opts: EditorOptions) {
   function commit(next: Edits) {
     state.draft = next
     session.draft = next
-    session.draftMedia = opts.mediaId()
+    // Between a save and the new version coming into view, changes are to the new one.
+    session.draftMedia = savedAs ?? opts.mediaId()
     void refresh()
     scheduleDraftSave()
   }
@@ -577,11 +579,11 @@ export function createProductionEditor(opts: EditorOptions) {
         return saved
       }
       // The server cleared the draft. Edits made while it rendered belong to the new version.
-      const later = editsSince(state.draft, submitted)
+      const later = rebaseEdits(state.draft, submitted, session.history.base)
       state.draft = later
       session.history = rebaseHistory(session.history, submitted)
       session.draft = later
-      session.draftMedia = saved.media_id
+      session.draftMedia = savedAs = saved.media_id
       session.handoff = state.timeline ? { media: saved.media_id, timeline: state.timeline } : null
       const assetId = opts.assetId()
       if (hasEdits(later) && assetId != null) await api.saveDraft(assetId, later).catch(() => {})

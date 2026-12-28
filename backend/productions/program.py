@@ -89,7 +89,9 @@ _KIND_NAMES = {
 #      at a fixed time stay with the shot they start in when a shot is trimmed; a picture that fills
 #      another shape is cut around the faces in it; dark words have a light glow for a shadow; music in several stretches stays put when shots move;
 #      wrapped words are spread evenly over their lines
-RULES = 3
+#   4  a shot that ends at a set time keeps that end when its speed is changed, and shows more or less of its clip;
+#      one that makes up for a longer shot before it keeps half a second instead of being squeezed to a flash
+RULES = 4
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
 # The hand edit of the video as a whole, kept beside the knobs: seconds it fades to black at its end.
@@ -98,6 +100,8 @@ END_FADE_MAX = 5.0
 # The other one: the frame's size, [width, height], in place of the program's.
 SHAPE = "@shape"
 MIN_TEXT = 0.2
+# Seconds left of a shot that makes up for a longer one before it.
+LEAST_LEFT = 0.5
 # Seconds a shot goes on after the voice it lasts for, the slowest it plays to reach that, and how
 # long one repeat of the music runs into the next.
 VOICE_AIR = 0.6
@@ -354,6 +358,7 @@ class Production:
         self._end_fade = 0.0
         self._music = []  # music laid under the finished video, once its length and voices are known
         self._cursor = 0  # where the main track ends, in frames
+        self._made_end = 0.0  # where it would, in seconds, without lengths changed by hand
         self._last_main = None
 
     # ---- the frame grid ---------------------------------------------------------------
@@ -648,6 +653,15 @@ class Production:
         tr = _transition(ov["transition"] if by_hand else transition, f"'{id}' transition")
         if self._cursor and tr["kind"] in ("dissolve", "wipe"):
             start -= tr["duration"]
+        if self._rules >= 4:
+            # As the program made it, before anything was changed by hand: longer than that it never gets here.
+            made = _transition(transition, f"'{id}' transition")
+            was = self._made_end - (made["duration"] if self._made_end and made["kind"] in ("dissolve", "wipe") else 0.0)
+            trimmed = _bmax(0.0, _ov_num(ov, "in_delta") - _ov_num(ov, "out_delta") - _ov_num(ov, "dur_delta"))
+            least = _bmin(LEAST_LEFT + trimmed / (_hand_speed(ov) or 1.0), end - was)
+            # Less by a frame is only the frame grid.
+            if end - start < least - 1.5 / self._F:
+                return least
         if end - start < 0.2:
             self._warnings.append(f"'{id}' would have to end at {end:g}s but starts at {_r(start, 2):g}s, so it is shown for a moment only")
         return _bmax(0.2, end - start)
@@ -954,6 +968,9 @@ class Production:
         d["label"] = "Shot" if d["_unnamed"] else label or _id_label(d["id"])
         prev = self._last_main._d if self._last_main is not None else None
         self._cursor = self._lay(d, prev, self._cursor, warn=False)
+        made = d["base"]["transition"]
+        start = self._made_end - (made["duration"] if self._made_end and made["kind"] in ("dissolve", "wipe") else 0.0)
+        self._made_end = d["_until"] if d.get("_until") is not None else start + d["base"]["duration"] + (d.get("_rest") or 0.0)
         self._items["V1"].append(d)
         self._decl.append(d)
         self._last_main = Item(d)
@@ -974,12 +991,23 @@ class Production:
             if dur is not None or hold:
                 raise ProgramError(f"'{id}': give either last= or dur=, and no hold=")
             src, dur, rest = self._lasting(id, slot, src, last)
+            speed = _hand_speed(ov) if until is not None and self._rules >= 4 else None
+            if speed and self.take(slot).kind == "clip" and self.take(slot).duration:
+                # The cut stays: at another speed it shows more or less of the clip.
+                want, a = self._wanted(id, last), src[0] if src else 0.0
+                b = _bmin(self.take(slot).duration, a + want * speed)
+                shown = self._fr(want)
+                there = int(math.floor((self.take(slot).duration - a) / speed * self._F + 1e-3))
+                played = _bmin(shown, _bmax(1, _bmin(self._fr((b - a) / speed), there)))
+                src, dur, rest = (a, b), None, self._sec(shown - played)
         d = self._picture(id, slot, line, ov, src=src, dur=dur, hold=hold, crop=crop, box=box, fit=fit,
                           role="shot", freeze_for=rest)
         self._check_keys(id, ov, d["_role"])
         self._sound(d, ov, self._gain(id, self.take(slot), level, volume_db), mute, d["_role"])
+        d["_rest"] = rest
         if until is not None:
             d["until"] = True  # it makes up for what the shot before it gains or loses
+            d["_until"] = until
         return self._place_main(d, transition, ov, label)
 
     def card(self, id, *, dur=None, last=None, color="#000000", transition=None, label=None, until=None):
@@ -1009,6 +1037,7 @@ class Production:
              "edited": edited, "base": base, "line": line, "ov": ov, "_role": "card"}
         if until is not None:
             d["until"] = True
+            d["_until"] = until
         return self._place_main(d, transition, ov, label)
 
     def _span(self, items):
@@ -1859,6 +1888,13 @@ def _dips(spoken, down):
     for s, e in quiet if down else []:
         points += [(s - 0.3, 0.0), (s, down), (e, down), (e + 0.5, 0.0)]
     return points
+
+
+def _hand_speed(ov):
+    v = ov.get("speed")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+        return None
+    return _bmin(_bmax(float(v), SPEED_RANGE[0]), SPEED_RANGE[1])
 
 
 def _ov_num(ov, key):

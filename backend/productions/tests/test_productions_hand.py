@@ -392,7 +392,7 @@ async def test_a_video_saved_under_older_rules_keeps_them():
     edits = {"overrides": {"a": {"out_delta": -1.0, "trim_take": "a1"}}, "takes": {"a": "a2"}}
     old, new = await run(edits, rules=1), await run(edits)
     assert (old["rules"], items(old)["a"]["duration"]) == (1, 2.0) and any("set aside" in w for w in old["warnings"])
-    assert (new["rules"], items(new)["a"]["duration"]) == (3, 1.0)
+    assert (new["rules"], items(new)["a"]["duration"]) == (4, 1.0)
 
 
 async def test_words_never_show_through_each_other_at_a_dissolve():
@@ -712,6 +712,49 @@ async def test_shots_end_on_the_beats_of_the_music():
     # Music without a beat put in instead leaves a video, with a word about it.
     plain = await run({}, program(body))
     assert items(plain)["a"]["duration"] == 2.0 and any("no steady beat" in w for w in plain["warnings"])
+
+
+async def test_a_cut_at_a_set_time_stays_when_a_shot_changes_speed_or_length():
+    body = """
+        p.shot("a", "a", src=(0, 2), until=2)
+        p.shot("b", "a", until=4)
+        p.shot("c", "a", until=6)
+        p.shot("d", "a", src=(0, 1))
+    """
+
+    async def lengths(rules=None, **overrides):
+        for ov in overrides.values():
+            if "out_delta" in ov:
+                ov["trim_take"] = "a1"
+        tl = await run({"overrides": overrides}, program(body), **({"rules": rules} if rules else {}))
+        return [round(items(tl)[i]["duration"], 2) for i in "abcd"], items(tl)
+
+    # Slower, faster, and so fast that the clip runs out and holds its last frame: every cut stays.
+    for speed in (0.5, 2.0, 4.0):
+        now, it = await lengths(a={"speed": speed})
+        assert now == [2.0, 2.0, 2.0, 1.0] and it["a"]["speed"] == speed
+    assert round(it["a"]["src_out"], 2) == 5.0 and it["a"]["freeze"] == 0.75
+    # To the frame, wherever the time falls between two.
+    for until in (2.2, 2.21, 2.23):
+        tl = await run({"overrides": {"a": {"speed": 2.0}}}, program(f'p.shot("a", "a", until={until})\np.shot("b", "a", src=(0, 1))'))
+        assert items(tl)["b"]["start"] == pytest.approx(round(until * 24) / 24, abs=1e-3)
+    # With a single frame of the clip left, too.
+    tl = await run({"overrides": {"a": {"speed": 4.0}}}, program('p.shot("a", "a", src=(4.95, 5), until=2)\np.shot("b", "a", src=(0, 1))'))
+    assert items(tl)["b"]["start"] == 2.0
+    # With no set time its length follows, as ever.
+    assert (await lengths(d={"speed": 0.5}))[0] == [2.0, 2.0, 2.0, 2.0]
+    # A longer shot takes from the next, down to half a second; then the one after that gives.
+    assert (await lengths(a={"out_delta": 1.0}))[0] == [3.0, 1.0, 2.0, 1.0]
+    assert (await lengths(a={"out_delta": 2.5}))[0] == [4.5, 0.5, 1.0, 1.0]
+    # The same for one that was slowed or trimmed itself.
+    assert (await lengths(a={"out_delta": 1.0}, b={"speed": 0.5}))[0] == [3.0, 1.0, 2.0, 1.0]
+    assert (await lengths(a={"out_delta": 1.4}, b={"out_delta": -1.0}))[0][1] == 0.5
+    # One trimmed by hand is as long at another speed, with its trim written for that speed.
+    assert (await lengths(a={"out_delta": -2.0, "speed": 2.0}))[0][0] == 1.0
+    # A trim made on purpose is kept, however short.
+    assert (await lengths(b={"out_delta": -1.7}))[0][1] == 0.29
+    # A video saved under the rules before keeps its layout.
+    assert (await lengths(3, a={"speed": 0.5}))[0][0] == 4.0
 
 
 async def test_split_sounds_survive_what_is_done_to_their_other_half():

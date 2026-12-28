@@ -280,9 +280,11 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
     if (rev) {
       const body = request.postDataJSON()
       calls.revisions.push(body)
+      calls.saves = [...(calls.saves || []), Number(rev[1])]
       const n = calls.revisions.length + 1
       versions[100 + n - 1] = mergeEdits(versions[rev[1]], body.edits)
       stored = null
+      await calls.rendering
       return route.fulfill({ json: { asset_id: 1, revision_id: n, media_id: 100 + n - 1, revision_number: n } })
     }
     if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source: '@production(width=320, height=180, fps=24)\ndef build(p):\n    ...\n' } })
@@ -1151,4 +1153,99 @@ test('parts are copied, looped and given their own sound', { timeout: 60000, ski
   await expect(page.getByTestId('production-loop-range')).toBeVisible()
   await page.getByRole('button', { name: 'Loop', exact: true }).click()
   await expect(page.getByTestId('production-loop-range')).toHaveCount(0)
+})
+
+test('Done saves what was changed, and the file is always what is on screen', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  // Nothing changed: Done only goes back to watching.
+  await page.getByTestId('production-done').click()
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'watch')
+  assert.equal(calls.revisions.length, 0)
+
+  await page.getByTestId('production-edit').click()
+  await page.locator('[data-item="stalls"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.getByTestId('production-save')).toBeVisible()
+  const files = []
+  const asked = []
+  page.on('request', r => { asked.push(r.url()) })
+  await page.exposeFunction('fileAsked', url => { files.push(url) })
+  await page.evaluate(() => { HTMLAnchorElement.prototype.click = function () { window.fileAsked(this.href) } })
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await expect.poll(() => files.length).toBe(1)
+  assert.equal(calls.revisions.length, 1)
+  assert.ok([...files, ...asked].some(u => /media\/101\/file/.test(u)), files.join())
+
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+  await page.locator('[data-item="lantern"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.getByTestId('production-save')).toBeVisible()
+  await page.getByTestId('production-done').click()
+  await expect.poll(() => calls.revisions.length).toBe(2)
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'watch')
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+})
+
+test('what is changed while a version is saved is in the file too', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  let rendered
+  calls.rendering = new Promise(resolve => { rendered = resolve })
+  await page.locator('[data-item="stalls"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await expect.poll(() => calls.revisions.length).toBe(1)
+  await page.locator('[data-item="lantern"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('[data-item="lantern"]')).toHaveCount(0)
+  const file = page.waitForRequest(r => /\/media\/102\/file/.test(r.url()))
+  rendered()
+  await file
+  assert.equal(calls.revisions.length, 2)
+  assert.equal(calls.revisions[1].edits.overrides.lantern.hidden, true)
+
+  // Saved, and asked for before the chat shows the new version: still the new one.
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+  await page.evaluate(() => { window.stage.showAfter.value = 1500 })
+  await page.locator('[data-item="arrive"]').click()
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+d')
+  const newest = page.waitForRequest(r => /\/media\/103\/file/.test(r.url()))
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => page.evaluate(() => window.stage.saved.length)).toBe(3)
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await newest
+  assert.equal(calls.revisions.length, 3)
+
+  // Changed again before the new version shows: its file has both.
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+  await page.locator('[data-item="arrive"]').click()
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+d')
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => page.evaluate(() => window.stage.saved.length)).toBe(4)
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+d')
+  const both = page.waitForRequest(r => /\/media\/105\/file/.test(r.url()))
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await both
+  assert.equal(calls.saves.at(-1), 104)
+})
+
+test('a deletion undone while it is saved is undone after it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  let rendered
+  calls.rendering = new Promise(resolve => { rendered = resolve })
+  await page.locator('[data-item="stalls"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await page.getByTestId('production-done').click()
+  await expect.poll(() => calls.revisions.length).toBe(1)
+  await page.getByTestId('production-undo').click()
+  await expect(page.locator('[data-item="stalls"]')).toBeVisible()
+  rendered()
+  await expect.poll(() => page.evaluate(() => window.stage.saved.length)).toBe(1)
+  await expect(page.locator('[data-item="stalls"]')).toBeVisible()
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'edit')
+  await expect(page.getByTestId('production-save')).toBeVisible()
 })
