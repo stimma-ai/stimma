@@ -738,6 +738,9 @@ async def test_a_cut_at_a_set_time_stays_when_a_shot_changes_speed_or_length():
     for until in (2.2, 2.21, 2.23):
         tl = await run({"overrides": {"a": {"speed": 2.0}}}, program(f'p.shot("a", "a", until={until})\np.shot("b", "a", src=(0, 1))'))
         assert items(tl)["b"]["start"] == pytest.approx(round(until * 24) / 24, abs=1e-3)
+    # With a single frame of the clip left, too.
+    tl = await run({"overrides": {"a": {"speed": 4.0}}}, program('p.shot("a", "a", src=(4.95, 5), until=2)\np.shot("b", "a", src=(0, 1))'))
+    assert items(tl)["b"]["start"] == 2.0
     # With no set time its length follows, as ever.
     assert (await lengths(d={"speed": 0.5}))[0] == [2.0, 2.0, 2.0, 2.0]
     # A longer shot takes from the next, down to half a second; then the one after that gives.

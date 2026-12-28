@@ -280,6 +280,7 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
     if (rev) {
       const body = request.postDataJSON()
       calls.revisions.push(body)
+      calls.saves = [...(calls.saves || []), Number(rev[1])]
       const n = calls.revisions.length + 1
       versions[100 + n - 1] = mergeEdits(versions[rev[1]], body.edits)
       stored = null
@@ -1215,6 +1216,20 @@ test('what is changed while a version is saved is in the file too', { timeout: 6
   await page.getByRole('button', { name: 'Download', exact: true }).click()
   await newest
   assert.equal(calls.revisions.length, 3)
+
+  // Changed again before the new version shows: its file has both.
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+  await page.locator('[data-item="arrive"]').click()
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+d')
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => page.evaluate(() => window.stage.saved.length)).toBe(4)
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+d')
+  const both = page.waitForRequest(r => /\/media\/105\/file/.test(r.url()))
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await both
+  assert.equal(calls.saves.at(-1), 104)
 })
 
 test('a deletion undone while it is saved is undone after it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {

@@ -196,6 +196,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   // ---- the draft -----------------------------------------------------------------------
 
+  let savedAs: number | null = null
   let draftTimer: ReturnType<typeof setTimeout> | null = null
   let editedDuringLoad: Edits | null = null
 
@@ -283,7 +284,8 @@ export function createProductionEditor(opts: EditorOptions) {
   function commit(next: Edits) {
     state.draft = next
     session.draft = next
-    session.draftMedia = opts.mediaId()
+    // Between a save and the new version coming into view, changes are to the new one.
+    session.draftMedia = savedAs ?? opts.mediaId()
     void refresh()
     scheduleDraftSave()
   }
@@ -581,7 +583,7 @@ export function createProductionEditor(opts: EditorOptions) {
       state.draft = later
       session.history = rebaseHistory(session.history, submitted)
       session.draft = later
-      session.draftMedia = saved.media_id
+      session.draftMedia = savedAs = saved.media_id
       session.handoff = state.timeline ? { media: saved.media_id, timeline: state.timeline } : null
       const assetId = opts.assetId()
       if (hasEdits(later) && assetId != null) await api.saveDraft(assetId, later).catch(() => {})

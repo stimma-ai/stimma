@@ -485,7 +485,9 @@ async function done() {
 /** Everything on screen as a file: null when it could not be saved. */
 async function savedMedia(): Promise<number | null> {
   if (saving) return (await saving)?.media_id ?? null
-  return editor.dirty.value ? (await save())?.media_id ?? null : kept ?? props.mediaId
+  // What was changed since is the next editor's to save.
+  if (kept != null) return kept
+  return editor.dirty.value ? (await save())?.media_id ?? null : props.mediaId
 }
 async function saveNow(asNew: boolean): Promise<SavedVersion | null> {
   try {
