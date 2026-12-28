@@ -9,6 +9,10 @@ from functools import cached_property
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
+class PromptRewriteError(ValueError):
+    """No safe history representation exists for this request."""
+
+
 class PromptRewrite(BaseModel):
     """Literal pairs follow 'rewrite prompts'. Regex pairs run afterwards in order."""
 
@@ -39,7 +43,7 @@ class PromptRewrite(BaseModel):
         try:
             return rewrite_structured_text(value, self.plan)[0]
         except (RewriteError, TimeoutError, RecursionError):
-            raise ValueError("Could not safely rewrite prompt history") from None
+            raise PromptRewriteError("Could not safely rewrite prompt history") from None
 
     def error(self, message: str) -> str:
         try:
@@ -88,8 +92,14 @@ class PromptRewrite(BaseModel):
         if isinstance(step.get("settings"), dict):
             tool = ProviderRegistry.get_instance().get_tool(step["tool_id"]) if step.get("tool_id") else None
             result["settings"] = self.parameters(step["settings"], tool[1].parameter_schema if tool else None)
-        if "promptOptions" in step:
-            result["promptOptions"] = self.record(step["promptOptions"])
+        if isinstance(step.get("promptOptions"), dict):
+            # Only instructions are prose. Language codes, model names and scope
+            # keys configure the next execution when a chain is remixed.
+            options = result["promptOptions"] = dict(step["promptOptions"])
+            for name in ("autoImprove", "varyPrompt"):
+                option = options.get(name)
+                if isinstance(option, dict) and isinstance(option.get("instructions"), str):
+                    options[name] = {**option, "instructions": self.text(option["instructions"])}
         return result
 
 
@@ -97,7 +107,7 @@ _PROMPT_FIELDS = {
     "prompt", "negative_prompt", "prompt_metadata", "prompt_program", "prompt_direct",
     "text", "instructions", "system", "lyrics", "caption", "_batch_output_title",
 }
-_STRUCTURAL = {"id", "key", "version", "level", "source", "kind", "mode", "spans", "prompt_way"}
+_STRUCTURAL = {"id", "key", "version", "level", "source", "kind", "mode", "spans", "prompt_way", "translate_language"}
 
 
 class _Plan:

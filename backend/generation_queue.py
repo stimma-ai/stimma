@@ -2852,7 +2852,6 @@ class GenerationQueue:
         self._prompts.clear()
         terminal_statuses = {'completed', 'failed', 'cancelled'}
         for profile_id, db in self._get_all_jobs_dbs():
-            cleared = False
             try:
                 affected_batches = {}
                 async with db.async_session_maker() as session:
@@ -2909,12 +2908,21 @@ class GenerationQueue:
                     # No worker may pick up a previous process's queue if later
                     # retention or batch settlement work fails.
                     await session.commit()
-                    cleared = True
-                    from agent_media_retention import collect_settled_inputs
+            except Exception:
+                log.exception(f"Failed to interrupt stale jobs for profile {profile_id}")
+                raise
+
+            try:
+                from agent_media_retention import collect_settled_inputs
+                async with db.async_session_maker() as session:
                     with ProfileScope(profile_id):
                         await collect_settled_inputs(session, startup=True)
                     await session.commit()
-                for batch_id, job in affected_batches.items():
+            except Exception:
+                log.exception(f"Failed to collect settled inputs for profile {profile_id}")
+
+            for batch_id, job in affected_batches.items():
+                try:
                     # The worker may have committed its result without creating
                     # the output set. Seed it before finalizing persisted members.
                     rows = by_batch[batch_id]
@@ -2929,10 +2937,8 @@ class GenerationQueue:
                                         break
                                     media = None
                     await self._handle_batch_job_completion(job, media, profile_id)
-            except Exception:
-                if not cleared:
-                    raise
-                log.exception(f"Failed to settle interrupted jobs for profile {profile_id}")
+                except Exception:
+                    log.exception(f"Failed to settle interrupted batch {batch_id} for profile {profile_id}")
 
     async def purge_failed_and_cancelled_jobs(
         self,

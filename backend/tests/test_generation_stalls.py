@@ -471,3 +471,36 @@ async def test_cancelled_assignment_cannot_start_again(generation_queue, generat
     await generation_queue._process_job(job, 'default')
     assert (await generation_queue.get_job(job.id))['status'] == 'cancelled'
     assert ('default', job.id) not in generation_queue._executing_jobs
+
+
+async def test_startup_settles_other_batches_despite_a_cleanup_error(
+    generation_queue, generation_db_session, monkeypatch, mock_ws,
+):
+    from tests.helpers.generation import create_generation_job
+
+    async with generation_db_session() as session:
+        for batch_id in ("restart-error-a", "restart-error-b"):
+            job = await create_generation_job(session, status="queued")
+            job.batch_id = batch_id
+            job.batch_total = 1
+            job.parameters = '{"_batch_presentation_only":true}'
+        await session.commit()
+
+    async def fail_retention(*args, **kwargs):
+        raise RuntimeError("retention failed")
+
+    settle = generation_queue._handle_batch_job_completion
+    attempted = []
+
+    async def fail_first(job, media, profile_id):
+        attempted.append(job.batch_id)
+        if len(attempted) == 1:
+            raise RuntimeError("one batch failed")
+        await settle(job, media, profile_id)
+
+    monkeypatch.setattr("agent_media_retention.collect_settled_inputs", fail_retention)
+    monkeypatch.setattr(generation_queue, "_handle_batch_job_completion", fail_first)
+    mock_ws.clear()
+    await generation_queue.cleanup_stale_jobs()
+    assert set(attempted) == {"restart-error-a", "restart-error-b"}
+    assert [e["batch_id"] for _, e in mock_ws.get_broadcasts("batch_completed")] == [attempted[1]]

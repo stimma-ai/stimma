@@ -613,8 +613,27 @@ def _child_failure_message(e: BaseException) -> str:
 
 
 # create(parameters, first, error): one child as a job, queued, or failed with `error`;
-# `first` for the batch's first job, which carries its total. Returns the job id.
-_CreateChild = Callable[[Dict[str, Any], bool, Optional[str]], Awaitable[int]]
+# `first` for the batch's first job, which carries its total. Returns (job id, failed).
+_CreateChild = Callable[[Dict[str, Any], bool, Optional[str]], Awaitable[tuple[int, bool]]]
+
+
+async def _submit_batch_child(queue, fields: dict, error: str | None) -> tuple[int, bool]:
+    from prompt_rewrite import PromptRewriteError
+
+    try:
+        if error is None:
+            return await queue.submit_batch_job(**fields), False
+        return await queue.submit_failed_batch_job(**fields, error=error), True
+    except PromptRewriteError as exc:
+        # Siblings may have committed already. Account for this slot without
+        # retrying the unsafe text, including any title on the first child.
+        params = fields["parameters"]
+        fields["parameters"] = {
+            "_scrubbed": True,
+            **{k: params[k] for k in ("_batch_index", "_batch_presentation_only") if k in params},
+        }
+        fields["batch_output_title"] = None
+        return await queue.submit_failed_batch_job(**fields, error=str(exc)), True
 
 
 async def _queue_children_as_ready(
@@ -677,9 +696,9 @@ async def _queue_children_as_ready(
         nonlocal made, any_failed
         if made == 0:
             await before_first()
-        job_ids[idx] = await create(parameters, made == 0, error)
+        job_ids[idx], child_failed = await create(parameters, made == 0, error)
         made += 1
-        any_failed = any_failed or error is not None
+        any_failed = any_failed or child_failed
 
     def failed(idx: int, error: Exception) -> Dict[str, Any]:
         log.warning(f"Batch child {idx}: prompt failed, reported as a failed job: {_child_failure_message(error)[:200]}")
@@ -2958,7 +2977,7 @@ async def submit_batch_jobs(
             check_pending()
             await _retain_generation_inputs(session, {"input_media_ids": sorted(set(input_set_ids))})
 
-        async def create(parameters: Dict[str, Any], first: bool, error: Optional[str]) -> int:
+        async def create(parameters: Dict[str, Any], first: bool, error: Optional[str]) -> tuple[int, bool]:
             nonlocal reservation_handed_to_queue
             parameters = _with_request_metadata(parameters, request)
             if error is None:
@@ -2990,9 +3009,7 @@ async def submit_batch_jobs(
                 consume_pending_request=False,
                 client_ref=request.client_ref,
             )
-            if error is None:
-                return await generation_queue.submit_batch_job(**fields)
-            return await generation_queue.submit_failed_batch_job(**fields, error=error)
+            return await _submit_batch_child(generation_queue, fields, error)
 
         check_pending()
         job_ids, any_failed = await _queue_children_as_ready(
@@ -3272,7 +3289,7 @@ async def submit_media_batch_jobs(
             retained_ids.update(request.constant_inputs.values())
             await _retain_generation_inputs(session, {"input_media_ids": sorted(retained_ids)})
 
-        async def create(parameters: Dict[str, Any], first: bool, error: Optional[str]) -> int:
+        async def create(parameters: Dict[str, Any], first: bool, error: Optional[str]) -> tuple[int, bool]:
             nonlocal reservation_handed_to_queue
             parameters = _with_request_metadata(parameters, request)
             if error is None:
@@ -3301,9 +3318,7 @@ async def submit_media_batch_jobs(
                 consume_pending_request=False,
                 client_ref=request.client_ref,
             )
-            if error is None:
-                return await generation_queue.submit_batch_job(**fields)
-            return await generation_queue.submit_failed_batch_job(**fields, error=error)
+            return await _submit_batch_child(generation_queue, fields, error)
 
         check_pending()
         job_ids, any_failed = await _queue_children_as_ready(

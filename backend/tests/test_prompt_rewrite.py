@@ -329,3 +329,62 @@ async def test_startup_interrupts_even_when_later_cleanup_fails(
     job = await generation_queue.get_job(job_id)
     assert job["status"] == "failed"
     assert json.loads(job["parameters"]) == {"_scrubbed": True}
+
+
+def test_chain_rules_preserve_translation_and_prompt_options():
+    rules = PromptRewrite(replace=[("fr", "language")])
+    options = {
+        "translate": {"enabled": True, "language": "fr"},
+        "autoImprove": {"instructions": "write fr", "model": "fr"},
+        "varyPrompt": {"instructions": "fr"},
+        "fluentScopeKey": "fr",
+    }
+    saved = rules.parameters({
+        "prompt_metadata": {"original_prompt": "fr", "translate_language": "fr"},
+        "post_processing_chain": [{"promptOptions": options}],
+    })
+    assert saved["prompt_metadata"] == {"original_prompt": "language", "translate_language": "fr"}
+    assert saved["post_processing_chain"][0]["promptOptions"] == {
+        **options, "autoImprove": {"instructions": "write language", "model": "fr"},
+        "varyPrompt": {"instructions": "language"},
+    }
+
+
+async def test_rewrite_failure_after_a_finished_batch_child_still_settles(
+    enabled, generation_queue, generation_client, generation_db_session, output_folder, monkeypatch, mock_ws,
+):
+    from tests.helpers.media import create_media_item
+
+    async with generation_db_session() as session:
+        media = [await create_media_item(session, file_format="png") for _ in range(2)]
+
+    async def prepare(params, **kwargs):
+        if params["_batch_index"] == 1:
+            # The replacement would merge two JSON keys.
+            return {**params, "prompt": '{"Frostberry":1,"traveler":2}'}
+        return params
+
+    submit = generation_queue.submit_batch_job
+
+    async def finish_first(**fields):
+        jid = await submit(**fields)
+        job = await _process(generation_queue, generation_db_session, jid)
+        assert job["status"] == "completed", job.get("error")
+        return jid
+
+    monkeypatch.setattr("routes.generation._apply_generation_prompt_pipeline", prepare)
+    monkeypatch.setattr(generation_queue, "submit_batch_job", finish_first)
+    mock_ws.clear()
+    response = await generation_client.post("/api/generate/submit-media-batch", json={
+        "tool_id": "test:image-to-image:test-edit", "folder_path": output_folder, "task_type": "image-to-image",
+        "batch_input": {"field": "input_images", "media_ids": [m.id for m in media]},
+        "parameters": {"prompt": "paint Frostberry"},
+    })
+    assert response.is_success, response.text
+    first, failed = response.json()["job_ids"]
+    row = await generation_queue.get_job(failed)
+    assert row["status"] == "failed" and "Frostberry" not in str(row)
+    assert json.loads(row["parameters"])["_scrubbed"]
+    assert not json.loads((await generation_queue.get_job(first))["parameters"])["_batch_pending_settlement"]
+    events = mock_ws.get_broadcasts("batch_completed")
+    assert len(events) == 1 and events[0][1]["status"] == "partial"

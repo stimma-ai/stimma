@@ -3712,7 +3712,7 @@ class TestSolRegressions:
 
         async def create_child(params, _first, _err):
             created.append(params)
-            return len(created)
+            return len(created), False
 
         async def before_first():
             return None
