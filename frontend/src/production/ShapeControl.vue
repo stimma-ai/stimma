@@ -89,6 +89,6 @@ const sizes = computed(() => {
 })
 function set(size: [number, number] | null) {
   const own = !size || (size[0] === made.value[0] && size[1] === made.value[1])
-  editor.edit(e => setParam(e, SHAPE, own ? undefined : size))
+  editor.edit(e => setParam(e, SHAPE, own ? null : size))
 }
 </script>

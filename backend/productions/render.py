@@ -283,9 +283,10 @@ def _overlay(g: _Graph, base: str, top: str, x: int, y: int, start: float, end: 
 
 def _dip(g: _Graph, base: str, color: str | None, start: float, length: float, direction: str) -> str:
     """The dip color over the whole frame from `start` for `length`, fading in or out."""
+    # A frame longer than it is shown: a length just under whole frames would leave its last one out.
     W, H, F = g.width, g.height, g.fps
     dip, timed = g.label("dip"), g.label("at")
-    g.chains.append(f"color=c={_hex(color)}:s={W}x{H}:r={_f(F)}:d={_f(length)},format=yuva444p,"
+    g.chains.append(f"color=c={_hex(color)}:s={W}x{H}:r={_f(F)}:d={_f(length + 1 / F)},format=yuva444p,"
                     f"fade=t={direction}:st=0:d={_f(length)}:alpha=1[{dip}]")
     g.chains.append(f"[{dip}]setpts=PTS+{_f(start)}/TB[{timed}]")
     return _overlay(g, base, timed, 0, 0, start, start + length)

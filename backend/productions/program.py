@@ -57,12 +57,12 @@ DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
-                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on")
+                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
-                  "trim_take", "freeze", "speed", "hidden"},
-    "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden"},
-    "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden"},
+                  "trim_take", "freeze", "speed", "hidden", "slot"},
+    "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden", "slot"},
+    "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden", "slot"},
     "card": {"dur_delta", "transition", "hidden"},
     "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden"},
     "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden"},
@@ -70,7 +70,8 @@ _APPLIES = {
     "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
                 "color", "font"},
-    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck", "on"},
+    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck", "on",
+              "slot"},
 }
 _KIND_NAMES = {
     "shot_clip": "a shot of a clip", "shot_hold": "a held frame", "shot_still": "a shot of a still",
@@ -541,6 +542,11 @@ class Production:
         ov = self._overrides.get(id) or {}
         return dict(ov) if isinstance(ov, dict) else {}
 
+    def _own_slot(self, ov, slot):
+        """The slot of an item: one of its own once the person put another clip in it and others play the same one."""
+        own = ov.get("slot")
+        return own if isinstance(own, str) and own in self._slots else slot
+
     def _check_keys(self, id, ov, kind):
         extra = sorted(k for k in ov if k not in _APPLIES[kind])
         if extra:
@@ -649,13 +655,23 @@ class Production:
         take = self.take(slot)
         first = take.heard[0] if take.heard else 0.0
         at = _num(at, "p.beats at", minimum=0.0)
-        times = [at + t - first for t in take.beats if t >= first - 0.02]
+        once = [t - first for t in take.beats if t >= first - 0.02]
+        times = [at + t for t in once]
         step = 60.0 / take.bpm if take.bpm else 0.5
+        if once:
+            # Music that is too short is repeated; its beats start again with it.
+            lap = _bmax(1.0, (take.heard[1] if take.heard else take.duration or 0.0) - first - MUSIC_LAP)
+            times = [at + t for t in once if t < lap]
+            turn = 1
+            while times and turn * lap < 900:
+                times += [at + turn * lap + t for t in once if t < lap]
+                turn += 1
+            times = times or [at]
         if not times:
             # Other music may be put in by hand: the cuts stay about where they are then.
             self._warnings.append(f"take '{take.id}' of slot '{slot}' has no steady beat, so p.beats counts one every {step:g}s")
             times = [at]
-        # On past the end of the recording, so that shorter music does not run out of them.
+        # On and on, so that shorter music does not run out of them.
         while len(times) < 2000:
             times.append(times[-1] + step)
         return [_r(t) for t in times]
@@ -946,6 +962,7 @@ class Production:
         """The next item on the main track. It starts where the previous one ends."""
         line = _caller_line()
         ov = self._claim(id, line)
+        slot = self._own_slot(ov, slot)
         if until is not None:
             if last is not None:
                 raise ProgramError(f"'{id}': give either until= or last=")
@@ -1151,6 +1168,7 @@ class Production:
         line = _caller_line()
         ov = self._claim(id, line)
         self._check_keys(id, ov, "audio")
+        slot = self._own_slot(ov, slot)
         take = self.take(slot)
         if take.kind == "still" or (take.kind == "clip" and not take.has_audio):
             raise ProgramError(f"'{id}': take '{take.id}' of slot '{slot}' has no sound")
@@ -1239,6 +1257,7 @@ class Production:
         """
         line = _caller_line()
         ov = self._claim(id, line)
+        slot = self._own_slot(ov, slot)
         take = self.take(slot)
         if take.kind == "still" or (take.kind == "clip" and not take.has_audio) or not take.duration:
             raise ProgramError(f"'{id}': take '{take.id}' of slot '{slot}' has no sound")
@@ -1260,7 +1279,8 @@ class Production:
                 continue
             take = self.take(m["slot"])
             a, b = take.heard or (0.0, take.duration)
-            spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"] if i["duration"] >= 0.6]
+            spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
+                      if i["duration"] >= 0.6 and i["slot"] != m["slot"]]
             spoken += [(i["start"], i["start"] + i["duration"]) for i in self._items["V1"] if i["id"] in m["over"]]
             env = _dips(spoken, _bmin(0.0, m["under"] - m["level"]))
             step = _bmax(1.0, (b - a) - MUSIC_LAP)
@@ -1552,7 +1572,16 @@ class Production:
         by_id = {d["id"]: d for d in self._decl}
 
         for d in self._decl:
-            if d["track"] == "V1" or d["id"] in gone:
+            if d["track"] == "V1":
+                continue
+            if d["id"] in gone:
+                # A sound taken out by hand is still followed by the piece that was split off it.
+                if d["kind"] == "audio":
+                    home = attach.get(d["id"])
+                    if d.get("_fixed"):
+                        self._go_along(d, seq, by_id)
+                    elif home is not None and home not in gone:
+                        d["_sf"] += by_id[home]["_sf"] - old[home][0]
                 continue
             if d.get("over"):
                 present = [i for i in d["over"] if i not in gone]
@@ -1621,7 +1650,21 @@ class Production:
             start = after[0]["_sf"] if after else self._cursor
         else:
             start = home["_sf"]
-        d["_sf"] = _bmax(0, d["_sf"] + start + self._fr(offset) - self._fr(d["_at"]))
+        # What belongs to a moment of the clip goes along when the clip starts later or earlier.
+        tied = on.get("src")
+        if (isinstance(tied, (int, float)) and not isinstance(tied, bool) and home["kind"] == "clip"
+                and not home["_hidden"] and home["take"] == on.get("take")):
+            offset -= (home["src_in"] - tied) / home["speed"]
+        sf = d["_sf"] + start + self._fr(offset) - self._fr(d["_at"])
+        early = (start if _ov_num(on, "offset") >= 0 and _ov_num(d["ov"], "shift") >= 0 and tied is not None else 0) - sf
+        if 0 < early:
+            # The part that was trimmed away with the picture is not heard over the shot before.
+            early = _bmin(early, d["_nf"] - 1)
+            sf += early
+            d["_nf"] -= early
+            d["duration"] = self._sec(d["_nf"])
+            d["src_in"] = _r(d["src_in"] + early / self._F, 6)
+        d["_sf"] = _bmax(0, sf)
         d["start"] = self._sec(d["_sf"])
 
     def _pieces(self):
@@ -1639,9 +1682,8 @@ class Production:
             if of is None or of["kind"] != "audio":
                 return
             place(of)
-            if source not in shown:
-                if of["ov"].get("hidden") is not True:
-                    shown.discard(d["id"])  # it went with its shot, and so does the rest of it
+            if source not in shown and of["ov"].get("hidden") is not True:
+                shown.discard(d["id"])  # it went with its shot, and so does the rest of it
                 return
             # Where the start of the recording would lie, without what was moved by hand.
             now = of["_sf"] / self._F - of["src_in"] - _ov_num(of["ov"], "shift")

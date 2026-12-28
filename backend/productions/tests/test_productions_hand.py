@@ -712,3 +712,31 @@ async def test_shots_end_on_the_beats_of_the_music():
     # Music without a beat put in instead leaves a video, with a word about it.
     plain = await run({}, program(body))
     assert items(plain)["a"]["duration"] == 2.0 and any("no steady beat" in w for w in plain["warnings"])
+
+
+async def test_split_sounds_survive_what_is_done_to_their_other_half():
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        c = p.shot("b", "b", src=(0, 4))
+        p.audio("line", "m", at=c.start + 1, src=(0, 4))
+    """
+    piece = {"kind": "audio", "slot": "m", "at": 7.0, "src": [2, 4], "take": "m1", "was_out": 4.0, "anchor": 5.0, "piece_of": "line"}
+    edits = {"added": {"line-2": piece}, "overrides": {
+        "line": {"out_delta": -2.0, "trim_take": "m1", "hidden": True}, "a": {"out_delta": -2.0, "trim_take": "a1"}}}
+    assert items(await run(edits, program(body)))["line-2"]["start"] == 5.0
+    # Given a recording of its own, the other half keeps the old one.
+    slots = {**SLOTS, "own": {"kind": "audio", "takes": [take("m1", 6, duration=60.0), take("t2", 9, duration=1.5)]}}
+    edits = {"added": {"line-2": piece}, "takes": {"own": "t2"}, "overrides": {
+        "line": {"out_delta": -2.0, "trim_take": "m1"}, "line-2": {"slot": "own", "in_delta": -2, "shift": 2, "trim_take": "t2"}}}
+    tl = items(await run(edits, program(body), slots=slots))
+    assert (tl["line"]["media_id"], tl["line-2"]["media_id"], tl["line-2"]["start"]) == (6, 9, 7.0)
+
+
+async def test_a_shots_own_sound_by_itself_stays_in_step_with_the_picture():
+    body = 'p.shot("a", "a", src=(0, 4))\np.shot("b", "b", src=(0, 4))'
+    edits = {"added": {"own": {"kind": "audio", "slot": "b", "at": 4.0, "src": [0, 4], "label": "B (sound)"}},
+             "overrides": {"own": {"on": {"shot": "b", "offset": 0, "src": 0.0, "take": "b1"}},
+                           "b": {"mute": True, "in_delta": 1.0, "trim_take": "b1"}}}
+    own = items(await run(edits, program(body)))["own"]
+    # The first second went with the picture's.
+    assert (own["start"], own["src_in"], own["duration"]) == (4.0, 1.0, 3.0)

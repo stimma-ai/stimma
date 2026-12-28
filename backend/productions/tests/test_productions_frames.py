@@ -307,3 +307,10 @@ async def test_layers_play_at_normal_speed_and_hold_their_last_frame(media, tmp_
     pip = _items(tl)["pip"]
     assert pip["duration"] == 0.5 and pip["speed"] == 1.0 and pip["src_out"] == 1.5 and pip["freeze"] == 0.0
     assert [_number(f) for f in frames] == list(range(24, 36))
+
+
+@pytest.mark.parametrize("fade", [0.3, 0.45, 0.6, 1.0])
+async def test_a_fade_at_the_end_stays_dark_to_the_last_frame(media, tmp_path, fade):
+    _, frames = await _render(media, tmp_path, f"    p.shot('a', 'white', src=(0, 1.0))\n    p.fade_out({fade})\n")
+    levels = [_px(f, 4, 4)[1] for f in frames]
+    assert levels[-1] < 80 and levels[-1] <= levels[-2] <= levels[-3], levels[-4:]

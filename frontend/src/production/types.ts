@@ -49,10 +49,15 @@ export interface Override {
   /** Sound and text placed in time: seconds later (or earlier). */
   shift?: number | null
   /** A sound added by hand: the shot it goes along with, and how far into it it starts. */
-  on?: { shot: string; offset: number } | null
+  on?: SoundPlace | null
+  /** A slot of its own, for a part that played the same recording as others and was given another. */
+  slot?: string | null
 }
 
 /** Something the person added: a shot or card behind another, words over a shot, a sound at a time. */
+/** Where in a shot a sound starts; with `src`, the moment of the clip (`take`) the shot started at then: it stays with what is seen. */
+export interface SoundPlace { shot: string; offset: number; src?: number; take?: string }
+
 export interface AddedItem {
   kind: 'shot' | 'card' | 'text' | 'audio'
   label?: string

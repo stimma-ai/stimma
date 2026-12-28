@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, isBed, itemEnd, moveTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
+import { allItems, frameFloor, holdsTime, isBed, isSpoken, itemEnd, moveTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -537,7 +537,7 @@ export function createProductionEditor(opts: EditorOptions) {
   async function settleSound(it: AudioItem) {
     const group = `add:${it.id}`
     // A line or an effect belongs to what is seen with it; music doesn't.
-    const on = isBed(it) ? null : adding.shotFor(state.timeline, it.start)
+    const on = isBed(it) ? null : adding.shotFor(state.timeline, it.start, !isSpoken(it))
     if (on) edit(e => setOverride(e, it.id, 'on', on), { group })
     if ((it.media_duration || 0) > it.src_out + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, it.duration / 3)), { group })
     const level = await api.fetchLoudness([it.media_id]).then(l => l[it.media_id]).catch(() => null)
@@ -555,7 +555,7 @@ export function createProductionEditor(opts: EditorOptions) {
   function swapClip(id: string, mediaId: number) {
     const it = allItems(state.timeline).find(i => i.id === id)
     if (!state.timeline || !it || !('slot' in it)) return
-    edit(adding.swapClip(state.timeline, it.slot, mediaId), { reveal: id, replay: id })
+    edit(adding.swapClip(state.timeline, it as VisualItem | AudioItem, mediaId), { reveal: id, replay: id })
   }
 
   /** Save the changes as the next version, or (`asNew`) as a video of its own, leaving this one as it was. */
