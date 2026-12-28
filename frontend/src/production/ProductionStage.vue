@@ -272,7 +272,8 @@ function openGroup(next: PanelGroup | null, at?: HTMLElement | null) {
   // With a keyboard over half the screen there is no room for words to float: the panel has them.
   if (next === 'text' && isCompact.value) {
     setPanel(true)
-    void nextTick(focusWords)
+    // Wider, the words are typed in the bar and this is for their look: no keyboard for that.
+    if (box.width < 460) void nextTick(focusWords)
     return
   }
   group.value = next
@@ -284,8 +285,8 @@ function placeGroup() {
   const root = rootRef.value?.getBoundingClientRect()
   const bar = barRef.value?.getBoundingClientRect()
   if (!next || !root || !bar) return
-  // A clip's whole length wants more room than a slider.
-  const width = Math.min(next === 'timing' ? 420 : 288, root.width - 16)
+  // A clip's whole length wants more room than a slider, and a finger more than a pointer.
+  const width = Math.min(next === 'timing' ? 420 : isCompact.value ? 380 : 288, root.width - 16)
   const left = Math.max(8, Math.min(root.width - width - 8, (popAt?.isConnected ? popAt : barRef.value!).getBoundingClientRect().left - root.left))
   popStyle.value = { width: `${width}px`, left: `${left}px`, bottom: `${root.bottom - bar.top + 6}px` }
 }
