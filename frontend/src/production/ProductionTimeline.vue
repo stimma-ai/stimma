@@ -343,8 +343,8 @@ type Lane = (typeof lanes.value)[number]
 const soundOf = (lane: Lane) => lane.items.filter((i): i is AudioItem | VisualItem => i.kind === 'audio' || (lane.id === 'main' && i.kind === 'clip' && !!i.has_audio && !i.hold))
 const isSilent = (lane: Lane) => soundOf(lane).every(i => i.mute)
 const muteLabel = (lane: Lane) => `${isSilent(lane) ? 'Unmute' : 'Mute'} ${lane.id === 'main' ? "the shots' own sound" : lane.name.toLowerCase()}`
-/** By track, what was silent before all of it was: it stays so when the rest is heard again. */
-const quietBefore = new Map<string, Set<string>>()
+// What was silent before all of it was stays so when the rest is heard again.
+const quietBefore = session.quietBefore
 function muteLane(lane: Lane) {
   const on = !isSilent(lane)
   const items = soundOf(lane)
@@ -1048,7 +1048,7 @@ function onVolumeDown(e: PointerEvent, it: AudioItem, height: number) {
     const dy = ev.clientY - e.clientY
     if (!moved && Math.abs(dy) < 2) return
     moved = true
-    volumeDrag.value = { id: it.id, db: Math.round(Math.max(Math.min(QUIETEST, from), Math.min(Math.max(LOUDEST, from), from - dy * perPixel)) * 2) / 2 }
+    volumeDrag.value = { id: it.id, db: Math.round(Math.max(QUIETEST, Math.min(LOUDEST, Math.min(LOUDEST, from) - dy * perPixel)) * 2) / 2 }
   }, () => {
     const to = volumeDrag.value
     volumeDrag.value = null

@@ -314,7 +314,9 @@ function lookOf(like: TextItem, basePx: number, now: { look: string; color: stri
 export function unlikeTexts(doc: Timeline | null | undefined, like: TextItem): TextItem[] {
   // Words on a card are its title, not a caption of what is seen.
   const cards = new Set(rowsOf(doc).main.filter(m => m.kind === 'card').map(m => m.id))
-  const under = (t: TextItem) => (t.over?.length ? t.over : [rowsOf(doc).main.filter(m => m.start <= t.start + 1e-6).pop()?.id || ''])
+  const shown = new Set(rowsOf(doc).main.map(m => m.id))
+  const over = (t: TextItem) => (t.over || []).filter(id => shown.has(id))
+  const under = (t: TextItem) => (over(t).length ? over(t) : [rowsOf(doc).main.filter(m => m.start <= t.start + 1e-6).pop()?.id || ''])
   const onCard = (t: TextItem) => under(t).every(id => cards.has(id))
   return (rowsOf(doc).text as TextItem[]).filter(t => t.id !== like.id && onCard(t) === onCard(like) && (t.style || 'caption') === (like.style || 'caption') && Object.keys(toLook(t, like)).length > 0)
 }
