@@ -38,7 +38,7 @@ def poster(
 @pytest.mark.asyncio
 async def test_prompt_and_sdk_help_cover_scalable_images():
     prompt = get_system_prompt()
-    assert "create a print" in prompt
+    assert "Create a print" in prompt
     assert "not sending something to a printer" in prompt
     assert "scalable image" in prompt
     assert "Scalable Image" not in prompt
@@ -55,9 +55,7 @@ async def test_prompt_and_sdk_help_cover_scalable_images():
     assert "stimma.draw.fonts()" in draw_help
     assert "stimma.draw.help(" in draw_help
     quick_ref = get_sdk_quick_ref()
-    assert "stimma.draw.preview" in quick_ref
-    assert "stimma.draw.help(" in quick_ref
-    assert "sdk_help" not in quick_ref.splitlines()[-1]
+    assert 'stimma.help("draw.preview")' in quick_ref
 
 
 @pytest.mark.asyncio

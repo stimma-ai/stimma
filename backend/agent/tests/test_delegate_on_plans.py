@@ -88,7 +88,7 @@ async def test_stimmas_loop_refuses_a_plan_model(session, test_chat, tmp_path, m
 
     monkeypatch.setattr(delegate_module, "get_chat_llm_config", config)
     result, usage = await delegate_module._run_delegate_loop(
-        task="x", context=None, specialist=None, max_turns=3, session=session, chat_id=test_chat.id,
+        task="x", context=None, max_turns=3, session=session, chat_id=test_chat.id,
         workspace_dir=str(tmp_path), project_workspace_dir=None, interrupt_checker=lambda: False,
         effective_model_slug="claude-plan:claude-opus-5-5")
     assert recorded["loop"] == 0 and usage == {}
@@ -98,11 +98,10 @@ async def test_stimmas_loop_refuses_a_plan_model(session, test_chat, tmp_path, m
 def test_claude_subagents_get_stimmas_tools_only():
     tools = ["glob", "read_file", "bash", "ask_user", "show", "call_tool"]
     agents = delegation.claude_subagents("BASE PROMPT", tools)
-    assert delegation.GENERAL in agents and "layout-design" in agents
+    assert set(agents) == {delegation.GENERAL}
     for agent in agents.values():
         assert agent.tool_names == ("glob", "read_file", "bash", "call_tool")
         assert agent.prompt.startswith("BASE PROMPT") and "## Delegated task" in agent.prompt
-    assert "## Specialist: layout-design" in agents["layout-design"].prompt
 
 
 class _Silent:

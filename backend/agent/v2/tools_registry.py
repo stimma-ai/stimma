@@ -8,7 +8,7 @@ from typing import Any, Callable, List, Dict, Optional
 # Valid scopes for a registered tool. "agent" tools are only visible to the
 # main agent loop; "flow" tools are only visible inside the flow chat
 # (its chat is bound to a flow_id); "both" tools are shared. The flow
-# chat must not see agent-sandbox tools like run_code / sdk_help / library,
+# chat must not see agent-sandbox tools like run_code / library,
 # otherwise the model will pull ``stimma.library`` documentation into
 # flow program.py edits and generate code that can't run in the flow
 # sandbox.
@@ -22,16 +22,15 @@ VALID_SCOPES = frozenset({"agent", "flow", "both"})
 #
 # The underlying implementations are deliberately NOT deleted — execute_call_tool
 # still backs the stimma.tools.* import bindings (via StimmaSDK._dispatch_tool), and
-# _get_schema / get_tool_display_name / get_sdk_quick_ref are reused by the lint and
-# help paths. They are simply hidden from the model and made uninvocable here, in one
-# place, so a stale schema or hallucinated name can't reach them.
+# _get_schema / get_tool_display_name are reused by the lint path. They are
+# simply hidden from the model and made uninvocable here, in one place, so a
+# stale schema or hallucinated name can't reach them.
 RETIRED_TOOLS = frozenset({
     "call_tool",
     "list_task_types",
     "list_tools",
     "get_schema",
     "search_options",
-    "sdk_help",
 })
 
 
@@ -145,8 +144,7 @@ def get_tools_schema(scope: str = "agent") -> List[dict]:
 
     Defaults to the main-agent view so existing callers that don't yet pass
     a scope keep behaving the same. Flow chats pass ``scope="flow"``
-    to get a narrowed set that excludes ``run_code`` / ``sdk_help`` /
-    ``library`` and other agent-sandbox-only tools.
+    to get a narrowed set that excludes ``run_code`` / ``library`` and other agent-sandbox-only tools.
     """
     if scope not in VALID_SCOPES:
         raise ValueError(

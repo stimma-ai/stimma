@@ -2015,7 +2015,8 @@ async def _prepare_workspace(workspace: str, chat) -> None:
     try:
         from agent.v2.tool_fs import materialize_tool_fs_with_lora_notes
         from providers.registry import ProviderRegistry
-        await materialize_tool_fs_with_lora_notes(ProviderRegistry.get_instance(), workspace)
+        await materialize_tool_fs_with_lora_notes(ProviderRegistry.get_instance(), workspace,
+                                                  sdk_help=chat.flow_id is None)
     except Exception as exc:  # noqa: BLE001
         log.warning("couldn't write the tool catalog into the workspace", error=type(exc).__name__)
     try:

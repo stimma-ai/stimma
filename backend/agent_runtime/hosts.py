@@ -32,7 +32,7 @@ log = get_logger(__name__)
 
 SERVER_SCOPES = frozenset({"agent", "flow"})
 # Server tools that only read: Claude Code runs them side by side, as the in-process driver does.
-READ_ONLY = frozenset({"read_file", "glob", "grep", "view_image", "media_info", "sdk_help"})
+READ_ONLY = frozenset({"read_file", "glob", "grep", "view_image", "media_info"})
 # Harnesses end turns on their own; only the in-process driver offers finish.
 NOT_OFFERED = frozenset({"finish"})
 

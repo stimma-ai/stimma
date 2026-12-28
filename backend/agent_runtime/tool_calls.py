@@ -287,7 +287,6 @@ async def execute_tool(
             delegate_args = {}
         result_metadata["subagent_trace"] = {
             "task": delegate_args.get("task", ""),
-            "specialist": delegate_args.get("specialist"),
             "context": delegate_args.get("context"),
             "parent_item_id": call_item_id,
         }

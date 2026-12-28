@@ -529,7 +529,7 @@ def catalog():
             result.append(
                 Tool(
                     name=name,
-                    description=description + (" Generate a top-level request_key yourself; reuse it only for identical retries." if "request_key" in json.dumps(schema) else ""),
+                    description=description,
                     inputSchema=_strip_titles(schema),
                     annotations=ToolAnnotations(
                         readOnlyHint=not write,

@@ -64,8 +64,8 @@ def test_prompting_tools_mirror_the_prompt_menu():
     assert "prompt_choices" in sp
 
 
-def test_agent_knows_fluent_slot_rules_and_worked_examples():
-    """The system prompt teaches <slot> semantics, proactive slot use, structural edits, and worked examples."""
+def test_agent_knows_fluent_slot_rules():
+    """The system prompt teaches <slot> semantics, proactive slot use, and structural edits."""
     from prompt_agent_tools import TOOL_SCHEMAS
     from prompt_programs.slots import parse as parse_slots
     from prompts import get_prompt
@@ -77,18 +77,14 @@ def test_agent_knows_fluent_slot_rules_and_worked_examples():
     # Slot semantics: repeated independent slots, never pluralizing a single slot, trailing # notes
     assert 'two <person>' in sp
     assert "# " in sp
-    # Verify Example 1's rewritten prompt actually parses into 4 slots with the current slot parser
-    ex1 = "A candid photo of a <person> and a <person> in a <cafe>, <pose>\n# natural interaction between the two"
-    assert ex1.replace("\n", "\\n") in sp
-    parsed = parse_slots(ex1)
-    assert [s.words for s in parsed.slots()] == ["person", "person", "cafe", "pose"]
+    # Two people are two slots, and the current slot parser reads them that way
+    assert "a <person> and a <person>" in sp
+    assert [s.words for s in parse_slots("a <person> and a <person>").slots()] == ["person", "person"]
     # Structural vs low-touch edit rule
     assert "edit_prompt" in sp and "set_prompt" in sp and "topology" in sp
-    # Worked examples covering all 4 core scenarios
-    assert "make it two people interacting" in sp
-    assert "a sleeping corgi" in sp
-    assert 'set_slot(slot="person", gender=["woman"], age="30-39")' in sp
-    assert 'remove_slot_variant(slot="outfit", variants=["neon suit"])' in sp
+    # The controls for choices, and specifics staying plain text
+    assert "sleeping corgi" in sp
+    assert "set_slot" in sp and "remove_slot_variant" in sp
     # All prompt/slot tools mention <angle-bracketed> and stay brand-neutral
     by_name = {t["function"]["name"]: t["function"] for t in TOOL_SCHEMAS}
     for name in ("set_prompt", "edit_prompt", "set_prompting", "set_choice", "set_slot", "remove_slot_variant"):

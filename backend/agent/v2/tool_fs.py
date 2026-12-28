@@ -48,7 +48,7 @@ ENUM_INLINE_THRESHOLD = 100
 # Bumped whenever stub *rendering* changes (not just the catalog). Folded into the
 # materialization fingerprint so a logic change refreshes already-cached .stimma/
 # trees, instead of waiting for a provider/schema change to invalidate them.
-_RENDERER_VERSION = 6
+_RENDERER_VERSION = 7
 
 # Params the model should not fill in unprompted. Shown in the signature with
 # their default, grouped under one docstring line rather than hidden — the agent
@@ -653,6 +653,14 @@ Use the same catalog to find the `tool_id` and `task_type`, then write
 """
 
 
+_HELP_README = """
+## The stimma SDK
+`.stimma/help/` is the manual for everything else `stimma` does in run_code, one
+file per topic (library, draw, contact-sheets, packages, image, similarity ...),
+plus guides: `long-work.md` for loops and open-ended runs, `writing-skills.md`.
+"""
+
+
 def _render_lora_notes(notes: list[dict]) -> str:
     lines = ["# LoRA notes", "", "The user's trigger words and notes for these LoRAs.", ""]
     for note in notes:
@@ -676,8 +684,10 @@ def _write_if_changed(path: Path, content: str) -> bool:
     return True
 
 
-async def materialize_tool_fs_with_lora_notes(registry, workspace_dir: str | Path) -> Path:
-    """Materialize the catalog with the current profile's LoRA notes."""
+async def materialize_tool_fs_with_lora_notes(registry, workspace_dir: str | Path, *, sdk_help: bool = True) -> Path:
+    """Materialize the catalog with the current profile's LoRA notes.
+
+    ``sdk_help=False`` leaves out the SDK's manual, which describes run_code and not flows."""
     from lora_notes import LORAS_PARAMETER, agent_notes_by_tool
 
     manifest = build_manifest(registry)
@@ -687,7 +697,7 @@ async def materialize_tool_fs_with_lora_notes(registry, workspace_dir: str | Pat
         if LORAS_PARAMETER in ((getattr(b.descriptor, "parameter_schema", None) or {}).get("properties") or {})
     })
     notes = await agent_notes_by_tool(None, tool_ids)
-    return materialize_tool_fs(registry, workspace_dir, manifest=manifest, lora_notes=notes)
+    return materialize_tool_fs(registry, workspace_dir, manifest=manifest, lora_notes=notes, sdk_help=sdk_help)
 
 
 def materialize_tool_fs(
@@ -697,6 +707,7 @@ def materialize_tool_fs(
     enum_threshold: int = ENUM_INLINE_THRESHOLD,
     manifest: Manifest | None = None,
     lora_notes: dict[str, list[dict]] | None = None,
+    sdk_help: bool = True,
 ) -> Path:
     """Write the ``.stimma/`` readable catalog into ``workspace_dir``.
 
@@ -716,12 +727,18 @@ def materialize_tool_fs(
     ):
         references["minimax-h3.md"] = render_h3_prompt_reference()
 
+    help_pages: dict[str, str] = {}
+    if sdk_help:
+        from .sdk_help import help_pages as render_help_pages
+        help_pages = render_help_pages()
+
     # Fingerprint the catalog so we can skip the whole walk when nothing changed.
     fp_src = json.dumps(
         {
             "renderer": _RENDERER_VERSION,
             "threshold": enum_threshold,
             "prompt_format_references": references,
+            "help": help_pages,
             "lora_notes": lora_notes or {},
             "tools": {
                 module: {fn: b.tool_id for fn, b in funcs.items()}
@@ -748,9 +765,11 @@ def materialize_tool_fs(
 
     # (Re)generate. Build the desired file set, then prune stale files.
     desired: dict[Path, str] = {}
-    desired[root / "README.md"] = _README
+    desired[root / "README.md"] = _README + (_HELP_README if help_pages else "")
     for filename, content in references.items():
         desired[root / "prompt-formats" / filename] = content
+    for filename, content in help_pages.items():
+        desired[root / "help" / filename] = content
 
     enum_files: dict[str, list[str]] = {}
     for module, funcs in manifest.by_module.items():
@@ -774,7 +793,8 @@ def materialize_tool_fs(
     desired[root / ".manifest.json"] = json.dumps(manifest.to_json(), indent=2)
 
     # Prune files under managed subtrees that are no longer desired.
-    managed = [root / "tools", root / "enums", root / "prompt-formats", root / "lora-notes"]
+    managed = [root / "tools", root / "enums", root / "prompt-formats", root / "lora-notes",
+               root / "help"]
     existing: set[Path] = set()
     for base in managed:
         if base.exists():

@@ -843,13 +843,16 @@ class TestOverridesAndReset:
 class TestBuiltInEditGuidance:
     """The agent's standing instructions on drafts and on changing built-in skills."""
 
-    def test_system_prompt_asks_before_copying_and_drafts_stay_in_chat(self):
+    def test_guide_asks_before_copying_and_drafts_stay_in_chat(self):
         from agent.v2.prompts import get_system_prompt
-        text = " ".join(get_system_prompt().replace("\\\n", " ").split())
-        assert "give the text in your reply and don't write or edit files" in text
+        from agent.v2.sdk_help import get_sdk_method_help
+        prompt = " ".join(get_system_prompt().split())
+        assert "give the text in your reply and don't write or edit files" in prompt
+        assert '.stimma/help/writing-skills.md' in prompt
+        text = " ".join(get_sdk_method_help("writing-skills").split())
         assert "stops getting updates to the built-in skill" in text and "ask first" in text
         assert "a new skill of their own alongside it, or a note in memory" in text
-        assert "If they still want their own version, make it" in text
+        assert "If they still want their own version, copy the skill's folder" in text
 
 
 class TestReviewEdgeCases:

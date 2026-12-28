@@ -1524,7 +1524,7 @@ async def _run_agentic_loop(
 
     Each entry (fresh run or HITL resume) is one agent-loop execution: it
     mints a run id and stamps chat id + agent context so Stimma Cloud LLM
-    requests made anywhere inside (main loop, delegated tasks, specialists)
+    requests made anywhere inside (main loop, delegated tasks)
     carry the mechanical X-Stimma-* correlation headers.
     """
     agent_context = "flow" if chat.flow_id is not None else "main"
@@ -1614,7 +1614,8 @@ async def _run_agentic_loop_inner(
     try:
         from .tool_fs import materialize_tool_fs_with_lora_notes
         from providers.registry import ProviderRegistry
-        await materialize_tool_fs_with_lora_notes(ProviderRegistry.get_instance(), workspace_dir)
+        await materialize_tool_fs_with_lora_notes(ProviderRegistry.get_instance(), workspace_dir,
+                                                  sdk_help=chat.flow_id is None)
     except Exception as e:
         log.warning(f"Failed to materialize .stimma/ tool catalog: {e}")
 
@@ -2346,7 +2347,6 @@ async def _resume_delegate_after_permission(
     result, _usage = await _run_delegate_loop(
         task=delegate_state.get("task", ""),
         context=delegate_state.get("context"),
-        specialist=delegate_state.get("specialist"),
         max_turns=delegate_state.get("max_turns", 20),
         session=session,
         chat_id=chat_id,

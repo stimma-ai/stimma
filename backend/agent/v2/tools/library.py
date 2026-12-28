@@ -1017,9 +1017,9 @@ async def resolve_params_from(
         "an asset_id first. Browse/search results return both asset_id and media_id. "
         "Find with browse (structured filters, glob matching, pagination); discover fields/values with browse_schema/browse_options. "
         "Inspect batches without file copies using inspect. Traverse parents/children or ancestors/descendants with lineage, which returns source/output edges for pairing. "
-        "Use generation_params to get a call_tool-ready flow for reproducing an existing image (tweak one field, then call_tool). "
+        "generation_params returns the exact parameters that made an image; to change only some of them, call the same tool with params_from=<media_id>. "
         "To organize work into a project, use the project action: create the project, add Assets and collections to it, "
-        "and move this chat into it with move_chat — the conversation carries over, so never ask the user to start a new chat for that."
+        "and bring this chat along with move_chat."
     ),
     parameters=[
         ToolParameter("action", "string", "search | inspect | get | generation_params | browse | browse_schema | browse_options | save | lineage | tag | marker | collection | project"),
@@ -2023,7 +2023,7 @@ async def _generation_params(session: AsyncSession, media_id: Optional[int]) -> 
     if "tool_id" not in params:
         payload["note"] = (
             "No generating tool was recorded for this item (imported/external image), "
-            "so it cannot be reproduced directly — choose a tool_id before calling call_tool."
+            "so it cannot be reproduced directly — pick a tool from .stimma/tools and write the call yourself."
         )
     return json.dumps(payload, default=str)
 

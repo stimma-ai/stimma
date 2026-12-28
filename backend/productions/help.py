@@ -303,7 +303,7 @@ def gate_sdk_help(quick_ref, method_help, overview):
         text = quick_ref()
         if not productions_enabled_cached():
             return text
-        marker = "\n  Library:"
+        marker = "\n  Everything else:"
         return text.replace(marker, QUICK_REF_LINE + marker, 1) if marker in text else text + QUICK_REF_LINE
 
     @wraps(method_help)

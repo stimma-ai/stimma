@@ -2715,6 +2715,14 @@ class StimmaSDK:
             )
         return kept
 
+    def help(self, topic: str | None = None) -> str:
+        """The SDK's manual: topics, then exact calls for one (sync)."""
+        from .sdk_help import get_sdk_method_help, get_sdk_overview
+
+        if topic is None or not str(topic).strip():
+            return get_sdk_overview()
+        return get_sdk_method_help(str(topic))
+
     def show(
         self,
         item: ToolResult | str | Path | int | Iterable[ToolResult | str | Path | int] | None = None,
@@ -3654,7 +3662,7 @@ def _format_run_code_receipt(
     lines: list[str] = []
     if successes:
         s_word = "generation" if len(successes) == 1 else "generations"
-        lines.append(f"This run produced {len(successes)} {s_word} (saved to your library):")
+        lines.append(f"This run produced {len(successes)} {s_word}:")
         if len(successes) <= 20:
             lines.extend(_fmt_success(r) for r in successes)
         else:

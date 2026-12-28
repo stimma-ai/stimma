@@ -116,7 +116,7 @@ class LightweightProvider(ToolProvider):
         self._register_tool(LightweightTool(
             id="detect-objects",
             name="Detect Objects",
-            description="Detect and locate objects in an image using AI segmentation. Returns bounding boxes and confidence scores for ALL detected objects.",
+            description="Detect and locate objects in an image using AI segmentation. Returns bounding boxes and confidence scores for ALL detected objects. For pixel-accurate regions; for coarse framing, estimating by eye is faster.",
             task_type="detect-objects",
             parameter_schema={
                 "type": "object",

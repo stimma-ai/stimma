@@ -48,13 +48,13 @@ log = get_logger(__name__)
         ToolParameter(
             name="width",
             type="integer",
-            description="Canvas width in pixels. Choose to match your intent: business card ~700, social card 1200, poster 900, etc.",
+            description="Canvas width in pixels. Choose to match your intent: letter page 850, newsletter 1200, A5 menu 560, etc.",
             required=False,
         ),
         ToolParameter(
             name="height",
             type="integer",
-            description="Canvas height in pixels. Choose to match your intent: business card ~400, social card 630, poster 1600, etc.",
+            description="Canvas height in pixels. Choose to match your intent: letter page 1100, newsletter 1600, A5 menu 794, etc.",
             required=False,
         ),
     ],
