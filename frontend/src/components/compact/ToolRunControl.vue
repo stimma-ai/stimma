@@ -14,6 +14,7 @@
  */
 import { computed, ref } from 'vue'
 import Sheet from '../ui/Sheet.vue'
+import { FOREVER_CONCURRENCY_AUTO } from '../../composables/useGenerationPreferences'
 import AutoMarkPicker from '../generation/AutoMarkPicker.vue'
 import { AUTO_DELETE_OPTIONS } from '../AutoDeletePicker.vue'
 
@@ -79,7 +80,7 @@ function toggleForever() {
   else if (props.canSubmit) emit('startForever', props.concurrency)
 }
 
-const CONCURRENCY = [{ label: 'Unlimited', value: 0 }, ...Array.from({ length: 10 }, (_, i) => ({ label: String(i + 1), value: i + 1 }))]
+const CONCURRENCY = [{ label: 'Auto', value: FOREVER_CONCURRENCY_AUTO }, { label: 'Unlimited', value: 0 }, ...Array.from({ length: 10 }, (_, i) => ({ label: String(i + 1), value: i + 1 }))]
 const IDLE = [10, 20, 50, 100, 250, 500, 1000].map((n) => ({ label: `${n} images`, value: n })).concat([{ label: 'No limit', value: 0 }])
 </script>
 

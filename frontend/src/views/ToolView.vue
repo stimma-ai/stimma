@@ -1166,7 +1166,7 @@
           :tool-display-name="tool?.name"
           :compact-overlays="isCompact || layoutMode === 'stage'"
           :thumbnail-size="queueThumbnailSize"
-          :slot-count="uiState.generateForeverMode ? (uiState.generateForeverConcurrency ?? 1) : null"
+          :slot-count="uiState.generateForeverMode ? foreverConcurrency : null"
           @job-click="handleQueueClick"
           @live-click="handleLiveClick"
           @toggle-marker="handleToggleMarker"
@@ -1433,7 +1433,7 @@ import { expiresSoon } from '../utils/slideshowHostKeys'
 import OverflowButton from '../components/ui/OverflowButton.vue'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useRealtimeTopic } from '../composables/useRealtimeTopic'
-import { useGenerationPreferences } from '../composables/useGenerationPreferences'
+import { useGenerationPreferences, FOREVER_CONCURRENCY_AUTO } from '../composables/useGenerationPreferences'
 import { useWorkspaceTabs, toolInstanceScopedId, toolInstanceRoute } from '../composables/useWorkspaceTabs'
 import { useStimpacksApi, type Skill } from '../composables/useStimpacksApi'
 import { useGenerationJobs } from '../composables/useGenerationJobs'
@@ -2340,7 +2340,7 @@ onMounted(() => window.addEventListener('keydown', stageKeydown))
 onUnmounted(() => window.removeEventListener('keydown', stageKeydown))
 
 const { enterSlideshowMode, exitSlideshowMode, slideshowActive } = useTabNavigation()
-const { getProviderTool, getToolState, saveToolState, refreshProviderTools, subscribeToProviderChanges, uploadToTool, fetchProvidersAndTools } = useProvidersApi()
+const { getProvider, getProviderTool, getToolState, saveToolState, refreshProviderTools, subscribeToProviderChanges, uploadToTool, fetchProvidersAndTools } = useProvidersApi()
 
 // WebSocket subscription for provider status changes
 let unsubscribeFromProviderChanges: (() => void) | null = null
@@ -3179,8 +3179,32 @@ const {
   fullToolId: scopedToolId(fullToolIdFromProps)
 })
 
+// Forever mode's "Auto" concurrency follows the tool provider's own limit
+// instead of a saved number.
+const providerMaxConcurrent = ref<number | null>(null)
+async function refreshProviderMaxConcurrent() {
+  const providerId = tool.value?.provider_id
+  if (!providerId) return
+  try {
+    const provider = await getProvider(providerId)
+    if (tool.value?.provider_id !== providerId) return
+    providerMaxConcurrent.value = provider.max_concurrent > 0 ? provider.max_concurrent : null
+  } catch (err) {
+    console.warn('Could not read provider concurrency:', err)
+  }
+}
+watch(() => tool.value?.provider_id, (id) => {
+  providerMaxConcurrent.value = null
+  if (id) void refreshProviderMaxConcurrent()
+}, { immediate: true })
+function resolveForeverConcurrency(setting: number | null | undefined): number {
+  if (setting === FOREVER_CONCURRENCY_AUTO) return providerMaxConcurrent.value ?? 2
+  return setting ?? 1
+}
+const foreverConcurrency = computed(() => resolveForeverConcurrency(uiState.value.generateForeverConcurrency))
+
 watch(
-  () => uiState.value.generateForeverMode ? uiState.value.generateForeverConcurrency : null,
+  () => uiState.value.generateForeverMode ? foreverConcurrency.value : null,
   (cap) => { activeJobsCap.value = cap ?? null },
   { immediate: true }
 )
@@ -4559,7 +4583,7 @@ const { clear: clearPromptWarmPool } = usePromptWarmPool({
   audioConditioned: enhanceAudioConditioned,
   loras: computed(() => getToolEnabledLoras()),
   active: computed(() => !promptAgentScopeKey && (uiState.value.generateForeverMode ?? false)),
-  concurrency: computed(() => uiState.value.generateForeverConcurrency ?? 1),
+  concurrency: foreverConcurrency,
   projectId: projectScopeId,
 })
 
@@ -6601,6 +6625,11 @@ function extractMediaBatchConstantInputs(parameters: Record<string, any>, batchF
 // Forever mode
 async function startForeverMode(concurrency: number) {
   if (!tool.value) return
+  if (concurrency === FOREVER_CONCURRENCY_AUTO) {
+    await refreshProviderMaxConcurrent()
+    if (!tool.value) return
+  }
+  concurrency = resolveForeverConcurrency(concurrency)
   if (uiState.value.generateForeverMode) {
     await stopForeverMode()
   }
@@ -6713,7 +6742,7 @@ async function reregisterForeverModeWithRetry() {
         params: {
           generator_instance_id: generatorInstanceId,
           backend_name: tool.value.generator,
-          max_concurrency: uiState.value.generateForeverConcurrency,
+          max_concurrency: foreverConcurrency.value,
           tool_id: tool.value.full_tool_id
         }
       })
@@ -7244,7 +7273,7 @@ function getStateContext(): Record<string, any> {
   // Forever mode.
   ctx.forever = {
     active: uiState.value.generateForeverMode ?? false,
-    concurrency: uiState.value.generateForeverConcurrency ?? 1,
+    concurrency: foreverConcurrency.value,
     idle_limit: foreverIdleLimit.value,
   }
 
@@ -7791,12 +7820,11 @@ async function runTool(name: string, args: any): Promise<string> {
       return n === 1 ? 'Generation submitted.' : `Submitted ${n} generations.`
     }
     case 'start_forever_mode': {
-      const concurrency = args.concurrency != null
-        ? Math.max(1, Math.round(Number(args.concurrency)))
-        : (uiState.value.generateForeverConcurrency ?? 1)
-      uiState.value.generateForeverConcurrency = concurrency
-      await startForeverMode(concurrency)
-      return `Started forever mode (concurrency ${concurrency}).`
+      if (args.concurrency != null) {
+        uiState.value.generateForeverConcurrency = Math.max(1, Math.round(Number(args.concurrency)))
+      }
+      await startForeverMode(uiState.value.generateForeverConcurrency)
+      return `Started forever mode (concurrency ${foreverConcurrency.value}).`
     }
     case 'stop_forever_mode': {
       await stopForeverMode()
@@ -8579,7 +8607,7 @@ onMounted(async () => {
         params: {
           generator_instance_id: generatorInstanceId,
           backend_name: tool.value.generator,
-          max_concurrency: uiState.value.generateForeverConcurrency,
+          max_concurrency: foreverConcurrency.value,
           tool_id: tool.value.full_tool_id
         }
       })

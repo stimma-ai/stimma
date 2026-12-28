@@ -106,6 +106,9 @@ export interface GlobalPrefs {
   batchField?: 'input_images' | 'input_videos'
 }
 
+/** Forever-mode concurrency setting that follows the tool provider's own limit. */
+export const FOREVER_CONCURRENCY_AUTO = -1
+
 export interface UIState {
   selectedGenerator: string
   selectedModel: string
@@ -113,6 +116,8 @@ export interface UIState {
   aiPromptExpanded: boolean
   promptSettingsExpanded: boolean
   generateForeverMode: boolean
+  // Max concurrent forever-mode jobs. 0 = unlimited; FOREVER_CONCURRENCY_AUTO =
+  // the tool provider's own concurrency.
   generateForeverConcurrency: number
   // Generate Forever auto-stop: images with no user changes. 0 = no limit;
   // null = the tool's default (50 for paid tools, none for local ones — see
