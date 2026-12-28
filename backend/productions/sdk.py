@@ -24,6 +24,7 @@ from database import MediaItem
 
 from agent.v2.code_runtime import MediaRecord, ToolResult
 from productions import bundle as B
+from productions.beats import find_beats
 
 _TIMEOUT_CHECK = 5.0
 
@@ -95,6 +96,10 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
         head.append(f"{summary['fps']:g} fps" if isinstance(summary["fps"], (int, float)) else f"{summary['fps']} fps")
     if head:
         lines.append("Timeline: " + ", ".join(head))
+    if summary.get("made_size"):
+        w, h = summary["made_size"]
+        lines.append(f"The person gave the video this shape by hand. The program goes on working in {w}x{h}; what it places "
+                     "is fitted to the new shape by itself, so leave its size as it is.")
     for item in summary.get("items") or []:
         if not isinstance(item, dict):
             continue
@@ -120,6 +125,10 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
             extras.append(f"{item['transition']} in")
         if item.get("text"):
             extras.append(repr(item["text"]))
+        if item.get("lines", 1) > 1:
+            extras.append(f"{item['lines']} lines")
+        if item.get("sound"):
+            extras.append(item["sound"])
         if item.get("added"):
             extras.append("added by hand")
         if item.get("edited"):
@@ -144,6 +153,12 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
                 part += ", not used"
             parts.append(part)
         lines.append("Slots: " + "; ".join(parts))
+    for name, ids in (summary.get("not_playing") or {}).items():
+        lines.append(
+            f"The new take {', '.join(ids)} of slot '{name}' is there to switch to, but the video plays "
+            f"{(slots.get(name) or {}).get('chosen') or 'another'}. If it is the change the person asked for, save again with "
+            f"choose={{{name!r}: {ids[-1]!r}}}; if it is an option for them, say so."
+        )
     removed = summary.get("removed")
     if removed:
         lines.append(
@@ -161,6 +176,10 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
             f"Shot order set by hand: {', '.join(map(str, hand_order))}. Keep it; do not reorder the shots "
             "in the program unless they ask."
         )
+    if summary.get("levels"):
+        lines.append(summary["levels"])
+    if summary.get("sound"):
+        lines.append(summary["sound"])
     for warning in summary.get("warnings") or []:
         lines.append(f"Warning: {warning}")
     for entry in summary.get("log") or []:
@@ -168,6 +187,63 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
     if not lines:
         lines.append(json.dumps(summary, ensure_ascii=False, default=str))
     return lines
+
+
+def describe_sound(facts: dict[str, Any] | None, *, gain: float = 0.0) -> str:
+    """How a sound is heard, in a few words; "" when it was not measured."""
+    if not facts:
+        return ""
+    if facts.get("lufs") is None:
+        return "no audible sound"
+    return f"sound {round(facts['lufs'] + gain):d} LUFS"
+
+
+def add_sound(summary: dict[str, Any], timeline: dict[str, Any], measured: dict[int, dict[str, Any] | None]) -> None:
+    """Put each item's level, and when a sound is heard on the timeline, into a summary."""
+    items = {it.get("id"): it for track in timeline.get("tracks") or [] for it in track.get("items") or []}
+    shots: list[tuple[str, float]] = []
+    for row in summary.get("items") or []:
+        it = items.get(row.get("id")) or {}
+        facts = measured.get(it.get("media_id"))
+        if not facts:
+            continue
+        gain = float((it.get("gain_db") if it.get("kind") == "audio" else it.get("volume_db")) or 0.0)
+        said = describe_sound(facts, gain=gain)
+        if it.get("kind") == "audio" and facts.get("lufs") is not None:
+            start, src, length = (float(it.get(k) or 0.0) for k in ("start", "src_in", "duration"))
+            first, last = max(0.0, facts["from"] - src), min(length, facts["to"] - src)
+            if last > first and (first > 0.05 or last < length - 0.05):
+                said += f", heard {_num(start + first)}-{_num(start + last)} s"
+            # A spoken line is labeled with its words: how fast they go tells whether it says them all.
+            words = len(str(it.get("label") or "").split())
+            if words >= 4 and 0 < last - first < 30:
+                said += f", {words} words in {last - first:.1f} s"
+            rest = facts["to"] - src - length
+            if rest > 0.15 and float(it.get("media_duration") or 0.0) < 20:
+                said += f", cut off: it goes on for {rest:.1f} s more"
+        elif row.get("track") == "V1" and facts.get("lufs") is not None:
+            shots.append((str(row.get("id")), facts["lufs"] + gain))
+        row["sound"] = said
+    if len(shots) > 1:
+        quiet, loud = min(shots, key=lambda x: x[1]), max(shots, key=lambda x: x[1])
+        if loud[1] - quiet[1] > 12:
+            summary["levels"] = (
+                f"The shots' own sound jumps in level: {quiet[0]} at {quiet[1]:.0f} LUFS, {loud[0]} at {loud[1]:.0f}. "
+                "Bring them closer with volume_db, unless it is meant."
+            )
+
+
+def add_lines(summary: dict[str, Any], timeline: dict[str, Any]) -> None:
+    """Put into a summary on how many lines each text comes out."""
+    from productions import text
+
+    items = {i["id"]: i for t in timeline.get("tracks") or [] for i in t.get("items") or [] if i.get("kind") == "text"}
+    for row in summary.get("items") or []:
+        item = items.get(row.get("id"))
+        if item:
+            box = text.layout_box(item, int(timeline["width"]), int(timeline["height"]))
+            size = text._font_size(item, int(timeline["height"]))
+            row["lines"] = max(1, round(box["h"] / (size * text.LINE_HEIGHT)))
 
 
 class VideoCheck(MediaRecord):
@@ -227,6 +303,55 @@ def _frames_sheet(strip: Path, times: list[float]) -> bytes:
     return out.getvalue()
 
 
+def _row_height(facts: dict[str, Any], frames: int) -> int:
+    """How tall a row of frames can be to be as wide as a picture the agent sees whole."""
+    shape = (facts.get("width") or 16) / (facts.get("height") or 9)
+    return int(min(260, max(80, LOOK_SIDE / frames / shape)))
+
+
+LOOK_SIDE = 1024  # a picture larger than this is scaled down before the agent sees it
+
+
+def _look_sheets(rows: list[tuple[str, Path, list[float]]]) -> list[bytes]:
+    """A row of frames for each clip, named, each frame with its time: as many pictures as it takes to see them well."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    bar, gap = 20, 6
+    drawn = []
+    for name, path, times in rows:
+        with Image.open(path) as img:
+            strip = img.convert("RGB")
+        if strip.width > LOOK_SIDE:
+            strip = strip.resize((LOOK_SIDE, max(1, round(strip.height * LOOK_SIDE / strip.width))), Image.LANCZOS)
+        drawn.append((name, strip, times))
+    pages: list[list] = [[]]
+    used = 0
+    for row in drawn:
+        height = row[1].height + bar + gap
+        if pages[-1] and used + height > LOOK_SIDE:
+            pages.append([])
+            used = 0
+        pages[-1].append(row)
+        used += height
+    out = []
+    for page in pages:
+        sheet = Image.new("RGB", (max(img.width for _, img, _ in page), sum(img.height + bar + gap for _, img, _ in page)), "#1a1a1a")
+        draw = ImageDraw.Draw(sheet)
+        y = 0
+        for name, img, times in page:
+            w = img.width / len(times)
+            for n, t in enumerate(times):
+                draw.text((n * w + 4, y + 3), f"{name}  {t:.1f} s" if n == 0 else f"{t:.1f} s", fill="#ffffff", font_size=13)
+            sheet.paste(img, (0, y + bar))
+            y += img.height + bar + gap
+        data = io.BytesIO()
+        sheet.save(data, "JPEG", quality=88)
+        out.append(data.getvalue())
+    return out
+
+
 def _rel(sdk, path: Path) -> str:
     try:
         return path.resolve().relative_to(_workspace_root(sdk)).as_posix()
@@ -269,6 +394,70 @@ def _reserve(sdk, root_fd, stem: str, suffix: str) -> Path:
     raise RuntimeError(f"Could not find a free workspace name for '{safe}{suffix}'")
 
 
+# What a video keeps of another it is made after: how things look and sound, not when they happen.
+LOOK_KEYS = {"look", "color", "font", "size", "position", "fade", "gain_db", "volume_db", "mute", "duck", "fade_in",
+             "fade_out", "transition"}
+
+PART_TOOLS = (
+    ("Clips from words", "text-to-video"), ("Clips from a picture", "image-to-video"), ("Clips made longer", "video-extend"),
+    ("Voices", "text-to-speech"), ("Music and sound effects (use these for music too: describe an instrumental)", "text-to-audio"), ("Pictures", "text-to-image"),
+)
+_TOLD = ("prompt", "duration", "extend_seconds", "width", "height", "megapixels", "generate_audio", "speaker")
+
+
+def _reach(tool_id: str | None, name: str) -> str:
+    """The range a tool takes for a parameter, " (2 to 20)", or "" when it does not say."""
+    if not tool_id:
+        return ""
+    try:
+        from providers.registry import ProviderRegistry
+
+        found = ProviderRegistry().get_tool(tool_id)
+        spec = ((found[1].parameter_schema or {}).get("properties") or {}).get(name) if found else None
+    except Exception:
+        return ""
+    spec = spec if isinstance(spec, dict) else {}
+    if spec.get("enum"):
+        return f" (one of {', '.join(str(v) for v in spec['enum'][:12])})"
+    low, high = spec.get("minimum"), spec.get("maximum")
+    return f" ({low:g} to {high:g})" if isinstance(low, (int, float)) and isinstance(high, (int, float)) else ""
+
+
+def part_tools(folder: Path) -> str:
+    """The person's tools for the parts of a video, each with its arguments, read from the workspace's tool files."""
+    import ast
+
+    try:
+        known = json.loads((folder.parent / ".manifest.json").read_text(encoding="utf-8")).get("tools") or {}
+    except (OSError, ValueError):
+        known = {}
+    lines: list[str] = []
+    for title, task in PART_TOOLS:
+        rows = []
+        for path in sorted((folder / task).glob("*.py"))[:12]:
+            try:
+                made = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(n, ast.AsyncFunctionDef))
+                tool_id = ((known.get(task.replace("-", "_")) or {}).get(made.name) or {}).get("tool_id")
+                args = [a.arg if d is None else
+                        f"{a.arg}={ast.unparse(d)}{_reach(tool_id, a.arg) if a.arg in ('duration', 'extend_seconds') else ''}"
+                        for a, d in zip(made.args.kwonlyargs, made.args.kw_defaults)
+                        if a.arg in _TOLD or a.arg.startswith("input_")]
+                about = [line.strip() for line in (ast.get_docstring(made) or "").splitlines() if line.strip()]
+            except (OSError, SyntaxError, StopIteration, ValueError):
+                continue
+            if task == "text-to-image":  # many, and alike
+                rows.append(made.name)
+                continue
+            said = f": {about[1].split('. ')[0][:100]}" if len(about) > 1 else ""
+            rows.append(f"  {made.name}({', '.join(args)}){said}")
+        if rows:
+            head = f"{title}: from stimma.tools.{task.replace('-', '_')} import"
+            lines += [f"{head} {', '.join(rows)}"] if task == "text-to-image" else [f"{head} ...", *rows]
+    if not lines:
+        return ""
+    return "\n".join(["Tools you have for the parts (a tool's file in .stimma/tools says more about its arguments)", *lines])
+
+
 # ---------------------------------------------------------------------------
 # The namespace
 # ---------------------------------------------------------------------------
@@ -284,10 +473,13 @@ class StimmaVideoAPI:
     # -- help ---------------------------------------------------------------
 
     def help(self, topic: str | None = None) -> str:
-        """How to build a video from clips with a program (sync)."""
+        """How to build a video from clips with a program, and the tools to make its parts with (sync)."""
         from productions.help import video_help
 
-        return video_help(topic)
+        if topic is not None and str(topic).strip():
+            return video_help(topic)
+        tools = part_tools(Path(self._sdk.workspace_dir) / ".stimma" / "tools")
+        return "\n\n".join(part for part in (video_help("all"), tools) if part)
 
     async def frames(self, video: Any, *, count: int = 6, times: list[float] | None = None) -> str:
         """Frames of a clip or video in one picture, each with its time; returns its workspace path for view_image."""
@@ -316,6 +508,131 @@ class StimmaVideoAPI:
         return _rel(self._sdk, out)
 
     # -- shared steps -------------------------------------------------------
+
+    async def look(self, *clips: Any, count: int | None = None) -> str:
+        """Facts and frames of several clips at once: length, size, how loud each is and when it is heard, and pictures of them."""
+        from productions import probe, render
+
+        flat = [c for clip in clips for c in (clip if isinstance(clip, (list, tuple)) else [clip])]
+        if not flat:
+            raise ValueError("look needs at least one clip")
+        async with self._db_lock:
+            media = [await self._media_for(c) for c in flat[:40]]
+        gate = asyncio.Semaphore(4)
+        n = min(max(int(count), 1), 8) if count else 5
+
+        async def one(item: MediaItem, strip: Path):
+            async with gate:
+                source = Path(item.file_path)
+                facts = await probe.probe_media(source)
+                sound = await probe.sound_facts(source, facts.get("duration")) if facts.get("has_audio") else None
+                if sound and sound.get("lufs") is not None:
+                    sound = {**sound, "loudest": probe.loudest_second(await probe.sound_peaks(source))}
+                if facts.get("kind") == "audio":
+                    if not B.spoken_words(item):
+                        facts = {**facts, "rhythm": await find_beats(source)}
+                    return facts, sound, None
+                duration = float(facts.get("duration") or 0.0)
+                if facts.get("kind") == "clip" and duration:
+                    times = [(i + 0.5) * duration / n for i in range(n)]
+                    await render.render_frames_at(source, strip, times=times, duration=duration,
+                                                  width=facts.get("width") or 0, height=facts.get("height") or 0,
+                                                  frame_height=_row_height(facts, n))
+                    return facts, sound, times
+                return facts, sound, None
+
+        with tempfile.TemporaryDirectory(prefix="video-look-") as tmp:
+            strips = [Path(tmp) / f"{i}.jpg" for i in range(len(media))]
+            found = await asyncio.gather(*(one(m, p) for m, p in zip(media, strips)))
+            lines, rows = [], []
+            for item, strip, (facts, sound, times) in zip(media, strips, found):
+                said = [facts["kind"]]
+                if facts.get("duration"):
+                    said.append(f"{_num(facts['duration'])} s")
+                if facts.get("width"):
+                    said.append(f"{facts['width']}x{facts['height']}")
+                if facts.get("fps"):
+                    said.append(f"{facts['fps']:g} fps")
+                if facts["kind"] != "still":
+                    said.append(describe_sound(sound) or ("sound" if facts.get("has_audio") else "no sound"))
+                    if sound and sound.get("lufs") is not None and facts.get("duration") and (
+                            sound["from"] > 0.1 or sound["to"] < facts["duration"] - 0.1):
+                        said.append(f"heard {_num(sound['from'])}-{_num(sound['to'])} s")
+                    if facts.get("rhythm"):
+                        said.append(f"{facts['rhythm']['bpm']:g} beats a minute, the first at {facts['rhythm']['beats'][0]:.2f} s")
+                    if facts["kind"] == "clip" and sound and sound.get("loudest") is not None:
+                        said.append(f"loudest at {sound['loudest']:.1f} s")
+                file = item.original_filename or ""
+                lines.append(f"media {item.id}{f' ({file})' if file and not file.startswith('gen_job_') else ''}: " + ", ".join(said))
+                if times:
+                    rows.append((f"media {item.id}" + (f" {Path(file).stem[:24]}" if file and not file.startswith("gen_job_") else ""), strip, times))
+            sheets = await asyncio.to_thread(_look_sheets, rows) if rows else []
+        if sheets:
+            stem, names = uuid.uuid4().hex[:6], []
+            for i, data in enumerate(sheets):
+                out = _workspace_root(self._sdk) / f"look_{stem}{f'_{i + 1}' if len(sheets) > 1 else ''}.jpg"
+                await asyncio.to_thread(out.write_bytes, data)
+                names.append(_rel(self._sdk, out))
+            lines.append(f"Frames of each, in rows: view_image {', '.join(map(repr, names))}" + (" (all of them, in one go)" if names[1:] else ""))
+            if len(rows) > 3:
+                lines.append("Then write down in a few words what each one shows and its best moment: that is enough to cut from, "
+                             "and the pictures go out of view later.")
+        return "\n".join(lines)
+
+    async def tighten(self, voice: Any) -> str:
+        """The voice without its long pauses, as a new workspace file; the same file name when it had none."""
+        from productions import probe
+
+        async with self._db_lock:
+            media = await self._media_for(voice)
+        out = _workspace_root(self._sdk) / f"voice_{media.id}_{uuid.uuid4().hex[:6]}.wav"
+        before, after = await probe.tighten(Path(media.file_path), out)
+        if after >= before:
+            raise ValueError(f"Media {media.id} has no long pauses to take out")
+        print(f"{before:.1f} s -> {after:.1f} s")
+        return _rel(self._sdk, out)
+
+    async def _measured(self, timeline: dict[str, Any]) -> dict[int, dict[str, Any] | None]:
+        """How loud each clip and sound in use is, by media id."""
+        from productions import probe
+
+        lengths = {
+            int(it["media_id"]): it.get("media_duration")
+            for track in timeline.get("tracks") or [] for it in track.get("items") or []
+            if it.get("media_id") and not it.get("mute") and not it.get("hold")
+            and (it.get("kind") == "audio" or (it.get("kind") == "clip" and it.get("has_audio") and track.get("id") == "V1"))
+        }
+        if not lengths:
+            return {}
+        async with self._db_lock:
+            paths = await B.resolve_media_paths(self._sdk.session, list(lengths))
+        gate = asyncio.Semaphore(4)
+
+        async def one(media_id: int):
+            async with gate:
+                path = paths.get(media_id)
+                return media_id, await probe.sound_facts(path, lengths[media_id]) if path else None
+
+        return dict(await asyncio.gather(*(one(m) for m in lengths)))
+
+    async def _heard_summary(self, timeline: dict[str, Any], fresh: dict[str, list[str]] | None = None) -> dict[str, Any]:
+        """The summary with how each part sounds, and the new takes nothing plays; measuring never stops a check or a save."""
+        summary = self._summary(timeline)
+        try:
+            await asyncio.to_thread(add_lines, summary, timeline)
+        except Exception:  # a count of lines is a help, never a reason to stop
+            pass
+        chosen = {name: (info or {}).get("chosen") for name, info in (summary.get("slots") or {}).items()}
+        waiting = {name: ids for name, ids in (fresh or {}).items() if ids and chosen.get(name) not in ids}
+        if waiting:
+            summary["not_playing"] = waiting
+        try:
+            add_sound(summary, timeline, await self._measured(timeline))
+        except Exception:
+            from core.logging import get_logger
+
+            get_logger(__name__).warning("could not measure the sound", exc_info=True)
+        return summary
 
     async def _require_on(self) -> None:
         from productions.switch import productions_enabled
@@ -370,7 +687,7 @@ class StimmaVideoAPI:
                 replace, spec = True, spec["replace"]
             entries = list(spec) if isinstance(spec, (list, tuple)) else [spec]
             resolved = [await self._resolve_take(entry) for entry in entries]
-            out[name] = await B.add_takes(out.get(name), resolved, replace=replace)
+            out[name] = await B.add_takes(out.get(name), resolved, replace=replace, session=self._sdk.session)
         return out
 
     @staticmethod
@@ -389,12 +706,37 @@ class StimmaVideoAPI:
                 raise ValueError(f"choose: slot {name!r} has takes {', '.join(ids)}; no {which!r}")
             edits.setdefault("takes", {})[name] = take_id
 
-    async def _prepare(self, *, slots, base, choose) -> dict[str, Any]:
+    async def _from_model(self, like: Any, state: dict[str, Any]) -> None:
+        """Start from another video: its slots, and what the person made of its look by hand."""
+        if isinstance(like, bool) or not isinstance(like, int):
+            raise TypeError("like must be the asset id of the video to take after")
+        session = self._sdk.session
+        try:
+            stored = await B.load_production_source(
+                session, await B.current_media_id(session, like), get_current_profile())
+        except B.ProductionSourceMissing:
+            raise ValueError(f"Asset {like} is not a video") from None
+        edits = B.merged_edits(stored.get("edits"), await B.get_draft(session, like))
+        state["slots"] = dict(stored.get("slots") or {})
+        state["edits"]["params"] = dict(edits.get("params") or {})
+        for item, override in (edits.get("overrides") or {}).items():
+            kept = {k: v for k, v in override.items() if k in LOOK_KEYS} if isinstance(override, dict) else {}
+            if kept:
+                state["edits"]["overrides"][item] = kept
+
+    async def _prepare(self, *, slots, base, choose, like=None) -> dict[str, Any]:
         """Slots, effective edits and the base version for a run (holds the lock)."""
         profile = get_current_profile()
         session = self._sdk.session
         state: dict[str, Any] = {"slots": {}, "edits": B.empty_edits(), "base_asset_id": None,
                                  "base_media_id": None, "had_draft": False, "rules": None}
+        if like is not None:
+            if base is not None:
+                raise ValueError("Give base= to change a video, or like= to make a new one after it, not both")
+            await self._from_model(like, state)
+            # Its clips make way for the new ones; what is not replaced (the music, say) stays.
+            slots = {name: spec if isinstance(spec, dict) and set(spec) == {"replace"} else {"replace": spec}
+                     for name, spec in (slots or {}).items()}
         if base is not None:
             if isinstance(base, bool) or not isinstance(base, int):
                 raise TypeError("base must be the asset id of the video being changed")
@@ -412,7 +754,10 @@ class StimmaVideoAPI:
                 had_draft=draft is not None,
                 rules=stored.get("rules"),
             )
+        before = {name: set(B.take_ids(state["slots"], name)) for name in slots or {}}
         state["slots"] = await self._apply_slots(state["slots"], slots)
+        state["fresh"] = {name: [t for t in B.take_ids(state["slots"], name) if t not in had]
+                          for name, had in before.items() if had}
         state["slots"] = await B.with_hand_clips(session, state["slots"], state["edits"])
         B.drop_stale_take_choices(state["edits"], state["slots"])
         self._apply_choose(state["edits"], state["slots"], choose)
@@ -448,14 +793,15 @@ class StimmaVideoAPI:
         slots: dict[str, Any] | None = None,
         base: int | None = None,
         choose: dict[str, Any] | None = None,
+        like: int | None = None,
     ) -> dict[str, Any]:
         """Run the program and summarize the timeline (duration, items, takes, knobs, warnings). Renders nothing."""
         await self._require_on()
         source, filename = _read_program(self._sdk, file)
         async with self._db_lock:
-            state = await self._prepare(slots=slots, base=base, choose=choose)
+            state = await self._prepare(slots=slots, base=base, choose=choose, like=like)
         timeline = await self._run(source, filename, state["slots"], state["edits"], state["rules"])
-        return VideoCheck(self._summary(timeline))
+        return VideoCheck(await self._heard_summary(timeline, state.get("fresh")))
 
     async def save(
         self,
@@ -464,6 +810,7 @@ class StimmaVideoAPI:
         slots: dict[str, Any] | None = None,
         base: int | None = None,
         choose: dict[str, Any] | None = None,
+        like: int | None = None,
         title: str | None = None,
         tags: list[str] | None = None,
     ) -> VideoResult:
@@ -471,7 +818,7 @@ class StimmaVideoAPI:
         await self._require_on()
         source, filename = _read_program(self._sdk, file)
         async with self._db_lock:
-            state = await self._prepare(slots=slots, base=base, choose=choose)
+            state = await self._prepare(slots=slots, base=base, choose=choose, like=like)
         timeline = await self._run(source, filename, state["slots"], state["edits"], state["rules"])
         return await self._save_prepared(source, filename, state, timeline, title=title, tags=tags)
 
@@ -479,7 +826,7 @@ class StimmaVideoAPI:
         """Render and persist a checked timeline, including its editable source and take pins."""
         from agent.v2.draw_sdk import _write_bytes_confined
         from agent.v2.tools.library import save_workspace_file
-        from productions import render
+        from productions import probe, render
         from scalable_image_worker import close_confined_root, open_confined_root_fd, run_with_dup_fd, unlink_confined_path
 
         session = self._sdk.session
@@ -496,6 +843,7 @@ class StimmaVideoAPI:
                 timeline, media_paths=media_paths, text_dir=B.text_cache_dir(), out_path=out_tmp,
             )
             data = await asyncio.to_thread(out_tmp.read_bytes)
+            whole = await probe.sound_facts(out_tmp, timeline.get("duration"))
 
         meta = {"width": timeline.get("width"), "height": timeline.get("height"), "fps": timeline.get("fps")}
         source_inputs = [{"media_id": mid, "role": f"take:{slot}"} for slot, mid in used]
@@ -507,12 +855,16 @@ class StimmaVideoAPI:
         provenance = {
             "tool_id": B.TOOL_ID,
             "task_type": B.TOOL_ID,
-            "parameters": {"program": filename, **params},
+            "parameters": {"program": filename, **params, **({"title": title} if title else {})},
             "source_inputs": source_inputs,
             "source_media_ids": input_ids,
         }
 
         async def _attach(db_session, media_item: MediaItem) -> None:
+            # The library shows its length and shape at once, not after it was looked at.
+            media_item.width = media_item.width or int(facts.get("width") or timeline.get("width") or 0)
+            media_item.height = media_item.height or int(facts.get("height") or timeline.get("height") or 0)
+            media_item.duration = media_item.duration or facts.get("duration") or timeline.get("duration")
             await B.attach_production_source(
                 db_session, media=media_item, profile_id=get_current_profile(),
                 program_source=source, filename=filename, meta=meta,
@@ -549,7 +901,11 @@ class StimmaVideoAPI:
         finally:
             close_confined_root(root_fd)
 
-        summary = self._summary(timeline)
+        summary = await self._heard_summary(timeline, state.get("fresh"))
+        if whole and whole.get("lufs") is not None:
+            summary["sound"] = f"The whole video sounds at {whole['lufs']:.0f} LUFS, peak {whole['peak'] or 0:.0f} dB."
+        elif whole:
+            summary["sound"] = "The whole video is silent."
         result = VideoResult(
             path=rel,
             width=int(facts.get("width") or timeline.get("width") or 0) or None,

@@ -942,11 +942,13 @@ async def execute_call_tool(
         from database_registry import get_database_registry
         wait_db = get_database_registry().get_database(get_current_profile())
         async with wait_db.async_session_maker() as wait_session:
-            media_ids, errors, cancelled_count, _job_to_media = await wait_for_jobs(
-                [job_id],
-                wait_session,
-                status_checker=_status_checker,
-            )
+            from agent.v2.code_runtime import park_for_generation
+            async with park_for_generation():
+                media_ids, errors, cancelled_count, _job_to_media = await wait_for_jobs(
+                    [job_id],
+                    wait_session,
+                    status_checker=_status_checker,
+                )
     except asyncio.CancelledError:
         await queue.cancel_job(job_id, profile_id=get_current_profile())
         raise

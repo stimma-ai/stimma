@@ -669,7 +669,7 @@ const exportDisabled = computed(() => (
 
 function itemName(item) {
   if (!item) return ''
-  if (item.title) return item.title
+  if (item.title || item.asset_title) return item.title || item.asset_title
   const path = item.file_path || ''
   return path.split(/[\\/]/).filter(Boolean).pop() || ''
 }
@@ -1129,7 +1129,16 @@ async function errorDetail(error) {
 
 async function postForFile(url, body, fallbackName) {
   const response = await axios.post(url, body, { responseType: 'blob' })
-  return { blob: response.data, filename: filenameFrom(response, fallbackName) }
+  return { blob: response.data, filename: named(filenameFrom(response, fallbackName)) }
+}
+
+/** One thing that has a name leaves under it, whatever its file was called first. */
+function named(filename) {
+  const item = props.mediaIds.length === 1 ? props.mediaItems[0] : null
+  const title = String(item?.asset_title || item?.title || '').replace(/[\\/:*?"<>|]+/g, '-').trim()
+  if (!title) return filename
+  const ext = /\.[a-z0-9]{2,5}$/i.exec(filename)?.[0] || (item.file_format ? `.${item.file_format}` : '')
+  return title.toLowerCase().endsWith(ext.toLowerCase()) ? title : title + ext
 }
 
 /**

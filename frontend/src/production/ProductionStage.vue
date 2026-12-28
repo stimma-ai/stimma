@@ -38,7 +38,7 @@
     </div>
 
     <div class="flex-none bg-surface">
-      <ProductionTransport :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!session.editing || panel === 'below'" />
+      <ProductionTransport v-show="!cramped" :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!session.editing || panel === 'below'" />
       <template v-if="session.editing">
         <div v-if="flat" class="flex items-center gap-2 border-t border-edge-subtle px-3 py-1.5 text-xs text-content-secondary" data-testid="production-flat">
           <span class="min-w-0 flex-1 truncate">This clip has {{ flat.cuts.length + 1 }} shots in it.</span>
@@ -57,11 +57,11 @@
             <Button variant="ghost" size="sm" class="flex-none" @click="discardStray">Discard</Button>
           </div>
         </div>
-        <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle">
-          <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @menu="menu = $event" />
+        <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle" @focusin="typingInBar = ($event.target as HTMLElement).tagName === 'TEXTAREA'" @focusout="typingInBar = false">
+          <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @ask="askAbout" @say="sayCaption" @menu="menu = $event" />
         </div>
-        <div v-if="panel !== 'below'" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
-          <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" />
+        <div v-if="panel !== 'below'" v-show="!cramped" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
+          <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" @open="openPart" />
           <TimelineToolbar
             :can-zoom-in="stripRef?.canZoomIn ?? false"
             :can-zoom-out="stripRef?.canZoomOut ?? false"
@@ -85,17 +85,18 @@
     <div
       v-if="group && panel === 'closed' && session.editing"
       ref="popRef"
-      class="absolute z-chrome w-72 max-w-[calc(100%-16px)] rounded-lg border border-edge-subtle bg-surface p-3 shadow-lg"
+      class="absolute z-chrome max-w-[calc(100%-16px)] rounded-lg border border-edge-subtle bg-surface p-3 shadow-lg"
       :style="popStyle"
       data-testid="production-pop"
     >
-      <SelectionPanel :title="title" :only="group" />
+      <SelectionPanel :title="title" :only="group" :no-words="box.width >= 460" />
     </div>
 
     <ActionMenu v-if="menu" :x="menu.x" :y="menu.y" :actions="menuActions" @close="menu = null" />
     <ActionMenu v-if="saveMenu" :x="saveMenu.x" :y="saveMenu.y" :actions="saveActions" @close="saveMenu = null" />
     <ActionMenu v-if="adding" :x="adding.x" :y="adding.y" :actions="addActions" @close="adding = null" />
     <ClipPicker ref="pickerRef" :media-id="mediaId" />
+    <TakePeek />
   </div>
 </template>
 
@@ -104,7 +105,7 @@
 // Editing, the strip runs under the picture and the selected part's
 // properties are one line over it, or a panel beside the picture: open from
 // the start where the picture leaves that room empty, else when asked for.
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import ActionMenu from '../components/ActionMenu.vue'
 import { ChatBubbleLeftEllipsisIcon, ChevronDownIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import Button from '../components/ui/Button.vue'
@@ -123,15 +124,16 @@ import SelectionPanel from './SelectionPanel.vue'
 import PanelHead from './PanelHead.vue'
 import ShotBar from './ShotBar.vue'
 import ClipPicker from './ClipPicker.vue'
+import TakePeek from './TakePeek.vue'
 import WholeVideo from './WholeVideo.vue'
 import { panelChoice, rememberPanel } from './panelChoice'
-import { sessionFor, sessionKey } from './session'
+import { sessionFor, sessionKey, videoEditorOnScreen } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans } from './edits'
-import { cutsInside } from './adding'
+import { canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
-import type { PanelGroup } from './types'
-import { allItems, referenceFor, rowsOf } from './timeline'
+import type { AudioItem, PanelGroup, TimelineItem } from './types'
+import { allItems, isSpoken, manyLabel, referenceFor, rowsOf } from './timeline'
 
 const props = defineProps<{
   mediaId: number
@@ -145,7 +147,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   saved: [result: SavedVersion]
-  refer: [reference: ReturnType<typeof referenceFor> & { ask?: string }]
+  /** A part of the video for the next message, a ready request, or both. */
+  refer: [reference: Partial<ReturnType<typeof referenceFor>> & { ask?: string }]
   /** Back to the conversation. */
   chat: []
 }>()
@@ -160,11 +163,17 @@ provideEditor(editor)
 const state = editor.state
 const session = editor.session
 onMounted(() => { void editor.load() })
-onBeforeUnmount(() => editor.dispose())
+// After the fields in it are gone: they hand over what was still being typed.
+onUnmounted(() => editor.dispose())
 
 // ---- watching and editing ---------------------------------------------------------------
 // Editing happens in the chat: everything around the video stays as it is.
 
+watch(() => session.editing, on => { videoEditorOnScreen.value = on }, { immediate: true })
+// A page that is left stays alive behind the next one.
+onActivated(() => { videoEditorOnScreen.value = session.editing })
+onDeactivated(() => { videoEditorOnScreen.value = false })
+onBeforeUnmount(() => { videoEditorOnScreen.value = false })
 function setEditing(on: boolean) {
   group.value = null
   session.editing = on
@@ -193,6 +202,12 @@ async function splitAtItsCuts(id: string) {
     if (found.length) editor.splitAtCuts(id, found)
     else addToast('This shot has no cuts in it.', 'info')
   } catch (error) { reportActionError("Couldn't look for cuts.", error) }
+}
+
+async function takeOutPauses(id: string) {
+  try {
+    if (!await editor.tighten(id)) addToast('No long pauses in it.', 'info')
+  } catch (error) { reportActionError("Couldn't take out the pauses.", error) }
 }
 
 // ---- layout ----------------------------------------------------------------------------
@@ -229,11 +244,16 @@ const shape = computed(() => (aspect.value > 1.2 ? 'wide' : 'tall'))
 const panelOpen = computed(() => panelChoice[shape.value] ?? roomy.value)
 const panel = computed<'none' | 'closed' | 'beside' | 'below'>(() => {
   if (!session.editing || !state.timeline) return 'none'
+  // The bar stays while words are typed in it, whatever a keyboard leaves of the screen.
+  if (typingInBar.value) return 'closed'
   // Too narrow for both, it opens in the strip's place, and only for as long as it is wanted.
   if (box.width < PANEL + 280) return below.value ? 'below' : 'closed'
   return panelOpen.value ? 'beside' : 'closed'
 })
 const below = ref(false)
+const typingInBar = ref(false)
+/** A keyboard over the screen: the picture and the words being typed, and nothing else. */
+const cramped = computed(() => typingInBar.value && box.height < 420)
 function setPanel(open: boolean) {
   group.value = null
   if (box.width < PANEL + 280) below.value = open
@@ -246,21 +266,32 @@ const group = ref<PanelGroup | null>(null)
 const barRef = ref<HTMLElement | null>(null)
 const popRef = ref<HTMLElement | null>(null)
 const popStyle = ref<Record<string, string>>({})
+/** The value in the bar the group was opened from. */
+let popAt: HTMLElement | null = null
 function openGroup(next: PanelGroup | null, at?: HTMLElement | null) {
   // With a keyboard over half the screen there is no room for words to float: the panel has them.
   if (next === 'text' && isCompact.value) {
     setPanel(true)
-    void nextTick(focusWords)
+    // Wider, the words are typed in the bar and this is for their look: no keyboard for that.
+    if (box.width < 460) void nextTick(focusWords)
     return
   }
   group.value = next
+  popAt = at || null
+  placeGroup()
+}
+function placeGroup() {
+  const next = group.value
   const root = rootRef.value?.getBoundingClientRect()
   const bar = barRef.value?.getBoundingClientRect()
   if (!next || !root || !bar) return
-  const width = Math.min(288, root.width - 16)
-  const left = Math.max(8, Math.min(root.width - width - 8, (at || barRef.value!).getBoundingClientRect().left - root.left))
-  popStyle.value = { left: `${left}px`, bottom: `${root.bottom - bar.top + 6}px` }
+  // A clip's whole length wants more room than a slider, and a finger more than a pointer.
+  const width = Math.min(next === 'timing' ? 420 : isCompact.value ? 380 : 288, root.width - 16)
+  const left = Math.max(8, Math.min(root.width - width - 8, (popAt?.isConnected ? popAt : barRef.value!).getBoundingClientRect().left - root.left))
+  popStyle.value = { width: `${width}px`, left: `${left}px`, bottom: `${root.bottom - bar.top + 6}px` }
 }
+// A keyboard coming up moves the bar; the group stays right over it.
+watch(() => [box.width, box.height], () => { if (group.value) void nextTick(placeGroup) })
 useLightDismiss({
   isOpen: () => !!group.value,
   inside: () => [popRef.value, barRef.value],
@@ -277,6 +308,28 @@ watch(() => [state.selected, state.focus] as const, async ([, focus]) => {
   openGroup('transition', barRef.value?.querySelector<HTMLElement>('[data-group="transition"]'))
 })
 
+/** A double click on a part goes to what is changed in it most: the part of the clip it plays, its words, its volume. */
+async function openPart(id: string) {
+  const it = allItems(state.timeline).find(i => i.id === id)
+  if (!it) return
+  editor.select(id)
+  if (it.kind === 'text') { state.typing = id; return }
+  if (panel.value !== 'closed') { panelRef.value?.scrollTo({ top: 0 }); return }
+  await nextTick()
+  const name = it.kind === 'audio' ? 'sound' : 'timing'
+  openGroup(name, barRef.value?.querySelector<HTMLElement>(`[data-group="${name}"]`))
+}
+
+function askAbout(text: string) {
+  const it = editor.selectedItem.value
+  if (it) emit('refer', { ...referenceFor(it, props.title), ask: text })
+}
+
+/** The narrator's line said again with the words its caption has now. */
+function sayCaption(line: AudioItem, words: string) {
+  emit('refer', { ...referenceFor(line, props.title), ask: `Record this line again in the same voice, and use it in place of the old one: "${words.trim()}"` })
+}
+
 function refer() {
   const it = editor.selectedItem.value
   if (!it) return
@@ -287,10 +340,30 @@ function refer() {
 // ---- a part's menu: the way to do by tap what a drag or a key does ----------------------
 
 const menu = ref<{ x: number; y: number; id: string } | null>(null)
+/** Shows what is said, for lines whose words are known. */
+function captions(list: TimelineItem[]) {
+  const lines = list.filter((i): i is AudioItem => i.kind === 'audio' && isSpoken(i))
+  return lines.length ? [{ id: 'captions', label: lines.length > 1 ? `Caption these ${lines.length} lines` : 'Caption this line', action: () => editor.captionLines(lines) }] : []
+}
+function loop(ids: string[]) {
+  const on = ids.length === state.loopParts.length && ids.every(i => state.loopParts.includes(i))
+  return { id: 'loop', label: on ? 'Stop looping' : ids.length > 1 ? 'Loop these' : 'Loop this part', action: () => editor.loopParts(on ? [] : ids) }
+}
 const menuActions = computed(() => {
   const id = menu.value?.id
   const it = allItems(state.timeline).find(i => i.id === id)
   if (!id || !it) return []
+  const several = editor.selectedItems.value
+  if (several.length > 1 && several.some(i => i.id === id)) {
+    return [
+      { id: 'refer', label: 'Refer in chat', action: () => several.forEach(i => emit('refer', referenceFor(i, props.title))) },
+      { id: 'copy', label: 'Copy', shortcut: 'Ctrl C', action: () => editor.copy() },
+      loop(several.map(i => i.id)),
+      ...captions(several),
+      { id: 'divider' },
+      { id: 'remove', label: `Remove ${manyLabel(several)}`, shortcut: 'Del', danger: true, action: () => editor.removeSelected() },
+    ]
+  }
   const main = rowsOf(state.timeline).main
   const at = main.findIndex(m => m.id === id)
   const remove = { id: 'remove', label: 'Remove from the video', shortcut: 'Del', danger: true, action: () => editor.remove(id) }
@@ -300,14 +373,30 @@ const menuActions = computed(() => {
   const ask = (label: string, text: string) => ({ id: 'ask', label, action: () => { emit('refer', { ...referenceFor(it, props.title), ask: text }) } })
   const retake = it.kind === 'clip' && !it.hold ? [ask('Ask for another take', 'Make another take of this shot, and keep the ones it has.')]
     : it.kind === 'audio' ? [ask('Ask for another take', 'Make another take of this sound, and keep the ones it has.')] : []
-  if (at < 0) return [refer, ...retake, ...swap, { id: 'divider' }, remove]
+  const trims = it.track === 'V2' ? [] : [
+    { id: 'trim-start', label: 'Trim start to the playhead', shortcut: 'Q', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('start') },
+    { id: 'trim-end', label: 'Trim end to the playhead', shortcut: 'W', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('end') },
+  ]
+  const copied = { id: 'copy', label: 'Copy', shortcut: 'Ctrl C', action: () => { editor.select(id); editor.copy() } }
+  const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => editor.duplicate(id) }
+  const looped = loop([id])
+  const apart = canSeparate(it) ? [{ id: 'separate', label: 'Separate its sound', action: () => editor.separateSound(id) }] : []
+  const tighten = it.kind === 'audio' || (it.kind === 'clip' && it.has_audio && !it.hold && !it.mute)
+    ? [{ id: 'tighten', label: 'Take out the pauses', action: () => takeOutPauses(id) }] : []
+  const cut = { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() }
+  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [copied, twin, looped]), ...captions([it]), ...swap, { id: 'divider' }, remove]
   return [
     refer,
     ...retake,
     { id: 'divider' },
-    { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() },
+    cut,
+    ...trims,
+    ...tighten,
     ...(it.kind === 'clip' && !it.hold ? [{ id: 'cuts', label: 'Split at its cuts', action: () => splitAtItsCuts(id) }] : []),
-    { id: 'duplicate', label: 'Duplicate', action: () => editor.duplicate(id) },
+    ...apart,
+    copied,
+    twin,
+    looped,
     ...swap,
     { id: 'after', label: 'Add clips after this…', action: () => pickClips('image', ids => editor.addClips(ids, id)) },
     { id: 'divider' },
@@ -332,10 +421,12 @@ function pickClips(accept: 'image' | 'video' | 'audio', done: (mediaIds: number[
   pickerRef.value?.open(accept, addedFrom && document.contains(addedFrom) ? addedFrom : rootRef.value, done)
 }
 const addActions = computed(() => [
+  ...(session.copied.length ? [{ id: 'paste', label: 'Paste', shortcut: 'Ctrl V', action: () => editor.paste() }] : []),
   { id: 'clips', label: 'Clips and pictures…', action: () => pickClips('image', ids => editor.addClips(ids)) },
   { id: 'title', label: 'Title', action: () => editor.addWords('title') },
   { id: 'caption', label: 'Caption', action: () => editor.addWords('caption') },
   { id: 'end', label: editor.state.timeline?.end_fade ? 'No fade at the end' : 'Fade out at the end', action: () => { editor.setEndFade(editor.state.timeline?.end_fade ? 0 : 1); editor.goTo(Math.max(0, (state.timeline?.duration || 0) - 1)) } },
+  { id: 'ask-music', label: 'Ask for music', action: () => emit('refer', { ask: 'Make some music that fits this video and put it under it.' }) },
   { id: 'sound', label: 'Music or sound…', action: () => pickClips('audio', ids => editor.addSound(ids[0])) },
 ])
 // New words are typed at once.
@@ -343,7 +434,7 @@ watch(() => state.typing, async (id) => {
   if (!id) return
   state.typing = null
   await nextTick()
-  if (panel.value === 'closed') openGroup('text', barRef.value?.querySelector<HTMLElement>('[data-group="text"]'))
+  if (panel.value === 'closed' && box.width < 460) openGroup('text', barRef.value?.querySelector<HTMLElement>('[data-group="text"]'))
   await nextTick()
   focusWords()
 })
@@ -417,6 +508,7 @@ function onKeydown(e: KeyboardEvent) {
       consumeEscape(e)
       if (group.value) group.value = null
       else if (field) field.blur()
+      else if (state.picked.length) editor.select(state.selected)
       return
     }
   }
@@ -430,6 +522,12 @@ function onKeydown(e: KeyboardEvent) {
   if (mod) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
+    else if (key === 'a') { take(); editor.pickAll() }
+    else if (key === 'd' && state.selected) { take(); editor.duplicate(state.selected) }
+    else if (key === 's') { take(); if (editor.dirty.value && !state.saving) void save() }
+    // Words marked on the page are what is copied then.
+    else if ((key === 'c' || key === 'x') && !getSelection()?.toString()) { if (editor.copy()) { take(); if (key === 'x') editor.removeSelected() } }
+    else if (key === 'v') { if (editor.paste()) take() }
     return
   }
   if (!doc) return
@@ -444,6 +542,11 @@ function onKeydown(e: KeyboardEvent) {
       take(); spaceTaken = true; editor.togglePlayback(); break
     case 'ArrowLeft': take(); if (e.shiftKey) editor.stepSeconds(-1); else editor.stepFrames(-1); break
     case 'ArrowRight': take(); if (e.shiftKey) editor.stepSeconds(1); else editor.stepFrames(1); break
+    case ',': take(); editor.stepFrames(-1); break
+    case '.': take(); editor.stepFrames(1); break
+    case '=':
+    case '+': take(); stripRef.value?.zoomBy(1.4); break
+    case '-': take(); stripRef.value?.zoomBy(1 / 1.4); break
     case 'ArrowUp': take(); editor.jumpCut(-1); break
     case 'ArrowDown': take(); editor.jumpCut(1); break
     case 'Home': take(); editor.goTo(0); break
@@ -453,10 +556,13 @@ function onKeydown(e: KeyboardEvent) {
     case 'l': take(); editor.play(); break
     case 'Delete':
     case 'Backspace': {
-      const id = state.selected
-      if (!id) return
-      take(); editor.remove(id); break
+      if (!state.selected) return
+      take(); editor.removeSelected(); break
     }
+    case '[':
+    case 'q': if (session.editing) { take(); editor.trimToPlayhead('start') } break
+    case ']':
+    case 'w': if (session.editing) { take(); editor.trimToPlayhead('end') } break
     case 's': if (session.editing) { take(); editor.split() } break
   }
 }

@@ -83,6 +83,7 @@ onMounted(() => {
   p.muted = editor.state.muted
   p.volume = editor.state.volume
   p.loop = editor.state.loop
+  p.range = editor.loopRange.value
   editor.player.value = p
   if (editor.state.timeline) {
     p.setTimeline(editor.state.timeline)
@@ -181,7 +182,7 @@ function onDown(e: PointerEvent) {
   const x0 = e.clientX
   const y0 = e.clientY
   const text = editor.state.playing ? null : textAt(e)
-  const again = !!text && text.id === selectedText.value?.id
+  const again = !!text && (text.id === selectedText.value?.id || editor.state.picked.includes(text.id))
   const pic = !text && inSelected.value ? movable.value : null
   let moved = false
   el.setPointerCapture?.(e.pointerId)
@@ -209,7 +210,7 @@ function onDown(e: PointerEvent) {
     if (!moved) {
       if (ev.type !== 'pointerup') return
       if (!text) editor.togglePlayback()
-      else if (again) editor.state.typing = text.id
+      else if (again && text.id === selectedText.value?.id) editor.state.typing = text.id
       else editor.select(text.id)
       return
     }
@@ -220,7 +221,9 @@ function onDown(e: PointerEvent) {
       const cx = clamp((b.x + b.w / 2 + dx) / d.width, 0, 1)
       const cy = clamp((b.y + b.h / 2 + dy) / d.height, 0, 1)
       const position: [number, number] = [Math.round(cx * 1000) / 1000, Math.round(cy * 1000) / 1000]
-      editor.edit(e2 => setOverride(e2, text.id, 'position', position))
+      // Picked together, they go to the same place.
+      const ids = editor.state.picked.includes(text.id) ? editor.selectedItems.value.filter(i => i.kind === 'text').map(i => i.id) : [text.id]
+      editor.edit(e2 => ids.reduce((next, id) => setOverride(next, id, 'position', position), e2))
       // The outline follows the words until the new picture of them arrives.
       const stop = watch(() => selectedText.value?.image?.bbox, () => {
         textShift.x = 0

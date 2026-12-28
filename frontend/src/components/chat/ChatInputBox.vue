@@ -155,7 +155,7 @@
     <input
       ref="uploadInputRef"
       type="file"
-      accept="image/jpeg,image/png,image/webp,.ttf,.otf"
+      accept="image/jpeg,image/png,image/webp,video/*,audio/*,.ttf,.otf"
       multiple
       class="hidden"
       :disabled="agentUnavailable"
@@ -364,8 +364,8 @@ function addUploading(draft, delta) {
 
 async function uploadFilesToAttachments(files) {
   if (!files.length) return
-  const accepted = files.filter(file => file.type.startsWith('image/') || isChatFont(file))
-  if (accepted.length < files.length) addToast('Attach images or fonts (.ttf or .otf).', 'error')
+  const accepted = files.filter(file => uploadKind(file) || isChatFont(file))
+  if (accepted.length < files.length) addToast('Attach pictures, videos, sounds or fonts.', 'error')
   if (!accepted.length) return
   // Where the files land is fixed when they are picked, even if the person
   // moves on to another chat or project before they finish.
@@ -387,6 +387,14 @@ async function uploadFilesToAttachments(files) {
   else updateAttachments([...currentAttachments(), ...added])
 }
 
+/** Picture, video or sound; by name when the system gives the file no type. */
+function uploadKind(file) {
+  const kind = file.type.split('/')[0]
+  if (['image', 'video', 'audio'].includes(kind)) return kind
+  if (file.type) return null
+  return /\.(mp4|mov|m4v|webm|mkv)$/i.test(file.name) ? 'video' : /\.(mp3|wav|m4a|aac|flac|ogg|opus)$/i.test(file.name) ? 'audio' : null
+}
+
 async function uploadOne(file, projectId, chatId) {
   if (isChatFont(file)) {
     // Home creates the chat on Send. Keep the File in memory until then.
@@ -396,7 +404,8 @@ async function uploadOne(file, projectId, chatId) {
   const formData = new FormData()
   formData.append('file', file)
   appendProjectId(formData, projectId)
-  const response = await axios.post('/api/generate/upload-reference', formData, {
+  const kind = uploadKind(file)
+  const response = await axios.post(`/api/generate/upload-reference${kind === 'image' ? '' : `-${kind}`}`, formData, {
     headers: { 'Content-Type': 'multipart/form-data' }
   })
   return {

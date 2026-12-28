@@ -1,6 +1,8 @@
 """View an image — sends pixels into the LLM context for multimodal reasoning."""
 
 import json
+import os
+import re
 import shutil
 from pathlib import Path
 
@@ -194,7 +196,8 @@ async def view_image(path: str = None, media_id: int = None, detail: str = None,
         return f"Error: File not found: {resolved}"
 
     if detail is None:
-        detail = "low"
+        # Sheets of video frames are made to be read, at the size they were made.
+        detail = "high" if re.match(r"(look|frames)_[0-9a-f_]+\.jpg$", os.path.basename(str(path or ""))) else "low"
         if resolved.is_file() and resolved.suffix.lower() == ".png":
             try:
                 with Image.open(resolved) as source:

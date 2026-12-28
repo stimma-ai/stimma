@@ -5,9 +5,9 @@
 // playhead, the selection and the steps live in the video's session, so they
 // outlast this editor.
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
-import type { CardItem, Edits, Timeline, TimelineItem, VisualItem } from './types'
-import { END_FADE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, itemEnd, moveTo, nextCut, orderEdit, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf } from './timeline'
+import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
+import { END_FADE, SHAPE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
+import { allItems, frameFloor, holdsTime, isBed, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -35,19 +35,34 @@ export function createProductionEditor(opts: EditorOptions) {
     updating: false,
     saving: false,
     selected: session.selected,
+    /** Several parts picked together, the selected one among them; empty when there is only that one. */
+    picked: [] as string[],
     focus: session.focus,
     t: session.t,
     /** The text just added, whose words are waiting to be typed. */
     typing: null as string | null,
     playing: false,
     loop: false,
+    /** The parts that play again and again; empty for none. */
+    loopParts: [] as string[],
     muted: false,
     volume: 1,
   })
   const player = shallowRef<Player | null>(null)
+  /** The take under the pointer, and where its small picture is. */
+  const peek = shallowRef<{ take: Take; at: DOMRect } | null>(null)
+  function peekAt(take: Take | null, e?: PointerEvent) {
+    peek.value = take && e?.pointerType === 'mouse' ? { take, at: (e.currentTarget as HTMLElement).getBoundingClientRect() } : null
+  }
 
   const items = computed(() => allItems(state.timeline))
   const selectedItem = computed<TimelineItem | null>(() => items.value.find(i => i.id === state.selected) || null)
+  /** Everything a change in the panel applies to: the selected part, or all that were picked with it. */
+  const selectedItems = computed<TimelineItem[]>(() => {
+    const it = selectedItem.value
+    if (!it) return []
+    return state.picked.length ? items.value.filter(i => state.picked.includes(i.id)) : [it]
+  })
   const dirty = computed(() => hasEdits(state.draft))
   const canUndo = computed(() => session.history.undo.length > 0)
   const canRedo = computed(() => session.history.redo.length > 0)
@@ -64,7 +79,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   const onScreen = (it: TimelineItem | null) => !!it && holdsTime(it, state.t, state.timeline?.duration || 0)
   function followPlayhead() {
-    if (state.playing || !state.timeline || onScreen(selectedItem.value)) return
+    if (state.playing || !state.timeline || state.picked.length || onScreen(selectedItem.value)) return
     const shot = shotAt(state.timeline, state.t)
     if (shot) select(shot.id)
   }
@@ -108,6 +123,10 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function accept(doc: Timeline) {
     state.timeline = doc
+    if (state.picked.length) {
+      const left = state.picked.filter(id => allItems(doc).some(i => i.id === id))
+      state.picked = left.length > 1 ? left : []
+    }
     if (state.selected && !allItems(doc).some(i => i.id === state.selected)) {
       state.selected = null
       state.focus = null
@@ -118,10 +137,13 @@ export function createProductionEditor(opts: EditorOptions) {
       p.setTimeline(doc)
       if (!p.playing) p.seek(state.t)
     }
-    if (arriving && allItems(doc).some(i => i.id === arriving!.id)) {
-      select(arriving.id)
-      if (arriving.focus) state.typing = arriving.id
+    const arrived = arriving && allItems(doc).find(i => i.id === arriving!.id)
+    if (arriving && arrived) {
+      const { focus, then } = arriving
       arriving = null
+      select(arrived.id)
+      if (focus) state.typing = arrived.id
+      then?.(arrived)
     }
     const from = replay
     replay = null
@@ -132,7 +154,7 @@ export function createProductionEditor(opts: EditorOptions) {
       const id = reveal
       reveal = null
       revealItem(id)
-    } else if (!state.playing && state.selected && !onScreen(selectedItem.value)) revealItem(state.selected)
+    } else if (!state.playing && !state.picked.length && state.selected && !onScreen(selectedItem.value)) revealItem(state.selected)
     followPlayhead()
   }
 
@@ -190,6 +212,8 @@ export function createProductionEditor(opts: EditorOptions) {
         if (disposed) return
         // Edits made before the saved draft arrived win over it.
         state.draft = mergeEdits(fetched, editedDuringLoad)
+        // Somebody else, the agent mostly, made a version since: the steps before it have nothing left to take back.
+        if (session.draftMedia != null && opts.mediaId() > session.draftMedia && !hasEdits(state.draft)) session.history = emptyHistory()
         session.draft = state.draft
         session.draftMedia = opts.mediaId()
       }
@@ -229,6 +253,7 @@ export function createProductionEditor(opts: EditorOptions) {
     }
     if (p[0] === 't') return doc.slots?.[p[1]]?.chosen ?? null
     if (p[0] === 'p' && p[1] === END_FADE) return doc.end_fade || null
+    if (p[0] === 'p' && p[1] === SHAPE) return doc.shape && (doc.shape[0] !== doc.width || doc.shape[1] !== doc.height) ? [doc.width, doc.height] : null
     if (p[0] === 'p') return doc.params.find(x => x.name === p[1])?.value ?? null
     if (p[0] === 'added' || p[0] === 'clips') return null
     return doc.order?.hand ? rowsOf(doc).main.map(m => m.id) : null
@@ -242,7 +267,7 @@ export function createProductionEditor(opts: EditorOptions) {
    */
   function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null; replay?: string | null } = {}) {
     const before = state.draft
-    const wanted = change(before)
+    const wanted = adding.rehomed(state.timeline, before, change(before))
     if (sameEdits(before, wanted)) return
     // Put back to how it was, it is no change: nothing is left to save.
     const { base } = record(session.history, before, wanted, { valueOf })
@@ -282,6 +307,14 @@ export function createProductionEditor(opts: EditorOptions) {
     edit(() => emptyEdits())
   }
 
+  /** Take what is selected out of the video. */
+  function removeSelected() {
+    const ids = selectedItems.value.map(i => i.id)
+    if (ids.length < 2) { if (ids[0]) remove(ids[0]); return }
+    edit(e => ids.reduce((next, id) => setOverride(next, id, 'hidden', true), e))
+    select(rowsOf(state.timeline).main.find(m => !ids.includes(m.id))?.id ?? null)
+  }
+
   /** Take an item out of the video, by hand. */
   function remove(id: string) {
     const doc = state.timeline
@@ -305,12 +338,12 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   /** Move a main-track item to `index` in the order (an index among the others). */
-  function moveItem(id: string, index: number) {
+  function moveItem(id: string, index: number, group: readonly string[] = [id]) {
     const doc = state.timeline
     if (!doc) return
     const ids = rowsOf(doc).main.map(m => m.id)
     if (!ids.includes(id)) return
-    const next = moveTo(ids, id, index)
+    const next = moveManyTo(ids, group, index)
     if (next.every((x, i) => x === ids[i])) return
     const order = orderEdit(doc, next, state.draft.order !== undefined)
     edit(e => setOrder(e, order), { reveal: id })
@@ -319,11 +352,11 @@ export function createProductionEditor(opts: EditorOptions) {
   // ---- adding ----------------------------------------------------------------------------
 
   /** Apply a change that makes a new item, and select it once the timeline has it. */
-  function editAndSelect(change: adding.Change, id: string, focus: 'words' | null = null) {
-    arriving = { id, focus }
-    edit(change, { reveal: id })
+  function editAndSelect(change: adding.Change, id: string, focus: 'words' | null = null, then?: (it: TimelineItem) => void) {
+    arriving = { id, focus, then }
+    edit(change, { reveal: id, group: `add:${id}` })
   }
-  let arriving: { id: string; focus: 'words' | null } | null = null
+  let arriving: { id: string; focus: 'words' | null; then?: (it: TimelineItem) => void } | null = null
 
   const shotAtPlayhead = () => {
     const it = selectedItem.value
@@ -332,18 +365,33 @@ export function createProductionEditor(opts: EditorOptions) {
       || (shotAt(state.timeline, state.t) as VisualItem | CardItem | null)
   }
   /** Where the shot under the playhead would be cut; null when the playhead is too near an end of it. */
-  const splitAt = computed(() => adding.splitTime(state.timeline, shotAtPlayhead(), state.t))
+  const splitAt = computed(() => {
+    // What is selected is what is cut: a sound, or else the shot. Words are not.
+    const it = selectedItem.value
+    if (it?.kind === 'audio') return adding.splitSoundTime(state.timeline, it, state.t)
+    if (it?.kind === 'text') return null
+    return adding.splitTime(state.timeline, shotAtPlayhead(), state.t)
+  })
 
   /** Cut the shot under the playhead in two there. */
   function split() {
     const doc = state.timeline
+    const sound = selectedItem.value
+    if (doc && sound?.kind === 'audio') {
+      if (splitAt.value == null) return
+      player.value?.pause()
+      const made = adding.splitSound(sound, splitAt.value)
+      arriving = { id: made.id, focus: null }
+      edit(made.change)
+      return
+    }
     const it = shotAtPlayhead() as VisualItem | CardItem | null
     if (!doc || !it || splitAt.value == null) return
     player.value?.pause()
     const at = splitAt.value
     const { id, change } = adding.split(doc, it, at)
     arriving = { id, focus: null }
-    edit(change)
+    edit(e => adding.soundsBehind(doc, it, id, at)(change(e)))
     state.t = at
   }
 
@@ -356,10 +404,111 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function duplicate(id: string) {
     const doc = state.timeline
-    const it = rowsOf(doc).main.find(m => m.id === id)
+    const it = allItems(doc).find(m => m.id === id)
     if (!doc || !it) return
-    const made = adding.duplicate(doc, it)
-    editAndSelect(made.change, made.id)
+    const made = it.kind === 'text' ? adding.duplicateText(doc, it)
+      : it.kind === 'audio' ? adding.duplicateSound(doc, it)
+      : rowsOf(doc).main.some(m => m.id === id) ? adding.duplicate(doc, it as VisualItem | CardItem) : null
+    if (made) editAndSelect(made.change, made.id)
+  }
+
+  /** Copy what is selected; false when there is nothing to copy. */
+  function copy(): boolean {
+    const main = rowsOf(state.timeline).main
+    const list = selectedItems.value.filter(i => i.track !== 'V2')
+    if (!list.length) return false
+    session.copied = [...list].sort((a, b) => (main.findIndex(m => m.id === a.id) - main.findIndex(m => m.id === b.id)) || a.start - b.start)
+    return true
+  }
+
+  /** Put what was copied in at the playhead. */
+  function paste(): boolean {
+    const doc = state.timeline
+    if (!doc || !session.copied.length) return false
+    const made = adding.paste(doc, session.copied, shotAtPlayhead()?.id ?? null, frameFloor(state.t, doc.fps))
+    if (made.ids.length) editAndSelect(made.change, made.ids[0])
+    return true
+  }
+
+  /** The shot's own sound as a sound by itself, selected. */
+  function separateSound(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    const made = it?.kind === 'clip' ? adding.separateSound(it) : null
+    if (made) editAndSelect(made.change, made.id)
+  }
+
+  /** Show the words of spoken lines while they are said. */
+  function captionLines(lines: AudioItem[]) {
+    if (!state.timeline) return
+    const made = adding.captionLines(state.timeline, lines)
+    if (made.ids.length) editAndSelect(made.change, made.ids[0])
+  }
+
+  /** Which ends of the selected part could come to the playhead: it has to stand well inside. */
+  const trimmable = computed(() => {
+    const it = selectedItem.value
+    if (!it || !state.timeline || it.track === 'V2') return false
+    const least = Math.min(adding.LEAST, it.duration / 2)
+    return state.t - it.start >= least - 1e-6 && itemEnd(it) - state.t >= least - 1e-6
+  })
+
+  /** Bring one end of the selected part to the playhead. */
+  function trimToPlayhead(side: Side) {
+    const it = selectedItem.value
+    const doc = state.timeline
+    if (!it || !doc || !trimmable.value) return
+    player.value?.pause()
+    const at = frameFloor(state.t, doc.fps)
+    const dt = side === 'start' ? at - it.start : at - itemEnd(it)
+    const onMain = rowsOf(doc).main.some(m => m.id === it.id)
+    const edits = onMain ? planTrim(it, side, dt, doc.fps).edits
+      : it.kind === 'text' ? planTextTrim(it, side, dt, doc.fps, doc.duration).edits
+      : planSoundTrim(it as AudioItem, side, dt, doc.fps).edits
+    const ov = (it.ov || {}) as Record<string, unknown>
+    edit(e => Object.entries(edits).reduce((next, [key, value]) =>
+      (key === 'freeze' && !value && ov.freeze == null && !(it as VisualItem).freeze ? next : setOverride(next, it.id, key as OverrideKey, value as any)), e))
+    // Where the picture under the playhead now is.
+    if (onMain) seek(side === 'start' ? it.start : Math.max(it.start, at - 1 / doc.fps))
+  }
+
+  /** Even out the shots' own sound; says how many it changed. */
+  async function evenSound(): Promise<number> {
+    const levels = await api.fetchLoudness([...new Set(adding.heardShots(state.timeline).map(m => m.media_id))])
+    if (!state.timeline) return 0
+    const { count, change } = adding.evenSound(state.timeline, levels)
+    if (count) edit(change)
+    return count
+  }
+
+  /** Take the pauses out of a talking shot or a voice; false when it has none. */
+  async function tighten(id: string): Promise<boolean> {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (it?.kind === 'audio') {
+      const made = await api.tightenVoice(it.media_id, it.src_in, it.src_out)
+      if (!made || !state.timeline) return false
+      edit(adding.replaceSound(state.timeline, it, made.id, made.length), { reveal: id })
+      return true
+    }
+    if (it?.kind !== 'clip') return false
+    const peaks = await api.fetchPeaks(it.media_id)
+    const doc = state.timeline
+    if (!peaks || !doc) return false
+    const ranges = adding.heardRanges(peaks, 60, it.src_in, it.src_out)
+    const kept = ranges.reduce((n, [a, b]) => n + b - a, 0)
+    if (!ranges.length || it.src_out - it.src_in - kept < 0.15) return false
+    edit(adding.withoutPauses(doc, it, ranges), { reveal: id })
+    return true
+  }
+
+  function repeatToEnd(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (state.timeline && it?.kind === 'audio') edit(adding.repeatToEnd(state.timeline, it))
+  }
+
+  /** Give every other text of the same kind this one's look. */
+  function matchTexts(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (state.timeline && it?.kind === 'text') edit(adding.matchTexts(state.timeline, it))
   }
 
   /** Put clips and pictures into the video, behind the shot at the playhead unless told where. */
@@ -373,14 +522,31 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function addWords(style: 'title' | 'caption') {
     const over = shotAtPlayhead()
-    if (!over) return
-    const made = adding.addWords(over.id, style)
+    if (!over || !state.timeline) return
+    const made = adding.addWords(state.timeline, over.id, style)
     editAndSelect(made.change, made.id, 'words')
   }
 
   function addSound(mediaId: number) {
     const made = adding.addSound(mediaId, state.t >= (state.timeline?.duration || 0) - 0.1 ? 0 : frameFloor(state.t, state.timeline?.fps || 24))
-    editAndSelect(made.change, made.id)
+    editAndSelect(made.change, made.id, null, it => { if (it.kind === 'audio') void settleSound(it) })
+  }
+
+  /**
+   * A sound just added comes in at a level that suits it: music low, lower still
+   * with a voice in the video, an effect plain to hear. Cut off by the end, it fades out there.
+   */
+  async function settleSound(it: AudioItem) {
+    const group = `add:${it.id}`
+    // A line or an effect belongs to what is seen with it; music doesn't.
+    const on = isBed(it) ? null : adding.shotFor(state.timeline, it.start, !isSpoken(it))
+    if (on) edit(e => setOverride(e, it.id, 'on', on), { group })
+    if ((it.media_duration || 0) > it.src_out + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, it.duration / 3)), { group })
+    const level = await api.fetchLoudness([it.media_id]).then(l => l[it.media_id]).catch(() => null)
+    const now = allItems(state.timeline).find(i => i.id === it.id)
+    if (level == null || now?.kind !== 'audio' || now.gain_db) return
+    const gain = adding.settledGain(state.timeline, now, level)
+    if (gain) edit(e => setOverride(e, it.id, 'gain_db', gain), { group })
   }
 
   /** Seconds the video fades to black at its end; 0 for none. */
@@ -391,7 +557,7 @@ export function createProductionEditor(opts: EditorOptions) {
   function swapClip(id: string, mediaId: number) {
     const it = allItems(state.timeline).find(i => i.id === id)
     if (!state.timeline || !it || !('slot' in it)) return
-    edit(adding.swapClip(state.timeline, it.slot, mediaId), { reveal: id, replay: id })
+    edit(adding.swapClip(state.timeline, it as VisualItem | AudioItem, mediaId), { reveal: id, replay: id })
   }
 
   /** Save the changes as the next version, or (`asNew`) as a video of its own, leaving this one as it was. */
@@ -438,7 +604,35 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function select(id: string | null, focus: 'transition' | null = null) {
     state.selected = id
+    state.picked = []
     state.focus = id ? focus : null
+  }
+
+  /** Pick another part of the same track beside the selected one: it alone, or (`range`) everything up to it. */
+  function pickAlso(id: string, range = false) {
+    const row = Object.values(rowsOf(state.timeline)).find(r => (r as TimelineItem[]).some(i => i.id === id)) as TimelineItem[] | undefined
+    if (!row || !row.some(i => i.id === state.selected)) return select(id)
+    const now = state.picked.length ? state.picked : [state.selected!]
+    const at = (x: string | null) => row.findIndex(i => i.id === x)
+    let next: string[]
+    if (range) {
+      const [a, b] = [at(state.selected), at(id)].sort((x, y) => x - y)
+      next = row.slice(a, b + 1).map(i => i.id)
+    } else next = now.includes(id) ? now.filter(x => x !== id) : [...now, id]
+    if (next.length < 2) return select(next[0] ?? id)
+    if (!next.includes(state.selected!)) state.selected = next[0]
+    state.picked = next
+    state.focus = null
+  }
+
+  /** Every shot, or everything on the track of the selected part. */
+  function pickAll() {
+    const rows = rowsOf(state.timeline)
+    const row = (Object.values(rows) as TimelineItem[][]).find(r => r.some(i => i.id === state.selected)) || rows.main
+    if (row.length < 2) return
+    if (!row.some(i => i.id === state.selected)) state.selected = row[0].id
+    state.picked = row.map(i => i.id)
+    state.focus = null
   }
 
   function seek(t: number) {
@@ -505,7 +699,21 @@ export function createProductionEditor(opts: EditorOptions) {
     player.value?.pause()
   }
 
+  /** Play these parts again and again, from their start; none to go on as before. */
+  function loopParts(ids: string[]) {
+    state.loopParts = ids
+    if (!player.value) return
+    player.value.range = loopRange.value
+    if (loopRange.value) { seek(loopRange.value[0]); play() }
+  }
+  const loopRange = computed<[number, number] | null>(() => {
+    const parts = items.value.filter(i => state.loopParts.includes(i.id))
+    return parts.length ? [Math.min(...parts.map(p => p.start)), Math.max(...parts.map(itemEnd))] : null
+  })
+  watch(loopRange, range => { if (player.value) player.value.range = range })
+
   function setLoop(value: boolean) {
+    state.loopParts = []
     state.loop = value
     if (player.value) player.value.loop = value
   }
@@ -521,9 +729,9 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   return {
-    state, session, player, items, selectedItem, dirty, canUndo, canRedo,
+    state, session, player, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import subprocess
+
 import pytest
 from sqlalchemy import select
 
@@ -13,6 +15,7 @@ from productions.tests.app_support import (  # noqa: F401  (fixtures)
     FAILING_PROGRAM,
     PROGRAM,
     client,
+    clip_media,
     db_session,
     delete_worker_test_lifetime,
     event_loop,
@@ -398,3 +401,50 @@ async def test_changes_can_be_saved_as_a_video_of_their_own(client, db_session, 
         assert await B.get_draft(session, asset_id) is None
     live = (await client.post(f"/api/productions/media/{new['media_id']}/timeline", json={})).json()["timeline"]
     assert "b" not in _items(live)
+
+
+@pytest.mark.asyncio
+async def test_a_copy_leaves_the_video_and_its_unsaved_changes_alone(client, db_session, tmp_path, productions_routes, fake_render):
+    async with db_session() as session:
+        media_id, asset_id, _, _ = await make_video(session, tmp_path, name="copied")
+        await session.commit()
+    edits = {"overrides": {"b": {"hidden": True}}}
+    await client.put(f"/api/productions/assets/{asset_id}/draft", json={"edits": edits})
+    made = [(await client.post(f"/api/productions/media/{media_id}/revision", json={"as_new_asset": True})).json() for _ in range(2)]
+    assert len({asset_id, *(m["asset_id"] for m in made)}) == 3
+    async with db_session() as session:
+        assert (await B.get_draft(session, asset_id))["overrides"] == edits["overrides"]
+    live = (await client.post(f"/api/productions/media/{made[1]['media_id']}/timeline", json={})).json()["timeline"]
+    assert "b" in _items(live)
+
+
+@pytest.mark.asyncio
+async def test_loudness_of_clips(client, db_session, tmp_path, productions_routes):
+    async with db_session() as session:
+        tone = (await clip_media(session, tmp_path, "loud-tone")).id
+        none = (await clip_media(session, tmp_path, "loud-none", audio=False)).id
+        await session.commit()
+    answer = await client.get("/api/productions/loudness", params={"media_ids": f"{tone},{none},999999"})
+    assert answer.status_code == 200, answer.text
+    levels = answer.json()["levels"]
+    assert -30 < levels[str(tone)] < -10 and levels[str(none)] is None and len(levels) == 2
+    assert (await client.get("/api/productions/loudness", params={"media_ids": "x"})).status_code == 422
+    peaks = (await client.get(f"/api/productions/media/{tone}/peaks")).content
+    assert abs(len(peaks) - 120) <= 4 and max(peaks) > 10
+    assert (await client.get(f"/api/productions/media/{none}/peaks")).content == b""
+
+
+@pytest.mark.asyncio
+async def test_a_voice_without_its_pauses(client, db_session, tmp_path, productions_routes):
+    from tests.helpers.media import create_media_item
+
+    path = tmp_path / "voice.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "aevalsrc='0.4*sin(880*t)*(lt(t,1)+gt(t,2.5))':d=3.5:s=16000", str(path)], check=True)
+    async with db_session() as session:
+        voice = (await create_media_item(session, file_path=path, file_hash="voice-gap", file_format="wav", duration=3.5)).id
+        await session.commit()
+    made = (await client.post(f"/api/productions/media/{voice}/tighten")).json()
+    assert made["media_id"] not in (None, voice) and made["before"] == 3.5 and 2.0 <= made["after"] <= 2.4
+    # Only the part that is used, and nothing when it has no pause.
+    assert (await client.post(f"/api/productions/media/{voice}/tighten", params={"end": 0.9})).json()["media_id"] is None

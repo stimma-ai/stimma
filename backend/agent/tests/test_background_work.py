@@ -1,5 +1,6 @@
 """Background work: run_code that outlives its turn, and stimma.tasks controls."""
 import asyncio
+import time
 from pathlib import Path
 
 import pytest
@@ -647,3 +648,109 @@ async def test_a_run_still_working_keeps_the_cwd(tmp_path):
     assert not other.done()
     release.set()
     await asyncio.wait_for(asyncio.gather(*runs, other), 3)
+
+
+def _worker_in(workspace, code):
+    """Run ``code`` on a code thread that holds ``workspace``, the way run_code does."""
+    from agent.v2 import code_runtime as rt
+    from agent.v2.code_execution import CodeWorker
+
+    async def run():
+        async with _code_workspace(workspace):
+            worker = CodeWorker(code, lender=rt._CwdLender(
+                rt._cwd_state(), rt._code_cwd_owner.get(), asyncio.get_running_loop(), lambda: False))
+            return await worker.start()
+
+    return asyncio.create_task(run())
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_a_clip_does_not_hold_up_another_chat(tmp_path):
+    """While all of a run's code waits for generations, another chat's code runs; then it goes on where it was."""
+    from agent.v2.code_execution import SDKBridge
+    from agent.v2.code_runtime import park_for_generation
+
+    original = Path.cwd()
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    clip = asyncio.Event()
+
+    class Sdk:
+        async def generate(self):
+            async with park_for_generation():
+                await clip.wait()
+            return Path.cwd()
+
+    sdk = SDKBridge(asyncio.get_running_loop(), (Sdk,)).wrap(Sdk())
+
+    async def code():
+        in_call = await sdk.generate()
+        return in_call, Path.cwd()
+
+    making = _worker_in(first, code)
+    await asyncio.sleep(0.1)
+
+    async def other_chat():
+        async with _code_workspace(second):
+            here = Path.cwd()
+            clip.set()  # the clip lands while this chat's code runs
+            await asyncio.sleep(0.2)
+            return here, Path.cwd(), making.done()
+
+    assert await asyncio.wait_for(other_chat(), 3) == (second.resolve(), second.resolve(), False)
+    assert await asyncio.wait_for(making, 3) == (first.resolve(), first.resolve())
+    assert Path.cwd() == original
+
+
+@pytest.mark.asyncio
+async def test_code_beside_a_waiting_clip_keeps_the_cwd(tmp_path):
+    """A helper thread, or an SDK call that is not waiting for a generation, keeps the directory."""
+    from agent.v2.code_execution import SDKBridge
+    from agent.v2.code_runtime import park_for_generation
+
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    release = asyncio.Event()
+
+    class Sdk:
+        async def generate(self):
+            async with park_for_generation():
+                await release.wait()
+
+        async def save(self):
+            await release.wait()
+
+    sdk = SDKBridge(asyncio.get_running_loop(), (Sdk,)).wrap(Sdk())
+
+    async def saving():
+        await asyncio.gather(sdk.generate(), sdk.save())
+
+    async def helping():
+        def crunch():
+            time.sleep(1.2)
+            return Path.cwd()
+        return (await asyncio.gather(sdk.generate(), asyncio.to_thread(crunch)))[1]
+
+    async def other_chat():
+        async with _code_workspace(second):
+            pass
+
+    making = _worker_in(first, saving)
+    await asyncio.sleep(0.1)
+    other = asyncio.create_task(other_chat())
+    await asyncio.sleep(1)
+    assert not other.done()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(making, other), 3)
+
+    release.clear()
+    making = _worker_in(first, helping)
+    await asyncio.sleep(0.1)
+    other = asyncio.create_task(other_chat())
+    await asyncio.sleep(0.9)
+    assert not other.done()
+    await asyncio.wait_for(other, 3)  # the helper is done, the clip is not
+    release.set()
+    assert await asyncio.wait_for(making, 3) == first.resolve()

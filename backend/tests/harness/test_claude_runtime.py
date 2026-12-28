@@ -655,6 +655,34 @@ async def test_a_retried_call_returns_its_receipt_and_runs_once(db_session, chat
     grants.revoke_chat("default", chat)
 
 
+async def test_finished_background_work_is_told_to_the_agent_that_started_it(db_session, chat, claude_plan):
+    from dataclasses import replace
+
+    from agent.v2.workspace import get_workspace_dir
+    from agent_runtime import chats, dispatch, inputs
+    from agent_runtime.mcp.grants import grants
+
+    workspace = Path(get_workspace_dir(chat, None))
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "a.txt").write_text("hello")
+    _, grant = grants.issue_chat(profile_id="default", chat_id=chat, workspace_dir=str(workspace), tool_scope="agent")
+    async with db_session() as session:
+        chats.add_notification(session, chat, {"text": "The clips are ready.", "task": {"id": "bg-1"}})
+        await session.commit()
+
+    def text(receipt):
+        return " ".join(c.get("text", "") for c in receipt.content)
+
+    # A helper at work in the same chat doesn't take the report.
+    helper = await dispatch.call(replace(grant, child=True), "toolu_helper_1", "read_file", {"file_path": "a.txt"})
+    assert "hello" in text(helper) and "clips are ready" not in text(helper)
+    mine = await dispatch.call(grant, "toolu_mine_1", "read_file", {"file_path": "a.txt"})
+    assert "hello" in text(mine) and "clips are ready" in text(mine)
+    async with db_session() as session:
+        assert not await inputs.queued(session, chat, kinds=("notification",))
+    grants.revoke_chat("default", chat)
+
+
 async def test_deleting_the_last_turn_reseeds_without_it(client, db_session, chat, events, fake):
     from agent_runtime.actor import actors
 

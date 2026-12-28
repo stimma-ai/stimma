@@ -34,7 +34,7 @@ async def test_attach_load_round_trip_and_summary_has_no_program(db_session, tmp
         assert stored["filename"] == "video.py"
         assert stored["meta"] == {"width": 320, "height": 180, "fps": 24}
         assert stored["edits"] == {"overrides": {}, "takes": {}, "params": {"pace": 1.5}}
-        assert stored["slots"] == slots and stored["rules"] == timeline["rules"] == 2
+        assert stored["slots"] == slots and stored["rules"] == timeline["rules"] == 3
         take = stored["slots"]["a"]["takes"][0]
         assert take["id"] == "t1" and take["label"] == "Take 1" and take["kind"] == "clip"
         assert take["has_audio"] is True and abs(take["duration"] - 2.0) < 0.1

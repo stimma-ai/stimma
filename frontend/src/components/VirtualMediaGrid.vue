@@ -861,8 +861,11 @@ function coverTransform(item) {
   if (!fit || (Math.abs(fit.dx) < 0.02 && Math.abs(fit.dy) < 0.02)) return undefined
   return { transform: `translate(${(fit.dx * 100).toFixed(2)}%, ${(fit.dy * 100).toFixed(2)}%)` }
 }
-function hasPackageLabel(item) { return (getMediaType(item) === 'package' || getMediaType(item) === 'element') && !!itemTitle(item) }
-function packageAge(item) { return formatRelativeTime(getMediaType(item) === 'element' ? (item.modified_date || item.created_date) : (item.asset_created_at || item.created_date)) }
+// A video somebody made and named wears its name too: its versions and variants look alike.
+function hasPackageLabel(item) { return ['package', 'element', 'video'].includes(getMediaType(item)) && !!itemTitle(item) }
+function packageAge(item) { return formatRelativeTime(getMediaType(item) === 'element' ? (item.modified_date || item.created_date) : (asUtc(item.asset_created_at) || item.created_date)) }
+/** The server's clock is UTC, whether or not it says so. */
+function asUtc(date) { return date && !/(Z|[+-]\d\d:?\d\d)$/i.test(date) ? `${date}Z` : date }
 
 function itemTitle(item) {
   return item?.asset_title || item?.title || ''

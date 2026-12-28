@@ -258,6 +258,13 @@ async def test_video_setting_and_clip_assembly_are_independent(mcp_http, tmp_pat
     assert image.getpixel((image.width - 10, 10))[1] > 90
 
 
+def unheard(timeline):
+    """A rendered timeline also says how it sounds; a check does not."""
+    sound = ("sound", "levels", "lines")
+    plain = {k: v for k, v in timeline.items() if k not in sound}
+    return {**plain, "items": [{k: v for k, v in item.items() if k not in sound} for item in plain["items"]]}
+
+
 async def test_production_check_render_edit_and_restore(mcp_http, tmp_path, switch_on, monkeypatch):
     from database_registry import get_database_registry
     from mcp_server.access import access
@@ -281,7 +288,7 @@ async def test_production_check_render_edit_and_restore(mcp_http, tmp_path, swit
     assert checked["timeline"]["duration"] == 3.25
     project = (await write(mcp_http, "projects_update", action="create", name="Video"))["project_ref"]
     original = await save(mcp_http, format="video", program=PROGRAM, slots=slots, title="Film", project_ref=project)
-    assert original["timeline"] == checked["timeline"]
+    assert unheard(original["timeline"]) == checked["timeline"]
     assert (await call(mcp_http, "assets_query", project_ref=project))["total"] == 1
     download = await call(mcp_http, "media_export", ref=original["media_ref"])
     assert (await mcp_http.get(download["download_url"])).content[4:8] == b"ftyp"
@@ -309,7 +316,7 @@ async def test_production_check_render_edit_and_restore(mcp_http, tmp_path, swit
                 }})
     predicted = await call(mcp_http, "content_get", action="video_check", source_ref=original["asset_ref"], **edit)
     updated = await save(mcp_http, format="video", **guard, **edit)
-    assert updated["timeline"] == predicted["timeline"]
+    assert unheard(updated["timeline"]) == predicted["timeline"]
     assert updated["timeline"]["slots"]["a"]["chosen"] == "t2"
     assert updated["timeline"]["hand_order"] == ["intro", "b", "a"]
     now = await call(mcp_http, "content_get", ref=updated["asset_ref"])

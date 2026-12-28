@@ -217,3 +217,110 @@ print("AT", path)
         assert img.format == "JPEG" and img.width > 900
         r, g, blue = img.convert("RGB").getpixel((100, 150))
         assert r > 180 and g < 60 and blue < 60
+
+
+@pytest.mark.asyncio
+async def test_look_and_check_say_how_the_clips_sound(db_session, tmp_path, switch_on, fake_render):
+    """One call tells the agent what it would otherwise measure in a shell, and check says when levels jump."""
+    workspace, chat_id, (a, _, _) = await _setup(db_session, tmp_path, "look")
+    async with db_session() as session:
+        mute = (await clip_media(session, tmp_path, "look-mute", audio=False)).id
+        await session.commit()
+    (workspace / "two.py").write_text("""\
+@production(width=320, height=180, fps=24)
+def build(p):
+    p.shot("loud", "a")
+    p.shot("soft", "a", volume_db=-20)
+""", encoding="utf-8")
+    receipt = await _run(db_session, f"""\
+print(await stimma.video.look([{a}, {mute}]))
+print(await stimma.video.check("two.py", slots={{"a": [{a}]}}))
+""", workspace, chat_id)
+    assert f"media {a}: clip, 2.00 s, 320x180, 24 fps, sound -" in receipt
+    assert f"media {mute}: clip, 2.00 s, 320x180, 24 fps, no sound" in receipt
+    assert "own sound jumps in level: soft at" in receipt
+    name = receipt.split("view_image '")[1].split("'")[0]
+    from PIL import Image
+
+    with Image.open(workspace / name) as img:
+        assert img.format == "JPEG" and img.height > 250  # a row for each clip
+
+
+def test_when_a_sound_is_heard():
+    from productions.probe import sound_from_log
+
+    log = ("silence_start: 0\nsilence_end: 0.61 | silence_duration: 0.61\nsilence_start: 3.2\n"
+           "  Integrated loudness:\n    I:         -21.4 LUFS\n  Sample peak:\n    Peak:       -6.2 dBFS\n")
+    assert sound_from_log(log, 4.0) == {"lufs": -21.4, "peak": -6.2, "from": 0.61, "to": 3.2}
+    assert sound_from_log("    I:         -70.0 LUFS\n", 4.0)["lufs"] is None
+
+
+def test_a_voice_that_skips_words_or_is_cut_off_shows():
+    from productions.sdk import add_sound
+
+    item = {"id": "say", "kind": "audio", "media_id": 7, "label": "The medium box. A classic. Comfortable. Honest.",
+            "start": 1.0, "duration": 1.2, "src_in": 0.0, "media_duration": 3.0, "gain_db": 0.0}
+    timeline = {"tracks": [{"id": "audio", "items": [item]}]}
+    summary = {"items": [{"id": "say", "track": "audio"}]}
+    add_sound(summary, timeline, {7: {"lufs": -18.0, "peak": -3.0, "from": 0.0, "to": 2.7}})
+    assert summary["items"][0]["sound"] == "sound -18 LUFS, 7 words in 1.2 s, cut off: it goes on for 1.5 s more"
+
+
+def test_a_new_take_that_nothing_plays_is_said():
+    from productions.sdk import format_summary
+
+    said = "\n".join(format_summary({"slots": {"quiz": {"chosen": "t1", "takes": 2}}, "not_playing": {"quiz": ["t2"]}}))
+    assert "new take t2 of slot 'quiz'" in said and "choose={'quiz': 't2'}" in said
+
+
+@pytest.mark.asyncio
+async def test_a_new_video_like_another_keeps_its_look(db_session, tmp_path, switch_on, fake_render):
+    """like=: new clips in the old one's places, its hand-made look, and nothing of its timing; the old one stays."""
+    workspace, chat_id, (a, b, c) = await _setup(db_session, tmp_path, "like")
+    first = _payload(await _run(db_session, f"""\
+r = await stimma.video.save("video.py", slots={{"a": [{a}], "b": [{b}]}}, title="One")
+stimma.show(r, role="final", artifact=True, title="One")
+print(json.dumps({{"media_id": r.media_id}}))
+""", workspace, chat_id))
+    async with db_session() as session:
+        asset_id = (await session.scalar(select(AssetRevision).where(
+            AssetRevision.primary_media_id == first["media_id"]))).asset_id
+        await B.put_draft(session, asset_id, {
+            "overrides": {"cap-b": {"look": "box", "color": "#FFE14D", "out_delta": -0.2}, "b": {"out_delta": -0.5}},
+            "params": {"@shape": [180, 320]}})
+        await session.commit()
+    second = _payload(await _run(db_session, f"""\
+r = await stimma.video.save("video.py", like={asset_id}, slots={{"b": [{c}]}}, title="Two")
+stimma.show(r.media_id, role="final", artifact=True)
+print(json.dumps({{"media_id": r.media_id, "text": str(r)}}))
+""", workspace, chat_id))
+    assert "artifact=True" in second["text"] and "180x320" in second["text"]
+    async with db_session() as session:
+        stored = await B.load_production_source(session, second["media_id"], "default")
+        assert stored["edits"]["overrides"] == {"cap-b": {"look": "box", "color": "#FFE14D"}}
+        assert [t["media_id"] for t in stored["slots"]["b"]["takes"]] == [c]
+        assert [t["media_id"] for t in stored["slots"]["a"]["takes"]] == [a]
+        old = await session.get(Asset, asset_id)
+        assert (await session.get(AssetRevision, old.current_revision_id)).primary_media_id == first["media_id"]
+        made = await session.get(MediaItem, second["media_id"])
+        assert made.width and made.height and made.duration
+        # Shown without a title, it has the one it was saved under.
+        revision = await session.scalar(select(AssetRevision).where(AssetRevision.primary_media_id == second["media_id"]))
+        assert (await session.get(Asset, revision.asset_id)).title == "Two"
+
+
+def test_a_look_at_many_clips_is_split_so_each_can_be_seen(tmp_path):
+    import io
+
+    from PIL import Image
+
+    from productions.sdk import LOOK_SIDE, _look_sheets, _row_height
+
+    rows = []
+    for i, (w, h) in enumerate([(1536, 896)] * 9 + [(896, 1536)] * 5):
+        height = _row_height({"width": w, "height": h}, 5)
+        path = tmp_path / f"{i}.jpg"
+        Image.new("RGB", (round(height * w / h) * 5, height), "gray").save(path)
+        rows.append((f"media {i}", path, [0.5, 1.5, 2.5, 3.5, 4.5]))
+    sheets = [Image.open(io.BytesIO(d)) for d in _look_sheets(rows)]
+    assert 2 < len(sheets) <= 5 and all(max(s.size) <= LOOK_SIDE + 5 for s in sheets)

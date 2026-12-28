@@ -761,7 +761,8 @@ async function downloadRevision() {
     }
     return
   }
-  downloadUrl(getMediaFileUrl(mediaId), rev.filename || `${base}.${rev.file_format}`)
+  // Under the name it has now, not the one its file was first given.
+  downloadUrl(getMediaFileUrl(mediaId), !props.asset?.title && rev.filename ? rev.filename : `${base}.${rev.file_format}`)
 }
 const downloadingPackage = ref(false)
 

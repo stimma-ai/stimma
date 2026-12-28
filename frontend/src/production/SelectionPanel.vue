@@ -8,12 +8,18 @@
             <component :is="kind.icon" class="h-icon-nav w-icon-nav" />
           </span>
           <div class="min-w-0 flex-1">
-            <div class="truncate text-sm font-semibold text-content" :title="itemLabel(it)" data-testid="production-selected-name">{{ itemLabel(it) }}</div>
-            <div class="truncate whitespace-nowrap text-xs text-content-tertiary">{{ kind.name }} · <span class="font-mono tabular-nums">{{ formatClock(it.start) }}–{{ formatClock(it.start + it.duration) }}</span></div>
+            <template v-if="many">
+              <div class="truncate text-sm font-semibold text-content" data-testid="production-selected-name">{{ manyLabel(targets) }}</div>
+              <div class="truncate whitespace-nowrap text-xs text-content-tertiary">Changes go to all of them</div>
+            </template>
+            <template v-else>
+              <div class="truncate text-sm font-semibold text-content" :title="itemLabel(it)" data-testid="production-selected-name">{{ itemLabel(it) }}</div>
+              <div class="truncate whitespace-nowrap text-xs text-content-tertiary">{{ kind.name }} · <span class="font-mono tabular-nums">{{ formatClock(it.start) }}–{{ formatClock(it.start + it.duration) }}</span></div>
+            </template>
           </div>
           <OverflowButton label="More for this part" data-testid="production-more" @click="openMenu" />
         </div>
-        <Button variant="secondary" size="sm" class="flex-[1_0_9rem] gap-1.5" data-testid="production-refer" @click="refer">
+        <Button v-if="!many" variant="secondary" size="sm" class="flex-[1_0_9rem] gap-1.5" data-testid="production-refer" @click="refer">
           <CheckIcon v-if="referred" class="h-icon-inline w-icon-inline" />
           <ChatBubbleLeftEllipsisIcon v-else class="h-icon-inline w-icon-inline" />
           {{ referred ? 'Added to your message' : 'Refer in chat' }}
@@ -23,7 +29,7 @@
       <!-- The groups run in as many columns as the panel has room for. -->
       <div :class="only ? '' : 'columns-[15rem] gap-x-10 [&>*]:mb-5 [&>*]:break-inside-avoid'">
         <!-- Takes: pick one. -->
-        <div v-if="shows('takes') && slot && slot.takes.length > 1" class="space-y-2">
+        <div v-if="!many && shows('takes') && slot && slot.takes.length > 1" class="space-y-2">
           <div :class="HEAD">
             <span class="min-w-0 truncate">Takes for {{ itemLabel(it) }}</span>
             <ResetButton :shown="!!draftTake" what="Take" @reset="undoTake" />
@@ -38,6 +44,8 @@
               :data-take="take.id"
               :title="take.label || `Take ${n + 1}`"
               @click="pickTake(take.id)"
+              @pointerenter="slot.kind !== 'audio' && editor.peekAt(take, $event)"
+              @pointerleave="editor.peekAt(null)"
             >
               <div v-if="slot.kind !== 'audio'" class="relative aspect-video overflow-hidden rounded-media bg-matte">
                 <MediaImage :media-id="take.media_id" :file-hash="take.media_hash" :thumbnail-size="256" :enable-context-menu="false" :draggable="false" container-class="w-full h-full" img-class="object-cover" />
@@ -55,27 +63,25 @@
 
         <!-- Text -->
         <div v-if="shows('text') && it.kind === 'text'" class="space-y-1" data-testid="production-text">
-          <div :class="HEAD">
-            <label for="production-words">Words</label>
-            <ResetButton :shown="hasChange('text')" what="Words" @reset="undo('text')" />
-          </div>
-          <textarea
-            id="production-words"
-            v-model="words"
-            rows="3"
-            class="w-full resize-y rounded-md bg-field px-2.5 py-2 text-sm text-content placeholder:text-content-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-            data-testid="production-words"
-            @input="onWords"
-          />
+          <template v-if="!noWords && !many">
+            <div :class="HEAD">
+              <span>Words</span>
+              <ResetButton :shown="hasChange('text')" what="Words" @reset="undo('text')" />
+            </div>
+            <WordsField :item="it" />
+          </template>
+          <TextLook :item="it" class="pb-1" :class="noWords ? '' : 'pt-2'" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
           <InspectorRow label="Size" ratio :value="textSize" :min="0.4" :max="3" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="undo('size')" />
           <InspectorRow label="Fade" :value="textFade" :min="0" :max="2" :step="0.05" :format="formatSeconds" :changed="hasChange('fade')" @update="setKey('fade', round2($event))" @reset="undo('fade')" />
           <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
+          <Button v-if="alike && !many" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-match" @click="editor.matchTexts(it.id)">{{ alike }}</Button>
         </div>
 
         <!-- Timing -->
         <div v-if="shows('timing') && onMain" data-testid="production-timing">
-          <div :class="HEAD">Timing</div>
+          <div v-if="!only" :class="HEAD">Timing</div>
+          <ClipWindow v-if="!many && isClip && (it as VisualItem).media_duration" :item="it as VisualItem" class="pb-1.5" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="minLength" :max="maxLength" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end') || hasChange('length')" @update="setLength" @reset="undo('start', 'end', 'length')" />
           <InspectorRow v-if="isClip" label="Speed" ratio :value="speed" :min="0.25" :max="4" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('speed')" @update="setSpeed" @reset="undo('speed')" />
           <div v-if="frozenFor > 0" class="text-xs text-content-tertiary">Last frame held for <span class="font-mono tabular-nums">{{ formatSeconds(frozenFor) }}</span></div>
@@ -84,7 +90,7 @@
         <!-- Transition in -->
         <div v-if="shows('transition') && hasTransition" class="space-y-1.5 rounded-md" :class="state.focus === 'transition' && !only ? 'bg-selection/15 outline outline-8 outline-selection/15' : ''" data-testid="production-transition">
           <div :class="HEAD">
-            <span class="min-w-0 truncate">Transition from {{ previous }}</span>
+            <span class="min-w-0 truncate">{{ many ? 'Transition into each' : `Transition from ${previous}` }}</span>
             <ResetButton :shown="hasChange('transition')" what="Transition" @reset="undo('transition')" />
           </div>
           <SegmentedControl block :model-value="transition.kind" :options="TRANSITIONS" aria-label="Transition" @update:model-value="setTransition($event as Transition['kind'])" />
@@ -105,6 +111,11 @@
           <InspectorRow label="Zoom" ratio :value="framing.zoom" :min="1" :max="8" :step="0.05" :format="formatTimes" :default-value="1" @update="setFrame({ zoom: round2($event) })" />
         </div>
 
+        <div v-if="shows('words') && !many && it.kind === 'audio' && isSpoken(it)" class="space-y-1">
+          <div :class="HEAD">Spoken words</div>
+          <SpokenField :item="it" @ask="emit('refer', { ...referenceFor(it, title), ask: $event })" />
+        </div>
+
         <!-- Sound -->
         <div v-if="shows('sound') && hasSound" data-testid="production-sound">
           <div :class="HEAD">Sound</div>
@@ -113,8 +124,13 @@
             <Toggle :model-value="muted" label="Mute" @update:model-value="setMute" />
           </InspectorRow>
           <template v-if="it.kind === 'audio'">
+            <ClipWindow v-if="!many && (it.media_duration || 0) > it.duration + 0.3" :item="it" class="py-1.5" />
             <InspectorRow label="Fade in" :value="round2(it.fade_in || 0)" :max="maxFade" :format="formatSeconds" :changed="hasKey('fade_in')" @update="setKey('fade_in', round2($event))" @reset="undoChange(['fade_in'])" />
             <InspectorRow label="Fade out" :value="round2(it.fade_out || 0)" :max="maxFade" :format="formatSeconds" :changed="hasKey('fade_out')" @update="setKey('fade_out', round2($event))" @reset="undoChange(['fade_out'])" />
+            <InspectorRow v-if="speechBeside" label="Lower under speech" :changed="hasKey('duck')" data-testid="production-duck" @reset="undoChange(['duck'])">
+              <Toggle :model-value="ducked" label="Lower under speech" @update:model-value="setKey('duck', $event ? -12 : 0)" />
+            </InspectorRow>
+            <Button v-if="!many && repeatsToEnd(state.timeline, it)" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-repeat" @click="editor.repeatToEnd(it.id)">Repeat to the end of the video</Button>
           </template>
         </div>
       </div>
@@ -133,24 +149,31 @@ import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import Toggle from '../components/ui/Toggle.vue'
 import { MediaImage } from '../components/media'
 import InspectorRow from './InspectorRow.vue'
+import ClipWindow from './ClipWindow.vue'
+import SpokenField from './SpokenField.vue'
+import WordsField from './WordsField.vue'
+import TextLook from './TextLook.vue'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
-import type { Framing, Override, OverrideKey, PanelGroup, Transition, VisualItem } from './types'
+import type { Edits, Framing, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, askedTransition, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake,
+  MIN_LENGTH, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
+import { repeatsToEnd, unlikeTexts } from './adding'
 import { useEditor } from './useProductionEditor'
 
 const props = defineProps<{
   title?: string | null
   /** Just one group, without the name: what a value in the bar opens. */
   only?: PanelGroup | null
+  /** The words are typed elsewhere. */
+  noWords?: boolean
 }>()
 const shows = (group: PanelGroup) => !props.only || props.only === group
 const emit = defineEmits<{
-  refer: [reference: ReturnType<typeof referenceFor>]
+  refer: [reference: ReturnType<typeof referenceFor> & { ask?: string }]
   menu: [at: { x: number; y: number; id: string }]
 }>()
 
@@ -170,6 +193,22 @@ const FRAMINGS = [
 const editor = useEditor()
 const state = editor.state
 const it = editor.selectedItem
+const targets = editor.selectedItems
+const many = computed(() => targets.value.length > 1)
+/** One change to every selected part it makes sense for, as one gesture. */
+function editAll(change: (e: Edits, i: TimelineItem) => Edits, opts: { group?: string; fits?: (i: TimelineItem) => boolean } = {}) {
+  const i = it.value
+  if (!i) return
+  const all = targets.value.filter(t => !opts.fits || opts.fits(t))
+  editor.edit(e => all.reduce(change, e), { group: opts.group && `${all.map(t => t.id).join()}:${opts.group}`, reveal: many.value ? null : i.id })
+}
+const hasClipSound = (i: TimelineItem) => i.kind === 'clip' && !!i.has_audio && !i.hold
+/** Which parts a property is for, when several are selected. */
+const FITS: Partial<Record<OverrideKey, (i: TimelineItem) => boolean>> = {
+  speed: i => i.kind === 'clip' && !i.hold,
+  volume_db: hasClipSound,
+  mute: hasClipSound,
+}
 const round2 = (v: number) => Math.round(v * 100) / 100
 const formatTimes = (v: number) => `${round2(v)}×`
 const fps = computed(() => state.timeline?.fps || 24)
@@ -177,15 +216,17 @@ const fps = computed(() => state.timeline?.fps || 24)
 const main = computed(() => rowsOf(state.timeline).main)
 const index = computed(() => (it.value ? main.value.findIndex(m => m.id === it.value!.id) : -1))
 const onMain = computed(() => index.value >= 0)
-const hasTransition = computed(() => index.value > 0)
-const transition = computed(() => (it.value ? transitionOf(it.value) : { kind: 'cut', duration: 0 } as Transition))
+const hasTransition = computed(() => index.value > 0 || (many.value && onMain.value))
+/** Whose transition is shown: of several, the first that comes after a shot. */
+const joined = computed(() => (many.value ? targets.value.find(t => t.id !== main.value[0]?.id) || null : it.value))
+const transition = computed(() => (joined.value ? transitionOf(joined.value) : { kind: 'cut', duration: 0 } as Transition))
 const shortened = computed(() => {
   const tr = transition.value
   return tr.kind !== 'cut' && tr.asked != null && tr.asked > tr.duration + 1e-4 ? tr.asked : 0
 })
 /** A transition asked for that had no room at all, so the join is a cut. */
 const noRoom = computed(() => {
-  const i = it.value
+  const i = joined.value
   if (!i || transition.value.kind !== 'cut') return ''
   const asked = askedTransition(i)
   return asked.kind !== 'cut' && asked.duration > 0 ? asked.kind : ''
@@ -223,7 +264,7 @@ const framing = computed(() => {
 })
 const hasSound = computed(() => {
   const i = it.value
-  return !!i && (i.kind === 'audio' || (i.kind === 'clip' && !!i.has_audio && !i.hold))
+  return !!i && (i.kind === 'audio' || hasClipSound(i))
 })
 const volume = computed(() => {
   const i = it.value
@@ -231,6 +272,15 @@ const volume = computed(() => {
   return i.kind === 'audio' ? i.gain_db || 0 : (i.kind === 'clip' ? i.volume_db || 0 : 0)
 })
 const muted = computed(() => it.value?.kind === 'clip' && !!it.value.mute)
+/** The music goes down while somebody speaks: set by hand, or made that way. */
+const ducked = computed(() => it.value?.kind === 'audio' && (it.value.ov?.duck != null ? it.value.ov.duck < 0 : it.value.envelope.some(p => p.db < -1)))
+/** Something to go down for: a long sound with shorter ones, or shots with sound, beside it. */
+const speechBeside = computed(() => {
+  const i = it.value
+  if (i?.kind !== 'audio' || (i.media_duration || 0) < 8) return false
+  const rows = rowsOf(state.timeline)
+  return ducked.value || rows.audio.some(a => a.slot !== i.slot && (a.media_duration || 0) < 20) || rows.main.some(hasClipSound)
+})
 const maxFade = computed(() => round2(Math.max(0.05, Math.min(10, (it.value?.duration || 1) / 2))))
 const textSize = computed(() => {
   const i = it.value
@@ -238,6 +288,12 @@ const textSize = computed(() => {
   // The size in effect is a multiplier; a larger number is a size in pixels from before there was one.
   const hand = i.ov?.size
   return round2(hand ?? (i.size != null && i.size <= 3 ? i.size : 1))
+})
+/** Offered while other words of the same kind look different. */
+const alike = computed(() => {
+  const i = it.value
+  if (!i || i.kind !== 'text' || !unlikeTexts(state.timeline, i).length) return ''
+  return `Make all ${i.style === 'title' ? 'titles' : i.style === 'label' ? 'labels' : 'captions'} look like this`
 })
 const textFade = computed(() => {
   const i = it.value
@@ -247,32 +303,30 @@ const textFade = computed(() => {
 
 /** One property of the selected item; quick repeats are one step of undo. */
 function setKey<K extends OverrideKey>(key: K, value: Override[K]) {
-  const i = it.value
-  if (!i) return
-  editor.edit(e => setOverride(e, i.id, key, value), { group: `${i.id}:${key}`, reveal: i.id })
+  editAll((e, i) => setOverride(e, i.id, key, value), { group: key, fits: FITS[key] })
 }
 
 function setLength(want: number) {
-  const i = it.value
-  if (!i) return
-  const edits = lengthEdit(i, want, fps.value)
-  const ov = (i.ov || {}) as Record<string, unknown>
-  editor.edit(e => {
+  editAll((e, i) => {
+    const ov = (i.ov || {}) as Record<string, unknown>
+    // Several at once are cut to a length, never held past their end to reach it.
+    const to = many.value ? Math.min(want, clipRoom(i)) : want
     let next = e
-    for (const [key, value] of Object.entries(edits)) {
-      if (key === 'freeze' && !value && ov.freeze == null) continue
+    for (const [key, value] of Object.entries(lengthEdit(i, to, fps.value))) {
+      if (key === 'freeze' && !value && ov.freeze == null && !(i as VisualItem).freeze) continue
       next = setOverride(next, i.id, key as OverrideKey, value as any)
     }
     return next
-  }, { group: `${i.id}:length`, reveal: i.id })
+  }, { group: 'length' })
 }
 
 function setTextLength(want: number) {
-  const i = it.value
   const doc = state.timeline
-  if (!i || !doc) return
-  const { edits } = planTextTrim(i, 'end', want - i.duration, doc.fps, doc.duration)
-  if (edits.out_delta !== undefined) setKey('out_delta', edits.out_delta)
+  if (!doc) return
+  editAll((e, i) => {
+    const { edits } = planTextTrim(i, 'end', want - i.duration, doc.fps, doc.duration)
+    return edits.out_delta === undefined ? e : setOverride(e, i.id, 'out_delta', edits.out_delta)
+  }, { group: 'out_delta' })
 }
 
 function setSpeed(v: number) {
@@ -280,14 +334,12 @@ function setSpeed(v: number) {
 }
 
 function setFrame(change: Framing) {
-  const i = it.value as VisualItem | null
-  if (!i) return
-  const frame: Framing = { ...(i.ov?.frame || {}), ...change }
-  editor.edit(e => setOverride(e, i.id, 'frame', frame), { group: `${i.id}:frame:${Object.keys(change).join()}`, reveal: i.id })
+  editAll((e, i) => setOverride(e, i.id, 'frame', { ...((i as VisualItem).ov?.frame || {}), ...change }),
+    { group: `frame:${Object.keys(change).join()}`, fits: i => i.kind === 'clip' || i.kind === 'still' })
 }
 
 function setTransition(kind: Transition['kind'], duration?: number) {
-  const i = it.value
+  const i = joined.value
   if (!i) return
   const cur = askedTransition(i)
   const lengths = editor.session.transitionLengths
@@ -299,7 +351,7 @@ function setTransition(kind: Transition['kind'], duration?: number) {
   if (kind !== 'cut') lengths[i.id] = d
   const tr: Transition = { kind, duration: d }
   if (kind === 'dip') tr.color = cur.color || '#000000'
-  editor.edit(e => setOverride(e, i.id, 'transition', tr), { group: duration != null ? `${i.id}:transition-length` : undefined, reveal: i.id })
+  editAll((e, t) => setOverride(e, t.id, 'transition', tr), { group: duration != null ? 'transition-length' : undefined, fits: t => t.id !== main.value[0]?.id })
 }
 
 function setVolume(db: number) {
@@ -326,6 +378,10 @@ function undoChange(keys: readonly string[]) {
   const i = it.value
   if (!i || !keys.length) return
   const ov = (i.ov || {}) as Record<string, unknown>
+  if (many.value) {
+    editAll((e, t) => undoOverride(e, t.id, itemChanges(t).flatMap(c => c.keys).filter(k => keys.includes(k))))
+    return
+  }
   const all = [...keys]
   // With no trim left, the take they were made on goes too.
   if (keys.some(k => TRIMS.includes(k)) && ov.trim_take != null && !TRIMS.some(k => !keys.includes(k) && Number(ov[k]) !== 0 && ov[k] != null)) all.push('trim_take')
@@ -347,34 +403,6 @@ watch(() => [state.focus, it.value?.id] as const, async ([focus]) => {
   await nextTick()
   rootRef.value?.querySelector('[data-testid="production-transition"]')?.scrollIntoView({ block: 'nearest' })
 })
-
-// ---- words ---------------------------------------------------------------------------
-
-const words = ref('')
-let wordsTimer: ReturnType<typeof setTimeout> | null = null
-let applyWords: (() => void) | null = null
-function flushWords() {
-  if (wordsTimer) clearTimeout(wordsTimer)
-  wordsTimer = null
-  const apply = applyWords
-  applyWords = null
-  apply?.()
-}
-watch(() => it.value?.id, flushWords)
-watch(() => [it.value?.id, it.value?.kind === 'text' ? it.value.text : null] as const, () => {
-  // Typing in progress keeps its own words until they are applied.
-  if (it.value?.kind === 'text' && !wordsTimer) words.value = it.value.text
-}, { immediate: true })
-function onWords() {
-  const i = it.value
-  if (!i || i.kind !== 'text') return
-  const value = words.value
-  const program = typeof i.base?.text === 'string' ? i.base.text : null
-  applyWords = () => editor.edit(e => setOverride(e, i.id, 'text', value === program ? undefined : value), { group: `${i.id}:text` })
-  if (wordsTimer) clearTimeout(wordsTimer)
-  wordsTimer = setTimeout(flushWords, 300)
-}
-onBeforeUnmount(flushWords)
 
 // ---- refer in chat -------------------------------------------------------------------
 

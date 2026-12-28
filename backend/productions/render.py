@@ -283,9 +283,10 @@ def _overlay(g: _Graph, base: str, top: str, x: int, y: int, start: float, end: 
 
 def _dip(g: _Graph, base: str, color: str | None, start: float, length: float, direction: str) -> str:
     """The dip color over the whole frame from `start` for `length`, fading in or out."""
+    # A frame longer than it is shown: a length just under whole frames would leave its last one out.
     W, H, F = g.width, g.height, g.fps
     dip, timed = g.label("dip"), g.label("at")
-    g.chains.append(f"color=c={_hex(color)}:s={W}x{H}:r={_f(F)}:d={_f(length)},format=yuva444p,"
+    g.chains.append(f"color=c={_hex(color)}:s={W}x{H}:r={_f(F)}:d={_f(length + 1 / F)},format=yuva444p,"
                     f"fade=t={direction}:st=0:d={_f(length)}:alpha=1[{dip}]")
     g.chains.append(f"[{dip}]setpts=PTS+{_f(start)}/TB[{timed}]")
     return _overlay(g, base, timed, 0, 0, start, start + length)
@@ -532,10 +533,17 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
     if sounds:
         ins = "[silence]" + "".join(f"[{s}]" for s in sounds)
         g.chains.append(f"{ins}amix=inputs={len(sounds) + 1}:duration=first:normalize=0:dropout_transition=0,"
-                        f"atrim=end={_f(D)}[aout]")
+                        f"{_ceiling(timeline)}atrim=end={_f(D)}[aout]")
     else:
         g.chains.append("[silence]anull[aout]")
     return g
+
+
+def _ceiling(timeline: dict) -> str:
+    """Voice, music and clips together can pass full scale; from rules 3 the peaks are held at -1 dB."""
+    if int(timeline.get("rules") or 1) < 3:
+        return ""
+    return "alimiter=limit=0.891:attack=2:release=60:level=false:latency=true,"
 
 
 async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path, out_path: Path,

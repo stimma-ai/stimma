@@ -91,7 +91,10 @@ DRIVER = "pydantic_ai"
 # A backstop for a run nobody is watching; Stop, quotas and the repeated-call
 # check end real runs long before it.
 MAX_STEPS = 1000
-MAX_TAIL_IMAGES = 4
+# Pictures kept in view at once. Work with a handful of clips needs more than a handful: under
+# that, a model that looks at each in turn loses the first by the last and starts over. A server
+# that allows fewer says so, and gets fewer (IMAGE_CAPS).
+MAX_TAIL_IMAGES = 12
 STEER_REMINDER = (
     "<system-reminder>\n"
     "The user sent the message above while you were working. Take it into account "
@@ -339,6 +342,13 @@ def reported_image_limit(exc: BaseException) -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
+def _out_of_view(limit: int) -> str:
+    """What stands in for a picture dropped from the request: that viewing them all again won't help."""
+    kept = "your newest picture stays" if limit == 1 else f"your newest {limit} pictures stay"
+    return (f"(You looked at this picture already; it is out of view now. Only {kept} in view, so go by what you "
+            "saw. To compare more than that at once, put them together in one picture.)")
+
+
 def _limit_images(messages: list[dict], limit: int = MAX_TAIL_IMAGES) -> None:
     """Only the newest few images stay in the request; older ones can be viewed again.
 
@@ -360,7 +370,7 @@ def _limit_images(messages: list[dict], limit: int = MAX_TAIL_IMAGES) -> None:
             if seen > limit:
                 if replaced is None:
                     replaced = list(content)
-                replaced[index] = {"type": "text", "text": "(An image was shown here; view it again if needed.)"}
+                replaced[index] = {"type": "text", "text": _out_of_view(limit)}
         if replaced is not None:
             message["content"] = replaced
 

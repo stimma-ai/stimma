@@ -1,6 +1,6 @@
 <template>
-  <!-- Above the chat dock's rows when there are any (desktop). -->
-  <div data-toast-stack class="fixed right-4 z-toast flex flex-col gap-2 pointer-events-none" :class="liftForDock ? 'bottom-16' : 'bottom-4'">
+  <!-- Above the chat dock's rows when there are any (desktop), or the video editor's bottom bar. -->
+  <div data-toast-stack class="fixed right-4 z-toast flex flex-col gap-2 pointer-events-none" :class="lifted ? 'bottom-16' : 'bottom-4'">
     <TransitionGroup name="toast">
       <div
         v-for="toast in toasts"
@@ -63,7 +63,8 @@ import { MediaImage } from './media'
 const MEDIA_MAX = 6
 const { entries: dockEntries } = useChatDock()
 const { isCompact } = useViewport()
-const liftForDock = computed(() => !isCompact.value && dockEntries.value.length > 0)
+const lifted = computed(() => videoEditorOnScreen.value || (!isCompact.value && dockEntries.value.length > 0))
+import { videoEditorOnScreen } from '../production/session'
 import { textClass, type StatusBucket } from '../utils/statusColors'
 
 const { toasts, removeToast } = useToasts()

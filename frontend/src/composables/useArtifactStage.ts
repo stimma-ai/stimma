@@ -69,7 +69,7 @@ export function pinnedRevisionFor(chatId: number | string | null): PinnedRevisio
   return chatId == null ? null : pinnedRevisions.get(String(chatId)) ?? null
 }
 
-export function useArtifactStage(chatId: Ref<number | string | null>, items: Ref<any[]>, options: { publishPin?: boolean } = {}) {
+export function useArtifactStage(chatId: Ref<number | string | null>, items: Ref<any[]>, options: { publishPin?: boolean; hold?: (assetId: number) => boolean } = {}) {
   const assetApi = useAssetApi()
 
   const stageOpen = ref(false)
@@ -284,6 +284,8 @@ export function useArtifactStage(chatId: Ref<number | string | null>, items: Ref
   // closed. Only auto-*opens* the panel if the user hasn't dismissed it.
   watch(latestArtifactAssetId, (id) => {
     if (id == null) return
+    // Work in progress in the panel is not swapped for something else.
+    if (stageOpen.value && assetId.value != null && assetId.value !== id && options.hold?.(id)) return
     if (assetId.value === id) {
       if (!isUserClosed(id)) stageOpen.value = true
       return

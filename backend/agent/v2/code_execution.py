@@ -39,9 +39,11 @@ class SDKBridge:
 
     async def call(self, method, args, kwargs):
         async def invoke():
+            from .code_runtime import sdk_call_under_way
             from .source_tags import untracked
-            with untracked():
-                return await method(*args, **kwargs)
+            async with sdk_call_under_way():
+                with untracked():
+                    return await method(*args, **kwargs)
 
         completed = concurrent.futures.Future()
         owner_task = []
@@ -133,6 +135,12 @@ class _CodeExecutor(concurrent.futures.ThreadPoolExecutor):
     def __init__(self, worker):
         super().__init__(thread_name_prefix='stimma-agent-helper')
         self._worker = worker
+        self._lock = threading.Lock()
+        self._busy = 0
+
+    @property
+    def busy(self):
+        return self._busy > 0
 
     def submit(self, function, /, *args, **kwargs):
         def execute():
@@ -140,7 +148,47 @@ class _CodeExecutor(concurrent.futures.ThreadPoolExecutor):
                 raise asyncio.CancelledError()
             return function(*args, **kwargs)
 
-        return super().submit(execute)
+        with self._lock:
+            self._busy += 1
+        try:
+            future = super().submit(execute)
+        except BaseException:
+            self._done()
+            raise
+        future.add_done_callback(self._done)
+        return future
+
+    def _done(self, _future=None):
+        with self._lock:
+            self._busy -= 1
+
+
+class _RestingSelector:
+    """The code loop's selector, telling the lender when the loop has nothing to run.
+
+    Short waits say nothing. After a longer one the loop's callbacks (the
+    agent's code) only run once the lender says the workspace is back.
+    """
+
+    REST_AFTER = 0.25
+
+    def __init__(self, inner, executor, lender):
+        self._inner, self._executor, self._lender = inner, executor, lender
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def select(self, timeout=None):
+        if timeout is not None and timeout <= self.REST_AFTER:
+            return self._inner.select(timeout)
+        events = self._inner.select(self.REST_AFTER)
+        if events or self._executor.busy:
+            return events
+        self._lender.asleep()
+        try:
+            return self._inner.select(None if timeout is None else timeout - self.REST_AFTER)
+        finally:
+            self._lender.awake()
 
 
 async def _guard_code(coroutine):
@@ -160,8 +208,9 @@ class CodeWorker:
     We never inject exceptions into another thread or trace normal computation.
     """
 
-    def __init__(self, function):
+    def __init__(self, function, lender=None):
         self._function = function
+        self._lender = lender
         self._stop = threading.Event()
         self._loop = None
         self._task = None
@@ -173,7 +222,10 @@ class CodeWorker:
     def _run(self):
         async def execute():
             self._loop = asyncio.get_running_loop()
-            self._loop.set_default_executor(_CodeExecutor(self))
+            executor = _CodeExecutor(self)
+            self._loop.set_default_executor(executor)
+            if self._lender is not None and getattr(self._loop, '_selector', None) is not None:
+                self._loop._selector = _RestingSelector(self._loop._selector, executor, self._lender)
             self._task = asyncio.current_task()
 
             def task_factory(loop, coroutine, context=None):

@@ -84,6 +84,9 @@ export interface SheetContext {
   watchSeen(el: HTMLElement, mediaIds: () => number[]): () => void
   // selection
   selected: Ref<Set<string>>
+  select(ids: readonly string[]): void
+  /** The tiles with a thumb up, or four stars and more, in the sheet's order. */
+  liked: ComputedRef<string[]>
   toggleSelect(id: string): void
   clearSelection(): void
   // review
@@ -267,6 +270,7 @@ export function provideContactSheet(options: {
     selected.value = next
   }
   function clearSelection() { selected.value = new Set() }
+  function select(ids: readonly string[]) { selected.value = new Set(ids) }
 
   // -- review ----------------------------------------------------------------
   const dirty = new Map<string, { value: unknown; timer: ReturnType<typeof setTimeout> | null }>()
@@ -418,6 +422,17 @@ export function provideContactSheet(options: {
   function reviewOf(anchor: string) {
     return readMediaReview(answers.value[anchor]?.value)
   }
+  /** Tiles the person liked, sent or not, one for each picture. */
+  const liked = computed(() => {
+    const seen = new Set<string>()
+    return [...tileIds.value].filter(id => {
+      const anchor = anchorsByMedia.value.get(mediaIdOfRef(refsById.value[id] ?? null) ?? -1) ?? id
+      const { thumb, stars } = reviewOf(anchor)
+      if (seen.has(anchor) || !(thumb === 'up' || (stars ?? 0) >= 4)) return false
+      seen.add(anchor)
+      return true
+    })
+  })
   function setReview(anchor: string, patch: Parameters<typeof patchMediaReview>[1]) {
     if (anchor) setAnswer(anchor, patchMediaReview(reviewOf(anchor), patch))
   }
@@ -515,7 +530,7 @@ export function provideContactSheet(options: {
     content, root, assetId, chatId, readonly, mediaList, member, ratioOf, measure,
     refOf: id => refsById.value[id] ?? null,
     newIds, newCount, markSeen, flashIds, watchSeen,
-    selected, toggleSelect, clearSelection,
+    selected, toggleSelect, clearSelection, select, liked,
     answers, comments, commentsFor, setAnswer, addComment, deleteComment,
     picksFor: mediaId => (mediaId == null ? [] : picksByMedia.value.get(mediaId) ?? []),
     isPicked, togglePick,

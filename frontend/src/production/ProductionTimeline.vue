@@ -34,6 +34,8 @@
           data-testid="production-ruler"
           @pointerdown="onRulerDown"
         >
+          <!-- What plays again and again, when that is not all of it. -->
+          <i v-if="editor.loopRange.value" class="absolute inset-y-0 rounded-sm border-x border-live bg-live/20" :style="{ left: x(editor.loopRange.value[0]) + 'px', width: (editor.loopRange.value[1] - editor.loopRange.value[0]) * pps + 'px' }" data-testid="production-loop-range" />
           <i v-for="s in minorTicks" :key="'m' + s" class="absolute bottom-0 h-1 w-px bg-edge-strong/50" :style="{ left: x(s) + 'px' }" />
           <span
             v-for="tick in ticks"
@@ -63,11 +65,12 @@
                 drag?.kind === 'move' && drag.id === it.id ? 'cursor-grabbing opacity-80 shadow-lg' : 'cursor-pointer',
               ]"
               :style="[blockStyle(it), { zIndex: drag?.kind === 'move' && drag.id === it.id ? 150 : isSelected(it) ? 100 : i + 1 }]"
-              :title="`${label(it)} · ${formatSeconds(place(it).duration)}`"
+              :title="`${label(it)} · ${formatSeconds(place(it).duration)}${frozen(it) > 0 ? `, its last frame held for ${formatSeconds(frozen(it))}` : ''}`"
               :aria-pressed="isSelected(it)"
               :data-item="it.id"
               @pointerdown="onBodyDown($event, it)"
-              @click="onBodyClick(it)"
+              @click="onBodyClick(it, $event)"
+              @dblclick="emit('open', it.id)"
               @contextmenu.prevent.stop="openMenu($event, it)"
             >
               <span class="flex w-full flex-none items-center gap-1.5 overflow-hidden text-[11px] font-medium" :class="barClass(it)" :style="barStyle(it, i)" data-bar>
@@ -83,6 +86,10 @@
                 <span v-if="tiles(it).length" class="pointer-events-none absolute inset-0 flex overflow-hidden" aria-hidden="true">
                   <span v-for="(tile, j) in tiles(it)" :key="j" class="h-full flex-none" :style="tile" />
                 </span>
+                <!-- Its own sound, to cut by. -->
+                <svg v-if="shotWave(it)" class="pointer-events-none absolute inset-x-0 bottom-0 w-full bg-black/45 text-white/85" :style="{ height: WAVE + 'px' }" :viewBox="`0 0 ${shotWave(it)!.w} ${WAVE}`" preserveAspectRatio="none" aria-hidden="true" data-shot-wave>
+                  <path :d="shotWave(it)!.d" fill="currentColor" />
+                </svg>
                 <!-- The last frame held past the end of the clip. -->
                 <span
                   v-if="frozen(it) > 0"
@@ -142,12 +149,12 @@
               ><b class="h-4 w-0.5 rounded-full" :class="gripShown(h) ? 'bg-accent-on' : 'bg-transparent'" /></i>
             </span>
 
-            <!-- The transition at each join: click to change it. -->
+            <!-- The transition at each join: click to change it, drag to move the cut. -->
             <button
               v-for="m in markers"
               :key="'join-' + m.id"
               type="button"
-              class="absolute bottom-1 flex h-[18px] w-[18px] -translate-x-1/2 items-center justify-center rounded border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-7 coarse:w-7"
+              class="absolute bottom-1 flex h-[18px] w-[18px] -translate-x-1/2 items-center justify-center rounded border touch-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-7 coarse:w-7"
               :class="joinSelected(m.id) ? 'border-selection bg-selection text-accent-on' : ['border-edge-strong bg-surface hover:bg-surface-hover hover:text-content', m.kind === 'cut' ? 'text-content-muted' : 'text-content']"
               :style="{ left: m.at + 'px', zIndex: 220 }"
               :title="m.title"
@@ -155,7 +162,8 @@
               :aria-pressed="joinSelected(m.id)"
               :data-join="m.id"
               :data-kind="m.kind"
-              @click.stop="pick(byId[m.id], 'transition')"
+              @pointerdown="onJoinDown($event, m.id)"
+              @click.stop="onJoinClick(m.id)"
             >
               <svg viewBox="0 0 10 10" class="h-2.5 w-2.5" aria-hidden="true"><path :d="JOIN_SHAPES[m.kind]" fill="currentColor" /></svg>
             </button>
@@ -180,32 +188,41 @@
               :aria-pressed="isSelected(it)"
               :data-item="it.id"
               @pointerdown="onSlideDown($event, it)"
-              @click="pick(it)"
+              @click="onBodyClick(it, $event)"
+              @dblclick="emit('open', it.id)"
               @contextmenu.prevent.stop="openMenu($event, it)"
             >
               <svg v-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/50' : 'text-accent/60'" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
                 <path :d="wave(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" />
+              </svg>
+              <!-- Its beats, for cuts to land on. -->
+              <svg v-if="beatMarks(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/80' : 'text-content/50'" :viewBox="`0 0 ${beatMarks(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-beats>
+                <path :d="beatMarks(it)!.d" stroke="currentColor" stroke-width="1" fill="none" vector-effect="non-scaling-stroke" />
+              </svg>
+              <!-- How far down it goes, where: under a voice, for one. -->
+              <svg v-if="levelLine(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on' : 'text-content'" :viewBox="`0 0 ${levelLine(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-level>
+                <path :d="levelLine(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" vector-effect="non-scaling-stroke" />
               </svg>
               <span class="relative flex h-full items-center gap-1.5 px-2 text-[11px] font-medium">
                 <span class="truncate">{{ label(it) }}</span>
                 <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />
               </span>
             </button>
-            <!-- The ends of the selected sound or words. -->
+            <!-- The ends of a sound or words: shown on the selected one, there to be pulled on the others too. -->
             <template v-if="lane.kind !== 'overlay'">
               <template v-for="it in lane.items" :key="'ends-' + it.id">
                 <span
-                  v-for="side in (isSelected(it) ? SIDES : [])"
+                  v-for="side in (state.picked.length ? [] : isSelected(it) || (canSlide(it) && it.duration * pps > 40) ? SIDES : [])"
                   :key="side"
-                  class="absolute inset-y-0 flex cursor-ew-resize touch-none items-center justify-center bg-selection coarse:hidden"
-                  :class="side === 'end' ? 'rounded-r-md' : 'rounded-l-md'"
-                  :style="{ left: (side === 'end' ? x(place(it).start + place(it).duration) - HANDLE : x(place(it).start)) + 'px', width: HANDLE + 'px', zIndex: 110 }"
+                  class="absolute inset-y-0 flex cursor-ew-resize touch-none items-center justify-center coarse:hidden"
+                  :class="[side === 'end' ? 'rounded-r-md' : 'rounded-l-md', isSelected(it) ? 'bg-selection' : 'hover:bg-selection/60']"
+                  :style="{ left: (side === 'end' ? x(place(it).start + place(it).duration) - HANDLE : x(place(it).start)) + 'px', width: HANDLE + 'px', zIndex: isSelected(it) ? 110 : 2 }"
                   :title="side === 'end' ? `End of ${label(it)}` : `Start of ${label(it)}`"
                   :data-edge="side"
                   :data-edge-of="it.id"
                   @pointerdown="onSlideDown($event, it, side)"
-                  @click.stop
-                ><b class="h-3 w-0.5 rounded-full bg-accent-on" /></span>
+                  @click.stop="onBodyClick(it, $event)"
+                ><b v-if="isSelected(it)" class="h-3 w-0.5 rounded-full bg-accent-on" /></span>
               </template>
             </template>
           </template>
@@ -244,18 +261,18 @@
 // rest of the video following live and the picture showing the edge frame;
 // dragging a shot's body moves it along the main track.
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Component } from 'vue'
-import { FilmIcon, MusicalNoteIcon, PlusIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
+import { FilmIcon, MusicalNoteIcon, PlusIcon, SpeakerWaveIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
 import { useMediaApi } from '../composables/useMediaApi'
 import { getDroppedMediaIds } from '../composables/useDragPreview'
 import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, packRows, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
-  sourceTime, transitionOf, type Layout, type Side, type SlidePlan, type TrimPlan,
+  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
+  isBed, sourceTime, transitionOf, type Layout, type RollPlan, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
-import { framesUrl } from './api'
+import { fetchBeats, fetchPeaks, framesUrl } from './api'
 import { Player } from './player'
 import { useEditor } from './useProductionEditor'
 
@@ -263,7 +280,7 @@ const props = withDefaults(defineProps<{
   /** There is height to spare: the shots' frames are drawn larger. */
   tall?: boolean
 }>(), { tall: false })
-const emit = defineEmits<{ menu: [at: { x: number; y: number; id: string }]; add: [at: HTMLElement] }>()
+const emit = defineEmits<{ open: [id: string]; menu: [at: { x: number; y: number; id: string }]; add: [at: HTMLElement] }>()
 const SIDES: Side[] = ['start', 'end']
 
 const PAD = 8
@@ -285,13 +302,15 @@ const frameHeight = computed(() => (props.tall ? 64 : 44))
 const lanes = computed(() => {
   const { text, overlay, main, audio } = rows.value
   // What overlaps gets a row each, so nothing hides behind something else.
-  const packed = (id: 'text' | 'overlay' | 'audio', name: string, icon: Component, height: number, items: TimelineItem[]) =>
-    packRows(items).map((row, i, all) => ({ id: i ? `${id}-${i + 1}` : id, kind: id as string, name, icon, height: all.length > 1 ? Math.min(height, 22) : height, items: row }))
+  const packed = (id: 'text' | 'overlay' | 'audio' | 'voice', name: string, icon: Component, height: number, items: TimelineItem[]) =>
+    packRows(items).map((row, i, all) => ({ id: i ? `${id}-${i + 1}` : id, kind: id === 'voice' ? 'audio' : id as string, name, icon, height: all.length > 1 ? Math.min(height, 22) : height, items: row }))
   return [
     ...packed('text', 'Text', TextIcon, props.tall ? 26 : 22, text),
     ...packed('overlay', 'Picture on top', Square3Stack3DIcon, props.tall ? 26 : 22, overlay),
     ...(main.length ? [{ id: 'main', kind: 'main', name: 'Shots', icon: FilmIcon as Component, height: BAR + frameHeight.value, items: main as TimelineItem[] }] : []),
-    ...packed('audio', 'Sound', MusicalNoteIcon, props.tall ? 34 : 28, audio),
+    // Music and lines keep rows of their own, so a row goes on meaning the same thing.
+    ...packed('audio', 'Music', MusicalNoteIcon, props.tall ? 34 : 28, audio.filter(isBed)),
+    ...packed('voice', 'Voices and effects', SpeakerWaveIcon, props.tall ? 34 : 28, audio.filter(a => !isBed(a))),
   ]
 })
 const byId = computed<Record<string, TimelineItem>>(() => Object.fromEntries(rows.value.main.map(m => [m.id, m])))
@@ -478,7 +497,7 @@ function pick(it: TimelineItem | undefined, focus: 'transition' | null = null) {
 
 // ---- dragging: trims and moves --------------------------------------------------------
 
-interface TrimDrag { kind: 'trim'; id: string; side: Side; plan: TrimPlan; layout: Layout }
+interface TrimDrag { kind: 'trim'; id: string; side: Side; plan: TrimPlan; layout: Layout; roll?: boolean }
 interface MoveDrag { kind: 'move'; id: string; dt: number; order: string[] | null; index: number; layout: Layout }
 interface SlideDrag { kind: 'slide'; id: string; plan: SlidePlan; layout: Layout }
 const drag = shallowRef<TrimDrag | MoveDrag | SlideDrag | null>(null)
@@ -533,8 +552,8 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
   const update = (clientX: number) => {
     const dx = clientX + el.scrollLeft - x0
     let dt = dx / pps.value
-    // Once it moves, the edge snaps to the playhead within a few pixels.
-    if (Math.abs(dx) >= 1 && Math.abs(edge0 + dt - state.t) * pps.value < SNAP_PX) dt = state.t - edge0
+    // Once it moves, the edge snaps to the playhead within a few pixels, and an end to the beats of the music.
+    if (Math.abs(dx) >= 1) dt = snapped(edge0 + dt, side === 'end' ? [state.t, ...beatStops.value] : [state.t]) - edge0
     const plan = planTrim(it, side, dt, doc.fps)
     drag.value = { kind: 'trim', id, side, plan, layout: previewLayout(doc, { durations: { [id]: plan.duration } }) }
     showEdge(it, side, plan)
@@ -550,7 +569,7 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
       let next = e2
       for (const [key, value] of Object.entries(d.plan.edits as Override)) {
         // A hold of nothing where there was none stays unset.
-        if (key === 'freeze' && !value && ov.freeze == null && e2.overrides[id]?.freeze == null) continue
+        if (key === 'freeze' && !value && ov.freeze == null && e2.overrides[id]?.freeze == null && !(it as VisualItem).freeze) continue
         next = setOverride(next, id, key as OverrideKey, value as any)
       }
       return next
@@ -560,6 +579,52 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
     const f = 1 / doc.fps
     editor.seek(side === 'end' ? Math.max(at.start, at.start + at.duration - f) : at.start)
   })
+}
+
+/** Drag a join: the cut moves, the shots around it make up for it, and the rest of the video stays where it is. */
+function onJoinDown(e: PointerEvent, id: string) {
+  if (e.button !== 0) return
+  const main = rows.value.main
+  const i = main.findIndex(m => m.id === id)
+  const doc = state.timeline
+  const el = scrollerRef.value
+  if (i < 1 || !doc || !el) return
+  e.stopPropagation()
+  const [out, into] = [main[i - 1], main[i]]
+  const x0 = e.clientX + el.scrollLeft
+  let roll: RollPlan | null = null
+  listen(e.currentTarget as HTMLElement, e.pointerId, ev => {
+    const dx = ev.clientX + el.scrollLeft - x0
+    if (!drag.value && Math.abs(dx) < 4) return
+    if (!drag.value) editor.player.value?.pause()
+    const dt = snapped(into.start + dx / pps.value, [state.t, ...beatStops.value]) - into.start
+    roll = planRoll(out, into, dt, doc.fps)
+    const durations = { [out.id]: roll.out.duration, [into.id]: roll.into ? roll.into.duration : into.duration - roll.moved }
+    drag.value = { kind: 'trim', id: out.id, side: 'end', plan: roll.out, layout: previewLayout(doc, { durations }), roll: true }
+    showEdge(out, 'end', roll.out)
+  }, () => {
+    const d = drag.value
+    endDrag()
+    if (!d) return
+    swallowClick()
+    const plan = roll
+    if (!plan || Math.abs(plan.moved) < 0.5 / doc.fps) return
+    editor.edit(e2 => [[out, plan.out], [into, plan.into]].reduce((next, pair) => {
+      const [it, trim] = pair as [TimelineItem, TrimPlan | null]
+      return Object.entries(trim?.edits || {}).reduce((n, [key, value]) =>
+        (key === 'freeze' && !value && !(it as VisualItem).freeze ? n : setOverride(n, it.id, key as OverrideKey, value as any)), next)
+    }, e2))
+    editor.seek(into.start + plan.moved)
+  })
+}
+function onJoinClick(id: string) {
+  if (suppressClick) { suppressClick = false; return }
+  pick(byId.value[id], 'transition')
+}
+
+/** `t`, or the first of `stops` close to it on the strip. The playhead comes first; beats catch where they are far enough apart. */
+function snapped(t: number, stops: readonly number[]) {
+  return stops.find(s => Math.abs(t - s) * pps.value < SNAP_PX) ?? t
 }
 
 /** While an edge is dragged, the picture shows the frame at it. */
@@ -584,20 +649,24 @@ function onBodyDown(e: PointerEvent, it: TimelineItem) {
   const x0 = e.clientX + el.scrollLeft
   const ids = rows.value.main.map(m => m.id)
   const base = rows.value.main.map(m => ({ id: m.id, start: m.start, duration: m.duration }))
+  // Picked together, they move together.
+  const group = state.picked.includes(it.id) ? ids.filter(id => state.picked.includes(id)) : [it.id]
   listen(target, e.pointerId, ev => {
     const dx = ev.clientX + el.scrollLeft - x0
     if (!drag.value && Math.abs(dx) < 4) return
     if (!drag.value) {
       editor.player.value?.pause()
-      editor.select(it.id)
+      if (group.length < 2) editor.select(it.id)
     }
     // Near either end of the strip, it scrolls along.
     const r = el.getBoundingClientRect()
     if (ev.clientX > r.right - 24) el.scrollLeft += 8
     else if (ev.clientX < r.left + 24) el.scrollLeft -= 8
     const dt = (ev.clientX + el.scrollLeft - x0) / pps.value
-    const index = dropIndex(base, it.id, it.start + it.duration / 2 + dt)
-    const order = moveTo(ids, it.id, index)
+    const index = group.length > 1
+      ? dropIndex(base.filter(m => !group.includes(m.id)), '', it.start + it.duration / 2 + dt)
+      : dropIndex(base, it.id, it.start + it.duration / 2 + dt)
+    const order = moveManyTo(ids, group, index)
     const changed = order.some((id, i) => id !== ids[i])
     drag.value = { kind: 'move', id: it.id, dt, index, order: changed ? order : null, layout: previewLayout(doc, { order }) }
   }, () => {
@@ -605,8 +674,8 @@ function onBodyDown(e: PointerEvent, it: TimelineItem) {
     endDrag()
     if (!d || d.kind !== 'move') return
     swallowClick()
-    editor.select(it.id)
-    if (d.order) editor.moveItem(it.id, d.index)
+    if (group.length < 2) editor.select(it.id)
+    if (d.order) editor.moveItem(it.id, d.index, group)
     else editor.revealItem(it.id)
   })
 }
@@ -625,7 +694,7 @@ function onSlideDown(e: PointerEvent, it: TimelineItem, side: Side | null = null
     if (!drag.value) editor.select(it.id)
     let dt = dx / pps.value
     // Its ends catch on the playhead and on the cuts.
-    const stops = [state.t, ...cutPoints(doc)]
+    const stops = [state.t, ...cutPoints(doc), ...(it.kind === 'text' || !isBed(it as AudioItem) ? beatStops.value : [])]
     for (const edge of edges) {
       const near = stops.find(s => Math.abs(edge + dt - s) * pps.value < SNAP_PX)
       if (near != null) { dt = near - edge; break }
@@ -674,14 +743,17 @@ function onDrop(e: DragEvent) {
   else editor.addClips(ids, place.after)
 }
 
-function onBodyClick(it: TimelineItem) {
-  pick(it)
+/** With Shift, everything up to it; with Ctrl or Cmd, it as well. */
+function onBodyClick(it: TimelineItem, e: MouseEvent) {
+  if (suppressClick) { suppressClick = false; return }
+  if (e.shiftKey || e.ctrlKey || e.metaKey) editor.pickAlso(it.id, e.shiftKey)
+  else pick(it)
 }
 
 // ---- drawing --------------------------------------------------------------------------
 
 const label = (it: TimelineItem) => itemLabel(it)
-const isSelected = (it: TimelineItem) => state.selected === it.id && state.focus !== 'transition'
+const isSelected = (it: TimelineItem) => state.focus !== 'transition' && (state.selected === it.id || state.picked.includes(it.id))
 const joinSelected = (id: string) => state.selected === id && state.focus === 'transition'
 const takesOf = (it: TimelineItem) => ('slot' in it && it.slot ? state.timeline?.slots?.[it.slot]?.takes || [] : [])
 const takeCount = (it: TimelineItem) => takesOf(it).length
@@ -696,8 +768,10 @@ const JOIN_SHAPES: Record<string, string> = {
 }
 
 function openMenu(e: MouseEvent, it: TimelineItem) {
-  editor.select(it.id)
-  editor.revealItem(it.id)
+  if (!state.picked.includes(it.id)) {
+    editor.select(it.id)
+    editor.revealItem(it.id)
+  }
   emit('menu', { x: e.clientX, y: e.clientY, id: it.id })
 }
 function blockStyle(it: TimelineItem) {
@@ -731,7 +805,7 @@ function barStyle(it: TimelineItem, i: number) {
 }
 type Handle = { id: string; side: Side }
 const dragging = (h: Handle) => drag.value?.kind === 'trim' && drag.value.id === h.id && drag.value.side === h.side
-const gripShown = (h: Handle) => dragging(h) || (state.selected === h.id && state.focus !== 'transition')
+const gripShown = (h: Handle) => dragging(h) || (!state.picked.length && state.selected === h.id && state.focus !== 'transition')
 function gripClass(h: Handle) {
   const round = h.side === 'end' ? 'rounded-r-md' : 'rounded-l-md'
   if (gripShown(h)) return ['w-full bg-selection', round]
@@ -824,6 +898,46 @@ watch(() => [editor.player.value, rows.value.audio.map(a => a.media_id).join(','
   }
 }, { immediate: true })
 
+const WAVE = 14
+const shotPeaks = shallowRef<Record<number, Float32Array | null>>({})
+watch(() => rows.value.main.map(m => (m.kind === 'clip' && m.has_audio && !m.hold ? m.media_id : 0)).join(','), () => {
+  for (const m of rows.value.main) {
+    if (m.kind !== 'clip' || !m.has_audio || m.hold || m.media_id in shotPeaks.value) continue
+    const id = m.media_id
+    shotPeaks.value = { ...shotPeaks.value, [id]: null }
+    fetchPeaks(id).then(v => { shotPeaks.value = { ...shotPeaks.value, [id]: v } }).catch(() => { /* The shot shows without. */ })
+  }
+}, { immediate: true })
+/** The outline of a shot's own sound over the part it plays, from the bottom up; null when nothing is heard. */
+const shotWaves = computed(() => {
+  const out: Record<string, { w: number; d: string }> = {}
+  for (const it of rows.value.main) {
+    if (it.kind !== 'clip' || it.mute || it.hold) continue
+    const data = shotPeaks.value[it.media_id]
+    let top = 0
+    if (data) for (const v of data) if (v > top) top = v
+    if (!data || top < 0.02) continue
+    const d = drag.value
+    const plan = d?.kind === 'trim' && d.id === it.id ? d.plan : null
+    const at = place(it)
+    const from = plan ? plan.srcIn : it.src_in
+    const to = plan ? plan.srcOut : it.src_out
+    const w = Math.max(1, Math.round(at.duration * pps.value))
+    const step = Math.max(2, Math.ceil(w / 1500))
+    const parts = [`M0 ${WAVE}`]
+    for (let px = 0; px <= w; px += step) {
+      const a = from + (px / pps.value) * (it.speed || 1)
+      const b = a + (step / pps.value) * (it.speed || 1)
+      let v = 0
+      if (a < to) for (let i = Math.floor(a * Player.PEAKS_PER_SECOND); i <= Math.floor(b * Player.PEAKS_PER_SECOND); i++) v = Math.max(v, data[i] || 0)
+      parts.push(`L${px} ${(WAVE - Math.sqrt(v / top) * (WAVE - 1)).toFixed(1)}`)
+    }
+    out[it.id] = { w, d: `${parts.join('')}L${w} ${WAVE}Z` }
+  }
+  return out
+})
+const shotWave = (it: TimelineItem) => shotWaves.value[it.id] || null
+
 function wave(it: TimelineItem): { w: number; d: string } | null {
   if (it.kind !== 'audio') return null
   const data = peaks.value[(it as AudioItem).media_id]
@@ -846,6 +960,39 @@ function wave(it: TimelineItem): { w: number; d: string } | null {
   return { w, d: parts.join('') }
 }
 
+// The beats of the music, by recording; asked for once each.
+const beats = shallowRef<Record<number, number[]>>({})
+watch(() => rows.value.audio.filter(isBed).map(a => a.media_id).join(), () => {
+  for (const a of rows.value.audio) {
+    if (!isBed(a) || a.media_id in beats.value) continue
+    const id = a.media_id
+    beats.value = { ...beats.value, [id]: [] }
+    fetchBeats(id).then(v => { beats.value = { ...beats.value, [id]: v } }).catch(() => { /* It plays without. */ })
+  }
+}, { immediate: true })
+/** Where an edge can catch: not when the beats lie so close that there would be no place between them. */
+const beatStops = computed(() => {
+  const all = beatTimes(state.timeline, beats.value)
+  return all.length > 1 && (all[all.length - 1] - all[0]) / (all.length - 1) * pps.value > SNAP_PX * 2.5 ? all : []
+})
+function beatMarks(it: TimelineItem): { w: number; d: string } | null {
+  const own = it.kind === 'audio' ? beats.value[it.media_id] : null
+  if (!own || own.length < 2 || it.kind !== 'audio' || (own[1] - own[0]) * pps.value < 6) return null
+  const at = place(it)
+  const d = own.filter(t => t >= it.src_in && t <= it.src_in + at.duration).map(t => `M${((t - it.src_in) * pps.value).toFixed(1)} 28V21`).join('')
+  return d ? { w: Math.max(1, Math.round(at.duration * pps.value)), d } : null
+}
+
+/** The line of a sound's level along it, when it changes: at the top at full, near the bottom at 24 dB down. */
+function levelLine(it: TimelineItem): { w: number; d: string } | null {
+  if (it.kind !== 'audio' || !it.envelope?.some(p => p.db < -0.5)) return null
+  const at = place(it)
+  const w = Math.max(1, Math.round(at.duration * pps.value))
+  const y = (db: number) => (3 + Math.min(1, -db / 24) * 20).toFixed(1)
+  const pts = it.envelope.map(p => ({ x: (p.t - it.start) * pps.value, y: y(p.db) }))
+  return { w, d: `M-2 ${pts[0].y}${pts.map(p => `L${p.x.toFixed(1)} ${p.y}`).join('')}L${w + 2} ${pts[pts.length - 1].y}` }
+}
+
 /** Where two close edges part their handles: at the selected shot's own edge, else halfway. */
 function joinAt(out: TimelineItem, into: TimelineItem, end: number, start: number) {
   return isSelected(out) ? end : isSelected(into) ? start : (start + end) / 2
@@ -861,6 +1008,8 @@ const handles = computed(() => {
     const next = main[i + 1]
     const start = x(p.start)
     const end = x(p.start + p.duration)
+    // Too narrow to aim at an end, a shot is there to be moved: zoomed in, or selected, it can be trimmed.
+    if (end - start < 26 && drag.value?.id !== it.id && !(isSelected(it) && state.picked.length < 2 && end - start > 12)) return
     const narrow = Math.max(2, Math.min(HANDLE, (end - start) / 3))
     // Start: at a join where the two edges are close, it sits just after the join's middle.
     if (prev) {
@@ -883,7 +1032,9 @@ const markers = computed(() => {
   const main = rows.value.main
   // On the way to another place, the joins are in flux.
   if (d?.kind === 'move') return []
-  return main.slice(1).map(it => {
+  // Between shots drawn too narrow, the buttons of plain cuts would be all there is to take hold of.
+  const wide = (m: TimelineItem) => place(m).duration * pps.value > 28
+  return main.slice(1).filter((it, i) => d || joinSelected(it.id) || transitionOf(it).kind !== 'cut' || isSelected(it) || isSelected(main[i]) || (wide(it) && wide(main[i]))).map(it => {
     const p = place(it)
     const tr = d && d.kind === 'trim' ? (d.layout.main.find(m => m.id === it.id)?.transition || transitionOf(it)) : transitionOf(it)
     const kinds: Record<string, string> = { cut: 'Cut', dissolve: 'Dissolve', wipe: 'Wipe', dip: 'Dip' }
@@ -901,6 +1052,11 @@ const readout = computed(() => {
   const it = byId.value[d.id]
   if (!it) return null
   const change = d.plan.duration - it.duration
+  if (d.roll) {
+    const at = d.layout.at[d.id]
+    const cut = at.start + at.duration
+    return { text: `Cut at ${formatClock(cut, true)}`, style: { left: `${x(cut) + 14}px`, zIndex: '240' } }
+  }
   const sign = change > 0 ? '+' : change < 0 ? '−' : ''
   let text = `${formatSeconds(d.plan.duration)} (${sign}${formatSeconds(Math.abs(change))})`
   if (d.plan.freeze > 0) text += ` · last frame held ${formatSeconds(d.plan.freeze)}`

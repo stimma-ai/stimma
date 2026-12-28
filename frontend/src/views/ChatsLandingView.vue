@@ -112,8 +112,17 @@
                 class="shrink-0 rounded px-1 py-px text-[10px] font-semibold uppercase tracking-wide text-accent-hi bg-accent/10"
                 title="Driven by a connected assistant over MCP"
               >MCP</span>
-              <!-- Generating indicator -->
-              <span v-if="isChatGenerating(chat.id)" class="mt-1 h-3 w-3 flex-shrink-0 animate-spin rounded-full border-2 border-edge-strong border-t-white"></span>
+              <!-- Waiting for an answer, or generating -->
+              <StatusDot
+                v-if="isChatWaiting(chat.id)"
+                bucket="awaiting"
+                pulse
+                class="mt-[7px]"
+                role="img"
+                title="Waiting for you"
+                aria-label="Waiting for you"
+              />
+              <span v-else-if="isChatGenerating(chat.id)" class="mt-1 h-3 w-3 flex-shrink-0 animate-spin rounded-full border-2 border-edge-strong border-t-white"></span>
             </span>
           </template>
 
@@ -231,6 +240,7 @@ import { ref, computed, onMounted, onActivated, onDeactivated, onUnmounted, next
 import { setCompactPrimaryAction } from '../composables/useCompactChrome'
 import { useRoute, useRouter } from 'vue-router'
 import { useWebSocket } from '../composables/useWebSocket'
+import StatusDot from '../components/ui/StatusDot.vue'
 import { useAgentActivity } from '../composables/useAgentActivity'
 import { useEntityContextMenu } from '../composables/useEntityContextMenu'
 import { useToasts, reportActionError } from '../composables/useToasts'
@@ -285,7 +295,7 @@ const editingChatId = ref(null)
 const editingName = ref('')
 
 // Chat generation tracking (primed on load/reconnect, cleared on disconnect)
-const { isChatWorking: isChatGenerating } = useAgentActivity()
+const { isChatWorking: isChatGenerating, isChatWaiting } = useAgentActivity()
 
 // Selection state
 const selectedIds = ref(new Set())

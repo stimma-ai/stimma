@@ -36,22 +36,39 @@ export interface Override {
   size?: number | null
   /** Text: its center, as fractions of the frame. */
   position?: [number, number] | null
+  /** Text: what sets it off from the picture, its color and its font. */
+  look?: 'shadow' | 'box' | 'outline' | null
+  color?: string | null
+  font?: string | null
   /** Text: seconds of fade in and out. */
   fade?: number | null
   fade_in?: number | null
   fade_out?: number | null
+  /** Sound: dB it goes down by while somebody speaks. */
+  duck?: number | null
   /** Sound and text placed in time: seconds later (or earlier). */
   shift?: number | null
+  /** A sound added by hand: the shot it goes along with, and how far into it it starts. */
+  on?: SoundPlace | null
+  /** A slot of its own, for a part that played the same recording as others and was given another. */
+  slot?: string | null
 }
 
 /** Something the person added: a shot or card behind another, words over a shot, a sound at a time. */
+/** Where in a shot a sound starts; with `src`, the moment of the clip (`take`) the shot started at then: it stays with what is seen. */
+export interface SoundPlace { shot: string; offset: number; src?: number; take?: string }
+
 export interface AddedItem {
   kind: 'shot' | 'card' | 'text' | 'audio'
   label?: string
   /** Shots and cards: the item it follows; null puts it first. */
   after?: string | null
-  /** The later piece of a shot that was split. */
+  /** The later piece of a shot or sound that was split. */
   piece_of?: string
+  /** Such a piece of a sound: the take it was cut from, where that ended then, and where its start would lie. */
+  take?: string
+  was_out?: number
+  anchor?: number
   slot?: string
   src?: [number, number]
   dur?: number
@@ -74,7 +91,7 @@ export interface AddedItem {
 export type OverrideKey = keyof Override
 
 /** The groups of properties a part can have, as the panel and the bar name them. */
-export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'sound'
+export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'sound' | 'words'
 
 export interface Edits {
   overrides: Record<string, Override>
@@ -103,6 +120,8 @@ interface ItemBase {
 }
 
 export interface VisualItem extends ItemBase {
+  /** It ends at a time of the video, whatever comes before it. */
+  until?: boolean
   kind: 'clip' | 'still'
   slot: string
   take: string
@@ -152,7 +171,14 @@ export interface TextItem extends ItemBase {
   fade_in?: number
   fade_out?: number
   size?: number
+  /** The size in output pixels, after `size`. */
+  font_size?: number
+  /** Where its words landed; `placed` is where they were put, null for the style's own place. */
   position?: [number, number] | null
+  placed?: [number, number] | null
+  look?: 'shadow' | 'box' | 'outline'
+  color?: string
+  font?: string
 }
 
 export interface AudioItem extends ItemBase {
@@ -219,6 +245,8 @@ export interface Timeline {
   order?: { program: string[]; hand: boolean } | null
   /** Seconds it fades to black at its end. */
   end_fade?: number
+  /** The size it was made at, before another shape was picked by hand. */
+  shape?: [number, number]
   /** The layout rules this video was saved under. */
   rules?: number
   /** An ordinary clip, not put together here yet. */

@@ -212,6 +212,8 @@ export function diffPaths(a: Edits, b: Edits): EditPath[] {
 
 /** The fade at the end of the video, kept beside the knobs. */
 export const END_FADE = '@end_fade'
+/** The video's size by hand, [width, height], kept there too. */
+export const SHAPE = '@shape'
 
 const NO_CHANGE_AT_ZERO = new Set(['in_delta', 'out_delta', 'dur_delta', 'freeze', 'shift'])
 

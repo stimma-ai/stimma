@@ -3,9 +3,13 @@
   <section class="space-y-3" data-testid="production-whole">
     <div class="text-sm font-semibold text-content">Whole video</div>
     <div class="columns-[15rem] gap-x-10 [&>*]:mb-4 [&>*]:break-inside-avoid">
+      <ShapeControl />
+
       <ControlsPanel />
 
       <InspectorRow label="Fade out at end" :value="endFade" :min="0" :max="3" :step="0.1" :format="formatSeconds" :changed="editor.state.draft.params['@end_fade'] !== undefined" data-testid="production-end-fade" @update="editor.setEndFade($event)" @reset="editor.edit(e => setParam(e, END_FADE, undefined))" />
+
+      <Button v-if="heardShots(editor.state.timeline).length > 1" variant="secondary" size="sm" class="w-full" title="Bring every shot's own sound to about the same loudness" :loading="evening" :disabled="evening" data-testid="production-even-sound" @click="even">Even out the shots' sound</Button>
 
       <section v-if="removed.length" class="space-y-1" data-testid="production-removed">
         <div class="text-xs font-semibold text-content">Removed</div>
@@ -38,16 +42,28 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive } from 'vue'
+import { computed, reactive, ref } from 'vue'
+import { addToast, reportActionError } from '../composables/useToasts'
+import { heardShots } from './adding'
 import Button from '../components/ui/Button.vue'
 import Spinner from '../components/ui/Spinner.vue'
 import { MediaImage } from '../components/media'
 import ControlsPanel from './ControlsPanel.vue'
+import ShapeControl from './ShapeControl.vue'
 import { fetchProgram } from './api'
 import InspectorRow from './InspectorRow.vue'
 import { END_FADE, setParam } from './edits'
 import { formatSeconds, readableWarnings } from './timeline'
 import { useEditor } from './useProductionEditor'
+
+const evening = ref(false)
+async function even() {
+  evening.value = true
+  try {
+    const n = await editor.evenSound()
+    addToast(n ? `Changed the volume of ${n} ${n === 1 ? 'shot' : 'shots'}` : 'The shots are about as loud as each other already', n ? 'success' : 'info')
+  } catch (error) { reportActionError("Couldn't measure the sound.", error) } finally { evening.value = false }
+}
 
 const props = defineProps<{ mediaId: number }>()
 const editor = useEditor()

@@ -23,11 +23,33 @@ with it. The person then sees the video in the chat's side panel, plays it,
 picks a different take for a shot, trims shots, turns the program's knobs and
 refers to a shot in their next message.
 
+Get to a first version fast. Do not work out the timing beforehand: write the
+program, let check say how it falls, and adjust once. The person would rather
+see a rough cut in two minutes than wait for a careful one.
+
+Making a plan takes a minute, not ten, for a long video too: write the list of
+shots with their lines, then start all the clips. The rest is fitted together
+afterwards by the program; how, is all in this guide, so do not look into the
+SDK or its files for more. A word of what you are making, before the first long
+step, tells the person that it has begun.
+  - Length: a narrator says about two and a half words a second. A narrated
+    video of N seconds with a title and an end card has room for about 1.8 x N
+    words (30 s: some 55 words in all).
+  - Clips: ask for each clip a second longer than what is said over it takes
+    (words / 2.5 + 1), so nothing has to be stretched.
+  - Music comes from the music and sound effects tool, whatever its name says:
+    describe an instrumental, 20 to 30 seconds. p.music repeats it, so one is enough.
+  - Prompts, voice and captions: write them once and go. Everything can be
+    remade later, one piece at a time.
+
 Steps
   1. Generate the clips with the video tools (run several in parallel, in the
      background when they take minutes). When the person asks for options,
      make several candidates ("takes") for a shot; each becomes a choice they
      can switch between by hand.
+     Then print(await stimma.video.look(clip1, clip2, voice1, ...)) once with
+     all of them: each one's length and size, how loud it is, when its sound
+     is heard, and frames of every clip for view_image.
   2. Write the program to a workspace file with write_file, e.g. video.py.
   3. print(await stimma.video.check("video.py", slots={...})) runs it and
      shows the timeline: length, each item's id, start, length and take, the
@@ -37,7 +59,13 @@ Steps
      renders and saves it. Printing r shows the timeline again.
      To see how a clip or the saved video looks, print(await
      stimma.video.frames(r)) and view_image the path it prints (times=[1.5, 4]
-     picks the moments). It needs no ffmpeg.
+     picks the moments).
+     Everything you need to know about clips, levels and the result comes from
+     look, check, save and frames. Do not run ffprobe or ffmpeg in a shell for
+     it: that stops the person with a question, and takes longer. You cannot
+     hear what is said in a clip: go by its label, the prompt it was made from
+     and when it is heard, and tell the person what to listen for. Never start a
+     speech recognizer or another model on their computer to find out.
   5. stimma.show(r, role="final", artifact=True, title="Night market") shows
      it the first time.
      For every later version: stimma.show(r, role="final", revises=<asset id>,
@@ -76,6 +104,18 @@ Changing a saved video
   the saved hand changes ("edits"), the unsaved ones ("draft") and the
   timeline.
 
+Another one like it (the next episode, the same for another product)
+  info = await stimma.video.fetch(asset_id=42)      # writes its program
+  # change the words in the program, keep its item ids and slot names
+  r = await stimma.video.save("video.py", like=42, slots={"hook": [new_clip],
+      "say-hook": [new_line], ...}, title="Episode 2")
+  stimma.show(r, role="final", artifact=True, title="Episode 2")
+  like= makes a new video and leaves 42 alone. The clips you pass take the
+  place of the old ones, slots you leave out keep theirs (the music, a logo),
+  and what the person did to the look by hand comes along: caption looks, sizes
+  and places, volumes, transitions, the shape. Find the earlier video with
+  stimma.library.search, or it is the one open beside the chat.
+
 Adding to a plain clip
   A clip that was never built this way is a video of one shot: its item id and
   its slot are both "clip". To put something after it, before it or over it:
@@ -89,14 +129,17 @@ Adding to a plain clip
 More takes for a shot
   r = await stimma.video.save("video.py", base=42, slots={"stalls": [new1, new2]})
   appends the new takes to that slot (t3, t4, ...) and keeps the old ones, so
-  the person can compare them. To swap a slot's takes out entirely, pass
+  the person can compare them. The video goes on playing the take it had: when
+  the new one is the change they asked for, choose it with
+  choose={"stalls": "t3"}. To swap a slot's takes out entirely, pass
   {"stalls": {"replace": [new1]}}.
 
 What the person can change by hand
-  In the side panel the person can pick a take for a shot, trim either end of
+  In the side panel the person can change the shape of the video (wide, tall,
+  square), pick a take for a shot, trim either end of
   a shot, change its length, speed, transition, volume or mute it, hold its
   last frame longer, fit or fill the picture and zoom or move it, change the
-  words, size, place, time on screen and fade of a text item, change the fades of a sound,
+  words, size, font, color, look, place, time on screen and fade of a text item, change the fades of a sound,
   remove a shot, reorder the shots, and turn the knobs your program declares.
   Those changes are tied to item ids, so keep every item's id the same when
   you rewrite the program, and the person's changes stay on it. They are kept
@@ -117,8 +160,7 @@ When the person refers to a shot
   video they have open is the artifact in your context. Change that item in
   the program, then save with base= and show with revises=.
 
-Call stimma.video.help("program") for everything a program can do,
-stimma.video.help("example") for a complete worked example.'''
+All of this is in stimma.video.help(); "program" and "example" are parts of it.'''
 
 PROGRAM = '''\
 The program
@@ -130,6 +172,11 @@ build function; it receives p.
   @production(width=1280, height=720, fps=24, background="#000000")
   def build(p):
       ...
+
+width and height are the finished video's size, in the shape of the clips.
+Clips smaller than 720 on the short side: enlarge the frame to 720 or more
+there (640x384 clips: 1200x720), so the words are drawn sharp; the clips fill
+it by themselves. Sizes and boxes given in pixels are pixels of this frame.
 
 Times are in seconds. Every item has an id, unique in the program; keep it
 stable across rewrites, because the person's hand changes are tied to it. Each
@@ -152,8 +199,9 @@ Knobs (the person can turn these; the value is their setting, else the default)
 
 Facts about the clips
   p.take(slot) -> the slot's chosen take: .id, .kind ("clip", "still" or
-      "audio"), .duration (None for a still), .width, .height, .fps,
-      .has_audio, .marks (name -> seconds) and .mark(name)
+      "audio"), .duration (None for a still), .lufs, .heard (from, to), .width, .height, .fps,
+      .has_audio, .bpm (music with a steady beat), .marks (name -> seconds)
+      and .mark(name)
   p.now   where the main track currently ends
   p.last  the last item on the main track
   p.fit(crop, take, area, max_scale=None) / p.fill(crop, take, area)
@@ -161,12 +209,21 @@ Facts about the clips
       area ({"x", "y", "w", "h"})
 
 The main track (one item after another)
-  p.shot(id, slot, *, src=None, dur=None, hold=False, crop=None, box=None,
-         fit="fill", transition=None, volume_db=0.0, mute=False, label=None)
+  p.shot(id, slot, *, src=None, last=None, until=None, dur=None, hold=False, crop=None,
+         box=None, fit="fill", transition=None, level=None, volume_db=0.0,
+         mute=False, label=None)
       src=(a, b) is the part of the take to use (default: all of it).
-      dur retimes that part to this length (default: its own length).
+      last= is how long the shot stays, in seconds or as p.take(voice slot): as
+      long as that voice. A longer clip is cut, a shorter one plays a little
+      slower and then holds its last frame. Use it whenever a shot has to fit
+      something; there is no need to compare lengths yourself.
+      until= is the same, given as the time in the video at which it ends.
+      level= is how loud its own sound should be (see Sound).
+      dur retimes that part to exactly this length (default: its own length).
       hold=True shows the frame at src[0] for dur. A still needs dur.
-      crop is a rect in fractions of the source frame (default FULL). box is
+      crop={"x": 0.1, "y": 0.0, "w": 0.8, "h": 0.6} is a part of the source
+      frame in fractions (default FULL); rarely needed, as a clip of another
+      shape is cut to fill by itself, around the faces in it. box is
       the area for the picture in output pixels (default: the whole frame).
       The picture always keeps its shape: fit="fill" covers the area and cuts
       off what falls outside it, fit="fit" fits it inside the area.
@@ -176,8 +233,9 @@ The main track (one item after another)
       one before out to the color and this one back in from it, half the
       length each, so it does not change the video's length.
       Times snap to whole frames.
-  p.card(id, *, dur, color="#000000", transition=None, label=None)
-      a solid color on the main track
+  p.card(id, *, dur=None, last=None, color="#000000", transition=None,
+         label=None)
+      a solid color on the main track, for dur seconds, or last= like a shot
 
 Above the main track
   p.layer(id, slot, *, over, src=None, dur=None, hold=False, crop=None,
@@ -189,11 +247,22 @@ Above the main track
       fit="fill").
   p.text(id, text, *, over=None, at=None, dur=None, style="caption", size=None,
          color="#FFFFFF", align="center", position=None, font=None, fade=None,
-         label=None)
+         look="shadow", label=None)
       words above everything, for as long as over runs, or from at for dur.
       style: "title" (large, centered), "caption" (lower third), "label" (small,
       upper left). position=(x, y) puts the text's center at fractions of the
-      frame. Text over items fades in and out with their dissolves and dips;
+      frame. look: "shadow" (plain words with a soft shadow), "box" (words on a
+      solid box, readable over anything) or "outline" (a thick edge, for loud
+      social captions). Fonts: LiberationSans-Bold (the default),
+      LiberationSerif-Bold, LiberationMono-Bold, Bangers-Regular (comic),
+      PatrickHand-Regular (handwritten), Jua-Regular (round). Pick what suits
+      the video, and keep all captions of one video alike and off the faces.
+      Words wrap by themselves and the sizes suit the frame: leave size and
+      position out until frames show a reason. check says how many lines each
+      text takes; never measure letters yourself. For fewer lines use fewer
+      words or a smaller size= (pixels), the same for all of a kind; for one
+      height give them all the same position=.
+      Text over items fades in and out with their dissolves and dips;
       fade=seconds sets its fade in and out instead.
 
 The end
@@ -202,14 +271,40 @@ The end
       feels cut off: end on this, a card, or a shot that settles.
 
 Sound
-  p.audio(id, slot, *, at, src=None, gain_db=0.0, fade_in=0.0, fade_out=0.0,
-          envelope=(), label=None)
-      a stretch of sound starting at at. envelope is a list of
-      (time on the timeline, change in dB) points, linear between them, e.g.
-      to duck music under a voice. For a spoken line put at= at its shot's
-      start, so the line goes with the shot, and make label= the words spoken:
-      it is how the person tells the lines apart. Clips keep their own sound; set volume_db or
-      mute=True on a shot to change it.
+  level= is how loud something should sound, in LUFS (nearer 0 is louder); the
+  gain is worked out from the recording. A voice: -16. A clip's own sound: -24,
+  about -34 while a narrator talks over it, -16 when somebody speaks in it.
+  p.audio(id, slot, *, at, level=None, src=None, gain_db=0.0, fade_in=0.0,
+          fade_out=0.0, envelope=(), label=None)
+      a stretch of sound starting at at: a spoken line, an effect. For a spoken
+      line put at= at its shot's start, so the line goes with the shot, and make
+      label= the words spoken: it is how the person tells the lines apart.
+  p.music(id, slot, *, level=-20, under=-30, quiet_over=(), at=0.0,
+          until=None, fade_in=0.5, fade_out=1.5, label=None)
+      music from at to the end of the video, whatever its length: repeated when
+      the recording is too short, faded out at the end, and brought down to
+      under while a p.audio line is heard. quiet_over= are shots in which
+      somebody speaks. One call does all of it. For other music from some shot
+      on, end the first there and start the second, giving the shot itself:
+        p.music("winter", "winter", until=spring)
+        p.music("summer", "summer", at=spring)
+  p.beats(slot, *, at=0.0)
+      the times in the video of the beats of that music, laid with
+      p.music(id, slot, at=at). look says whether music has a steady beat. To
+      cut on the beat, end each shot on one: every second beat is quick, every
+      fourth calm. Never measure beats yourself or trust the tempo asked for.
+        beats = p.beats("music")
+        for n, slot in enumerate(["run", "jump", "glow"], 1):
+            p.shot(slot, slot, until=beats[4 * n])
+        p.music("music", "music")
+
+What check says about sound
+  check and save say how loud each part comes out and when a voice is heard. A
+  line labeled with its words also says how fast they go. People speak two or
+  three words a second; at more than four the voice has skipped some, so make
+  that line again. A voice with long pauses is made tighter with
+  short = await stimma.video.tighten(line), a new sound to use in its place.
+  "cut off" means the item ends before the voice does.
 
 Errors (an unknown slot, a repeated id, a shot with less than a frame of
 media, any Python error) stop the run; check and save report the message and
@@ -237,8 +332,7 @@ options), write the program, check it, save it, show it.
                  transition=("dip", 0.5, "#000000"))
 
       if music_on:
-          p.audio("music", "music", at=0, src=(0, p.now), gain_db=-8,
-                  fade_in=0.5, fade_out=1.5)
+          p.music("music", "music")
 
   # run_code
   slots = {
@@ -251,6 +345,39 @@ options), write the program, check it, save it, show it.
   r = await stimma.video.save("video.py", slots=slots, title="Night market")
   print(r)
   stimma.show(r, role="final", artifact=True, title="Night market")
+
+From clips somebody gives you (a trip, a party, a day at work): look at them all
+once, pick the best two or three seconds of each from the frames and from when
+something is heard, and cut. Look closer only at a clip where the moment is
+unclear. Their own sound is part of it:
+
+  best = [("cake", 1.0, 3.2), ("laugh", 0.4, 3.0), ...]   # slot, from, to
+  for slot, a, b in best:
+      s = p.shot(slot, slot, src=(a, b), level=-18 if slot == "laugh" else -28)
+  p.text("hello", "Happy birthday, Leo!", over=first_shot, style="title")
+  p.music("music", "music", under=-34, quiet_over=[laugh_shot])
+
+Clips of another shape fill the frame, cut around the faces in them; fit="fit"
+shows one whole.
+
+With a narrator, make the voice lines together with the clips, and let each shot
+last as long as its line:
+
+  @production(width=1200, height=720, fps=24)
+  def build(p):
+      def step(id, words, caption):          # slots "pour" and "say-pour"
+          s = p.shot(id, id, last=p.take("say-" + id), level=-34)
+          p.audio("say-" + id, "say-" + id, at=s.start + 0.2, level=-16, label=words)
+          p.text("cap-" + id, caption, over=s, look="box")
+      step("pour", "First, pour the water in slowly.", "1. Pour slowly")
+      step("wait", "Then wait for one minute.", "2. Wait a minute")
+      p.card("end-card", dur=2.5, color="#0B0D11", transition=("dip", 0.4))
+      p.text("end", "That's it", over=p.last, style="title")
+      p.music("music", "music")
+      p.fade_out(0.8)
+
+Lines of one narrator come from one voice: make the first line, then clone that
+voice for the rest when a tool can, or keep the same voice and seed.
 
 Later, "make the lantern shot longer" (the video is asset 42): change dur= on
 "lantern" in video.py, then
@@ -285,7 +412,7 @@ REMINDER = (
     "stimma.video inside run_code, like the rest of the stimma SDK: generate the clips with the "
     "video tools, write a small program that places them on a timeline, then "
     "stimma.video.check / .save and stimma.show with artifact=True. Before the first one, call run_code with "
-    "print(stimma.video.help()) and follow it. Never deliver such a video as one flat file from ffmpeg, "
+    "print(stimma.video.help()): it is the whole guide and lists the tools for clips, voices and music, so read nothing else first. Never deliver such a video as one flat file from ffmpeg, "
     "stimma.join_video or seamkit.join, whatever a skill says about joining shots: the person could not open its shots, "
     "change its words or swap a take. seamkit is only for pieces that must play as one unbroken shot; "
     "use what it returns as a single take.\n"
@@ -293,7 +420,7 @@ REMINDER = (
     "trim it or put words or sound on it, use base=<asset id> (stimma.video.fetch(asset_id=...) writes its "
     "program), and show the result with revises=<asset id>, so it stays the same video. The person can "
     "change any video by hand too.\n"
-    "Show work early: look at each new clip once, put it in the video and show it. Remake a clip on your own only "
+    "Show work early: look at the new clips once, together (stimma.video.look), put it in the video and show it. Remake a clip on your own only "
     "when it plainly fails the request, and once at most; then show what you have, say what is off, and let "
     "the person judge. They would rather pick between takes than wait for a perfect one.\n"
     "</system-reminder>"
@@ -301,21 +428,29 @@ REMINDER = (
 
 QUICK_REF_LINE = (
     "\n  Videos from several clips: write video.py (@production), then await stimma.video.check('video.py', slots={...}) / "
-    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .frames(video); print(stimma.video.help(topic)) (sync)."
+    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .look(*clips) / .frames(video); print(stimma.video.help()) first (sync)."
 )
 
 _METHODS = {
     "video.check": (
-        "await stimma.video.check(file, *, slots=None, base=None, choose=None) -> dict",
+        "await stimma.video.check(file, *, slots=None, base=None, like=None, choose=None) -> dict",
         "Run a video program and summarize its timeline. Renders nothing.",
     ),
     "video.save": (
-        "await stimma.video.save(file, *, slots=None, base=None, choose=None, title=None, tags=None) -> VideoResult",
+        "await stimma.video.save(file, *, slots=None, base=None, like=None, choose=None, title=None, tags=None) -> VideoResult",
         "Run, render and save a video built from clips; show it with stimma.show(r, role='final', artifact=True | revises=id).",
     ),
     "video.fetch": (
         "await stimma.video.fetch(*, asset_id, dest=None) -> dict",
         "Write a saved video's program back into the workspace; returns slots, takes, edits, draft and timeline.",
+    ),
+    "video.look": (
+        "await stimma.video.look(*clips, count=None) -> str",
+        "Length, size, loudness and frames of several clips and sounds at once; names the pictures of them for view_image.",
+    ),
+    "video.tighten": (
+        "await stimma.video.tighten(voice) -> str",
+        "A voice without its long pauses, as a new workspace file to use as a take; says how much shorter it is.",
     ),
     "video.frames": (
         "await stimma.video.frames(video, *, count=6, times=None) -> str",
@@ -323,7 +458,7 @@ _METHODS = {
     ),
     "video.help": (
         "stimma.video.help(topic=None) -> str",
-        "How to build a video from clips with a program; topics 'program' and 'example'.",
+        "Everything about building a video from clips, and the tools to make the parts with.",
     ),
 }
 
@@ -458,7 +593,7 @@ def gate_sdk_help(quick_ref, method_help, overview):
         if not productions_enabled_cached():
             return text
         marker = "\n  Library - "
-        line = "\n  Video - check, save, fetch, frames, help for videos built from clips with a program"
+        line = "\n  Video - look, check, save, fetch, frames, help for videos built from clips with a program"
         return text.replace(marker, line + marker, 1) if marker in text else text + line
 
     return get_sdk_quick_ref, get_sdk_method_help, get_sdk_overview

@@ -92,7 +92,7 @@
 
       <!-- Also shown when only older history remains (e.g. every recent item
            was deleted), so the load-more sentinel can still reach it. -->
-      <div v-if="items.length > 0 || hasMore || pendingMessages.length > 0" class="mx-auto w-full" :class="chatColumnClass">
+      <div v-if="items.length > 0 || hasMore || pendingMessages.length > 0" ref="transcriptColumn" class="mx-auto w-full" :class="chatColumnClass">
         <!-- Load more trigger (scroll-based) -->
         <div v-if="hasMore" ref="loadMoreSentinel" class="text-center mb-4 py-2">
           <span class="text-content-tertiary text-sm">Loading older messages...</span>
@@ -1630,7 +1630,7 @@ import ElementChatChip from '../components/elements/ElementChatChip.vue'
 import ElementAttachmentTile from '../components/elements/ElementAttachmentTile.vue'
 import { fileUrl, type WorkspaceFile } from '../utils/fileRefs'
 import ArtifactStage from '../components/chat/ArtifactStage.vue'
-import { withVideoSelection } from '../production/session'
+import { videoEditorOnScreen, withVideoSelection } from '../production/session'
 import { canEditVideos, provideVideoEditHost } from '../production/openVideoEditor'
 import ProductionRefTray from '../production/ProductionRefTray.vue'
 import ArtifactVersionChip from '../components/chat/ArtifactVersionChip.vue'
@@ -1746,10 +1746,19 @@ const agentChatId = computed(() => chat.value?.id === chatId.value && !props.emb
   && !chat.value?.flow_id && !chat.value?.generation_settings?.mcp_origin ? chatId.value : null)
 const { agents, parent: agentParent, panelId: agentPanelId, stopping: stoppingAgents, stop: stopAgentTask } = useChatAgents(agentChatId)
 const items = ref([])
+// False while a transcript loads: its newest artifact opens then, and one that was asked for after it.
+let transcriptLoaded = false
 // Artifact stage: standalone chats only (see props.embedded guard in template
 // and sendMessage). Instantiated unconditionally — cheap when there's no
 // artifact in the chat — so embedded usage never has to special-case it.
-const artifactStage = useArtifactStage(chatId, items, { publishPin: !narrow.value })
+const artifactStage = useArtifactStage(chatId, items, {
+  publishPin: !narrow.value,
+  hold: (assetId) => {
+    if (narrow.value || !videoEditorOnScreen.value) return false
+    if (transcriptLoaded) addToast('There is something new to look at', 'info', 8000, { label: 'Open', onClick: () => void artifactStage.openOnAsset(assetId) })
+    return true
+  },
+})
 // Small in the dock there's no stage; the chat's pinned revision (if the full
 // view is on an older one) is what chips show as current and what a
 // follow-up edits.
@@ -4273,7 +4282,7 @@ const ridingControls = computed(() => {
 
 /** A part of the open video goes into the next message, with words for it when none are written yet. */
 function referVideoItem({ ask, ...reference }) {
-  useFlowReferences(chatId).add(reference)
+  if (reference.refKey) useFlowReferences(chatId).add(reference)
   if (ask && !messageInput.value.trim()) messageInput.value = ask
   // On a phone the message is on another screen.
   if (isCompact.value) artifactStage.close()
@@ -5033,8 +5042,13 @@ function dockWindowSeen() {
 watch(dockNeedsYou, (needs, was) => {
   if (!props.docked || !needs || was || loading.value || chatId.value == null) return
   if (chatOnScreen() === chatId.value) return
-  chatDock.open(chatId.value)
+  openInDock(chatId.value, 'info')
 })
+/** Its window opens by itself, except over a video being edited: there it says so and waits to be opened. */
+function openInDock(id, tone = 'success') {
+  if (!videoEditorOnScreen.value) return chatDock.open(id)
+  addToast(`${chat.value?.name || 'A chat'} · ${dockPresence.value.status}`, tone, 8000, { label: 'Open', onClick: () => chatDock.open(id) })
+}
 watch(dockBusy, (busy, wasBusy) => {
   if (!props.docked || busy || !wasBusy || chatId.value == null) return
   if (dockNeedsYou.value || chatOnScreen() === chatId.value) return
@@ -5047,7 +5061,7 @@ watch(dockBusy, (busy, wasBusy) => {
       onMedia: (mediaId) => mediaDetailsModal.open(mediaId),
     })
   } else if (turnEndedWithReply(items.value)) {
-    chatDock.open(id)
+    openInDock(id)
   }
 })
 // Seen in the dock: the sidebar's dot for this chat clears too.
@@ -6908,6 +6922,7 @@ async function toggleLock(param) {
 let following = true
 let lastScrollTop = 0
 let followedTo = -1 // where scrollToBottom put it: that scroll isn't the reader's
+let openedAt = -Infinity // the last click in it: what grows right after is what it opened
 const belowTranscript = (el) => el.scrollHeight - el.scrollTop - el.clientHeight
 function onTranscriptScroll() {
   const el = messagesContainer.value
@@ -6925,6 +6940,7 @@ function onTranscriptClick() {
   const el = messagesContainer.value
   if (!el || !following) return
   const before = belowTranscript(el)
+  openedAt = performance.now()
   // Measured once it has finished opening (180ms).
   setTimeout(() => {
     if (el === messagesContainer.value && belowTranscript(el) > Math.max(before, 0) + 80) following = false
@@ -6947,18 +6963,27 @@ function scrollToBottom() {
 // The transcript shares its height with the composer, the strips on it and the
 // phone's keyboard. Someone reading the newest message keeps it in view as
 // those come and go.
+// So does someone whose newest message moves down because what is above it
+// grew: pictures that arrive, or the column narrowed by the side panel opening.
 let transcriptHeight = 0
+let columnSize = { width: 0, height: 0 }
+const transcriptColumn = ref(null)
 const transcriptResize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
   const el = messagesContainer.value
   if (!el?.clientHeight) return
-  const before = transcriptHeight
+  const squeezed = transcriptHeight > el.clientHeight
   transcriptHeight = el.clientHeight
-  if (before > el.clientHeight && following) scrollToBottom()
+  const { offsetWidth: width = 0, offsetHeight: height = 0 } = transcriptColumn.value || {}
+  const grown = columnSize.height > 0 && height > columnSize.height && (width !== columnSize.width || performance.now() - openedAt > 300)
+  columnSize = { width, height }
+  if ((squeezed || grown) && following) scrollToBottom()
 })
-watch(messagesContainer, (el) => {
+watch([messagesContainer, transcriptColumn], ([el, column]) => {
   transcriptResize?.disconnect()
   transcriptHeight = 0
+  columnSize = { width: 0, height: 0 }
   if (el) transcriptResize?.observe(el)
+  if (column) transcriptResize?.observe(column)
 }, { flush: 'post' })
 onUnmounted(() => transcriptResize?.disconnect())
 
@@ -7391,6 +7416,8 @@ onMounted(() => {
     checkPendingMedia()
     checkInitialMessage()
     checkDockInitialMessage()
+    // Only now: loading the transcript opens its newest artifact, which must not win over the one asked for.
+    transcriptLoaded = true
     applyStageIntent()
   })
   // Intercept link clicks in chat messages to open in system browser
@@ -7414,7 +7441,8 @@ onActivated(async () => {
   await nextTick()
   checkPendingMedia()
   checkInitialMessage()
-  applyStageIntent()
+  // The first activation comes with the mount, before there is a transcript.
+  if (transcriptLoaded) applyStageIntent()
 })
 
 // Handle KeepAlive deactivation (component going into cache)
@@ -7460,6 +7488,7 @@ watch(() => route.params.id, (newId) => {
     // Update chatId - subscriptions and liveState queue follow per-chat automatically
     chatId.value = parsed
     loading.value = true
+    transcriptLoaded = false
     items.value = []
     // The composer follows this chat's saved draft; other drafts stay intact.
     // Reset agent state for new chat.
@@ -7473,6 +7502,8 @@ watch(() => route.params.id, (newId) => {
       // Sync agent status for the new chat
       syncAgentStatus()
       checkPendingMedia()
+      transcriptLoaded = true
+      applyStageIntent()
     })
   }
 })

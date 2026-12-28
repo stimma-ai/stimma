@@ -278,7 +278,7 @@ def program_head(meta: dict[str, Any]) -> str:
             "def build(p):\n")
 
 
-async def clip_bundle(media: MediaItem | None) -> dict[str, Any]:
+async def clip_bundle(media: MediaItem | None, session: AsyncSession | None = None) -> dict[str, Any]:
     """The program a plain clip stands for: one shot playing all of it.
 
     Nothing is stored until a version is saved from it, so any video can be opened in the editor
@@ -292,7 +292,7 @@ async def clip_bundle(media: MediaItem | None) -> dict[str, Any]:
             or str(media.file_format or "").lower() not in VIDEO_FORMATS or not Path(media.file_path).is_file()):
         raise missing
     try:
-        take = await take_record(media, take_id="t1", label=None, marks=None)
+        take = await take_record(media, take_id="t1", label=None, marks=None, session=session)
     except (ValueError, probe.ProbeError):
         raise missing from None
     if take["kind"] != "clip" or not take["duration"] or not take["width"] or not take["height"]:
@@ -324,7 +324,7 @@ async def load_production_source(session: AsyncSession, media_id: int, profile_i
     if record is None or not record.get("file") or not Path(record["file"]).is_file():
         if record is not None:
             raise ProductionSourceMissing(f"The program of media {media_id} is no longer on disk.")
-        return await clip_bundle(await session.get(MediaItem, media_id))
+        return await clip_bundle(await session.get(MediaItem, media_id), session)
     raw = await asyncio.to_thread(Path(record["file"]).read_text, encoding="utf-8")
     bundle = json.loads(raw)
     bundle["edits"] = normalize_edits(bundle.get("edits"))
@@ -374,6 +374,20 @@ async def asset_id_for_media(session: AsyncSession, media_id: int) -> int | None
 # ---------------------------------------------------------------------------
 
 
+def given_title(media: MediaItem | None) -> str | None:
+    """The name a video was saved under, for when it is shown without one."""
+    if media is None or media.tool_id != TOOL_ID:
+        return None
+    try:
+        found = json.loads(media.generation_metadata or "{}")
+        title = (found.get("parameters") or {}).get("title")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if isinstance(title, dict):
+        title = title.get("value")
+    return title.strip()[:200] or None if isinstance(title, str) else None
+
+
 def _take_number(take_id: Any) -> int:
     m = _TAKE_ID_RE.match(str(take_id or ""))
     return int(m.group(1)) if m else 0
@@ -383,15 +397,63 @@ def next_take_number(takes: list[dict[str, Any]]) -> int:
     return max((_take_number(t.get("id")) for t in takes), default=0) + 1
 
 
-async def take_record(media: MediaItem, *, take_id: str, label: str | None, marks: Any) -> dict[str, Any]:
+async def faces_center(session: AsyncSession | None, media_id: int) -> list[float] | None:
+    """Where the people in a clip or picture are, as fractions of it: the middle of the faces found, large ones first."""
+    if session is None:
+        return None
+    from sqlalchemy import select
+
+    from database import Face
+
+    rows = (await session.execute(select(
+        Face.bbox_x, Face.bbox_y, Face.bbox_width, Face.bbox_height, Face.confidence).where(Face.media_id == media_id))).all()
+    sized = [(x + w / 2, y + h / 2, w * h) for x, y, w, h, sure in rows if (sure or 0) >= 0.6 and w * h >= 0.002]
+    if not sized:
+        return None
+    # Somebody small in the background does not pull the picture off the person it is about.
+    largest = max(a for _, _, a in sized)
+    near = [f for f in sized if f[2] >= largest * 0.35]
+    total = sum(a for _, _, a in near)
+    return [round(min(1.0, max(0.0, sum(f[i] * f[2] for f in near) / total)), 4) for i in (0, 1)]
+
+
+def spoken_words(media: MediaItem) -> str | None:
+    """What a voice made from words says; None for any other media."""
+    try:
+        made = json.loads(media.generation_metadata or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(made, dict) or made.get("task_type") != "text-to-speech" or not isinstance(made.get("prompt"), str):
+        return None
+    # Directions to the voice stand in brackets; they are not said.
+    return " ".join(re.sub(r"\[[^\]]*\]", " ", made["prompt"]).split())[:300] or None
+
+
+def is_effect(media: MediaItem) -> bool:
+    """Whether a sound was made as music or an effect: nobody speaks in it."""
+    try:
+        made = json.loads(media.generation_metadata or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(made, dict) and made.get("task_type") in ("text-to-audio", "text-to-music")
+
+
+async def take_record(media: MediaItem, *, take_id: str, label: str | None, marks: Any,
+                      session: AsyncSession | None = None) -> dict[str, Any]:
     """A stored take for ``media``, probing its file for length, size, rate and sound."""
     from productions import probe
+    from productions.beats import find_beats
 
     path = Path(media.file_path)
     try:
         facts = await probe.probe_media(path)
     except Exception as exc:
         raise ValueError(f"Media {media.id} could not be read as a clip, still or sound: {exc}") from exc
+    # How loud it is, so a program can ask for a level instead of working out a gain.
+    sound = await probe.sound_facts(path, facts.get("duration")) if facts.get("has_audio") else None
+    said = spoken_words(media)
+    rhythm = await find_beats(path) if facts.get("kind") == "audio" and not said else None
+    focus = await faces_center(session, int(media.id)) if facts.get("kind") in ("clip", "still") else None
     clean_marks: dict[str, float] = {}
     if isinstance(marks, dict):
         for name, value in marks.items():
@@ -409,6 +471,11 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
         "fps": facts.get("fps"),
         "has_audio": bool(facts.get("has_audio")),
         "marks": clean_marks,
+        **({"said": said} if said else {}),
+        **({"effect": True} if facts.get("kind") == "audio" and is_effect(media) else {}),
+        **({"rhythm": rhythm} if rhythm else {}),
+        **({"focus": focus} if focus else {}),
+        **({"sound": {k: sound[k] for k in ("lufs", "from", "to")}} if sound and sound.get("lufs") is not None else {}),
     }
 
 
@@ -417,6 +484,7 @@ async def add_takes(
     new_takes: list[tuple[MediaItem, str | None, Any]],
     *,
     replace: bool = False,
+    session: AsyncSession | None = None,
 ) -> dict[str, Any]:
     """The slot with ``new_takes`` (``(media, label, marks)``) appended, or replacing its takes.
 
@@ -442,7 +510,7 @@ async def add_takes(
             if kept is not None:
                 takes.append(kept)
                 continue
-        takes.append(await take_record(media, take_id=f"t{number}", label=label, marks=marks))
+        takes.append(await take_record(media, take_id=f"t{number}", label=label, marks=marks, session=session))
         number += 1
     slot["takes"] = takes
     kinds = [t.get("kind") for t in takes if t.get("kind")]
@@ -472,7 +540,7 @@ async def with_hand_clips(session: AsyncSession, slots: dict[str, Any], edits: d
             facts = _facts_cache.get(key)
             if facts is None:
                 try:
-                    facts = await take_record(media, take_id="t1", label=None, marks=None)
+                    facts = await take_record(media, take_id="t1", label=None, marks=None, session=session)
                 except ValueError:
                     continue
                 if len(_facts_cache) > 2000:

@@ -37,8 +37,8 @@ PROGRAM = textwrap.dedent('''\
 ''')
 
 
-async def run(edits=None, src=PROGRAM, rules=None):
-    return await run_program(program_source=src, slots=SLOTS, edits=edits, rules=rules)
+async def run(edits=None, src=PROGRAM, rules=None, slots=SLOTS):
+    return await run_program(program_source=src, slots=slots, edits=edits, rules=rules)
 
 
 def items(tl):
@@ -392,7 +392,7 @@ async def test_a_video_saved_under_older_rules_keeps_them():
     edits = {"overrides": {"a": {"out_delta": -1.0, "trim_take": "a1"}}, "takes": {"a": "a2"}}
     old, new = await run(edits, rules=1), await run(edits)
     assert (old["rules"], items(old)["a"]["duration"]) == (1, 2.0) and any("set aside" in w for w in old["warnings"])
-    assert (new["rules"], items(new)["a"]["duration"]) == (2, 1.0)
+    assert (new["rules"], items(new)["a"]["duration"]) == (3, 1.0)
 
 
 async def test_words_never_show_through_each_other_at_a_dissolve():
@@ -442,3 +442,330 @@ async def test_what_was_added_stays_put_whatever_the_order_it_is_stored_in():
     edits = {"added": added, "overrides": {"b": {"out_delta": -1.0, "trim_take": "b1"}}}
     it = items(await run(edits))
     assert it["aa"]["duration"] < it["tb"]["duration"]
+
+
+# ---- shape and looks ------------------------------------------------------------------------
+
+async def test_another_shape_by_hand_fits_what_the_program_placed():
+    tl = await run({"params": {"@shape": [720, 1280]}})
+    assert (tl["width"], tl["height"], tl["shape"]) == (720, 1280, [1280, 720])
+    it = items(tl)
+    assert it["a"]["area"] == {"x": 0.0, "y": 0.0, "w": 720.0, "h": 1280.0}
+    # A picture in the top left quarter-width corner stays there.
+    assert it["pip"]["area"] == {"x": 0.0, "y": 0.0, "w": 180.0, "h": 320.0}
+    # Words keep their size against the short side, which did not change.
+    plain = items(await run())
+    assert it["tb"]["font_size"] == plain["tb"]["font_size"]
+    assert not tl["warnings"]
+    said = "\n".join(format_summary(summarize_timeline(tl)))
+    assert "720x1280" in said and "shape by hand" in said and "1280x720" in said
+    bad = await run({"params": {"@shape": [1, "x"]}})
+    assert (bad["width"], bad["height"]) == (1280, 720)
+
+
+async def test_look_color_and_font_by_hand():
+    tl = await run({"overrides": {"tb": {"look": "box", "color": "#ffe14d", "font": "Bangers-Regular"},
+                                  "cap": {"look": "neon", "font": "Nope"}}})
+    it = items(tl)
+    assert (it["tb"]["look"], it["tb"]["color"].upper(), it["tb"]["font"]) == ("box", "#FFE14D", "Bangers-Regular")
+    assert it["cap"]["look"] == "shadow" and len(tl["warnings"]) == 2
+    src = program('a = p.shot("a", "a")\np.text("t", "Hi", over=a, look="outline")')
+    assert items(await run(src=src))["t"]["look"] == "outline"
+
+
+async def test_a_trimmed_shot_keeps_its_length_on_a_take_of_another_length():
+    """Trimmed to 3 of 5 seconds, then swapped for a take of 4: it stays 3 seconds."""
+    slots = {"x": {"kind": "clip", "takes": [take("t1", 1, duration=5.0), take("t2", 2, duration=4.0)]}}
+    src = program('p.shot("x", "x")')
+    edits = {"overrides": {"x": {"out_delta": -2.0, "trim_take": "t1"}}, "takes": {"x": "t2"}}
+    new = await run_program(program_source=src, slots=slots, edits=edits)
+    old = await run_program(program_source=src, slots=slots, edits=edits, rules=2)
+    assert items(new)["x"]["duration"] == 3.0 and items(old)["x"]["duration"] == 2.0
+
+
+# ---- lengths, levels and music without arithmetic ---------------------------------------------
+
+VOICED = {
+    "x": {"kind": "clip", "takes": [{**take("t1", 1, duration=4.0), "sound": {"lufs": -30.0, "from": 0.0, "to": 4.0}}]},
+    "say": {"kind": "audio", "takes": [{**take("v1", 2, duration=5.0, width=None, height=None, fps=None),
+                                        "sound": {"lufs": -22.0, "from": 0.2, "to": 4.4}}]},
+    "m": {"kind": "audio", "takes": [{**take("m1", 3, duration=6.0, width=None, height=None, fps=None),
+                                      "sound": {"lufs": -12.0, "from": 0.0, "to": 6.0}}]},
+}
+
+
+async def voiced(body, edits=None):
+    return await run_program(program_source=program(body), slots=VOICED, edits=edits)
+
+
+async def test_a_shot_lasts_as_long_as_its_voice():
+    it = items(await voiced("""
+        a = p.shot("a", "x", last=p.take("say"), level=-34)
+        p.audio("v", "say", at=a.start, level=-16)
+        p.shot("b", "x", last=2.5)
+        p.shot("c", "x", last=8)
+    """))
+    # Heard to 4.4 s and a little air: 5 s, reached by playing 4 s at 0.8 speed.
+    assert (it["a"]["duration"], round(it["a"]["speed"], 2), it["a"]["freeze"], it["a"]["volume_db"]) == (5.0, 0.8, 0.0, -4.0)
+    assert it["v"]["gain_db"] == 6.0
+    assert (it["b"]["duration"], it["b"]["src_out"], it["b"]["speed"]) == (2.5, 2.5, 1.0)
+    assert (it["c"]["duration"], it["c"]["freeze"]) == (8.0, 3.0)  # slower, then its last frame
+    card = items(await voiced('p.card("t", last=p.take("say"))'))
+    assert card["t"]["duration"] == 5.0
+    # Trimmed by hand, the hold goes like any other.
+    held = items(await voiced('p.shot("c", "x", last=8)', {"overrides": {"c": {"freeze": 0, "trim_take": "t1"}}}))
+    assert (held["c"]["duration"], held["c"]["freeze"]) == (5.0, 0.0)
+
+
+async def test_music_runs_to_the_end_and_goes_down_under_a_voice():
+    body = """
+        a = p.shot("a", "x")
+        b = p.shot("b", "x")
+        p.shot("c", "x")
+        p.audio("v", "say", at=b.start, level=-16)
+        p.music("music", "m", label="Bossa")
+    """
+    tl = await voiced(body)
+    sound = [i for i in items(tl).values() if i["slot"] == "m"]
+    assert [(i["id"], round(i["start"], 1), i["label"]) for i in sound] == [
+        ("music", 0.0, "Bossa"), ("music~2", 5.2, "Bossa")]
+    # All but a second of the video: it ends there rather than starting over for a moment.
+    nearly = await voiced('p.shot("a", "x")\np.shot("b", "x", last=3)\np.music("music", "m")')
+    assert [i["id"] for i in items(nearly).values() if i["slot"] == "m"] == ["music"]
+    assert tl["duration"] == 12.0 and tl["duration"] - sound[-1]["start"] - sound[-1]["duration"] < 1.5
+    assert sound[0]["gain_db"] == -8.0 and sound[0]["fade_out"] == 0.8 and sound[1]["fade_out"] == 1.5
+    assert {(e["t"], e["db"]) for e in sound[0]["envelope"]} == {(3.7, 0.0), (4.0, -10.0), (9.0, -10.0), (9.5, 0.0)}
+    # A shot taken out by hand: the music still ends with the video, and can be turned or taken out itself.
+    short = await voiced(body, {"overrides": {"c": {"hidden": True}, "music": {"gain_db": -3}}})
+    last = [i for i in items(short).values() if i["slot"] == "m"][-1]
+    assert short["duration"] == 8.0 and round(last["start"] + last["duration"], 2) == 8.0
+    assert items(short)["music"]["gain_db"] == -3
+    gone = await voiced(body, {"overrides": {"music": {"hidden": True}}})
+    assert not [i for i in items(gone).values() if i.get("slot") == "m"]
+    assert [r["id"] for r in gone["removed"]] == ["music"] and not gone["orphans"]
+
+
+async def test_what_is_written_at_a_fixed_time_stays_with_its_shot():
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        p.shot("b", "b", src=(0, 4))
+        c = p.shot("c", "c", src=(0, 4))
+        print("once")
+        p.text("fixed", "Over b", at=4.5, dur=1)
+        p.audio("line", "m", at=8.5, src=(0, 2))
+        p.audio("tied", "m", at=c.start + 1, src=(0, 1))
+        p.audio("bed", "m", at=0, src=(0, 12))
+    """
+    trim = {"overrides": {"a": {"out_delta": -2.0, "trim_take": "a1"}}}
+    tl = await run(trim, program(body))
+    it = items(tl)
+    assert (it["b"]["start"], it["fixed"]["start"], it["line"]["start"], it["tied"]["start"]) == (2.0, 2.5, 6.5, 7.0)
+    assert (it["bed"]["start"], tl["duration"], tl["log"]) == (0.0, 10.0, ["once"])
+    old = items(await run(trim, program(body), rules=2))
+    assert (old["fixed"]["start"], old["line"]["start"]) == (4.5, 8.5)
+    # A shot cut shorter than where its line started keeps the start of it.
+    short = items(await run({"overrides": {"b": {"out_delta": -3.8, "trim_take": "b1"}}}, program(body)))
+    assert short["fixed"]["start"] < short["b"]["start"] + short["b"]["duration"]
+
+
+async def test_music_goes_down_under_speech_by_hand():
+    body = """
+        a = p.shot("a", "x", volume_db=12)
+        b = p.shot("b", "x", mute=True)
+        c = p.shot("c", "x", mute=True)
+        p.audio("v", "say", at=c.start, src=(0, 2))
+        p.audio("bed", "m", at=0)
+    """
+    it = items(await voiced(body, {"overrides": {"bed": {"duck": -12}}}))
+    # Under the shot that is loud itself (-30 + 12 LUFS); the voice line comes after the music ended.
+    assert [(e["t"], e["db"]) for e in it["bed"]["envelope"]][:3] == [(0.0, -12.0), (4.0, -12.0), (4.5, 0.0)]
+    assert "duck" in it["bed"]["edited"]
+    assert items(await voiced(body))["bed"]["envelope"] == []
+
+
+async def test_a_picture_cut_to_another_shape_keeps_its_faces():
+    slots = {"x": {"kind": "clip", "takes": [{**take("t1", 1, duration=4.0, width=1280, height=720), "focus": [0.8, 0.3]}]}}
+    src = program('p.shot("x", "x")')
+    tall = {"params": {"@shape": [720, 1280]}}
+    it = items(await run_program(program_source=src, slots=slots, edits=tall))["x"]
+    # The face, at 0.8 of the picture, ends up in the middle of what shows, as near as the picture reaches.
+    assert it["crop"]["x"] < 0.8 < it["crop"]["x"] + it["crop"]["w"]
+    assert abs((0.8 - it["crop"]["x"]) / it["crop"]["w"] - 0.5) < 0.2
+    # As made, nothing is cut away and nothing moves; placed by hand it stays there.
+    assert items(await run_program(program_source=src, slots=slots, edits=None))["x"]["frame"]["x"] == 0.0
+    hand = {**tall, "overrides": {"x": {"frame": {"x": -1.0}}}}
+    assert items(await run_program(program_source=src, slots=slots, edits=hand))["x"]["crop"]["x"] == 0.0
+    assert items(await run_program(program_source=src, slots=slots, edits=tall, rules=2))["x"]["frame"]["x"] == 0.0
+
+
+async def test_music_in_stretches_stays_put_when_shots_are_reordered():
+    body = """
+        a = p.shot("a", "a", src=(0, 4))
+        b = p.shot("b", "b", src=(0, 4))
+        c = p.shot("c", "c", src=(0, 4))
+        p.audio("line", "m", at=b.start + 0.5, src=(0, 2))
+        p.audio("one", "m", at=0, src=(0, 7))
+        p.audio("two", "m", at=6.5, src=(0, 5.5))
+    """
+    it = items(await run({"order": ["a", "c", "b"]}, program(body)))
+    assert (it["line"]["start"], it["one"]["start"], it["two"]["start"]) == (8.5, 0.0, 6.5)
+
+
+async def test_dark_words_have_a_light_glow():
+    src = program('a = p.shot("a", "a")\np.text("d", "Hi", over=a, color="#222222")\np.text("w", "Hi", over=a)')
+    it = items(await run(src=src))
+    assert it["d"].get("lit") is True and "lit" not in it["w"]
+    assert "lit" not in items(await run(src=src, rules=2))["d"]
+
+
+async def test_the_pieces_of_a_split_sound_stay_together():
+    """A line over 10-14 s cut at 12 s: `anchor` is where its recording began, `was_out` where it ended."""
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        p.shot("b", "b", src=(0, 4))
+        c = p.shot("c", "c", src=(0, 5))
+        p.audio("line", "m", at=c.start + 0.5, src=(1, 5))
+        p.audio("fixed", "m", at=8.5, src=(1, 5))
+    """
+    piece = {"kind": "audio", "slot": "m", "at": 10.5, "src": [3, 5], "take": "m1", "was_out": 5.0, "anchor": 7.5}
+    cut = {"out_delta": -2.0, "trim_take": "m1"}
+    edits = {"overrides": {"line": cut, "fixed": cut},
+             "added": {"line-2": {**piece, "piece_of": "line"}, "fixed-2": {**piece, "piece_of": "fixed"},
+                       "line-3": {**piece, "piece_of": "line-2", "at": 11.5, "src": [4, 5]}}}
+    edits["overrides"]["line-2"] = {"out_delta": -1.0, "trim_take": "m1"}
+
+    def spans(tl):
+        return {k: (v["start"], v["start"] + v["duration"]) for k, v in items(tl).items() if v["kind"] == "audio"}
+
+    assert spans(await run(edits, program(body))) == {
+        "line": (8.5, 10.5), "line-2": (10.5, 11.5), "line-3": (11.5, 12.5), "fixed": (8.5, 10.5), "fixed-2": (10.5, 12.5)}
+    shorter = {**edits, "overrides": {**edits["overrides"], "a": {"out_delta": -2.0, "trim_take": "a1"}}}
+    assert spans(await run(shorter, program(body))) == {
+        "line": (6.5, 8.5), "line-2": (8.5, 9.5), "line-3": (9.5, 10.5), "fixed": (6.5, 8.5), "fixed-2": (8.5, 10.5)}
+    # Moving the first by hand moves only that one.
+    moved = {**edits, "overrides": {**edits["overrides"], "line": {**cut, "shift": -0.5}}}
+    assert (spans(await run(moved, program(body)))["line"][0], spans(await run(moved, program(body)))["line-2"][0]) == (8.0, 10.5)
+
+
+async def test_split_music_keeps_its_cut_and_can_be_kept_from_going_down():
+    body = """
+        a = p.shot("a", "x")
+        b = p.shot("b", "x")
+        p.audio("v", "say", at=b.start + 1, level=-16)
+        p.music("music", "m", label="Bossa")
+    """
+    whole = items(await voiced(body))["music"]
+    out = whole["src_out"]
+    edits = {"overrides": {"music": {"out_delta": 2.0 - out, "trim_take": "t1"}},
+             "added": {"music-2": {"kind": "audio", "slot": "m", "at": 2.0, "src": [2.0, out], "piece_of": "music",
+                                   "take": whole["take"], "was_out": out, "anchor": 0.0}}}
+    edits["overrides"]["music"]["trim_take"] = whole["take"]
+    for more in ({}, {"b": {"out_delta": -3.0, "trim_take": items(await voiced(body))["b"]["take"]}}):
+        tl = items(await voiced(body, {**edits, "overrides": {**edits["overrides"], **more}}))
+        assert round(tl["music"]["start"] + tl["music"]["duration"], 2) == tl["music-2"]["start"] == 2.0
+    assert whole["envelope"]
+    off = items(await voiced(body, {"overrides": {"music": {"duck": 0}}}))["music"]
+    assert off["envelope"] == [] and "duck" in off["edited"]
+
+
+async def test_a_line_added_by_hand_goes_where_its_shot_goes():
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        p.shot("b", "b", src=(0, 4))
+        p.shot("c", "c", src=(0, 4))
+    """
+    edits = {"added": {"line": {"kind": "audio", "slot": "m", "at": 5.0, "src": [0, 2]},
+                       "bed": {"kind": "audio", "slot": "m", "at": 1.0, "src": [0, 10], "label": "Bed"}},
+             "overrides": {"line": {"on": {"shot": "b", "offset": 1.0}}}}
+
+    async def starts(**more):
+        tl = items(await run({**edits, **more}, program(body)))
+        return tl["line"]["start"], tl["bed"]["start"]
+
+    def over(**ov):
+        return {"overrides": {"line": {"on": {"shot": "b", "offset": 1.0}}, **ov}}
+
+    assert await starts() == (5.0, 1.0)
+    assert await starts(**over(a={"out_delta": -2.0, "trim_take": "a1"})) == (3.0, 1.0)
+    assert await starts(order=["b", "a", "c"]) == (1.0, 1.0)
+    assert await starts(overrides={"line": {"on": {"shot": "b", "offset": 1.0}, "shift": 0.5}}, order=["b", "a", "c"]) == (1.5, 1.0)
+    # Its shot taken out, the line is still heard, where that shot was.
+    assert await starts(**over(b={"hidden": True})) == (5.0, 1.0)
+    assert items(await run(edits, program(body)))["line"]["label"] == "Music"
+
+
+async def test_shots_end_on_the_beats_of_the_music():
+    slots = {**SLOTS, "m": {"kind": "audio", "takes": [{**SLOTS["m"]["takes"][0], "rhythm": {"bpm": 120.0, "beats": [0.5 * n + 0.21 for n in range(40)]}}]}}
+    body = """
+        beats = p.beats("m", at=0)
+        p.shot("a", "a", until=beats[4])
+        p.shot("b", "b", until=beats[8], transition=("dissolve", 0.25))
+        p.card("end", until=beats[10])
+        p.music("music", "m")
+    """
+    tl = items(await run({}, program(body), slots=slots))
+    ends = [round(tl[i]["start"] + tl[i]["duration"], 3) for i in ("a", "b", "end")]
+    assert ends == [pytest.approx(t, abs=0.022) for t in (2.21, 4.21, 5.21)]
+    # A shot trimmed by hand: the ones after it still end on theirs.
+    tl = items(await run({"overrides": {"a": {"out_delta": -0.7, "trim_take": "a1"}}}, program(body), slots=slots))
+    assert tl["b"]["start"] + tl["b"]["duration"] == pytest.approx(4.21, abs=0.022)
+    # Music without a beat put in instead leaves a video, with a word about it.
+    plain = await run({}, program(body))
+    assert items(plain)["a"]["duration"] == 2.0 and any("no steady beat" in w for w in plain["warnings"])
+
+
+async def test_split_sounds_survive_what_is_done_to_their_other_half():
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        c = p.shot("b", "b", src=(0, 4))
+        p.audio("line", "m", at=c.start + 1, src=(0, 4))
+    """
+    piece = {"kind": "audio", "slot": "m", "at": 7.0, "src": [2, 4], "take": "m1", "was_out": 4.0, "anchor": 5.0, "piece_of": "line"}
+    edits = {"added": {"line-2": piece}, "overrides": {
+        "line": {"out_delta": -2.0, "trim_take": "m1", "hidden": True}, "a": {"out_delta": -2.0, "trim_take": "a1"}}}
+    assert items(await run(edits, program(body)))["line-2"]["start"] == 5.0
+    # Given a recording of its own, the other half keeps the old one.
+    slots = {**SLOTS, "own": {"kind": "audio", "takes": [take("m1", 6, duration=60.0), take("t2", 9, duration=1.5)]}}
+    edits = {"added": {"line-2": piece}, "takes": {"own": "t2"}, "overrides": {
+        "line": {"out_delta": -2.0, "trim_take": "m1"}, "line-2": {"slot": "own", "in_delta": -2, "shift": 2, "trim_take": "t2"}}}
+    tl = items(await run(edits, program(body), slots=slots))
+    assert (tl["line"]["media_id"], tl["line-2"]["media_id"], tl["line-2"]["start"]) == (6, 9, 7.0)
+
+
+async def test_a_shots_own_sound_by_itself_stays_in_step_with_the_picture():
+    body = 'p.shot("a", "a", src=(0, 4))\np.shot("b", "b", src=(0, 4))'
+    edits = {"added": {"own": {"kind": "audio", "slot": "b", "at": 4.0, "src": [0, 4], "label": "B (sound)"}},
+             "overrides": {"own": {"on": {"shot": "b", "offset": 0, "src": 0.0, "take": "b1"}},
+                           "b": {"mute": True, "in_delta": 1.0, "trim_take": "b1"}}}
+    own = items(await run(edits, program(body)))["own"]
+    # The first second went with the picture's.
+    assert (own["start"], own["src_in"], own["duration"]) == (4.0, 1.0, 3.0)
+
+
+async def test_music_goes_down_under_voices_and_not_under_effects():
+    body = 'p.shot("a", "a")\np.shot("b", "b")\np.audio("boom", "fx", at=1)\np.music("music", "m")'
+    fx = take("f1", 8, duration=2.0, width=None, height=None, fps=None)
+    for effect, dips in ((True, False), (False, True)):
+        slots = {**SLOTS, "fx": {"kind": "audio", "takes": [{**fx, **({"effect": True} if effect else {})}]}}
+        tl = items(await run({}, program(body), slots=slots))
+        assert any(p["db"] < 0 for p in tl["music"]["envelope"]) is dips
+
+
+async def test_music_changes_where_a_shot_begins():
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        b = p.shot("b", "b", src=(0, 4))
+        p.shot("c", "c", src=(0, 4))
+        p.music("one", "m", until=b)
+        p.music("two", "m2", at=b)
+    """
+    slots = {**SLOTS, "m2": {"kind": "audio", "takes": [take("n1", 7, duration=60.0, width=None, height=None, fps=None)]}}
+
+    async def spans(edits):
+        tl = items(await run(edits, program(body), slots=slots))
+        assert not any(p["db"] < 0 for i in ("one", "two") for p in tl[i]["envelope"])  # music is no voice
+        return [(tl[i]["start"], round(tl[i]["start"] + tl[i]["duration"], 1)) for i in ("one", "two")]
+
+    assert await spans({}) == [(0.0, 4.8), (4.0, 12.0)]
+    # With the shots before it trimmed, the change goes along.
+    assert await spans({"overrides": {"a": {"out_delta": -2.0, "trim_take": "a1"}}}) == [(0.0, 2.8), (2.0, 10.0)]

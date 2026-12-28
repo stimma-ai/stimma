@@ -3,8 +3,53 @@
 // shots of one. Each is a hand edit like the others: plain data over the
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride } from './edits.ts'
-import { MIN_LENGTH, frameFloor, itemLabel, rowsOf } from './timeline.ts'
-import type { AddedItem, CardItem, Edits, Override, Rect, Timeline, TimelineItem, VisualItem } from './types'
+import { MIN_LENGTH, frameFloor, isBed, isSpoken, itemLabel, rowsOf } from './timeline.ts'
+import type { AddedItem, AudioItem, CardItem, Edits, Override, Rect, SoundPlace, TextItem, Timeline, TimelineItem, VisualItem } from './types'
+
+/** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
+export function splitSoundTime(doc: Timeline | null | undefined, item: AudioItem, t: number): number | null {
+  if (!doc) return null
+  const at = frameFloor(t, doc.fps)
+  return at - item.start >= LEAST - 1e-6 && item.start + item.duration - at >= LEAST - 1e-6 ? at : null
+}
+
+/** How far a sound goes down while somebody speaks, by hand or in the program; 0 when it doesn't. */
+export function duckOf(item: AudioItem): number {
+  if (item.ov?.duck != null) return item.ov.duck
+  const least = Math.min(0, ...item.envelope.map(p => p.db))
+  return least < -1 ? least : 0
+}
+
+/** Cut a sound in two at `at`: it ends there, and a new one plays the rest from there on. */
+export function splitSound(item: AudioItem, at: number): { id: string; change: Change } {
+  const id = newId(item.id.replace(/-[a-z0-9]{5}$/, ''))
+  const before = at - item.start
+  const ov = item.ov || {}
+  const mine = !ov.trim_take || ov.trim_take === item.take
+  const base = item.base as { src_out?: number } | null | undefined
+  const spec: AddedItem = {
+    kind: 'audio', slot: item.slot, at: r6(at), src: [r6(item.src_in + before), r6(item.src_out)], label: itemLabel(item),
+    // So that both go along when shots before them change, and the end of this one stays at the cut.
+    piece_of: item.id, take: item.take, was_out: r6(item.src_out - (mine ? Number(ov.out_delta) || 0 : 0)),
+    anchor: r6(item.start - item.src_in - (Number(ov.shift) || 0)),
+  }
+  const duck = duckOf(item)
+  if (item.gain_db) spec.gain_db = item.gain_db
+  if (item.fade_out) spec.fade_out = item.fade_out
+  return {
+    id,
+    change: e => {
+      const cut = item.src_in + before
+      let next = setOverride(e, item.id, 'out_delta', r6(mine ? (Number(ov.out_delta) || 0) + cut - item.src_out : cut - Number(base?.src_out ?? item.src_out)))
+      next = setOverride(next, item.id, 'trim_take', item.take)
+      if (item.fade_out) next = setOverride(next, item.id, 'fade_out', 0)
+      return withItem(next, id, spec, duck ? { duck } : {})
+    },
+  }
+}
+
+/** The least a part is cut down to by a key. */
+export const LEAST = 0.2
 
 const r6 = (v: number) => Math.round(v * 1e6) / 1e6
 
@@ -27,7 +72,12 @@ function sameShot(doc: Timeline, item: VisualItem | CardItem, from: number, to: 
   if (item.hold && item.kind === 'clip') spec.hold = true
   if (item.kind === 'still' || item.hold || Math.abs((item.speed || 1) - 1) > 1e-6) spec.dur = r6(dur)
   if (!isWhole(item.source_crop)) spec.crop = item.source_crop!
-  if (!isWhole(item.area, doc.width, doc.height)) spec.box = item.area!
+  if (!isWhole(item.area, doc.width, doc.height)) {
+    // Written in the frame the video was made in, whatever shape and size it has now.
+    const [kx, ky] = [(doc.shape?.[0] || doc.width) / doc.width, (doc.shape?.[1] || doc.height) / doc.height]
+    const a = item.area!
+    spec.box = { x: r6(a.x * kx), y: r6(a.y * ky), w: r6(a.w * kx), h: r6(a.h * ky) }
+  }
   if (item.frame?.mode === 'fit') spec.fit = 'fit'
   if (item.volume_db) spec.volume_db = item.volume_db
   if (item.mute) spec.mute = true
@@ -116,14 +166,63 @@ export function splitAtCuts(doc: Timeline, item: VisualItem, cuts: readonly numb
   }
 }
 
+/**
+ * The stretches of a clip between its pauses, in seconds of it, each with a little
+ * air around it: `peaks` is its outline, `per` values a second. The same rule as the
+ * server's for a voice.
+ */
+export function heardRanges(peaks: ArrayLike<number>, per: number, from: number, to: number): Array<[number, number]> {
+  const a = Math.floor(from * per)
+  const b = Math.min(peaks.length, Math.ceil(to * per))
+  const part = Array.from({ length: Math.max(0, b - a) }, (_, i) => peaks[a + i])
+  if (!part.length) return []
+  const floor = [...part].sort((x, y) => x - y)[Math.floor(part.length / 10)]
+  const line = Math.max(Math.max(...part) * 0.08, floor * 2, 0.012)
+  const runs: Array<[number, number]> = []
+  part.forEach((v, i) => {
+    if (v < line) return
+    const last = runs[runs.length - 1]
+    if (last && i - last[1] <= 0.35 * per) last[1] = i + 1
+    else runs.push([i, i + 1])
+  })
+  return runs.filter(([x, y]) => y - x >= 0.06 * per)
+    .map(([x, y]) => [Math.max(from, (a + x) / per - 0.08), Math.min(to, (a + y) / per + 0.15)])
+}
+
+/** A shot without its pauses: it plays the first stretch, and a new piece behind it each of the others. */
+export function withoutPauses(doc: Timeline, item: VisualItem, ranges: ReadonlyArray<readonly [number, number]>): Change {
+  const [first, ...rest] = ranges
+  if (!first) return e => e
+  const ov = item.ov || {}
+  const mine = !ov.trim_take || ov.trim_take === item.take
+  const base = item.base as { src_in?: number; src_out?: number } | null
+  const at = (now: number, key: 'in_delta' | 'out_delta', own: number | undefined, want: number) =>
+    r6(mine ? (Number(ov[key]) || 0) + want - now : want - Number(own ?? now))
+  const stem = item.id.replace(/-[a-z0-9]{5}$/, '')
+  return e => {
+    let next = setOverride(e, item.id, 'in_delta', at(item.src_in, 'in_delta', base?.src_in, first[0]))
+    next = setOverride(next, item.id, 'out_delta', at(item.src_out, 'out_delta', base?.src_out, first[1]))
+    next = setOverride(next, item.id, 'trim_take', item.take)
+    if (Number(item.freeze)) next = setOverride(next, item.id, 'freeze', 0)
+    let after = item.id
+    for (const [from, to] of rest) {
+      const id = newId(stem)
+      const { spec, ov: extra } = sameShot(doc, item, from, to, (to - from) / (item.speed || 1))
+      next = withItem(next, id, { ...spec, after, piece_of: after }, extra)
+      after = id
+    }
+    return next
+  }
+}
+
 /** The shot again, right behind itself. */
-export function duplicate(doc: Timeline, item: VisualItem | CardItem): { id: string; change: Change } {
+export function duplicate(doc: Timeline, item: VisualItem | CardItem, after: string | null = item.id): { id: string; change: Change } {
   const id = newId(item.id.replace(/-[a-z0-9]{5}$/, ''))
   const clip = item.kind === 'clip'
   const freeze = clip ? Number((item as VisualItem).freeze) || 0 : 0
   const { spec, ov } = sameShot(doc, item, clip ? item.src_in : 0, clip ? item.src_out : 0, item.duration - freeze)
   if (freeze) { ov.freeze = freeze; ov.trim_take = (item as VisualItem).take }
-  return { id, change: e => withItem(e, id, { ...spec, after: item.id }, ov) }
+  return { id, change: e => withItem(e, id, { ...spec, after }, ov) }
 }
 
 /** Clips and pictures, in their order, behind `after` (null: at the start). */
@@ -138,18 +237,264 @@ export function addClips(mediaIds: readonly number[], after: string | null): { i
   }
 }
 
-export function addWords(over: string, style: 'title' | 'caption'): { id: string; change: Change } {
+/** Size of each kind of words before it is changed, as a fraction of the frame height. */
+const TEXT_SIZE: Record<string, number> = { title: 0.085, caption: 0.052, label: 0.036 }
+/** The size words of a kind start at, in output pixels, as the server counts it: against the short side once the shape was changed. */
+function textBase(doc: Timeline, style: string): number {
+  const [w, h] = doc.shape || [doc.width, doc.height]
+  return Math.max(8, Math.round(TEXT_SIZE[style] * h)) * (Math.min(doc.width, doc.height) / Math.min(w, h))
+}
+const LOOK_DEFAULT = { look: 'shadow', color: '#FFFFFF', font: 'LiberationSans-Bold' } as const
+const looks = (t: TextItem) => ({ look: t.look || LOOK_DEFAULT.look, color: (t.color || LOOK_DEFAULT.color).toUpperCase(), font: t.font || LOOK_DEFAULT.font })
+/** Where words were put, by the program or by hand; null for the usual place of their kind. */
+const placeOf = (t: TextItem) => t.placed ?? null
+const samePlace = (a: [number, number] | null, b: [number, number] | null) => (!a || !b ? a === b : Math.abs(a[0] - b[0]) < 0.004 && Math.abs(a[1] - b[1]) < 0.004)
+
+/** What makes words drawn at `basePx` look like `like`: only what differs from `now`. */
+function lookOf(like: TextItem, basePx: number, now: { look: string; color: string; font: string; size: number; place: [number, number] | null }): Override {
+  const want = looks(like)
+  const ov: Override = {}
+  if (want.look !== now.look) ov.look = want.look
+  if (want.color !== now.color) ov.color = want.color
+  if (want.font !== now.font) ov.font = want.font
+  const size = like.font_size && basePx ? Math.round((like.font_size / basePx) * 100) / 100 : now.size
+  if (Math.abs(size - now.size) > 0.02) ov.size = size
+  if (!samePlace(placeOf(like), now.place)) ov.position = placeOf(like)
+  return ov
+}
+
+/** The other words of the same kind in the video that look unlike these. */
+export function unlikeTexts(doc: Timeline | null | undefined, like: TextItem): TextItem[] {
+  return (rowsOf(doc).text as TextItem[]).filter(t => t.id !== like.id && (t.style || 'caption') === (like.style || 'caption') && Object.keys(toLook(t, like)).length > 0)
+}
+function toLook(t: TextItem, like: TextItem): Override {
+  const size = t.size || 1
+  const ov = lookOf(like, (t.font_size || 0) / size, { ...looks(t), size, place: placeOf(t) })
+  if (!samePlace(madeAt(t), madeAt(like))) { delete ov.size; delete ov.position }
+  return ov
+}
+/** Where the program put words: a step's number in the corner stays there, and its size, when the captions change. */
+const madeAt = (t: TextItem) => (t.base as { position?: [number, number] | null } | null | undefined)?.position ?? null
+
+/** Every other text of the same kind drawn like this one: look, font and color, and size and place for those made for the same place. */
+export function matchTexts(doc: Timeline, like: TextItem): Change {
+  const others = unlikeTexts(doc, like).map(t => [t.id, toLook(t, like)] as const)
+  return e => others.reduce((next, [id, ov]) => Object.entries(ov).reduce(
+    (n, [key, value]) => setOverride(n, id, key as keyof Override, value as any), next), e)
+}
+
+/** Words over a shot, drawn like the last ones of their kind before it. */
+export function addWords(doc: Timeline, over: string, style: 'title' | 'caption', text = style === 'title' ? 'Title' : 'Caption'): { id: string; change: Change } {
   const id = newId(style)
-  return { id, change: e => setAdded(e, 'added', id, { kind: 'text', style, over, text: style === 'title' ? 'Title' : 'Caption' }) }
+  const at = rowsOf(doc).main.find(m => m.id === over)?.start ?? 0
+  const kin = (rowsOf(doc).text as TextItem[]).filter(t => (t.style || 'caption') === style)
+  const like = kin.filter(t => t.start <= at + 1e-6).pop() || kin[0]
+  const ov = like ? lookOf(like, textBase(doc, style), { ...LOOK_DEFAULT, size: 1, place: null }) : {}
+  return { id, change: e => withItem(e, id, { kind: 'text', style, over, text }, ov) }
+}
+
+/** The same words again: over the next shot, else over the same one. */
+export function duplicateText(doc: Timeline, item: TextItem, shot?: string): { id: string; change: Change } | null {
+  const main = rowsOf(doc).main
+  const here = main.findIndex(m => m.start + m.duration > item.start + 1e-6)
+  const over = shot ? { id: shot } : main[here + 1] || main[here]
+  if (!over) return null
+  const style = item.style === 'title' || item.style === 'label' ? item.style : 'caption'
+  const id = newId(style)
+  const ov = lookOf(item, textBase(doc, style), { ...LOOK_DEFAULT, size: 1, place: null })
+  return { id, change: e => withItem(e, id, { kind: 'text', style, over: over.id, text: item.text }, ov) }
+}
+
+/** The shots whose own sound is heard. */
+export const heardShots = (doc: Timeline | null | undefined) =>
+  rowsOf(doc).main.filter((m): m is VisualItem => m.kind === 'clip' && !!m.has_audio && !m.hold && !m.mute)
+
+/** Bring the shots' own sound to one level: lower when music or a voice runs over it. `levels` is how loud each clip is by itself. */
+export function evenSound(doc: Timeline, levels: Readonly<Record<string, number | null | undefined>>): { count: number; change: Change } {
+  const want = rowsOf(doc).audio.length ? -26 : -20
+  const next = heardShots(doc).flatMap(m => {
+    const level = levels[m.media_id]
+    if (level == null) return []
+    const db = Math.round(Math.min(12, Math.max(-40, want - level)) * 2) / 2
+    return Math.abs(db - (m.volume_db || 0)) < 0.5 ? [] : [[m.id, db] as const]
+  })
+  return { count: next.length, change: e => next.reduce((n, [id, db]) => setOverride(n, id, 'volume_db', db), e) }
+}
+
+/** The gain a new sound comes in with: `level` is how loud the recording is. */
+export function settledGain(doc: Timeline | null | undefined, item: AudioItem, level: number): number {
+  const others = rowsOf(doc).audio.filter(a => a.id !== item.id)
+  // Long is music (or a bed of sound), short is an effect or a line.
+  const want = (item.media_duration || 0) < 8 ? -16 : others.some(a => (a.media_duration || 0) < 20) ? -30 : -20
+  return Math.round(Math.min(12, Math.max(-40, want - level)) * 2) / 2
+}
+
+/** Seconds one repeat of a sound runs into the next. */
+const LAP = 0.8
+
+/** How often a sound has to be played again to last to the end of the video; 0 when it does already. */
+export function repeatsToEnd(doc: Timeline | null | undefined, item: TimelineItem | null | undefined): number {
+  if (!doc || item?.kind !== 'audio' || item.duration < 3) return 0
+  const left = doc.duration - item.start - item.duration
+  return left < 1.5 ? 0 : Math.min(40, Math.ceil(left / (item.duration - LAP)))
+}
+
+/** The sound played again and again to the end of the video, each time faded over from the one before; the last fades out. */
+export function repeatToEnd(doc: Timeline, item: AudioItem): Change {
+  const n = repeatsToEnd(doc, item)
+  const step = item.duration - LAP
+  const duck = duckOf(item)
+  return e => {
+    let next = setOverride(e, item.id, 'fade_out', LAP)
+    for (let i = 1; i <= n; i++) {
+      const at = item.start + i * step
+      const dur = Math.min(item.duration, doc.duration - at)
+      if (dur < 0.2) break
+      next = withItem(next, newId('sound'), {
+        kind: 'audio', slot: item.slot, at: r6(at), src: [r6(item.src_in), r6(item.src_in + dur)], label: itemLabel(item),
+        ...(item.gain_db ? { gain_db: item.gain_db } : {}), fade_in: LAP, fade_out: i === n ? Math.min(1.5, r6(dur / 2)) : LAP,
+      }, duck ? { duck } : {})
+    }
+    return next
+  }
+}
+
+/** The same stretch of sound again, right behind itself; at the start when nothing is left behind it. */
+export function duplicateSound(doc: Timeline, item: AudioItem, place?: number): { id: string; change: Change } {
+  const id = newId('sound')
+  const end = item.start + item.duration
+  const at = place ?? (end < doc.duration - 0.1 ? end : 0)
+  const spec: AddedItem = { kind: 'audio', slot: item.slot, at: r6(at), src: [r6(item.src_in), r6(item.src_out)], label: itemLabel(item) }
+  if (item.gain_db) spec.gain_db = item.gain_db
+  if (item.fade_in) spec.fade_in = item.fade_in
+  if (item.fade_out) spec.fade_out = item.fade_out
+  const duck = duckOf(item)
+  const on = isBed(item) ? null : shotFor(doc, at, !isSpoken(item))
+  return { id, change: e => withItem(e, id, spec, { ...(duck ? { duck } : {}), ...(on ? { on } : {}) }) }
 }
 
 export function addSound(mediaId: number, at: number): { id: string; change: Change } {
   const id = newId('sound')
-  return { id, change: e => setAdded(setAdded(e, 'added', id, { kind: 'audio', slot: id, at: r6(at), label: 'Sound' }), 'clips', id, [mediaId]) }
+  return { id, change: e => setAdded(setAdded(e, 'added', id, { kind: 'audio', slot: id, at: r6(at) }), 'clips', id, [mediaId]) }
 }
 
-/** Another clip as a new take of the item's slot, picked at once. */
-export function swapClip(doc: Timeline, slot: string, mediaId: number): Change {
+/** The shot a line or an effect at `t` goes along with; of two in a dissolve, the one coming in. */
+export function shotFor(doc: Timeline | null | undefined, t: number, tied = false): SoundPlace | null {
+  const main = rowsOf(doc).main
+  const home = main.filter(m => m.start <= t + 1e-6).pop() || main[0]
+  return home ? { shot: home.id, offset: r6(t - home.start), ...(tied && home.kind === 'clip' ? { src: home.src_in, take: home.take } : {}) } : null
+}
+/** How far into its shot a sound is put now, before what it was moved by hand. */
+function offsetNow(on: SoundPlace, shot: VisualItem | CardItem): number {
+  return on.src != null && shot.kind === 'clip' && shot.take === on.take ? on.offset - (shot.src_in - on.src) / (shot.speed || 1) : on.offset
+}
+
+/** The sounds over the later piece of a shot that was split at `at` go along with that piece. */
+export function soundsBehind(doc: Timeline, item: TimelineItem, piece: string, at: number): Change {
+  const moved = rowsOf(doc).audio.filter(a => a.ov?.on?.shot === item.id && a.start >= at - 1e-6)
+  const before = at - item.start
+  return e => moved.reduce((next, a) => {
+    const on = a.ov!.on!
+    const clip = on.src != null && item.kind === 'clip' ? { src: r6(item.src_in + before * (item.speed || 1)), take: item.take } : {}
+    return setOverride(next, a.id, 'on', { shot: piece, offset: r6(offsetNow(on, item as VisualItem) - before), ...clip })
+  }, e)
+}
+
+/** Sounds the change moved by hand go along with the shot they are over now. */
+export function rehomed(doc: Timeline | null | undefined, before: Edits, after: Edits): Edits {
+  const rows = rowsOf(doc)
+  let next = after
+  for (const a of rows.audio) {
+    const on = a.ov?.on
+    const shift = after.overrides[a.id]?.shift
+    if (!on || shift === before.overrides[a.id]?.shift) continue
+    const was = rows.main.find(m => m.id === on.shot)
+    const now = shotFor(doc, Math.max(0, a.start + (Number(shift) || 0) - (Number(a.ov?.shift) || 0)), on.src != null)
+    if (!was || !now || now.shot === on.shot) continue
+    const start = rows.main.find(m => m.id === now.shot)!.start
+    next = setOverride(next, a.id, 'on', { ...now, offset: r6(offsetNow(on, was) + was.start - start) })
+  }
+  return next
+}
+
+/** A shot's own sound as a sound by itself, so that it can run on under the next shot, or come in before its picture. */
+export function separateSound(item: VisualItem): { id: string; change: Change } | null {
+  if (!canSeparate(item)) return null
+  const id = newId('sound')
+  const spec: AddedItem = { kind: 'audio', slot: item.slot, at: r6(item.start), src: [r6(item.src_in), r6(item.src_out)], label: `${itemLabel(item)} (sound)` }
+  if (item.volume_db) spec.gain_db = item.volume_db
+  return { id, change: e => withItem(setOverride(e, item.id, 'mute', true), id, spec, { on: { shot: item.id, offset: 0, src: item.src_in, take: item.take } }) }
+}
+export const canSeparate = (item: TimelineItem | null | undefined): item is VisualItem =>
+  item?.kind === 'clip' && !!item.has_audio && !item.mute && !item.hold && Math.abs((item.speed || 1) - 1) < 1e-3
+
+/** The words of spoken lines shown while they are said. */
+export function captionLines(doc: Timeline, lines: readonly AudioItem[]): { ids: string[]; change: Change } {
+  const main = rowsOf(doc).main
+  const made = lines.flatMap(line => {
+    const at = shotFor(doc, line.start)
+    const n = main.findIndex(m => m.id === at?.shot)
+    if (n < 0) return []
+    const shot = main[n]
+    const half = (m: VisualItem | CardItem | undefined) => (m && (m.transition?.kind === 'dissolve' || m.transition?.kind === 'wipe') ? m.transition.duration / 2 : 0)
+    const words = addWords(doc, shot.id, 'caption', itemLabel(line))
+    const from = shot.start + (n ? half(shot) : 0)
+    const to = shot.start + shot.duration - half(main[n + 1])
+    return [{ id: words.id, change: (e: Edits) => setOverride(setOverride(words.change(e), words.id, 'in_delta', r6(line.start - from)), words.id, 'out_delta', r6(line.start + line.duration - to)) }]
+  })
+  return { ids: made.map(m => m.id), change: e => made.reduce((next, m) => m.change(next), e) }
+}
+
+/**
+ * Copied parts put in at the playhead: shots behind `after`, one after the other;
+ * words over the shot they were over when that was copied too, else over the one at `t`;
+ * sounds from `t` on, as far apart as they were.
+ */
+export function paste(doc: Timeline, items: readonly TimelineItem[], after: string | null, t: number): { ids: string[]; change: Change } {
+  const main = rowsOf(doc).main
+  const ids: string[] = []
+  const changes: Change[] = []
+  const twins = new Map<string, string>()
+  const add = (made: { id: string; change: Change } | null) => { if (made) { ids.push(made.id); changes.push(made.change) } return made }
+  let behind = after
+  for (const it of items) {
+    if (it.kind !== 'clip' && it.kind !== 'still' && it.kind !== 'card') continue
+    const made = add(duplicate(doc, it as VisualItem | CardItem, behind))!
+    twins.set(it.id, made.id)
+    behind = made.id
+  }
+  const over = shotFor(doc, t)?.shot ?? main[0]?.id
+  for (const it of items) if (it.kind === 'text') add(duplicateText(doc, it, twins.get(it.over?.[0] || '') || over))
+  const sounds = items.filter((it): it is AudioItem => it.kind === 'audio')
+  const first = Math.min(...sounds.map(s => s.start))
+  // At the very end nothing would be heard of them.
+  const from = t >= doc.duration - 0.1 && !twins.size ? 0 : t
+  for (const it of sounds) add(duplicateSound(doc, it, from + it.start - first))
+  return { ids, change: e => changes.reduce((next, change) => change(next), e) }
+}
+
+/** A sound replaced by a new recording of `length` seconds, played whole from where the old one began. */
+export function replaceSound(doc: Timeline, item: AudioItem, mediaId: number, length: number): Change {
+  const base = item.base as { src_in?: number; src_out?: number } | null | undefined
+  return e => {
+    let next = swapClip(doc, item, mediaId)(e)
+    next = setOverride(next, item.id, 'in_delta', r6(-Number(base?.src_in ?? item.src_in)))
+    // The program's end of it is the new recording's when that is shorter.
+    next = setOverride(next, item.id, 'out_delta', r6(length - Math.min(length, Number(base?.src_out ?? item.src_out))))
+    // What starts earlier in the recording would start earlier in the video too.
+    next = setOverride(next, item.id, 'shift', r6((Number(item.ov?.shift) || 0) + item.src_in) || undefined)
+    return setOverride(next, item.id, 'trim_take', next.takes[(next.overrides[item.id]?.slot as string | undefined) ?? item.slot])
+  }
+}
+
+/** Another clip as a new take of the item, picked at once. Other parts that play the same clip keep it. */
+export function swapClip(doc: Timeline, item: VisualItem | AudioItem, mediaId: number): Change {
+  const slot = item.slot
+  if (doc.tracks.some(t => t.items.some(i => i.id !== item.id && 'slot' in i && i.slot === slot))) {
+    const own = newId('clip')
+    const both = item.media_id === mediaId ? [mediaId] : [item.media_id, mediaId]
+    return e => setOverride(setAdded({ ...e, takes: { ...e.takes, [own]: `t${both.length}` } }, 'clips', own, both), item.id, 'slot', own)
+  }
   const takes = doc.slots?.[slot]?.takes || []
   const have = takes.find(t => t.media_id === mediaId)
   const id = have?.id || `t${Math.max(0, ...takes.map(t => Number(/^t(\d+)$/.exec(t.id)?.[1]) || 0)) + 1}`

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addClips, addSound, addWords, cutsInside, duplicate, split, splitAtCuts, splitTime, swapClip } from './adding.ts'
+import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
-import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
-import type { AudioItem, Timeline, VisualItem } from './types'
+import { beatTimes, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
 
 const clip = (over: Partial<VisualItem> = {}): VisualItem => ({
   id: 'stalls', kind: 'clip', track: 'V1', label: 'Stalls', slot: 'stalls', take: 't1', media_id: 3, start: 2, duration: 3, src_in: 1, src_out: 4,
@@ -54,13 +54,13 @@ test('clips go in one behind the other; words and sound are added; a clip is swa
   const e = made.change(emptyEdits())
   assert.deepEqual(made.ids.map(id => e.added?.[id]?.after), ['stalls', made.ids[0]])
   assert.deepEqual(made.ids.map(id => e.clips?.[id]), [[21], [22]])
-  const w = addWords('stalls', 'title')
+  const w = addWords(d, 'stalls', 'title')
   assert.equal(w.change(emptyEdits()).added?.[w.id]?.over, 'stalls')
   const s = addSound(9, 1.5)
   assert.deepEqual([s.change(emptyEdits()).added?.[s.id]?.at, s.change(emptyEdits()).clips?.[s.id]], [1.5, [9]])
-  assert.deepEqual(swapClip(d, 'stalls', 30)(emptyEdits()), { ...emptyEdits(), takes: { stalls: 't5' }, clips: { stalls: [30] } })
+  assert.deepEqual(swapClip(d, clip(), 30)(emptyEdits()), { ...emptyEdits(), takes: { stalls: 't5' }, clips: { stalls: [30] } })
   // One that is a take already is only picked.
-  assert.deepEqual(swapClip(d, 'stalls', 8)(emptyEdits()), { ...emptyEdits(), takes: { stalls: 't4' } })
+  assert.deepEqual(swapClip(d, clip(), 8)(emptyEdits()), { ...emptyEdits(), takes: { stalls: 't4' } })
   assert.equal(Object.values(duplicate(d, clip()).change(emptyEdits()).added || {})[0]?.after, 'stalls')
 })
 
@@ -114,4 +114,176 @@ test('words slide and stretch within the video, and keep their place in their sh
   // The shot (2 to 5, first in the strip) gets a second shorter: the words lose it too.
   const at = previewLayout(d, { durations: { stalls: 2 } }).at
   assert.deepEqual(at.w, { start: at.stalls.start + 0.5, duration: 1 })
+})
+
+const words = (over: Partial<TextItem> = {}): TextItem => ({
+  id: 'cap', kind: 'text', track: 'text', text: 'Fresh fish', style: 'caption', start: 2, duration: 3, size: 1, font_size: 37,
+  look: 'shadow', color: '#FFFFFF', font: 'LiberationSans-Bold', position: [0.5, 0.88], placed: null, ...over,
+})
+
+test('new words are drawn like the ones of their kind before them', () => {
+  const d = doc([clip(), clip({ id: 'end', start: 5 })])
+  d.tracks.push({ id: 'text', kind: 'text', items: [words({ look: 'box', font_size: 74, placed: [0.5, 0.3] }), words({ id: 'name', style: 'title', look: 'outline' })] })
+  const made = addWords(d, 'end', 'caption')
+  assert.deepEqual(made.change(emptyEdits()).overrides[made.id], { look: 'box', size: 2, position: [0.5, 0.3] })
+  // Nothing to say where they look the way their kind does by itself.
+  const plain = addWords(doc([clip()]), 'stalls', 'caption')
+  assert.equal(plain.change(emptyEdits()).overrides[plain.id], undefined)
+  // In a video turned tall, sizes count against the short side.
+  const tall = { ...d, width: 720, height: 1280, shape: [1280, 720] as [number, number] }
+  tall.tracks = tall.tracks.map(t => (t.id === 'text' ? { ...t, items: [words({ font_size: 74, size: 2 })] } : t))
+  const there = addWords(tall, 'end', 'caption')
+  assert.deepEqual(there.change(emptyEdits()).overrides[there.id], { size: 2 })
+  const copy = duplicateText(d, words({ look: 'box' }))!
+  assert.deepEqual(copy.change(emptyEdits()).added?.[copy.id], { kind: 'text', style: 'caption', over: 'end', text: 'Fresh fish' })
+})
+
+test('one look goes to every caption, and only to captions', () => {
+  const d = doc([clip()])
+  const like = words({ id: 'a', look: 'box', color: '#FFE14D', placed: [0.5, 0.2] })
+  d.tracks.push({ id: 'text', kind: 'text', items: [like, words({ id: 'b', font_size: 74, size: 2 }), words({ id: 't', style: 'title' }), words({ ...like, id: 'c' })] })
+  assert.deepEqual(unlikeTexts(d, like).map(t => t.id), ['b'])
+  assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { b: { look: 'box', color: '#FFE14D', size: 1, position: [0.5, 0.2] } })
+  // A number the program put in the corner gets the look and stays there, at its size.
+  const number = words({ id: 'n', font_size: 74, size: 2, placed: [0.05, 0.8], base: { position: [0.05, 0.8] } as any })
+  d.tracks.pop()
+  d.tracks.push({ id: 'text', kind: 'text', items: [like, number] })
+  assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { n: { look: 'box', color: '#FFE14D' } })
+})
+
+test('a sound is copied right behind itself', () => {
+  const { id, change } = duplicateSound(doc([clip()], [music]), music)
+  assert.deepEqual(change(emptyEdits()).added?.[id], { kind: 'audio', slot: 'm', at: 5, src: [0.5, 4.5], label: 'music' })
+})
+
+test('music too short for the video is played again to its end', () => {
+  const d = { ...doc([clip()], [music]), duration: 11 }
+  assert.equal(repeatsToEnd(d, music), 2)
+  const e = repeatToEnd(d, music)(emptyEdits())
+  assert.deepEqual(e.overrides, { music: { fade_out: 0.8 } })
+  assert.deepEqual(Object.values(e.added || {}), [
+    { kind: 'audio', slot: 'm', at: 4.2, src: [0.5, 4.5], label: 'music', fade_in: 0.8, fade_out: 0.8 },
+    { kind: 'audio', slot: 'm', at: 7.4, src: [0.5, 4.1], label: 'music', fade_in: 0.8, fade_out: 1.5 },
+  ])
+  assert.equal(repeatsToEnd({ ...d, duration: 5.2 }, music), 0)
+})
+
+test('the shots\' own sound is brought to one level, lower under music', () => {
+  const heard = (id: string, media_id: number, over = {}) => clip({ id, media_id, has_audio: true, ...over })
+  const main = [heard('quiet', 1), heard('loud', 2), heard('silent', 3), heard('off', 4, { mute: true }), heard('right', 5)]
+  const levels = { 1: -45, 2: -14.2, 3: null, 4: -10, 5: -20 }
+  const alone = evenSound(doc(main), levels)
+  assert.equal(alone.count, 2)
+  assert.deepEqual(alone.change(emptyEdits()).overrides, { quiet: { volume_db: 12 }, loud: { volume_db: -6 } })
+  assert.deepEqual(evenSound(doc(main, [music]), levels).change(emptyEdits()).overrides.loud, { volume_db: -12 })
+})
+
+test('the pauses of a talking shot are left out, and the words over it stay whole', () => {
+  // A second of talk, a second of quiet, a second of talk; 10 values a second.
+  const peaks = [...Array(10).fill(0.8), ...Array(10).fill(0.01), ...Array(10).fill(0.6), ...Array(10).fill(0.01), ...Array(10).fill(0.7)]
+  const ranges = heardRanges(peaks, 10, 0, 5).map(r => r.map(v => Math.round(v * 100) / 100))
+  assert.deepEqual(ranges, [[0, 1.15], [1.92, 3.15], [3.92, 5]])
+  const it = clip({ src_in: 0, src_out: 5, duration: 5, ov: { out_delta: -1, trim_take: 't1' } })
+  const e = withoutPauses(doc([it]), it, [[0, 1.15], [1.92, 3.15], [3.92, 5]])(emptyEdits())
+  assert.deepEqual(e.overrides.stalls, { in_delta: 0, out_delta: -4.85, trim_take: 't1' })
+  const pieces = Object.entries(e.added || {})
+  assert.deepEqual(pieces.map(([, p]) => p!.src), [[1.92, 3.15], [3.92, 5]])
+  assert.deepEqual([pieces[0][1]!.piece_of, pieces[1][1]!.piece_of], ['stalls', pieces[0][0]])
+})
+
+test('a new recording of a voice is played whole, whatever part of the old one was used', () => {
+  const voice = { ...music, base: { src_in: 0.5, src_out: 4.5 } }
+  const e = replaceSound({ ...doc([clip()], [voice]), slots: { m: { kind: 'audio', chosen: 't1', takes: [{ id: 't1', media_id: 9 }] } } }, voice, 50, 2.5)(emptyEdits())
+  assert.deepEqual([e.takes, e.clips, e.overrides.music], [{ m: 't2' }, { m: [50] }, { in_delta: -0.5, out_delta: 0, shift: 0.5, trim_take: 't2' }])
+})
+
+test('a new sound comes in at a level that suits it', () => {
+  const song = { ...music, id: 'song', media_duration: 30 }
+  const line = { ...music, id: 'line', media_duration: 4 }
+  assert.equal(settledGain(doc([clip()], [song]), song, -12), -8)
+  assert.equal(settledGain(doc([clip()], [song, line]), song, -12), -18)
+  assert.equal(settledGain(doc([clip()], [song, line]), line, -22), 6)
+})
+
+test('a selected sound is what is split, and both halves stay in place', () => {
+  assert.equal(splitSoundTime(doc([clip()], [music]), music, 3), 3)
+  assert.equal(splitSoundTime(doc([clip()], [music]), music, 1.1), null)
+  const { id, change } = splitSound({ ...music, fade_out: 1, gain_db: -8 }, 3)
+  const e = change(emptyEdits())
+  assert.deepEqual(e.overrides.music, { out_delta: -2, trim_take: 't1', fade_out: 0 })
+  assert.deepEqual(e.added?.[id], { kind: 'audio', slot: 'm', at: 3, src: [2.5, 4.5], label: 'music', piece_of: 'music', take: 't1', was_out: 4.5, anchor: 0.5, gain_db: -8, fade_out: 1 })
+  // The rest of music that goes down under speech does so too.
+  const low = splitSound({ ...music, envelope: [{ t: 1, db: 0 }, { t: 2, db: -10 }] }, 3)
+  assert.equal(low.change(emptyEdits()).overrides[low.id]?.duck, -10)
+})
+
+test('a line added by hand goes along with its shot, also when it is moved or the shot is split', () => {
+  const d = doc([clip({ id: 'a', start: 0, duration: 4 }), clip({ id: 'b', start: 4, duration: 4 })],
+    [{ ...music, id: 'line', start: 5, duration: 2, media_duration: 2, ov: { on: { shot: 'b', offset: 1 } } }])
+  assert.deepEqual([shotFor(d, 4.5), shotFor(d, 99)], [{ shot: 'b', offset: 0.5 }, { shot: 'b', offset: 95 }])
+  const moved = (shift: number) => rehomed(d, emptyEdits(), { ...emptyEdits(), overrides: { line: { shift } } }).overrides.line
+  // Backend: shot start + offset + shift.
+  assert.deepEqual(moved(0.5), { shift: 0.5 })
+  assert.deepEqual(moved(-3), { shift: -3, on: { shot: 'a', offset: 5 } })
+  const behind = soundsBehind(d, d.tracks[0].items[1], 'b-2', 4.8)(emptyEdits())
+  assert.deepEqual(behind.overrides.line, { on: { shot: 'b-2', offset: 0.2 } })
+  assert.deepEqual(soundsBehind(d, d.tracks[0].items[1], 'b-2', 6)(emptyEdits()).overrides, {})
+})
+
+test('a shot gives its sound away, and copies land at the playhead with their words', () => {
+  const shot = clip({ has_audio: true, volume_db: -3 })
+  const apart = separateSound(shot)!
+  const e = apart.change(emptyEdits())
+  assert.deepEqual(e.overrides, { stalls: { mute: true }, [apart.id]: { on: { shot: 'stalls', offset: 0, src: 1, take: 't1' } } })
+  assert.deepEqual(e.added?.[apart.id], { kind: 'audio', slot: 'stalls', at: 2, src: [1, 4], label: 'Stalls (sound)', gain_db: -3 })
+  assert.equal(separateSound(clip({ has_audio: true, speed: 2 })), null)
+  const d = doc([shot, clip({ id: 'b', start: 5, duration: 3 })], [{ ...music, id: 'ding', media_duration: 1, duration: 1 }])
+  const cap = words({ id: 'cap', over: ['stalls'] })
+  const made = paste(d, [shot, cap, d.tracks[1].items[0]], 'b', 6)
+  const added = made.change(emptyEdits()).added!
+  const [one, text, sound] = made.ids.map(id => added[id])
+  assert.deepEqual([one.after, text.over, sound.at], ['b', made.ids[0], 6])
+})
+
+test('a spoken line is captioned while it is said', () => {
+  const d = doc([clip({ id: 'a', start: 0, duration: 4 }), clip({ id: 'b', start: 4, duration: 4 })])
+  const line = { ...music, id: 'l', label: 'Meet Oakley, the speaker', start: 4.5, duration: 2, media_duration: 2 }
+  const { ids, change } = captionLines(d, [line])
+  const e = change(emptyEdits())
+  assert.deepEqual([e.added?.[ids[0]].text, e.added?.[ids[0]].over], ['Meet Oakley, the speaker', 'b'])
+  assert.deepEqual([e.overrides[ids[0]].in_delta, e.overrides[ids[0]].out_delta], [0.5, -1.5])
+})
+
+test('the beats of the music are known in the time of the video', () => {
+  const d = doc([clip()], [{ ...music, start: 1, src_in: 0.5, src_out: 4.5, duration: 4 }])
+  assert.deepEqual(beatTimes(d, { 9: [0.25, 1, 2, 5] }), [1.5, 2.5])
+})
+
+test('another clip goes only into the part it was put in', () => {
+  const d = doc([clip({ id: 'a' }), clip({ id: 'a-2', start: 5 })])
+  const e = swapClip(d, clip({ id: 'a-2' }), 77)(emptyEdits())
+  const own = e.overrides['a-2'].slot as string
+  assert.deepEqual([e.clips?.[own], e.takes[own], e.takes.stalls], [[3, 77], 't2', undefined])
+})
+
+test('a cut moves by itself', () => {
+  const a = clip({ id: 'a', start: 0, src_in: 0, src_out: 2, duration: 2 }), b = clip({ id: 'b', start: 2, src_in: 1, src_out: 4 })
+  const later = planRoll(a, b, 0.5, 24)
+  assert.deepEqual([later.moved, later.out.duration, later.into!.duration, later.into!.edits.in_delta], [0.5, 2.5, 2.5, 0.5])
+  // From its first frame on, it lasts longer at its end instead: the cut after it stays.
+  const whole = planRoll(a, { ...b, src_in: 0, src_out: 3 }, -0.5, 24)
+  assert.deepEqual([whole.moved, whole.out.duration, whole.into!.duration, whole.into!.edits.out_delta], [-0.5, 1.5, 3.5, 0.5])
+  assert.equal(planRoll(a, { ...b, until: true }, 0.5, 24).into, null)
+  // No further than the clip goes.
+  assert.equal(planRoll(a, { ...b, src_in: 0, src_out: 5, duration: 5 }, -0.5, 24).moved, 0)
+})
+
+test('several shots move together, and a changed caption knows the line it was for', () => {
+  assert.deepEqual(moveManyTo(['a', 'b', 'c', 'd'], ['c', 'b'], 0), ['b', 'c', 'a', 'd'])
+  assert.deepEqual(moveManyTo(['a', 'b', 'c', 'd'], ['a', 'b'], 2), ['c', 'd', 'a', 'b'])
+  const line = { ...music, id: 'l', label: 'Neighbors dig the beds.', start: 2, duration: 2, media_duration: 2 }
+  const d = doc([clip()], [line])
+  const cap = (text: string) => words({ start: 2, duration: 2, text, base: { text: 'Neighbors dig the beds' } as any })
+  assert.equal(lineToSay(d, cap('Neighbors dig the beds over')), line)
+  assert.equal(lineToSay(d, cap('neighbors dig the beds!')), null)
 })

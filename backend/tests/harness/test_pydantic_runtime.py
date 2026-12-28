@@ -329,7 +329,7 @@ async def test_history_and_this_turn_together_stay_within_the_image_cap(client, 
     # (vLLM --limit-mm-per-prompt) rejects the whole request if the sum passes its limit.
     names = [f"pic{n}.png" for n in range(MAX_TAIL_IMAGES + 3)]
     _pictures(local_chat, names)
-    first, rest = names[:MAX_TAIL_IMAGES], names[MAX_TAIL_IMAGES:]
+    first, rest = names[:4], names[4:]
     fake.script(Reply(tool_calls=[ToolCall("view_image", {"path": n}) for n in first]), Reply(text="Seen."))
     await send(client, local_chat, "look at the first pictures")
     await turn_ends(events, local_chat)
@@ -341,6 +341,9 @@ async def test_history_and_this_turn_together_stay_within_the_image_cap(client, 
     requests = fake.main_requests()[before:]
     assert _image_parts(requests[-1]) == MAX_TAIL_IMAGES, [_image_parts(r) for r in requests]
     assert all(_image_parts(r) <= MAX_TAIL_IMAGES for r in requests)
+    # What stands in for the others doesn't send the model back to look at them all again.
+    sent = json.dumps(requests[-1].body)
+    assert f"your newest {MAX_TAIL_IMAGES} pictures stay in view" in sent and "view it again" not in sent
 
 
 async def test_a_server_image_limit_is_learned_and_the_request_sent_again(client, db_session, local_chat, events,
@@ -764,6 +767,27 @@ async def test_s04_s05_long_run_code_detaches_and_its_finish_wakes_the_chat(clie
     await events.wait(lambda: "The background step finished." in replies(events, local_chat), 30)
     assert len(events.of("agent_started", local_chat)) == 2
     assert "slept 4" in fake.main_requests()[-1].raw
+
+
+async def test_work_that_ends_while_the_agent_is_busy_is_told_at_its_next_step(client, db_session, local_chat, events,
+                                                                               fake, monkeypatch):
+    """Its report comes with the next tool result, and does not open another turn about finished work."""
+    from agent_runtime import ledger
+
+    monkeypatch.setattr(ledger, "DETACH_AFTER_SECONDS", 1.0)
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": SLOW_CODE.format(seconds=2), "background": True})]),
+                Reply(tool_calls=[ToolCall("run_code", {"code": "import asyncio\nawait asyncio.sleep(0.9)\nprint('looked')"})]),
+                Reply(tool_calls=[ToolCall("run_code", {"code": "import asyncio\nawait asyncio.sleep(0.9)\nprint('looked')"})]),
+                Reply(tool_calls=[ToolCall("run_code", {"code": "import asyncio\nawait asyncio.sleep(0.9)\nprint('looked')"})]),
+                Reply(text="All of it is done."),
+                Reply(text="A turn nobody needed."))
+    await send(client, local_chat, "start it and go on")
+    await turn_ends(events, local_chat)
+    sent = fake.main_requests()[-1].raw
+    assert "task-notification" in sent and "slept 2" in sent
+    await asyncio.sleep(1.5)
+    assert len(events.of("agent_started", local_chat)) == 1
+    assert replies(events, local_chat)[-1] == "All of it is done."
 
 
 async def test_s06_timer_fires_after_a_restart(client, db_session, local_chat, events, fake):

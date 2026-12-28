@@ -71,6 +71,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # agent's next run_code in that chat for as long as its generations take.
 _code_cwd_states = WeakKeyDictionary()
 _code_cwd_owner: ContextVar[dict | None] = ContextVar("code_cwd_owner", default=None)
+# Held while the directory changes hands, and while a run's thread wakes up:
+# the thread must never go on with its code while another run is taking it.
+_cwd_handover = threading.Lock()
 
 
 class CodeRunStopped(Exception):
@@ -89,12 +92,16 @@ def _cwd_state() -> dict:
 def _may_take(state: dict, workspace: Path) -> bool:
     """Whether a run in ``workspace`` may have the working directory now.
 
-    It's free, or already there; or every run holding it is waiting for the
-    user to answer a card, and lends it out meanwhile.
+    It's free, or already there; or every run holding it lends it out: it is
+    waiting for the user to answer a card, or none of its code is running
+    (all of it is waiting, for generations as a rule).
     """
     if state["workspace"] in (None, workspace):
         return True
-    return bool(state["leases"]) and all(lease["lent"] > 0 for lease in state["leases"])
+    return bool(state["leases"]) and all(
+        lease["lent"] > 0 or (lease["asleep"] and lease["calls"] == lease["parked"])
+        for lease in state["leases"]
+    )
 
 
 async def _take_cwd(state: dict, lease: dict, *, should_stop=None, on_wait=None) -> None:
@@ -103,7 +110,11 @@ async def _take_cwd(state: dict, lease: dict, *, should_stop=None, on_wait=None)
     async with cond:
         waited = False
         try:
-            while not _may_take(state, workspace):
+            while True:
+                with _cwd_handover:
+                    if _may_take(state, workspace):
+                        _hand_over(state, lease)
+                        return
                 if should_stop is not None and should_stop():
                     raise CodeRunStopped()
                 if not waited:
@@ -117,18 +128,24 @@ async def _take_cwd(state: dict, lease: dict, *, should_stop=None, on_wait=None)
         finally:
             if waited and on_wait is not None:
                 on_wait(False)
-        if state["workspace"] is None:
-            state["previous"] = Path.cwd()
-        elif state["workspace"] != workspace:
-            # Lent out: the runs waiting for the user take it back after the answer.
-            for other in state["leases"]:
-                other["held"] = False
-            state["leases"] = []
-        if state["workspace"] != workspace:
-            os.chdir(workspace)
-            state["workspace"] = workspace
-        state["leases"].append(lease)
-        lease["held"] = True
+
+
+def _hand_over(state: dict, lease: dict) -> None:
+    workspace = lease["workspace"]
+    if lease["held"]:
+        return  # another branch of the run took it back meanwhile
+    if state["workspace"] is None:
+        state["previous"] = Path.cwd()
+    elif state["workspace"] != workspace:
+        # Lent out: the runs that wait take it back when they go on.
+        for other in state["leases"]:
+            other["held"] = False
+        state["leases"] = []
+    if state["workspace"] != workspace:
+        os.chdir(workspace)
+        state["workspace"] = workspace
+    state["leases"].append(lease)
+    lease["held"] = True
 
 
 async def _give_back_cwd(state: dict, lease: dict) -> None:
@@ -163,7 +180,12 @@ async def _code_workspace(workspace: Path, *, should_stop=None, on_wait=None):
         yield
         return
     state = _cwd_state()
-    lease = {"workspace": workspace, "active": True, "held": False, "lent": 0}
+    lease = {
+        "workspace": workspace, "active": True, "held": False, "lent": 0,
+        # SDK calls under way, how many of them only wait for generations, and
+        # whether the run's own thread has nothing to do until one is done.
+        "calls": 0, "parked": 0, "asleep": False,
+    }
     await _take_cwd(state, lease, should_stop=should_stop, on_wait=on_wait)
     token = _code_cwd_owner.set(lease)
     try:
@@ -204,6 +226,67 @@ async def lend_working_directory():
         lease["lent"] -= 1
         if not unwinding and lease["active"] and not lease["held"]:
             await _take_cwd(state, lease)
+
+
+@asynccontextmanager
+async def sdk_call_under_way():
+    """Count an SDK call this run's code made: until it is parked, its workspace stays where it is."""
+    lease = _code_cwd_owner.get()
+    if lease is None:
+        yield
+        return
+    lease["calls"] += 1
+    try:
+        yield
+    finally:
+        lease["calls"] -= 1
+
+
+@asynccontextmanager
+async def park_for_generation():
+    """While this SDK call waits for a generation, other chats' code may use the working directory.
+
+    A video clip can take minutes. The directory only moves once all of this
+    run's code is waiting, and is back before any of it goes on.
+    """
+    lease = _code_cwd_owner.get()
+    state = _code_cwd_states.get(asyncio.get_running_loop())
+    if lease is None or not lease["active"] or state is None:
+        yield
+        return
+    lease["parked"] += 1
+    unwinding = False
+    try:
+        yield
+    except asyncio.CancelledError:
+        unwinding = True
+        raise
+    finally:
+        lease["parked"] -= 1
+        if not unwinding and lease["active"] and not lease["held"]:
+            await _take_cwd(state, lease)
+
+
+class _CwdLender:
+    """Tells the working directory's holders when a run's thread has nothing to do, and has it back before it goes on."""
+
+    def __init__(self, state: dict, lease: dict, loop, should_stop):
+        self._state, self._lease, self._loop, self._should_stop = state, lease, loop, should_stop
+
+    def asleep(self) -> None:
+        self._lease["asleep"] = True
+
+    def awake(self) -> None:
+        lease = self._lease
+        with _cwd_handover:
+            lease["asleep"] = False
+            if lease["held"] or not lease["active"]:
+                return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                _take_cwd(self._state, lease, should_stop=self._should_stop), self._loop).result()
+        except CodeRunStopped:
+            pass  # its code only unwinds from here
 
 
 def _disabled_image_show(self, *args, **kwargs):
@@ -4023,7 +4106,8 @@ async def run_code_in_sandbox(
             # with their source, and images it saves record theirs.
             from .source_tags import tracking
             with tracking(workspace_dir) as sdk._source_tracking:
-                worker = CodeWorker(fn)
+                worker = CodeWorker(fn, lender=_CwdLender(
+                    _cwd_state(), _code_cwd_owner.get(), asyncio.get_running_loop(), _stop_while_waiting))
             task = worker.start()
             interrupted = False
             try:

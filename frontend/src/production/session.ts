@@ -2,9 +2,9 @@
 // survives the editor being built again: the chat view mounts a new stage
 // across a width breakpoint, and a saved version moves the stage to new media.
 // Keyed by the video's asset, so every version of it shares one session.
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 import { emptyHistory, type History } from './history'
-import type { Edits, Timeline } from './types'
+import type { Edits, Timeline, TimelineItem } from './types'
 
 export interface EditorSession {
   t: number
@@ -25,9 +25,14 @@ export interface EditorSession {
   draftMedia: number | null
   /** The offer to take a flat video apart was turned down. */
   flatSeen: boolean
+  /** The parts last copied, as they were then. */
+  copied: TimelineItem[]
   /** A version just saved, with the timeline it was saved from: on screen while its own loads. */
   handoff: { media: number; timeline: Timeline } | null
 }
+
+/** A video is being edited on screen: nothing else opens over its timeline by itself. */
+export const videoEditorOnScreen = ref(false)
 
 const sessions = new Map<string, EditorSession>()
 
@@ -38,7 +43,7 @@ export function sessionKey(assetId: number | null | undefined, mediaId: number):
 export function sessionFor(key: string): EditorSession {
   let s = sessions.get(key)
   if (!s) {
-    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, flatSeen: false, handoff: null }) as EditorSession
+    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, flatSeen: false, copied: [], handoff: null }) as EditorSession
     sessions.set(key, s)
   }
   return s
