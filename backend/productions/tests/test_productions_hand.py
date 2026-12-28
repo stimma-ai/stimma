@@ -392,7 +392,7 @@ async def test_a_video_saved_under_older_rules_keeps_them():
     edits = {"overrides": {"a": {"out_delta": -1.0, "trim_take": "a1"}}, "takes": {"a": "a2"}}
     old, new = await run(edits, rules=1), await run(edits)
     assert (old["rules"], items(old)["a"]["duration"]) == (1, 2.0) and any("set aside" in w for w in old["warnings"])
-    assert (new["rules"], items(new)["a"]["duration"]) == (4, 1.0)
+    assert (new["rules"], items(new)["a"]["duration"]) == (5, 1.0)
 
 
 async def test_words_never_show_through_each_other_at_a_dissolve():
@@ -845,6 +845,9 @@ async def test_a_picture_on_top_is_added_placed_and_timed_by_hand():
     seen = items(await run({"overrides": {"pip": ov}}, zoomed))["pip"]
     moved = items(await run({"overrides": {"pip": {**ov, "place": {"x": 0.5, "y": 0.5, "w": 0.25}}}}, zoomed))["pip"]
     assert moved["crop"] == seen["crop"] and moved["box"]["w"] == 320 and moved["box"]["h"] == pytest.approx(320 * seen["box"]["h"] / seen["box"]["w"], abs=0.1)
+    # Nor are two that wait for each other.
+    ring = {"added": {i: {"kind": "layer", "slot": "logo", "over": o} for i, o in (("x", "y"), ("y", "x"))}}
+    assert "x" not in items(await run(ring, program(body), slots=slots))
     # A field that is not a shot's is no reason to wait for it forever.
     odd = {"added": {"x": {"kind": "shot", "slot": "a", "after": "a", "through": True}}}
     assert "x" in items(await run(odd, program(body), slots=slots))

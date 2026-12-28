@@ -488,6 +488,12 @@ export function planRoll(out: TimelineItem, into: TimelineItem, dt: number, fps:
 /** A picture on top of the shots. */
 export const isLayer = (item: TimelineItem | null | undefined): item is VisualItem & { track: 'V2' } => item?.track === 'V2'
 
+/** Whether a picture on top was put over the whole frame. */
+export const isWholeFrame = (item: TimelineItem | null | undefined) => {
+  const place = item?.ov?.place as unknown
+  return !!place && typeof place === 'object' && 'full' in place
+}
+
 /** Where what is seen of a picture on top is, in output pixels; it may reach past the frame. */
 export const layerRect = (item: VisualItem): Rect | null => item.box || item.area || null
 

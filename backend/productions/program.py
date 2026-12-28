@@ -95,7 +95,8 @@ _KIND_NAMES = {
 #      wrapped words are spread evenly over their lines
 #   4  a shot that ends at a set time keeps that end when its speed is changed, and shows more or less of its clip;
 #      one that makes up for a longer shot before it keeps half a second instead of being squeezed to a flash
-RULES = 4
+#   5  a see-through picture on top stays see-through while it wipes in
+RULES = 5
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
 # The hand edit of the video as a whole, kept beside the knobs: seconds it fades to black at its end.
@@ -914,14 +915,19 @@ class Production:
         area = {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)} if box is None \
             else self._in_frame(_box(box, f"'{id}' box"))
         framing = self._framing(id, ov, applies, fit, edited)
+        hand = ov.get("frame") if isinstance(ov.get("frame"), dict) else {}
+        whole = crop == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
+        faces = self._rules >= 3 and take.focus and whole
+        if faces and framing["mode"] == "fill":
+            self._keep_faces(take, area, framing, hand)
         if "place" in applies and ov.get("place") is not None:
             try:
                 area, crop, framing = self._placed(id, ov["place"], crop, take, area, framing)
                 edited.append("place")
+                if faces and ov["place"] == {"full": True}:
+                    self._keep_faces(take, area, framing, {})
             except (AttributeError, ProgramError):
                 self._warnings.append(f"'{id}': where it was placed by hand is not valid and was set aside")
-        if self._rules >= 3 and take.focus and framing["mode"] == "fill" and crop == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}:
-            self._keep_faces(take, area, framing, ov.get("frame") if isinstance(ov.get("frame"), dict) else {})
         out_box, out_crop, picture = self._place_picture(crop, take, area, framing)
         d.update(crop=out_crop, box=out_box, area={k: _r(area[k], 2) for k in ("x", "y", "w", "h")},
                  frame=framing, source_crop=dict(crop), picture=picture)
@@ -1588,7 +1594,7 @@ class Production:
                         items[id] = self._decl[-1]
                         items[id]["added"] = True
             if len(later) == len(waiting):
-                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card", "layer")]
+                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card") or (a.get("kind") == "layer" and a.get("through") is True)]
             waiting = later
 
     def _add_one(self, id, a, items):

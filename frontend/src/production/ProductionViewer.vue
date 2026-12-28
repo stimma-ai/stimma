@@ -17,7 +17,9 @@
         data-testid="production-text-outline"
       />
       <!-- A picture on top: dragged to its place, and by a corner to its size. -->
-      <div v-if="layerBox" class="pointer-events-none absolute outline outline-1 outline-selection" :style="layerBox" data-testid="production-layer-outline">
+      <div v-if="layerBox" class="pointer-events-none absolute outline outline-1 outline-selection" :style="layerBox" data-testid="production-layer-outline" />
+      <!-- Its corners, in reach where it goes past the frame. -->
+      <div v-if="layerSeen" class="pointer-events-none absolute" :style="layerSeen">
         <span
           v-for="c in CORNERS"
           :key="c.id"
@@ -46,7 +48,7 @@ import { useMediaApi } from '../composables/useMediaApi'
 import { Player } from './player'
 import { textImageUrl } from './api'
 import { useEditor } from './useProductionEditor'
-import { clamp, isLayer, layerRect, rowsOf } from './timeline'
+import { clamp, isLayer, isWholeFrame, layerRect, rowsOf } from './timeline'
 import { setOverride } from './edits'
 import type { Rect, TextItem, TimelineItem, VisualItem } from './types'
 
@@ -152,20 +154,31 @@ const CORNERS = [
 const layerAt = ref<Rect | null>(null)
 const onNow = (it: TimelineItem) => editor.state.t >= it.start && editor.state.t < it.start + it.duration
 /** Over the whole frame there is nothing to take hold of, unless it is what is selected. */
-const isFull = (it: VisualItem) => !!it.ov?.place && 'full' in it.ov.place
 const covers = (r: Rect) => !!doc.value && r.x <= 1 && r.y <= 1 && r.x + r.w >= doc.value.width - 1 && r.y + r.h >= doc.value.height - 1
 const selectedLayer = computed(() => {
   const it = selected.value
   const rect = isLayer(it) ? layerRect(it) : null
-  return isLayer(it) && rect && !isFull(it) ? { item: it, rect } : null
+  return isLayer(it) && rect && !isWholeFrame(it) ? { item: it, rect } : null
 })
 const layerBox = computed(() => {
   const d = doc.value
   const s = selectedLayer.value
   if (!s || !d || !onNow(s.item)) return null
-  const r = layerAt.value || s.rect
-  return { left: `${(r.x / d.width) * 100}%`, top: `${(r.y / d.height) * 100}%`, width: `${(r.w / d.width) * 100}%`, height: `${(r.h / d.height) * 100}%` }
+  return percent(layerAt.value || s.rect)
 })
+/** The part of it that is in the frame. */
+const layerSeen = computed(() => {
+  const d = doc.value
+  const r = layerBox.value && (layerAt.value || selectedLayer.value!.rect)
+  if (!d || !r) return null
+  const x = clamp(r.x, 0, d.width)
+  const y = clamp(r.y, 0, d.height)
+  return percent({ x, y, w: clamp(r.x + r.w, 0, d.width) - x, h: clamp(r.y + r.h, 0, d.height) - y })
+})
+function percent(r: Rect) {
+  const d = doc.value!
+  return { left: `${(r.x / d.width) * 100}%`, top: `${(r.y / d.height) * 100}%`, width: `${(r.w / d.width) * 100}%`, height: `${(r.h / d.height) * 100}%` }
+}
 /** The picture on top under the pointer: the selected one first, else the topmost. */
 function layerUnder(e: PointerEvent): { item: VisualItem; rect: Rect } | null {
   const d = doc.value
@@ -175,7 +188,7 @@ function layerUnder(e: PointerEvent): { item: VisualItem; rect: Rect } | null {
   const fy = ((e.clientY - r.top) / r.height) * d.height
   const under = rowsOf(d).overlay.flatMap(item => {
     const rect = layerRect(item)
-    return rect && onNow(item) && !isFull(item) && (item.id === selected.value?.id || !covers(rect)) && fx >= rect.x && fx <= rect.x + rect.w && fy >= rect.y && fy <= rect.y + rect.h ? [{ item, rect }] : []
+    return rect && onNow(item) && !isWholeFrame(item) && (item.id === selected.value?.id || !covers(rect)) && fx >= rect.x && fx <= rect.x + rect.w && fy >= rect.y && fy <= rect.y + rect.h ? [{ item, rect }] : []
   })
   return under.find(u => u.item.id === selected.value?.id) || under[under.length - 1] || null
 }

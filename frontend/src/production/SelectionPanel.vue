@@ -193,7 +193,7 @@ import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import type { Adjust, Edits, Framing, Move, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, layerRect, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
+  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, isWholeFrame, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, layerRect, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
@@ -421,9 +421,8 @@ const layer = computed(() => (isLayer(it.value) ? it.value : null))
 /** Its width in the frame; none while it fills all of it. */
 const layerWidth = computed(() => {
   const i = layer.value
-  const place = i?.ov?.place
   const r = i && layerRect(i)
-  return r && state.timeline && !(place && 'full' in place) ? round2((r.w / state.timeline.width) * 100) : null
+  return r && state.timeline && !isWholeFrame(i) ? round2((r.w / state.timeline.width) * 100) : null
 })
 function setPlace(where: typeof PLACES[number]['value']) {
   if (layer.value && state.timeline) setKey('place', where === 'full' ? { full: true } : cornerPlace(state.timeline, layer.value, where))

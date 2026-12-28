@@ -165,6 +165,12 @@ export function splitAtCuts(doc: Timeline, item: VisualItem, cuts: readonly numb
     for (let i = 0; i < at.length; i++) {
       const to = at[i + 1] ?? item.src_out
       const { spec, ov } = sameShot(doc, item, at[i], to, (to - at[i]) / (item.speed || 1))
+      if (item.move) {
+        // Each goes on moving where the one before it left off.
+        const [m0, m1] = item.move.span || [0, 1]
+        const by = (t: number) => round4(m0 + (m1 - m0) * Math.min(1, (t - item.src_in) / ((item.speed || 1) * item.duration)))
+        ov.move = { ...item.move, span: [by(at[i]), i === at.length - 1 ? m1 : by(to)] }
+      }
       const held = i === at.length - 1 && freeze ? { freeze, trim_take: item.take } : {}
       if (i === 0 && last) next = { ...next, overrides: Object.fromEntries(Object.entries(next.overrides).filter(([k]) => k !== first.id)) }
       next = withItem(next, id, { ...spec, after, piece_of: after }, { ...ov, ...held })

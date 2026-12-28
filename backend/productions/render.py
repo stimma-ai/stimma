@@ -318,7 +318,7 @@ def _picture_stream(g: _Graph, item: dict, path: Path, *, full_frame: bool, back
     if full_frame:
         vx, vw, vh = 0, W, H
     kind, tdur, offset = fx
-    stream = _alpha_fx(g, stream, kind, tdur, offset, vx, vw, vh, D, keep_alpha=not full_frame and g.rules >= 4)
+    stream = _alpha_fx(g, stream, kind, tdur, offset, vx, vw, vh, D, keep_alpha=not full_frame and g.rules >= 5)
     # After the transition: a wipe's mask replaces alpha, opacity scales whatever alpha is left.
     opacity = float(item.get("opacity", 1.0))
     if opacity < 1.0 - EPS:
