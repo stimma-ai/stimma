@@ -169,6 +169,7 @@ The schemas the model sees come from `agent/v2/tools/` through `get_tools_schema
 | **agent_capabilities**, **delegate_task**, **task_status**, **task_cancel** | Choose a model, start a persistent child chat, check progress and stop an assignment. |
 | **chat_launch**, **chat_list**, **chat_read**, **chat_send**, **chat_wait**, **chat_transfer** | Start independent chats, work with peers and explicitly fork or hand back context. |
 | **bash**, **browse_web** | Shell commands (permission-gated) and the web. |
+| **mcp** | Tools on the MCP servers the user connected (see [MCP servers the agent can use](MCP_CLIENT.md)). |
 
 Several results are presented in a contact sheet (`stimma.contact_sheets`), not one panel at a time.
 

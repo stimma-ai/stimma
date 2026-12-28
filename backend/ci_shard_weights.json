@@ -24,6 +24,7 @@
   "agent/tests/test_code_execution.py": 11.3,
   "tests/test_headless_runtime.py": 11.2,
   "tests/test_ai_connection_programs.py": 11.1,
+  "tests/test_mcp_client.py": 20.0,
   "tests/test_mcp_server.py": 11.1,
   "tests/test_assets_api.py": 10.6,
   "tests/test_home_recents.py": 9.9,

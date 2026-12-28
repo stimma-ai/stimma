@@ -31,7 +31,7 @@ from .permissions import get_permission_decision, check_permission_for_call, che
 from .prompts import get_system_prompt
 from .tools.bash import get_shell_runtime_name
 from .tools_registry import get_tools_schema, get_tool, get_all_tools, tool_arguments_error
-from agent_runtime.tool_calls import normalize_tool_arguments
+from agent_runtime.tool_calls import bind_tool_arguments, normalize_tool_arguments
 from .tools.notepad import format_notepad_for_prompt
 from .workspace import get_project_workspace, get_workspace_dir
 
@@ -716,6 +716,10 @@ def _enrich_tool_args(fn_name: str, fn_arguments: str) -> str:
         if display:
             args["_display_name"] = display
 
+    if fn_name == "mcp":
+        from mcp_client.service import display
+        args.update(display(args))
+
     if fn_name == "run_code" and isinstance(args.get("label"), str):
         label = args["label"].strip()
         if label:
@@ -999,6 +1003,8 @@ def _build_tool_prompt(fn_name: str, kwargs: dict) -> str:
             params = kwargs.get("inputs") if isinstance(kwargs.get("inputs"), dict) else {}
         prompt = str(params.get("prompt", ""))[:80]
         return f"Generate with {tool_id}: {prompt}" if prompt else f"Generate with {tool_id}"
+    elif fn_name == "mcp":
+        return f"Use {kwargs.get('tool', '')} on {kwargs.get('server', '')}"
     return f"Use tool: {fn_name}"
 
 
@@ -1744,6 +1750,7 @@ async def _run_agentic_loop_inner(
             if not args_error:
                 # Checked, shown and run as the tool reads them.
                 fn_arguments = normalize_tool_arguments(fn_name, fn_arguments)
+                fn_arguments = await bind_tool_arguments(fn_name, fn_arguments, chat, session)
 
             # Permission check (the first one was already approved, but
             # remaining calls in the same batch might need prompting too)
@@ -2083,6 +2090,7 @@ async def _run_agentic_loop_inner(
                 if not args_error:
                     # Checked, shown and run as the tool reads them.
                     fn_arguments = normalize_tool_arguments(fn_name, fn_arguments)
+                    fn_arguments = await bind_tool_arguments(fn_name, fn_arguments, chat, session)
 
                 # Permission check before execution
                 if (resp.finish_reason != FinishReason.LENGTH and not args_error
@@ -2470,6 +2478,10 @@ async def resume_after_hitl(
             await apply_stp_permission(stp_tool_id, scope, response.approved, chat)
         else:
             await apply_permission(pending["tool_name"], scope, response.approved, chat)
+    elif pending["tool_name"] == "mcp":
+        from mcp_client.service import apply_permission as apply_mcp_permission
+        await apply_mcp_permission(session, chat, _parse_tool_args(pending.get("fn_arguments")), scope,
+                                   response.approved)
     else:
         await apply_permission(pending["tool_name"], scope, response.approved, chat)
     await session.commit()

@@ -541,6 +541,41 @@ async def test_gated_bash_refuses_its_sibling_and_runs_exactly_the_approved_call
     assert Path(get_workspace_dir(local_chat, None)).exists()
 
 
+async def test_an_mcp_tool_runs_once_approved_and_always_allow_is_saved(client, test_app, db_session, local_chat,
+                                                                        events, fake, monkeypatch):
+    from mcp_client import service
+    from mcp_client.routes import router
+    from tests.helpers.mcp_servers import http_server
+
+    test_app.include_router(router)
+    monkeypatch.setattr(service.SecretTokenStore, "_store", lambda self: None)
+    monkeypatch.setattr(service.SecretTokenStore, "_fallback", lambda self: None)
+    with http_server() as push:
+        added = await client.post("/api/mcp/servers", json={
+            "name": "Phone", "connection": {"transport": "http", "url": push.url, "token": push.token}})
+        assert added.status_code == 200, added.text
+        call = {"action": "call", "server": "Phone", "tool": "send", "arguments": {"text": "Done"}}
+        fake.script(Reply(tool_calls=[ToolCall("mcp", call)]))
+        await send(client, local_chat, "message my phone when you finish")
+        await events.wait(lambda: bool(events.created(local_chat, "hitl_request")))
+        assert "send(text: string" in json.dumps(fake.main_requests()[-1].body), "the chat wasn't told about the tool"
+        assert push.calls == []
+
+        fake.clear_script()
+        fake.script(Reply(tool_calls=[ToolCall("mcp", {**call, "arguments": {"text": "Again"}})]),
+                    Reply(text="Both sent."))
+        request = events.created(local_chat, "hitl_request")[-1]
+        response = await client.post(f"/api/chats/{local_chat}/human-response",
+                                     json={"approved": True, "scope": "always", "request_item_id": request["id"]})
+        assert response.status_code == 200, response.text
+        await events.wait(lambda: "Both sent." in replies(events, local_chat), 60)
+        assert push.calls == [("send", {"text": "Done"}), ("send", {"text": "Again"})]
+        assert len(events.created(local_chat, "hitl_request")) == 1
+        [server] = (await client.get("/api/mcp/servers")).json()["servers"]
+        assert server["tools"][0]["mode"] == "allow"
+        await client.delete(f"/api/mcp/servers/{server['id']}")
+
+
 async def test_deny_ends_the_run(client, db_session, local_chat, events, fake):
     fake.script(Reply(tool_calls=[ToolCall("bash", {"command": "uname -s", "purpose": "x"})]))
     await send(client, local_chat, "check")

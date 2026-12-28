@@ -74,3 +74,18 @@ test('long approvals reveal the actions above the composer and keep the full pro
   await card.getByText('Always allow ComfyUI').click()
   await expect(card).toContainText('Allowed all ComfyUI tools')
 })
+
+test('a call to an MCP tool shows its server and inputs, and Allow covers that call only', async t => {
+  const card = await open(t, {
+    _v2_tool_name: 'mcp', _display_name: 'send_push', _provider_name: 'Stimma Cloud', action: 'call',
+    server: 'Stimma Cloud', tool: 'send_push', arguments: { text: 'Your batch is done' },
+  })
+  await expect(card.getByText('send_push', { exact: true })).toBeVisible()
+  await expect(card.getByText('"text": "Your batch is done"')).toBeVisible()
+  // A server can be named anything; it never gets Stimma Cloud's look.
+  await expect(card.getByText('MCP server · Stimma Cloud')).toBeVisible()
+  await expect(card.locator('.stimma-cloud-text')).toHaveCount(0)
+  if (process.env.SHOT) await card.page().screenshot({ path: process.env.SHOT })
+  await card.getByRole('button', { name: 'Allow', exact: true }).click()
+  assert.equal(await card.page().evaluate(() => window.lastResponse.scope), 'once')
+})

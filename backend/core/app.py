@@ -1646,6 +1646,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.exception("error shutting down thumbnail executor")
 
+    # Stop the MCP servers started as commands
+    try:
+        from mcp_client.connection import close_all
+        await asyncio.wait_for(close_all(), timeout=8.0)
+    except asyncio.TimeoutError:
+        log.warning("stopping MCP servers timed out")
+    except Exception:
+        log.exception("error stopping MCP servers")
+
     # Stop JSON-RPC provider manager (stops health monitoring and restart tasks)
     try:
         from providers.jsonrpc_manager import get_jsonrpc_manager

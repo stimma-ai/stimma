@@ -36,7 +36,8 @@ def managed(chat) -> bool:
 
 
 def hidden(chat) -> frozenset:
-    return frozenset() if managed(chat) else TOOLS
+    # An outside agent's chat doesn't get the user's own MCP servers either.
+    return frozenset() if managed(chat) else TOOLS | {"mcp"}
 
 
 def _db():

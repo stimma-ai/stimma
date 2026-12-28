@@ -34,6 +34,10 @@ async def body(session, chat, workspace_dir: str, model_slug: Optional[str],
     identity = build_model_identity_reminder(model_slug)
     if identity:
         parts.append(identity)
+    from mcp_client.service import reminder as mcp_reminder
+    connected = await mcp_reminder(session, chat)
+    if connected:
+        parts.append(connected)
     if chat.flow_id is not None:
         edits = build_user_program_edit_reminder(chat.flow_id)
         if edits:

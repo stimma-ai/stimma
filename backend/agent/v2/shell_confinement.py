@@ -35,6 +35,11 @@ _LINUX_METHODS = ("namespace", "landlock")
 # the server supervisor's token.
 _SECRET_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|COOKIE)(_[A-Z0-9]+)?$")
 
+
+def looks_secret(name: str) -> bool:
+    """Whether a variable or header with this name usually holds a credential."""
+    return bool(_SECRET_NAME.search(name.upper().replace("-", "_")))
+
 PRIVATE_NOTE = (
     "Note: Stimma's own files (accounts, settings, its database, other chats) are off limits "
     "to commands. Work in the workspace, and use the library tools for library media."
@@ -54,7 +59,7 @@ def program_environment() -> dict[str, str]:
     """The backend's environment without Stimma's settings or anything secret."""
     return {
         name: value for name, value in os.environ.items()
-        if not name.upper().startswith("STIMMA_") and not _SECRET_NAME.search(name.upper())
+        if not name.upper().startswith("STIMMA_") and not looks_secret(name)
     }
 
 

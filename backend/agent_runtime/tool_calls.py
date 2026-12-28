@@ -55,6 +55,9 @@ def normalize_tool_args(fn_name: str, args: dict) -> dict:
     if fn_name == "call_tool" and isinstance(args, dict):
         from agent.v2.tools.call_tool import normalize_call_tool_args
         return normalize_call_tool_args(args)
+    if fn_name == "mcp" and isinstance(args, dict):
+        from mcp_client.service import normalize_args
+        return normalize_args(args)
     if isinstance(args, dict):
         return _path_argument(fn_name, args)
     return args
@@ -98,6 +101,14 @@ def normalize_tool_arguments(fn_name: str, raw_arguments: Optional[str]) -> Opti
     return raw_arguments if normalized == parsed else json.dumps(normalized)
 
 
+async def bind_tool_arguments(fn_name: str, raw_arguments: Optional[str], chat, session: AsyncSession) -> Optional[str]:
+    """A model's call, tied to what it refers to now (``mcp_client.service.bind``). Before its permission check."""
+    if fn_name != "mcp":
+        return raw_arguments
+    from mcp_client.service import bind
+    return json.dumps(await bind(session, chat, parse_tool_args(raw_arguments)))
+
+
 def serialize_tool_result(fn_name: str, result_str: str) -> str:
     if isinstance(result_str, str) and result_str.startswith("Error"):
         return json.dumps({
@@ -137,6 +148,9 @@ async def needs_permission(
     from agent.v2.permissions import check_permission_for_call, check_stp_permission, get_permission_decision
 
     fn_arguments = normalize_tool_arguments(fn_name, fn_arguments)
+    if fn_name == "mcp":
+        from mcp_client.service import needs_permission as mcp_needs_permission
+        return await mcp_needs_permission(session, chat, parse_tool_args(fn_arguments))
     if fn_name == "bash" and await get_permission_decision("bash", chat, session) == "ask":
         from agent.v2.workspace_commands import can_run_in_workspace
         args = parse_tool_args(fn_arguments)

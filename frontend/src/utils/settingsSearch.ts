@@ -13,7 +13,7 @@ const entries: Array<[string, string, Array<[string, string, string?]>]> = [
   ['markers', 'Markers', [['Markers', 'tags labels colors icons auto mark']]],
   ['wildcards', 'Prompt variables', [['Wildcards', 'random prompt variables substitutions', 'prompt-wildcards'], ['Segments', 'fixed prompt text blocks substitutions', 'prompt-segments']]],
   ['agent', 'Agent', [['Models', 'agent model reasoning'], ['Default instructions', 'system prompt instructions'], ['Memory', 'remember memories'], ['Tool permissions', 'permissions approval tools']]],
-  ['mcp', 'MCP', [['MCP', 'model context protocol integrations clients'], ['Direct connections', 'remote computers connections']]],
+  ['mcp', 'MCP', [['MCP', 'model context protocol integrations clients'], ['Direct connections', 'remote computers connections'], ['Let Stimma use other tools', 'mcp servers tools connect add token command agent notifications']]],
   ['account', 'Stimma account', [['Stimma account', 'sign in login credits balance subscription billing cloud shared links shares revoke', 'stimma-account']]],
   ['server', 'Stimma server', [['Stimma server', 'devices pairing remote headless connection'], ['Enable server', 'enable server network access']]],
   ['tools', 'Generation tools', [['Generation tools', 'providers comfyui draw things local tools connection']]],

@@ -226,7 +226,7 @@ async def _delegate_needs_permission(
 
 
 # Calls that can need permission. With no chat to ask in, they are not run.
-_MAY_NEED_PERMISSION = {"bash", "call_tool"}
+_MAY_NEED_PERMISSION = {"bash", "call_tool", "mcp"}
 NO_CHAT_TO_ASK_TEXT = "Error: This call needs the user's permission, and there is no chat to ask in, so it was not run."
 
 
@@ -583,6 +583,8 @@ async def _run_delegate_loop_inner(
                 if chat is None:
                     refused = NO_CHAT_TO_ASK_TEXT if fn_name in _MAY_NEED_PERMISSION else None
                 else:
+                    from agent_runtime.tool_calls import bind_tool_arguments
+                    fn_arguments = await bind_tool_arguments(fn_name, fn_arguments, chat, session)
                     needs = await _delegate_needs_permission(fn_name, fn_arguments, chat, session, workspace_dir)
             if needs:
                 remaining_tools = tool_calls_data[i + 1:]
