@@ -22,6 +22,8 @@ the two test files at the end, and undoing each line below.
 - `src/components/SlideshowMode.vue` — `videoEditHost`, the video branch in `handleEditImage`, and the Edit row in the phone's More sheet — Edit on a video opens the video editor.
 - `src/components/media/MediaContextMenu.vue` — `videoEditHost`, the video branch in `handleEditImage`, `canMakeVideo`, `handleMakeVideo` and its menu row — Edit on a video, and "Make a video" from several clips.
 - `src/components/chat/MediaSelectionBar.vue`, `src/components/sheets/ContactSheetViewer.vue` — `videoPicks`, `makeVideo` and their button — "Make a video" from clips picked in a chat or on a contact sheet.
+- `src/components/generation/MediaPickerPopover.vue` — the `multiple` and `usedIds` props, `picked`, `hovered`, `playing`, `addPicked`, `onDouble` and the `pick-many` event — several clips at once, numbered, with their lengths and a preview.
+- `src/components/sheets/ContactSheetViewer.vue`, `src/components/sheets/useContactSheet.ts` — `likedVideo`, "Make a video" and "Select N liked" in the review bar, `liked` and `select` — a video from the clips that were liked. Selecting the liked ones is worth keeping without the feature.
 - `src/components/generation/MediaPickerPopover.vue` — the `nearby` prop, `showNearby`, `tabUntouched` and their tab — "This chat" as a first tab when adding clips.
 - `src/utils/stateRegistry.ts` — declares `video_editor_panel` — whether the properties panel stays open.
 - `src/views/ChatView.vue` — `provideVideoEditHost(...)` — a video edited from this chat opens in its own side panel, and its clips are offered when adding.
@@ -31,5 +33,6 @@ the two test files at the end, and undoing each line below.
 - `src/composables/useFlowReferences.ts` — `'shot'` added to `FlowRefKind`, its "Video item" header label both ways, and in the parse pattern — references to items of a video reach the agent and come back as chips.
 - `src/views/ChatView.vue` — imports `ProductionRefTray` — the composer's reference chips in a plain chat.
 - `src/views/ChatView.vue` — `<ProductionRefTray>` as the fallback of the `context-header` slot — a plain chat shows the chips; a flow's chat keeps its own tray.
+- `src/views/ChatView.vue` — `transcriptLoaded` around `applyStageIntent()` — a chat opened to edit a video shows that one, not its newest. Not part of the feature; keep it.
 - `src/views/ChatView.vue` — `referVideoItem` and `@refer-item="referVideoItem"` on `ArtifactStage` — puts the referred item, and a ready request about it, into the next message.
 - `tests/productionStage.browser.test.mjs`, `tests/fixtures/productionStage.ts` — new files: the editor's browser test and its fixture — kept where the repo's browser tests and fixtures live.

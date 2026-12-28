@@ -16,6 +16,7 @@ ordinary media and every version is an ordinary mp4, so nothing is stranded.
 - `backend/agent_runtime/context_block.py` (`body`) — appends `await video_reminder(session, chat, artifact_context)` — tells the agent about `stimma.video` while the switch is on; it is `""` (dropped) when off.
 - `backend/agent/v2/service.py` (`_run_agentic_loop_inner`) — the same reminder for the older agent loop, added only when non-empty.
 - `backend/routes/chats.py` — imports `productions.chats as video_chats`; `and not await video_chats.keep(session, chat)` in the two scoped-chat guards (`_get_live_chat_or_404`, `create_chat_item`) — a chat opened only to edit a video becomes an ordinary one with its first message; `video_chats.FALLBACK_NAME` in `is_auto_generated_name` lets that message name it. Such unused chats are rows with `scope_kind = "video_edit"`; the scoped-chat sweep ends them.
+- `backend/agent/v2/tools/show.py` — `given_title(...)` where an artifact without a title gets one — a video shown without a title has the one it was saved under.
 - `backend/main.py` — `include_router(productions.routes.router)` — serves `/api/productions`.
 - `backend/pyproject.toml` — adds `productions/tests` to `testpaths` — local runs and CI shards collect the feature's tests.
 
