@@ -37,8 +37,8 @@ PROGRAM = textwrap.dedent('''\
 ''')
 
 
-async def run(edits=None, src=PROGRAM, rules=None):
-    return await run_program(program_source=src, slots=SLOTS, edits=edits, rules=rules)
+async def run(edits=None, src=PROGRAM, rules=None, slots=SLOTS):
+    return await run_program(program_source=src, slots=slots, edits=edits, rules=rules)
 
 
 def items(tl):
@@ -692,3 +692,23 @@ async def test_a_line_added_by_hand_goes_where_its_shot_goes():
     # Its shot taken out, the line is still heard, where that shot was.
     assert await starts(**over(b={"hidden": True})) == (5.0, 1.0)
     assert items(await run(edits, program(body)))["line"]["label"] == "Music"
+
+
+async def test_shots_end_on_the_beats_of_the_music():
+    slots = {**SLOTS, "m": {"kind": "audio", "takes": [{**SLOTS["m"]["takes"][0], "rhythm": {"bpm": 120.0, "beats": [0.5 * n + 0.21 for n in range(40)]}}]}}
+    body = """
+        beats = p.beats("m", at=0)
+        p.shot("a", "a", until=beats[4])
+        p.shot("b", "b", until=beats[8], transition=("dissolve", 0.25))
+        p.card("end", until=beats[10])
+        p.music("music", "m")
+    """
+    tl = items(await run({}, program(body), slots=slots))
+    ends = [round(tl[i]["start"] + tl[i]["duration"], 3) for i in ("a", "b", "end")]
+    assert ends == [pytest.approx(t, abs=0.022) for t in (2.21, 4.21, 5.21)]
+    # A shot trimmed by hand: the ones after it still end on theirs.
+    tl = items(await run({"overrides": {"a": {"out_delta": -0.7, "trim_take": "a1"}}}, program(body), slots=slots))
+    assert tl["b"]["start"] + tl["b"]["duration"] == pytest.approx(4.21, abs=0.022)
+    # Music without a beat put in instead leaves a video, with a word about it.
+    plain = await run({}, program(body))
+    assert items(plain)["a"]["duration"] == 2.0 and any("no steady beat" in w for w in plain["warnings"])

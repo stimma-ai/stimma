@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
-import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import { beatTimes, canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
 
 const clip = (over: Partial<VisualItem> = {}): VisualItem => ({
@@ -252,4 +252,9 @@ test('a spoken line is captioned while it is said', () => {
   const e = change(emptyEdits())
   assert.deepEqual([e.added?.[ids[0]].text, e.added?.[ids[0]].over], ['Meet Oakley, the speaker', 'b'])
   assert.deepEqual([e.overrides[ids[0]].in_delta, e.overrides[ids[0]].out_delta], [0.5, -1.5])
+})
+
+test('the beats of the music are known in the time of the video', () => {
+  const d = doc([clip()], [{ ...music, start: 1, src_in: 0.5, src_out: 4.5, duration: 4 }])
+  assert.deepEqual(beatTimes(d, { 9: [0.25, 1, 2, 5] }), [1.5, 2.5])
 })

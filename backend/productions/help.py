@@ -196,7 +196,8 @@ Knobs (the person can turn these; the value is their setting, else the default)
 Facts about the clips
   p.take(slot) -> the slot's chosen take: .id, .kind ("clip", "still" or
       "audio"), .duration (None for a still), .lufs, .heard (from, to), .width, .height, .fps,
-      .has_audio, .marks (name -> seconds) and .mark(name)
+      .has_audio, .bpm (music with a steady beat), .marks (name -> seconds)
+      and .mark(name)
   p.now   where the main track currently ends
   p.last  the last item on the main track
   p.fit(crop, take, area, max_scale=None) / p.fill(crop, take, area)
@@ -204,7 +205,7 @@ Facts about the clips
       area ({"x", "y", "w", "h"})
 
 The main track (one item after another)
-  p.shot(id, slot, *, src=None, last=None, dur=None, hold=False, crop=None,
+  p.shot(id, slot, *, src=None, last=None, until=None, dur=None, hold=False, crop=None,
          box=None, fit="fill", transition=None, level=None, volume_db=0.0,
          mute=False, label=None)
       src=(a, b) is the part of the take to use (default: all of it).
@@ -212,6 +213,7 @@ The main track (one item after another)
       long as that voice. A longer clip is cut, a shorter one plays a little
       slower and then holds its last frame. Use it whenever a shot has to fit
       something; there is no need to compare lengths yourself.
+      until= is the same, given as the time in the video at which it ends.
       level= is how loud its own sound should be (see Sound).
       dur retimes that part to exactly this length (default: its own length).
       hold=True shows the frame at src[0] for dur. A still needs dur.
@@ -279,6 +281,15 @@ Sound
       the recording is too short, faded out at the end, and brought down to
       under while a p.audio line is heard. quiet_over= are shots in which
       somebody speaks. One call does all of it.
+  p.beats(slot, *, at=0.0)
+      the times in the video of the beats of that music, laid with
+      p.music(id, slot, at=at). look says whether music has a steady beat. To
+      cut on the beat, end each shot on one: every second beat is quick, every
+      fourth calm. Never measure beats yourself or trust the tempo asked for.
+        beats = p.beats("music")
+        for n, slot in enumerate(["run", "jump", "glow"], 1):
+            p.shot(slot, slot, until=beats[4 * n])
+        p.music("music", "music")
 
 What check says about sound
   check and save say how loud each part comes out and when a voice is heard. A

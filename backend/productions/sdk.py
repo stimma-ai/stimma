@@ -24,6 +24,7 @@ from database import MediaItem
 
 from agent.v2.code_runtime import MediaRecord, ToolResult
 from productions import bundle as B
+from productions.beats import find_beats
 
 _TIMEOUT_CHECK = 5.0
 
@@ -528,6 +529,8 @@ class StimmaVideoAPI:
                 if sound and sound.get("lufs") is not None:
                     sound = {**sound, "loudest": probe.loudest_second(await probe.sound_peaks(source))}
                 if facts.get("kind") == "audio":
+                    if not B.spoken_words(item):
+                        facts = {**facts, "rhythm": await find_beats(source)}
                     return facts, sound, None
                 duration = float(facts.get("duration") or 0.0)
                 if facts.get("kind") == "clip" and duration:
@@ -555,6 +558,8 @@ class StimmaVideoAPI:
                     if sound and sound.get("lufs") is not None and facts.get("duration") and (
                             sound["from"] > 0.1 or sound["to"] < facts["duration"] - 0.1):
                         said.append(f"heard {_num(sound['from'])}-{_num(sound['to'])} s")
+                    if facts.get("rhythm"):
+                        said.append(f"{facts['rhythm']['bpm']:g} beats a minute, the first at {facts['rhythm']['beats'][0]:.2f} s")
                     if facts["kind"] == "clip" and sound and sound.get("loudest") is not None:
                         said.append(f"loudest at {sound['loudest']:.1f} s")
                 file = item.original_filename or ""

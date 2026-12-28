@@ -40,6 +40,12 @@ export async function fetchPeaks(mediaId: number): Promise<Float32Array | null> 
   return bytes.length ? Float32Array.from(bytes, v => v / 255) : null
 }
 
+/** When the beats of a piece of music are, in seconds of the recording; empty without a steady beat. */
+export async function fetchBeats(mediaId: number): Promise<number[]> {
+  const { data } = await axios.get(`${base()}/media/${mediaId}/beats`)
+  return Array.isArray(data?.beats) ? data.beats.map(Number) : []
+}
+
 /** Media made in the same chats as this video's clips, newest first. */
 export async function fetchNearby(mediaId: number): Promise<number[]> {
   const { data } = await axios.get(`${base()}/media/${mediaId}/nearby`)

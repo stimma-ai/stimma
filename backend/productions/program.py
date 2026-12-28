@@ -256,6 +256,10 @@ class Take:
         self.marks = dict(data.get("marks") or {})
         self.media_id = data.get("media_id")
         self.media_hash = data.get("media_hash")
+        # Beats a minute and the time of each in the recording, for music with a steady beat.
+        rhythm = data.get("rhythm") if isinstance(data.get("rhythm"), dict) else {}
+        self.bpm = _maybe_float(rhythm.get("bpm"))
+        self.beats = [float(t) for t in rhythm.get("beats") or []]
         # The words of a voice that was made from words; None for anything else.
         self.said = data.get("said") if isinstance(data.get("said"), str) else None
         # The middle of the faces in it, as fractions of the picture; None when there are none.
@@ -628,6 +632,34 @@ class Production:
             return last.duration + VOICE_AIR
         return _num(last, f"'{id}' last", minimum=0.05, maximum=3600.0)
 
+    def _until(self, id, until, transition, ov):
+        """Seconds the next item lasts so that it ends at the time `until`, however long what comes before it is."""
+        end = _num(until, f"'{id}' until", minimum=0.0)
+        start = self._cursor / self._F
+        by_hand = isinstance(ov.get("transition"), dict)
+        tr = _transition(ov["transition"] if by_hand else transition, f"'{id}' transition")
+        if self._cursor and tr["kind"] in ("dissolve", "wipe"):
+            start -= tr["duration"]
+        if end - start < 0.2:
+            self._warnings.append(f"'{id}' would have to end at {end:g}s but starts at {_r(start, 2):g}s, so it is shown for a moment only")
+        return _bmax(0.2, end - start)
+
+    def beats(self, slot, *, at=0.0):
+        """The times in the video of the beats of music laid with p.music(id, slot, at=at)."""
+        take = self.take(slot)
+        first = take.heard[0] if take.heard else 0.0
+        at = _num(at, "p.beats at", minimum=0.0)
+        times = [at + t - first for t in take.beats if t >= first - 0.02]
+        step = 60.0 / take.bpm if take.bpm else 0.5
+        if not times:
+            # Other music may be put in by hand: the cuts stay about where they are then.
+            self._warnings.append(f"take '{take.id}' of slot '{slot}' has no steady beat, so p.beats counts one every {step:g}s")
+            times = [at]
+        # On past the end of the recording, so that shorter music does not run out of them.
+        while len(times) < 2000:
+            times.append(times[-1] + step)
+        return [_r(t) for t in times]
+
     def _lasting(self, id, slot, src, last):
         """(src, dur, hold after): the part of a clip, its length and the held end that make it `last` seconds.
 
@@ -910,10 +942,14 @@ class Production:
         return self._last_main
 
     def shot(self, id, slot, *, src=None, dur=None, hold=False, crop=None, box=None, fit="fill",
-             transition=None, volume_db=0.0, mute=False, label=None, last=None, level=None):
+             transition=None, volume_db=0.0, mute=False, label=None, last=None, level=None, until=None):
         """The next item on the main track. It starts where the previous one ends."""
         line = _caller_line()
         ov = self._claim(id, line)
+        if until is not None:
+            if last is not None:
+                raise ProgramError(f"'{id}': give either until= or last=")
+            last = self._until(id, until, transition, ov)
         rest = 0.0
         if last is not None:
             if dur is not None or hold:
@@ -925,10 +961,12 @@ class Production:
         self._sound(d, ov, self._gain(id, self.take(slot), level, volume_db), mute, d["_role"])
         return self._place_main(d, transition, ov, label)
 
-    def card(self, id, *, dur=None, last=None, color="#000000", transition=None, label=None):
+    def card(self, id, *, dur=None, last=None, color="#000000", transition=None, label=None, until=None):
         """A main-track item that is a solid color."""
         line = _caller_line()
         ov = self._claim(id, line)
+        if until is not None and last is None:
+            last = self._until(id, until, transition, ov)
         if (dur is None) == (last is None):
             raise ProgramError(f"'{id}' needs dur= (seconds on screen) or last= (a voice it lasts for)")
         if dur is None:
@@ -1742,7 +1780,8 @@ class Production:
 
 def _is_dark(color):
     r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
-    return 0.299 * r + 0.587 * g + 0.114 * b < 110
+    # Black, navy, dark brown; a strong red or blue is a color, and stands out in a dark shadow.
+    return 0.299 * r + 0.587 * g + 0.114 * b < 70 and max(r, g, b) < 160
 
 
 def _dips(spoken, down):

@@ -194,6 +194,10 @@
               <svg v-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/50' : 'text-accent/60'" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
                 <path :d="wave(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" />
               </svg>
+              <!-- Its beats, for cuts to land on. -->
+              <svg v-if="beatMarks(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/80' : 'text-content/50'" :viewBox="`0 0 ${beatMarks(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-beats>
+                <path :d="beatMarks(it)!.d" stroke="currentColor" stroke-width="1" fill="none" vector-effect="non-scaling-stroke" />
+              </svg>
               <!-- How far down it goes, where: under a voice, for one. -->
               <svg v-if="levelLine(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on' : 'text-content'" :viewBox="`0 0 ${levelLine(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-level>
                 <path :d="levelLine(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" vector-effect="non-scaling-stroke" />
@@ -263,11 +267,11 @@ import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, packRows, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
+  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveTo, packRows, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
   isBed, sourceTime, transitionOf, type Layout, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
-import { fetchPeaks, framesUrl } from './api'
+import { fetchBeats, fetchPeaks, framesUrl } from './api'
 import { Player } from './player'
 import { useEditor } from './useProductionEditor'
 
@@ -547,8 +551,8 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
   const update = (clientX: number) => {
     const dx = clientX + el.scrollLeft - x0
     let dt = dx / pps.value
-    // Once it moves, the edge snaps to the playhead within a few pixels.
-    if (Math.abs(dx) >= 1 && Math.abs(edge0 + dt - state.t) * pps.value < SNAP_PX) dt = state.t - edge0
+    // Once it moves, the edge snaps to the playhead within a few pixels, and an end to the beats of the music.
+    if (Math.abs(dx) >= 1) dt = snapped(edge0 + dt, side === 'end' ? [state.t, ...beatStops.value] : [state.t]) - edge0
     const plan = planTrim(it, side, dt, doc.fps)
     drag.value = { kind: 'trim', id, side, plan, layout: previewLayout(doc, { durations: { [id]: plan.duration } }) }
     showEdge(it, side, plan)
@@ -574,6 +578,11 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
     const f = 1 / doc.fps
     editor.seek(side === 'end' ? Math.max(at.start, at.start + at.duration - f) : at.start)
   })
+}
+
+/** `t`, or the first of `stops` close to it on the strip. The playhead comes first; beats catch where they are far enough apart. */
+function snapped(t: number, stops: readonly number[]) {
+  return stops.find(s => Math.abs(t - s) * pps.value < SNAP_PX) ?? t
 }
 
 /** While an edge is dragged, the picture shows the frame at it. */
@@ -639,7 +648,7 @@ function onSlideDown(e: PointerEvent, it: TimelineItem, side: Side | null = null
     if (!drag.value) editor.select(it.id)
     let dt = dx / pps.value
     // Its ends catch on the playhead and on the cuts.
-    const stops = [state.t, ...cutPoints(doc)]
+    const stops = [state.t, ...cutPoints(doc), ...(it.kind === 'text' || !isBed(it as AudioItem) ? beatStops.value : [])]
     for (const edge of edges) {
       const near = stops.find(s => Math.abs(edge + dt - s) * pps.value < SNAP_PX)
       if (near != null) { dt = near - edge; break }
@@ -903,6 +912,29 @@ function wave(it: TimelineItem): { w: number; d: string } | null {
     parts.push(`M${px} ${14 - h}V${14 + h}`)
   }
   return { w, d: parts.join('') }
+}
+
+// The beats of the music, by recording; asked for once each.
+const beats = shallowRef<Record<number, number[]>>({})
+watch(() => rows.value.audio.filter(isBed).map(a => a.media_id).join(), () => {
+  for (const a of rows.value.audio) {
+    if (!isBed(a) || a.media_id in beats.value) continue
+    const id = a.media_id
+    beats.value = { ...beats.value, [id]: [] }
+    fetchBeats(id).then(v => { beats.value = { ...beats.value, [id]: v } }).catch(() => { /* It plays without. */ })
+  }
+}, { immediate: true })
+/** Where an edge can catch: not when the beats lie so close that there would be no place between them. */
+const beatStops = computed(() => {
+  const all = beatTimes(state.timeline, beats.value)
+  return all.length > 1 && (all[all.length - 1] - all[0]) / (all.length - 1) * pps.value > SNAP_PX * 2.5 ? all : []
+})
+function beatMarks(it: TimelineItem): { w: number; d: string } | null {
+  const own = it.kind === 'audio' ? beats.value[it.media_id] : null
+  if (!own || own.length < 2 || it.kind !== 'audio' || (own[1] - own[0]) * pps.value < 6) return null
+  const at = place(it)
+  const d = own.filter(t => t >= it.src_in && t <= it.src_in + at.duration).map(t => `M${((t - it.src_in) * pps.value).toFixed(1)} 28V21`).join('')
+  return d ? { w: Math.max(1, Math.round(at.duration * pps.value)), d } : null
 }
 
 /** The line of a sound's level along it, when it changes: at the top at full, near the bottom at 24 dB down. */

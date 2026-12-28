@@ -433,6 +433,7 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
                       session: AsyncSession | None = None) -> dict[str, Any]:
     """A stored take for ``media``, probing its file for length, size, rate and sound."""
     from productions import probe
+    from productions.beats import find_beats
 
     path = Path(media.file_path)
     try:
@@ -441,6 +442,8 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
         raise ValueError(f"Media {media.id} could not be read as a clip, still or sound: {exc}") from exc
     # How loud it is, so a program can ask for a level instead of working out a gain.
     sound = await probe.sound_facts(path, facts.get("duration")) if facts.get("has_audio") else None
+    said = spoken_words(media)
+    rhythm = await find_beats(path) if facts.get("kind") == "audio" and not said else None
     focus = await faces_center(session, int(media.id)) if facts.get("kind") in ("clip", "still") else None
     clean_marks: dict[str, float] = {}
     if isinstance(marks, dict):
@@ -459,7 +462,8 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
         "fps": facts.get("fps"),
         "has_audio": bool(facts.get("has_audio")),
         "marks": clean_marks,
-        **({"said": said} if (said := spoken_words(media)) else {}),
+        **({"said": said} if said else {}),
+        **({"rhythm": rhythm} if rhythm else {}),
         **({"focus": focus} if focus else {}),
         **({"sound": {k: sound[k] for k in ("lufs", "from", "to")}} if sound and sound.get("lufs") is not None else {}),
     }

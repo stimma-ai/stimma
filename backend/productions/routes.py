@@ -208,6 +208,17 @@ async def sound_outline(media_id: int, session: AsyncSession = Depends(get_db_se
                     headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
+@router.get("/media/{media_id}/beats")
+async def beats(media_id: int, session: AsyncSession = Depends(get_db_session)):
+    """When the beats of a piece of music are heard, in seconds of the recording; none without a steady beat."""
+    from productions.beats import find_beats
+
+    media = await session.get(MediaItem, media_id)
+    if media is None or media.deleted_at is not None or not media.file_path or not Path(media.file_path).is_file():
+        raise HTTPException(status_code=404, detail="Not a sound")
+    return await find_beats(Path(media.file_path)) or {"bpm": None, "beats": []}
+
+
 @router.get("/media/{media_id}/program")
 async def program_source(media_id: int, session: AsyncSession = Depends(get_db_session)):
     stored = await _bundle(session, media_id)

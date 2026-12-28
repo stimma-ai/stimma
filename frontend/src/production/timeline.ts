@@ -178,6 +178,12 @@ export function cutPoints(doc: Timeline | null | undefined): number[] {
   return [...points].sort((a, b) => a - b)
 }
 
+/** The beats of the music, in seconds of the video, from the beats in each recording. */
+export function beatTimes(doc: Timeline | null | undefined, beats: Readonly<Record<number, readonly number[]>>): number[] {
+  return rowsOf(doc).audio.flatMap(a => (beats[a.media_id] || [])
+    .filter(t => t >= a.src_in - 1e-6 && t <= a.src_out + 1e-6).map(t => a.start + t - a.src_in)).sort((a, b) => a - b)
+}
+
 /** The next cut after t (dir 1) or before it (dir -1), past half a frame either way. */
 export function nextCut(doc: Timeline | null | undefined, t: number, dir: 1 | -1): number {
   const half = 0.5 / (doc?.fps || 24)
