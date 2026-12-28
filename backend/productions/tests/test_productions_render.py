@@ -375,9 +375,10 @@ async def test_a_see_through_picture_stays_so_while_it_wipes_in(media, tmp_path)
     slots = {**SLOTS, "clear": {"kind": "still", "takes": [_take("c", 9, duration=None, width=100, height=100, fps=None, has_audio=False)]}}
     src = (f'@production(width={W}, height={H}, fps={FPS})\ndef build(p):\n    p.shot("a", "red", src=(0, 1))\n'
            '    b = p.shot("b", "blue", src=(0, 2), transition=("wipe", 1))\n    p.layer("logo", "clear", over=b)\n')
-    tl = await run_program(program_source=src, slots=slots)
-    out = tmp_path / "wipe.mp4"
-    await render_timeline(tl, media_paths={**_paths(media), 9: media / "clear.png"}, text_dir=tmp_path, out_path=out)
-    f = _frames(out)
-    n = round(tl["tracks"][2]["items"][1]["start"] * FPS) if tl["tracks"][2]["id"] == "V1" else 0
-    assert near(px(f, n + 12, 110, 90), (0, 0, 255)) and near(px(f, n + 30, 160, 90), (0, 0, 255))
+    # In a video saved before, too, when it was put there or moved by hand since.
+    for rules, edits in ((None, {}), (4, {"overrides": {"logo": {"place": {"x": 0.5, "y": 0.5, "w": 0.5}}}})):
+        tl = await run_program(program_source=src, slots=slots, edits=edits, rules=rules)
+        out = tmp_path / "wipe.mp4"
+        await render_timeline(tl, media_paths={**_paths(media), 9: media / "clear.png"}, text_dir=tmp_path, out_path=out)
+        f = _frames(out)
+        assert near(px(f, 12, 110, 90), (0, 0, 255)) and near(px(f, 30, 160, 90), (0, 0, 255))
