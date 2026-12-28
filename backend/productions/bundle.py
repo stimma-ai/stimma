@@ -547,7 +547,7 @@ async def with_hand_clips(session: AsyncSession, slots: dict[str, Any], edits: d
                     _facts_cache.clear()
                 _facts_cache[key] = facts
             number = next_take_number(slot["takes"])
-            slot["takes"].append({**copy.deepcopy(facts), "id": f"t{number}", "label": f"Take {number}"})
+            slot["takes"].append({**copy.deepcopy(facts), "id": f"t{number}", "label": f"Take {number}", "by_hand": True})
             have.add(media_id)
         if slot["takes"]:
             slot.setdefault("kind", slot["takes"][0]["kind"])

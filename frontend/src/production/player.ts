@@ -301,7 +301,7 @@ export class Player {
     const gen = this.gen
     for (const a of this.audio) {
       const end = a.start + a.duration
-      if (this.time >= end - 0.02) continue
+      if (a.mute || this.time >= end - 0.02) continue
       const buf = await this.buffer(a.media_id)
       if (gen !== this.gen || !this.playing || !this.ctx || !this.master) return
       if (!buf) continue

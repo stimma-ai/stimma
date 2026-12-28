@@ -8,9 +8,15 @@
         <ArrowUturnRightIcon class="h-icon-nav w-icon-nav" />
       </IconButton>
       <span class="mx-1.5 h-4 w-px bg-edge-subtle" />
-      <Button variant="ghost" size="sm" class="gap-1.5" title="Cut what is selected in two at the playhead (S)" :disabled="editor.splitAt.value == null" data-testid="production-split" @click="editor.split()">
+      <Button variant="ghost" size="sm" class="gap-1.5" :title="editor.splitAt.value == null ? 'Move the playhead into a shot or a sound to split it' : 'Cut what is selected in two at the playhead (S)'" :disabled="editor.splitAt.value == null" data-testid="production-split" @click="editor.split()">
         <ScissorsIcon class="h-icon-inline w-icon-inline" /><span :class="narrow ? 'sr-only' : ''">Split</span>
       </Button>
+      <template v-if="!narrow && editor.selectedItems.value.length < 2">
+        <component :is="wide ? Button : IconButton" v-for="t in tools" :key="t.id" :variant="wide ? 'ghost' : undefined" :size="wide ? 'sm' : undefined" class="gap-1.5" :title="t.title" :aria-label="t.label" :disabled="t.disabled" :data-tool="t.id" @click="t.run($event)">
+          <component :is="t.icon" class="h-icon-inline w-icon-inline" /><span v-if="wide">{{ t.label }}</span>
+        </component>
+        <span class="mx-1.5 h-4 w-px bg-edge-subtle" />
+      </template>
       <Button variant="ghost" size="sm" class="gap-1.5" title="Add clips, words or sound" data-testid="production-add" @click.stop="emit('add', $event.currentTarget as HTMLElement)">
         <PlusIcon class="h-icon-inline w-icon-inline" /><span :class="narrow ? 'sr-only' : ''">Add</span>
       </Button>
@@ -30,12 +36,28 @@
 
 <script setup lang="ts">
 // The tools under the strip, away from the play controls: undo and redo of hand edits, split, add, and zoom.
-import { ArrowUturnLeftIcon, ArrowUturnRightIcon, MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon, PlusIcon, ScissorsIcon } from '@heroicons/vue/24/outline'
+import { computed } from 'vue'
+import { ArrowPathRoundedSquareIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, Square2StackIcon, MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon, PlusIcon, ScissorsIcon } from '@heroicons/vue/24/outline'
 import Button from '../components/ui/Button.vue'
 import IconButton from '../components/ui/IconButton.vue'
+import { TrimEndIcon, TrimStartIcon } from './trimIcons'
+import { isLayer, swapLabel } from './timeline'
 import { useEditor } from './useProductionEditor'
 
-defineProps<{ canZoomIn: boolean; canZoomOut: boolean; narrow?: boolean }>()
-const emit = defineEmits<{ add: [at: HTMLElement]; zoom: [ratio: number]; fit: [] }>()
+defineProps<{ canZoomIn: boolean; canZoomOut: boolean; narrow?: boolean; /** Room for names beside the glyphs. */ wide?: boolean }>()
+const emit = defineEmits<{ add: [at: HTMLElement]; zoom: [ratio: number]; fit: []; swap: [at: HTMLElement] }>()
 const editor = useEditor()
+/** What is done most to the kind of part that is selected; the rest is in its menu. */
+const tools = computed(() => {
+  const it = editor.selectedItem.value
+  if (!it) return []
+  const off = !editor.trimmable.value
+  const where = off ? 'Move the playhead into it to trim it there' : null
+  return [
+    { id: 'trim-start', label: 'Trim start', icon: TrimStartIcon, title: where || 'Cut off what is before the playhead (Q)', disabled: off, run: () => editor.trimToPlayhead('start') },
+    { id: 'trim-end', label: 'Trim end', icon: TrimEndIcon, title: where || 'Cut off what is after the playhead (W)', disabled: off, run: () => editor.trimToPlayhead('end') },
+    ...(isLayer(it) ? [] : [{ id: 'duplicate', label: 'Duplicate', icon: Square2StackIcon, title: 'Duplicate (Ctrl D)', disabled: false, run: () => editor.duplicate(it.id) }]),
+    ...('slot' in it ? [{ id: 'swap', label: 'Swap', icon: ArrowPathRoundedSquareIcon, title: swapLabel(it), disabled: false, run: (e: MouseEvent) => emit('swap', e.currentTarget as HTMLElement) }] : []),
+  ]
+})
 </script>

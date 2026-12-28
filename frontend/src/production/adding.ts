@@ -310,7 +310,10 @@ function lookOf(like: TextItem, basePx: number, now: { look: string; color: stri
 
 /** The other words of the same kind in the video that look unlike these. */
 export function unlikeTexts(doc: Timeline | null | undefined, like: TextItem): TextItem[] {
-  return (rowsOf(doc).text as TextItem[]).filter(t => t.id !== like.id && (t.style || 'caption') === (like.style || 'caption') && Object.keys(toLook(t, like)).length > 0)
+  // Words on a card are its title, not a caption of what is seen.
+  const cards = new Set(rowsOf(doc).main.filter(m => m.kind === 'card').map(m => m.id))
+  const onCard = (t: TextItem) => !!t.over?.length && t.over.every(id => cards.has(id))
+  return (rowsOf(doc).text as TextItem[]).filter(t => t.id !== like.id && onCard(t) === onCard(like) && (t.style || 'caption') === (like.style || 'caption') && Object.keys(toLook(t, like)).length > 0)
 }
 function toLook(t: TextItem, like: TextItem): Override {
   const size = t.size || 1

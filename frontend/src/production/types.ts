@@ -204,6 +204,7 @@ export interface TextItem extends ItemBase {
 }
 
 export interface AudioItem extends ItemBase {
+  mute?: boolean
   kind: 'audio'
   slot: string
   take: string

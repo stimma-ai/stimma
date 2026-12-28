@@ -555,6 +555,8 @@ export function createProductionEditor(opts: EditorOptions) {
   async function settleSound(it: AudioItem) {
     const group = `add:${it.id}`
     // A line or an effect belongs to what is seen with it; music doesn't.
+    // Music starts with the video, wherever it was put in.
+    if (isBed(it) && it.start > 0 && it.start < (state.timeline?.duration || 0)) edit(e => setOverride(e, it.id, 'shift', -it.start), { group })
     const on = isBed(it) ? null : adding.shotFor(state.timeline, it.start, !isSpoken(it))
     if (on) edit(e => setOverride(e, it.id, 'on', on), { group })
     if ((it.media_duration || 0) > it.src_out + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, it.duration / 3)), { group })

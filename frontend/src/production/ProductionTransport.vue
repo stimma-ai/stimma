@@ -23,14 +23,14 @@
         <svg viewBox="0 0 24 24" fill="currentColor" class="h-6 w-6" aria-hidden="true"><path d="M5 5.5a1 1 0 0 1 2 0v13a1 1 0 0 1-2 0zM19 6.6v10.8a1 1 0 0 1-1.53.85L9 12.85a1 1 0 0 1 0-1.7l8.47-5.4A1 1 0 0 1 19 6.6z" /></svg>
       </IconButton>
       <IconButton v-if="!narrow" class="!h-10 !w-10 !text-content coarse:!h-11 coarse:!w-11" title="Previous shot (↑)" aria-label="Previous shot" :disabled="!state.timeline" @click="editor.jumpCut(-1)">
-        <BackwardIcon class="h-6 w-6" />
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" class="h-6 w-6" aria-hidden="true"><path d="M7.5 6v12M16.5 6l-6 6 6 6" /></svg>
       </IconButton>
       <IconButton class="!h-11 !w-11 !rounded-full !bg-overlay-strong !text-content hover:!bg-surface-active" :title="state.playing ? 'Pause (Space)' : 'Play (Space)'" :aria-label="state.playing ? 'Pause' : 'Play'" :disabled="!state.timeline" @click="editor.togglePlayback()">
         <PauseIcon v-if="state.playing" class="h-6 w-6" />
         <PlayIcon v-else class="h-6 w-6" />
       </IconButton>
       <IconButton v-if="!narrow" class="!h-10 !w-10 !text-content coarse:!h-11 coarse:!w-11" title="Next shot (↓)" aria-label="Next shot" :disabled="!state.timeline" @click="editor.jumpCut(1)">
-        <ForwardIcon class="h-6 w-6" />
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" class="h-6 w-6" aria-hidden="true"><path d="M16.5 6v12M7.5 6l6 6-6 6" /></svg>
       </IconButton>
       <IconButton class="!h-10 !w-10 !text-content coarse:!h-11 coarse:!w-11" title="Go to the end (End)" aria-label="Go to the end" :disabled="!state.timeline" @click="editor.goTo(Infinity)">
         <svg viewBox="0 0 24 24" fill="currentColor" class="h-6 w-6" aria-hidden="true"><path d="M17 5.5a1 1 0 0 1 2 0v13a1 1 0 0 1-2 0zM5 6.6v10.8a1 1 0 0 0 1.53.85L15 12.85a1 1 0 0 0 0-1.7L6.53 5.75A1 1 0 0 0 5 6.6z" /></svg>
@@ -54,7 +54,7 @@
 // The clock reads to the hundredth. The ruler is the scrubber.
 // The keys for all of these live with the editor (see ProductionStage).
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { BackwardIcon, ForwardIcon, PlayIcon, PauseIcon } from '@heroicons/vue/24/solid'
+import { PlayIcon, PauseIcon } from '@heroicons/vue/24/solid'
 import {
   ArrowPathRoundedSquareIcon, SpeakerWaveIcon, SpeakerXMarkIcon,
 } from '@heroicons/vue/24/outline'

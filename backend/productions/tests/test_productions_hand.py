@@ -854,3 +854,20 @@ async def test_a_picture_on_top_is_added_placed_and_timed_by_hand():
     # Its shot taken out, it goes too.
     gone = await run({"added": {"top": {"kind": "layer", "slot": "logo", "over": "b"}}, "overrides": {"b": {"hidden": True}}}, program(body), slots=slots)
     assert "top" not in items(gone)
+
+
+async def test_a_track_is_silent_a_card_has_another_color_and_a_swapped_shot_no_old_name():
+    slots = {**SLOTS, "a": {"kind": "clip", "takes": [*SLOTS["a"]["takes"], {**take("t3", 77), "by_hand": True}]}}
+    body = """
+        p.shot("sack", "a", src=(0, 2), label="Sack race")
+        p.card("end", dur=2, color="#000000")
+        p.audio("line", "b", at=0.5, src=(0, 1))
+        p.music("bed", "m")
+    """
+    edits = {"takes": {"a": "t3"}, "overrides": {"line": {"mute": True}, "end": {"color": "#ffe14d"}}}
+    tl = await run(edits, program(body), slots=slots)
+    it = items(tl)
+    assert (it["sack"]["label"], it["end"]["color"], it["line"]["mute"]) == ("Shot 1", "#FFE14D", True)
+    # Nothing is heard there, so the music does not go down for it.
+    assert not any(p["db"] < 0 for p in it["bed"]["envelope"])
+    assert items(await run({}, program(body), slots=slots))["sack"]["label"] == "Sack race"

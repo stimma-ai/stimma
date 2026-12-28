@@ -105,8 +105,13 @@ const values = computed(() => {
   if (i.kind === 'text') out.push(props.narrow
     ? { group: 'text', label: 'Words', value: i.text.replace(/\s+/g, ' '), changed: ['text', 'look', 'size', 'fade', 'position'].some(n => changed.has(n)) }
     : { group: 'text', label: 'Look', value: LOOKS[i.look || 'shadow'], changed: ['look', 'size', 'fade', 'position'].some(n => changed.has(n)) }, { group: 'text', label: 'Length', value: formatSeconds(i.duration), changed: changed.has('start') || changed.has('end') })
+  const sound: typeof out = []
+  if (i.kind === 'audio') sound.push({ group: 'sound', label: 'Volume', value: i.mute ? 'Muted' : formatDb(i.gain_db || 0), changed: changed.has('volume') || changed.has('fade') })
+  else if (i.kind === 'clip' && i.has_audio && !i.hold) sound.push({ group: 'sound', label: 'Volume', value: i.mute ? 'Muted' : formatDb(i.volume_db || 0), changed: changed.has('volume') || changed.has('mute') })
+  if (at < 0) out.push(...sound)
   if (at >= 0) {
     out.push({ group: 'timing', label: 'Length', value: formatSeconds(i.duration), changed: ['start', 'end', 'length'].some(n => changed.has(n)) })
+    out.push(...sound)
     if (at > 0 || many.value) out.push({ group: 'transition', label: 'Transition', value: KINDS[transitionOf(editor.selectedItems.value.find(t => t.id !== main[0]?.id) || i).kind], changed: changed.has('transition') })
     if (i.kind === 'clip' && !isFixedLength(i)) out.push({ group: 'timing', label: 'Speed', value: `${Math.round((i.speed || 1) * 100) / 100}×`, changed: changed.has('speed') })
   }
@@ -117,8 +122,6 @@ const values = computed(() => {
     out.push({ group: 'picture', label: 'Framing', value: `${f.mode === 'fit' ? 'Fit' : 'Fill'}${zoom > 1 ? ` ${Math.round(zoom * 100) / 100}×` : ''}`, changed: changed.has('framing') || changed.has('move') })
   }
   if (i.kind === 'clip' || i.kind === 'still') out.push({ group: 'color', label: 'Color', value: i.adjust ? 'Adjusted' : 'As is', changed: changed.has('color') })
-  if (i.kind === 'audio') out.push({ group: 'sound', label: 'Volume', value: formatDb(i.gain_db || 0), changed: changed.has('volume') || changed.has('fade') })
-  else if (i.kind === 'clip' && i.has_audio && !i.hold) out.push({ group: 'sound', label: 'Volume', value: i.mute ? 'Muted' : formatDb(i.volume_db || 0), changed: changed.has('volume') || changed.has('mute') })
   return out
 })
 

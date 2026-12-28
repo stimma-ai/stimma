@@ -1,7 +1,8 @@
 <template>
   <MediaPickerPopover
     v-if="request"
-    :accept="request.accept"
+    :accept="request.accept === 'still' ? 'image' : request.accept"
+    :allow-video-frames="request.accept !== 'still'"
     :anchor-el="request.at"
     :show-drop-hint="false"
     :nearby="nearby"
@@ -46,8 +47,8 @@ const nearby = {
   },
 }
 
-type Accept = 'image' | 'video' | 'audio'
-const FILES: Record<Accept, string> = { image: 'video/*,image/*', video: 'video/*', audio: 'audio/*,video/*' }
+type Accept = 'image' | 'video' | 'audio' | 'still'
+const FILES: Record<Accept, string> = { image: 'video/*,image/*', video: 'video/*', audio: 'audio/*,video/*', still: 'image/*' }
 const request = ref<{ accept: Accept; at: HTMLElement | null; done: (mediaIds: number[]) => void; one?: boolean } | null>(null)
 const fileRef = ref<HTMLInputElement | null>(null)
 
@@ -78,7 +79,7 @@ async function onFiles(event: Event) {
   } catch (error) { reportActionError("Couldn't upload the file.", error) }
 }
 
-/** `image` also takes videos: everything that can be a shot. */
+/** `image` also takes videos: everything that can be a shot. `still` takes pictures only. */
 function open(accept: Accept, at: HTMLElement | null, onPick: (mediaIds: number[]) => void, one = false) {
   request.value = { accept, at, done: onPick, one }
 }

@@ -83,6 +83,9 @@
           <div v-if="!only" :class="HEAD">Timing</div>
           <ClipWindow v-if="!many && isClip && (it as VisualItem).media_duration" :item="it as VisualItem" class="pb-1.5" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="minLength" :max="maxLength" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end') || hasChange('length')" @update="setLength" @reset="undo('start', 'end', 'length')" />
+          <InspectorRow v-if="it.kind === 'card'" label="Color" :changed="hasChange('look')" @reset="undo('look')">
+            <input type="color" class="h-7 w-12 cursor-pointer rounded-md border border-edge-strong bg-transparent p-0.5 coarse:h-11" aria-label="Color" :value="it.color.toLowerCase()" @input="setCardColor(($event.target as HTMLInputElement).value)">
+          </InspectorRow>
           <InspectorRow v-if="isClip" label="Speed" ratio :value="speed" :min="0.25" :max="4" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('speed')" @update="setSpeed" @reset="undoSpeed" />
           <div v-if="frozenFor > 0" class="text-xs text-content-tertiary">Last frame held for <span class="font-mono tabular-nums">{{ formatSeconds(frozenFor) }}</span></div>
         </div>
@@ -156,7 +159,7 @@
         <div v-if="shows('sound') && hasSound" data-testid="production-sound">
           <div :class="HEAD">Sound</div>
           <InspectorRow label="Volume" :value="volume" :min="-40" :max="12" :step="0.5" :format="formatDb" :disabled="muted" :changed="hasChange('volume')" @update="setVolume" @reset="undo('volume')" />
-          <InspectorRow v-if="it.kind !== 'audio'" label="Mute" :changed="hasChange('mute')" @reset="undo('mute')">
+          <InspectorRow label="Mute" :changed="hasChange('mute')" @reset="undo('mute')">
             <Toggle :model-value="muted" label="Mute" @update:model-value="setMute" />
           </InspectorRow>
           <template v-if="it.kind === 'audio'">
@@ -166,7 +169,7 @@
             <InspectorRow v-if="speechBeside" label="Lower under speech" :changed="hasKey('duck')" data-testid="production-duck" @reset="undoChange(['duck'])">
               <Toggle :model-value="ducked" label="Lower under speech" @update:model-value="setKey('duck', $event ? -12 : 0)" />
             </InspectorRow>
-            <Button v-if="!many && repeatsToEnd(state.timeline, it)" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-repeat" @click="editor.repeatToEnd(it.id)">Repeat to the end of the video</Button>
+            <Button v-if="!many && !isSpoken(it) && repeatsToEnd(state.timeline, it)" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-repeat" @click="editor.repeatToEnd(it.id)">Repeat to the end of the video</Button>
           </template>
         </div>
       </div>
@@ -191,6 +194,7 @@ import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
+import { tabOf, type PanelTab } from './panelTabs'
 import type { Adjust, Edits, Framing, Move, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
   MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, isWholeFrame, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, layerRect, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
@@ -204,10 +208,12 @@ const props = defineProps<{
   title?: string | null
   /** Just one group, without the name: what a value in the bar opens. */
   only?: PanelGroup | null
+  /** The tab of the panel this is. */
+  tab?: PanelTab
   /** The words are typed elsewhere. */
   noWords?: boolean
 }>()
-const shows = (group: PanelGroup) => !props.only || props.only === group
+const shows = (group: PanelGroup) => (props.only ? props.only === group : !props.tab || tabOf(editor.selectedItem.value, group) === props.tab)
 const emit = defineEmits<{
   refer: [reference: ReturnType<typeof referenceFor> & { ask?: string }]
   menu: [at: { x: number; y: number; id: string }]
@@ -270,7 +276,7 @@ const hasClipSound = (i: TimelineItem) => i.kind === 'clip' && !!i.has_audio && 
 const FITS: Partial<Record<OverrideKey, (i: TimelineItem) => boolean>> = {
   speed: i => i.kind === 'clip' && !i.hold,
   volume_db: hasClipSound,
-  mute: hasClipSound,
+  mute: i => i.kind === 'audio' || hasClipSound(i),
 }
 const round2 = (v: number) => Math.round(v * 100) / 100
 const formatTimes = (v: number) => `${round2(v)}×`
@@ -334,7 +340,7 @@ const volume = computed(() => {
   if (!i) return 0
   return i.kind === 'audio' ? i.gain_db || 0 : (i.kind === 'clip' ? i.volume_db || 0 : 0)
 })
-const muted = computed(() => it.value?.kind === 'clip' && !!it.value.mute)
+const muted = computed(() => (it.value?.kind === 'clip' || it.value?.kind === 'audio') && !!it.value.mute)
 /** The music goes down while somebody speaks: set by hand, or made that way. */
 const ducked = computed(() => it.value?.kind === 'audio' && (it.value.ov?.duck != null ? it.value.ov.duck < 0 : it.value.envelope.some(p => p.db < -1)))
 /** Something to go down for: a long sound with shorter ones, or shots with sound, beside it. */
@@ -469,6 +475,9 @@ function setVolume(db: number) {
   setKey(i.kind === 'audio' ? 'gain_db' : 'volume_db', round2(db))
 }
 
+function setCardColor(color: string) {
+  editAll((e, i) => setOverride(e, i.id, 'color', color.toUpperCase()), { group: 'color', fits: i => i.kind === 'card' })
+}
 function setMute(value: boolean) {
   setKey('mute', value)
 }
