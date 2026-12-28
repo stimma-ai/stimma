@@ -40,7 +40,7 @@ IMAGE_PREPARATION_KEYS = (
 )
 
 EXECUTION_ONLY_KEYS = frozenset({
-    *IMAGE_PREPARATION_KEYS, "_disconnect_retries", "_media_sidecars", "_elements", "auto_marker_ids",
+    *IMAGE_PREPARATION_KEYS, "_requires_prompt", "_disconnect_retries", "_media_sidecars", "_elements", "auto_marker_ids",
 })
 
 BATCH_KEYS = (

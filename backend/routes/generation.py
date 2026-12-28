@@ -3572,6 +3572,16 @@ async def retry_generation_job(job_id: int, session: AsyncSession = Depends(get_
     params['_run_id'] = new_run_id()
     params['_is_retry'] = True
 
+    from generation_queue import get_generation_queue
+    from prompt_rewrite import ExecutionPrompts, rules_for
+    profile_id = get_current_profile()
+    rules = rules_for(profile_id)
+    schema = await _get_tool_parameter_schema(job.tool_id, session) if rules and job.tool_id else None
+    try:
+        params, prompts = ExecutionPrompts.prepare(rules, params, schema)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     params_match = (
         GenerationJob.parameters.is_(None)
         if original_parameters is None
@@ -3622,13 +3632,13 @@ async def retry_generation_job(job_id: int, session: AsyncSession = Depends(get_
         )
 
     reset_for_retry(job_id)
-    await session.commit()
+    queue = get_generation_queue()
+    await queue.commit_submission(session, profile_id, job, prompts)
     session.expire_all()
     job = (
         await session.execute(select(GenerationJob).where(GenerationJob.id == job_id))
     ).scalar_one()
-    from generation_queue import get_generation_queue
-    get_generation_queue().wake_workers()
+    queue.wake_workers()
 
     # Broadcast job queued event
     await ws_manager.broadcast('generation_job_queued', {

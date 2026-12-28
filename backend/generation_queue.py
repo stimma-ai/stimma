@@ -34,6 +34,7 @@ import start_frame_crops
 from sizing import SIZING_PARAM
 import app_dirs
 from config_version import get_config_version_manager
+from prompt_rewrite import ExecutionPrompts, rules_for
 from pathlib import Path
 from PIL import Image
 import math
@@ -122,6 +123,13 @@ def _scrub_cancelled_job_parameters(job: GenerationJob) -> str:
     if job.batch_id and job.batch_total is not None:
         return _scrubbed_batch_parameters(job.parameters)
     return '{"_scrubbed":true}'
+
+
+def _discard_unrepeatable_inputs(job: GenerationJob) -> dict:
+    # Terminal failures cannot be retried with the substituted prompt.
+    if decode_metadata(job.parameters).get("_requires_prompt"):
+        return {"parameters": _scrub_cancelled_job_parameters(job)}
+    return {}
 
 
 async def _conditional_scrub_job_parameters(
@@ -574,6 +582,8 @@ class GenerationQueue:
         self._executing_jobs: set[tuple[str, int]] = set()
         self._dispatch_guards = weakref.WeakValueDictionary()
         self._disconnect_retry_lock = asyncio.Lock()
+        # Workers run in this process. Never serialize the original execution text.
+        self._prompts: dict[tuple[str, int, datetime], ExecutionPrompts] = {}
         # Track last served client per backend for round-robin fairness
         self._last_served_client: Dict[str, str] = {}
         # Track pending work requests per backend (timestamps for TTL-based self-healing)
@@ -1378,6 +1388,8 @@ class GenerationQueue:
                     job.parameters = _scrub_cancelled_job_parameters(job)
 
                 await session.commit()
+                for job in queued_jobs:
+                    self._prompts.pop((profile_id, job.id, job.created_at), None)
                 total_cancelled += len(queued_jobs)
 
                 # Broadcast cancellation events
@@ -2155,6 +2167,22 @@ class GenerationQueue:
 
         return backend_name, generator_type
 
+    async def commit_submission(
+        self, session: AsyncSession, profile_id: str, job: GenerationJob, prompts: ExecutionPrompts | None,
+    ) -> None:
+        """Publish execution inputs before a polling worker can see a new or retried job."""
+        if not prompts:
+            await session.commit()
+            return
+        await session.flush()
+        key = (profile_id, job.id, job.created_at)
+        self._prompts[key] = prompts
+        try:
+            await session.commit()
+        except BaseException:
+            self._prompts.pop(key, None)
+            raise
+
     async def _create_job(
         self,
         generator_name: str,
@@ -2234,6 +2262,16 @@ class GenerationQueue:
 
             log.info(f"Creating job: backend_name={backend_name}, tool_id={tool_id}" +
                      (f", batch_id={batch_id}" if batch_id else ""))
+            tool = ProviderRegistry.get_instance().get_tool(tool_id) if tool_id else None
+            schema = tool[1].parameter_schema if tool else None
+            parameters, prompts = ExecutionPrompts.prepare(rules_for(profile_id), parameters, schema)
+            if prompts and failed_error is not None:
+                failed_error = prompts.rules.error(failed_error)
+                if parameters.get("_requires_prompt"):
+                    parameters = {k: parameters[k] for k in BATCH_KEYS if k in parameters}
+                    parameters["_scrubbed"] = True
+                prompts = None
+
             created_at = datetime.utcnow()
             job = GenerationJob(
                 status='queued' if failed_error is None else 'failed',
@@ -2262,8 +2300,6 @@ class GenerationQueue:
             async with self._get_db(profile_id).async_session_maker() as session:
                 # Queue submission is the authoritative first-use boundary. Both
                 # the REST Tool View and agent/internal callers come through here.
-                tool = ProviderRegistry.get_instance().get_tool(tool_id) if tool_id else None
-                schema = tool[1].parameter_schema if tool else None
                 input_media_ids = generation_input_media_ids(parameters, schema=schema)
                 if input_media_ids and failed_error is None:
                     await clear_auto_delete_for_media(
@@ -2279,7 +2315,7 @@ class GenerationQueue:
                 # this same commit, or (after a Stop) the job is never created.
                 from agent_runtime.intents import admit_job
                 await admit_job(session, parameters, job)
-                await session.commit()
+                await self.commit_submission(session, profile_id, job, prompts)
                 await session.refresh(job)
                 job_id = job.id
 
@@ -2701,6 +2737,7 @@ class GenerationQueue:
                 await session.commit()
                 if not changed.rowcount:
                     return False
+                self._prompts.pop((profile_id, job_id, job.created_at), None)
                 job.status = 'cancelled'
                 job.error = error
                 job.completed_at = cancelled_at
@@ -2810,15 +2847,12 @@ class GenerationQueue:
         return False  # Job not found in any profile
 
     async def cleanup_stale_jobs(self):
-        """Recover queued work and settle executions interrupted by restart.
-
-        Accepted jobs contain all inputs, including forever-mode submissions;
-        only future work reservations require a live client. One-shot flow jobs
-        depend on an in-memory run and its temporary workspace, so cannot resume.
-        Retain failed rows so batch totals still account for every submitted job.
-        """
+        """Interrupt all unfinished work before workers start. The startup purge
+        removes standalone failures. Batch slots must count toward settlement."""
+        self._prompts.clear()
         terminal_statuses = {'completed', 'failed', 'cancelled'}
         for profile_id, db in self._get_all_jobs_dbs():
+            cleared = False
             try:
                 affected_batches = {}
                 async with db.async_session_maker() as session:
@@ -2828,10 +2862,7 @@ class GenerationQueue:
                         )
                     )
                     for job in result.scalars().all():
-                        params = json.loads(job.parameters or '{}')
-                        ephemeral = job.output_disposition == 'ephemeral' or params.get('_ephemeral_run_id')
-                        if job.status == 'queued' and not ephemeral:
-                            continue
+                        job.parameters = _scrub_cancelled_job_parameters(job)
                         job.status = 'failed'
                         job.error = 'Interrupted by server restart'
                         job.completed_at = datetime.utcnow()
@@ -2860,23 +2891,25 @@ class GenerationQueue:
                         if pending is False:
                             # Settled batches can have fewer rows after permanent deletion.
                             continue
-                        if pending is None and (batch_id in affected_batches or
-                                                any(r.status == "queued" for r in rows)):
-                            # A batch submitted before upgrade can still finish on this boot.
+                        if pending is None and batch_id in affected_batches:
+                            # Preserve the settlement guard on interrupted legacy batches.
                             anchor = anchors[0]
-                            params = json.loads(anchor.parameters or '{}')
+                            params = decode_metadata(anchor.parameters)
                             params["_batch_pending_settlement"] = True
                             anchor.parameters = json.dumps(params)
-                        if pending and all(r.status in terminal_statuses for r in rows):
+                        if pending:
                             affected_batches.setdefault(batch_id, rows[0])
                         if len(rows) < max(r.batch_total for r in anchors):
                             actual_total = len(rows)
                             for r in rows:
                                 if r.batch_total is not None:
                                     r.batch_total = actual_total
-                            if all(r.status in terminal_statuses for r in rows):
-                                affected_batches.setdefault(batch_id, rows[0])
+                            affected_batches.setdefault(batch_id, rows[0])
 
+                    # No worker may pick up a previous process's queue if later
+                    # retention or batch settlement work fails.
+                    await session.commit()
+                    cleared = True
                     from agent_media_retention import collect_settled_inputs
                     with ProfileScope(profile_id):
                         await collect_settled_inputs(session, startup=True)
@@ -2897,7 +2930,9 @@ class GenerationQueue:
                                     media = None
                     await self._handle_batch_job_completion(job, media, profile_id)
             except Exception:
-                log.exception(f"Failed to cleanup stale jobs for profile {profile_id}")
+                if not cleared:
+                    raise
+                log.exception(f"Failed to settle interrupted jobs for profile {profile_id}")
 
     async def purge_failed_and_cancelled_jobs(
         self,
@@ -3068,10 +3103,15 @@ class GenerationQueue:
                     values = dict(parameters=json.dumps(params), status='queued',
                                   assigned_at=None, started_at=None, worker_id=None)
                 else:
+                    prompts = self._prompts.get((profile_id, job.id, job.created_at))
+                    if prompts:
+                        error = prompts.rules.error(error)
                     values = dict(
                         status='failed', completed_at=datetime.utcnow(),
                         error=f'Generation failed after {retries + 1} attempts because the provider kept disconnecting: {error}',
                     )
+                    if params.get("_requires_prompt"):
+                        values["parameters"] = _scrub_cancelled_job_parameters(job)
                 changed = await session.execute(
                     update(GenerationJob).where(
                         GenerationJob.id == job_id,
@@ -3082,6 +3122,8 @@ class GenerationQueue:
                 if not changed.rowcount:
                     return None  # Cancellation or another settlement won the race.
                 await session.commit()
+                if job.status == "failed":
+                    self._prompts.pop((profile_id, job.id, job.created_at), None)
         if self._websocket_manager:
             with ProfileScope(profile_id):
                 await self._websocket_manager.broadcast(f'generation_job_{job.status}', {
@@ -3126,9 +3168,7 @@ class GenerationQueue:
 
         self._workers_running = True
         self._refills_closed = False
-        # One initial recovery scan picks up durable jobs left by a prior process.
-        # After that, submissions wake the workers instead of every worker polling
-        # every profile database once per second while the app is idle.
+        # Pick up submissions made in this process before workers started.
         self._job_submitted_event.set()
 
         for i in range(num_workers):
@@ -3198,8 +3238,7 @@ class GenerationQueue:
                         self._job_submitted_event.wait(), timeout=300.0
                     )
                 except asyncio.TimeoutError:
-                    # Infrequent crash-recovery scan for jobs committed without a
-                    # matching in-process notification.
+                    # Check for submissions whose in-process notification was missed.
                     pass
                 self._job_submitted_event.clear()
 
@@ -3982,6 +4021,9 @@ class GenerationQueue:
         set_current_profile(profile_id)
         self._executing_jobs.add((profile_id, job.id))
 
+        prompt_key = (profile_id, job.id, job.created_at)
+        prompts = self._prompts.get(prompt_key)
+        keep_prompts = False
         crop_path = None
         size_plan = None
         try:
@@ -4012,6 +4054,8 @@ class GenerationQueue:
 
             # Parse parameters — a single flat dict holding everything
             params = json.loads(job.parameters)
+            if params.pop("_requires_prompt", False) and not prompts:
+                raise ValueError("Original generation inputs are no longer available. Submit a new job.")
             task_type = getattr(job, 'task_type', 'text-to-image') or 'text-to-image'
 
             # Resolve lineage data from the flat params dict
@@ -4079,6 +4123,8 @@ class GenerationQueue:
             crop_shape = params.pop('_start_frame_crop_shape', None)
             size_request = params.pop(SIZING_PARAM, None)
             exec_params = {k: v for k, v in params.items() if k not in internal_params}
+            if prompts:
+                prompts.restore(exec_params)
 
             # Add tool_id for metadata embedding
             if job.tool_id:
@@ -4322,6 +4368,7 @@ class GenerationQueue:
             self._spawn_finalize(job, profile_id, result, output_path, params,
                                  task_type, lineage_data, exec_result, provider,
                                  completed_at)
+            keep_prompts = True  # The detached finalizer owns cleanup now.
 
             # Free the backend slot and ask forever-mode clients for the next job
             # NOW so the next generation starts immediately.
@@ -4338,8 +4385,11 @@ class GenerationQueue:
                 for phrase in ('not connected', 'disconnected', 'connection lost')
             )
             if is_disconnect_error:
-                await self._settle_disconnected_job(job.id, profile_id, error_msg)
+                status = await self._settle_disconnected_job(job.id, profile_id, error_msg)
+                keep_prompts = status == "queued"
             else:
+                if prompts:
+                    error_msg = prompts.rules.error(error_msg)
                 # Check if job was already cancelled (race condition with cancel_job)
                 async with self._get_db(profile_id).async_session_maker() as session:
                     result = await session.execute(
@@ -4355,8 +4405,9 @@ class GenerationQueue:
                         await self._fill_available_slots(job.backend_name)
                 else:
                     # Mark job as failed (in the job's profile database)
-                    log.exception(
+                    log.error(
                         "generation job failed",
+                        exc_info=not prompts,
                         job_id=job.id,
                         backend_name=job.backend_name,
                         generator_instance_id=job.generator_instance_id,
@@ -4370,7 +4421,8 @@ class GenerationQueue:
                             .values(
                                 status='failed',
                                 completed_at=datetime.utcnow(),
-                                error=error_msg
+                                error=error_msg,
+                                **_discard_unrepeatable_inputs(job),
                             )
                         )
                         await session.commit()
@@ -4410,6 +4462,8 @@ class GenerationQueue:
                         await self._fill_available_slots(job.backend_name)
 
         finally:
+            if not keep_prompts:
+                self._prompts.pop(prompt_key, None)
             if crop_path is not None:
                 start_frame_crops.discard(crop_path)
             if size_plan is not None and size_plan.prepared_path is not None:
@@ -4515,7 +4569,9 @@ class GenerationQueue:
                 task_type, lineage_data, exec_result, provider, completed_at
             )
         except Exception as e:
-            log.exception("post-processing failed", job_id=job.id, error=str(e))
+            prompts = self._prompts.get((profile_id, job.id, job.created_at))
+            error = prompts.rules.error(str(e)) if prompts else str(e)
+            log.error("post-processing failed", job_id=job.id, error=error, exc_info=not prompts)
             try:
                 async with self._get_db(profile_id).async_session_maker() as session:
                     changed = await session.execute(
@@ -4524,7 +4580,8 @@ class GenerationQueue:
                         .values(
                             status='failed',
                             completed_at=completed_at,
-                            error=f"post-processing failed: {e}",
+                            error=f"post-processing failed: {error}",
+                            **_discard_unrepeatable_inputs(job),
                         )
                     )
                     await session.commit()
@@ -4542,6 +4599,7 @@ class GenerationQueue:
             except Exception:
                 log.exception("failed to mark job failed after post-proc error", job_id=job.id)
         finally:
+            self._prompts.pop((profile_id, job.id, job.created_at), None)
             set_thread_profile(None)
 
     async def _finalize_job(self, job, profile_id, result, output_path, params,
@@ -4591,6 +4649,11 @@ class GenerationQueue:
                 inspired_by = None
 
         from media_sidecars import input_usage_note
+        prompts = self._prompts.get((profile_id, job.id, job.created_at))
+        usage = exec_result.metadata.get("input_usage")
+        if prompts and usage:
+            # A provider's fallback reason may echo text from the request.
+            usage = prompts.rules.record(usage)
         metadata = build_generation_metadata(
             task_type=task_type,
             tool_id=job.tool_id,
@@ -4611,8 +4674,8 @@ class GenerationQueue:
             lineage_trace=lineage_data.get('lineage_trace', []),
             inspired_by=inspired_by,
             extra={k: v for k, v in {
-                "input_usage": exec_result.metadata.get("input_usage"),
-                "input_usage_note": input_usage_note(exec_result.metadata.get("input_usage")),
+                "input_usage": usage,
+                "input_usage_note": input_usage_note(usage),
                 "prompt_program": original_params.get("prompt_program"),
                 "prompt_direct": original_params.get("prompt_direct"),
             }.items() if v} or None,
@@ -5038,6 +5101,7 @@ class GenerationQueue:
                             job=job,
                             base_media_id=media_item.id,
                             chain_steps=post_chain,
+                            prompts=prompts,
                             profile_id=profile_id,
                             websocket_manager=self._websocket_manager,
                         )

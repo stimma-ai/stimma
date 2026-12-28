@@ -10,6 +10,7 @@ from pydantic_settings import BaseSettings
 
 import app_dirs
 from cloud_runtime import env_cloud_base_url
+from prompt_rewrite import PromptRewrite
 
 
 LEGACY_LLM_MODEL_SLUGS = {
@@ -736,6 +737,7 @@ class FolderConfig(BaseModel):
 
 class ProfileConfig(BaseModel):
     """Configuration for a user profile with its own database and settings."""
+    model_config = {"hide_input_in_errors": True}
     id: str
     name: str
     database: str  # Database filename (e.g., "stimma.db")
@@ -748,6 +750,7 @@ class ProfileConfig(BaseModel):
     lora_denylist: List[str] = []   # Glob patterns - these are denied (allowlist can override)
     wildcards: List[WildcardEntry] = []  # Named wildcard lists for prompt expansion
     prompt_segments: List[PromptSegmentEntry] = []  # Named text blocks for prompt expansion
+    prompt_rewrite: Optional[PromptRewrite] = Field(default=None, exclude=True, repr=False)
     mcp_enabled: bool = False
     pin_hash: Optional[str] = None  # bcrypt hash of profile PIN (None = no PIN required)
     pin_idle_timeout_minutes: int = 30  # Minutes of inactivity before PIN is required again
@@ -1577,6 +1580,7 @@ class Settings(BaseSettings):
                     markers=profile_markers,
                     wildcards=profile_wildcards,
                     prompt_segments=profile_prompt_segments,
+                    prompt_rewrite=profile.get("prompt_rewrite"),
                     lora_allowlist=profile.get('lora_allowlist', []),
                     lora_denylist=profile.get('lora_denylist', []),
                     mcp_enabled=profile.get('mcp_enabled', False),
@@ -1804,6 +1808,11 @@ def detect_config_changes(old: Settings, new: Settings) -> set[str]:
     for section in sections:
         old_val = getattr(old, section, None)
         new_val = getattr(new, section, None)
+
+        # Profile-local rewrite rules are deliberately excluded from model dumps.
+        if section == "profiles" and old_val != new_val:
+            changed.add(section)
+            continue
 
         # Convert to comparable form
         old_data = _serialize_for_comparison(old_val)

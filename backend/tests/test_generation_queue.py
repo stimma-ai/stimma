@@ -1562,10 +1562,10 @@ class TestJobSubmissionConsolidation:
 class TestStaleJobCleanup:
     """Tests for cleanup_stale_jobs (backend restart recovery)."""
 
-    async def test_cleanup_preserves_queued_jobs(
+    async def test_cleanup_interrupts_queued_jobs(
         self, generation_queue, generation_db_session
     ):
-        """Submitted jobs are durable even when their submitting client is gone."""
+        """A new process cannot resume jobs that depended on in-memory inputs."""
         _reset_queue_state(generation_queue)
 
         async with generation_db_session() as session:
@@ -1577,8 +1577,9 @@ class TestStaleJobCleanup:
         await generation_queue.cleanup_stale_jobs()
 
         result = await generation_queue.get_job(job_id)
-        assert result['status'] == 'queued'
-        await generation_queue.cancel_job(job_id)
+        assert result['status'] == 'failed'
+        assert 'restart' in result['error']
+        assert json.loads(result['parameters']) == {'_scrubbed': True}
 
     async def test_cleanup_fails_processing_jobs(
         self, generation_queue, generation_db_session
