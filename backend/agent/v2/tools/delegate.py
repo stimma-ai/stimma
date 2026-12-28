@@ -31,7 +31,6 @@ log = get_logger(__name__)
 PLAN_KINDS = frozenset({"claude", "antigravity"})
 
 
-
 def _get_delegate_tools_schema() -> list[dict]:
     """The chat's own tools, minus the ones only the main agent uses."""
     return [t for t in get_tools_schema("agent") if t["function"]["name"] not in _EXCLUDED_TOOLS]

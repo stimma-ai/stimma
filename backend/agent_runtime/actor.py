@@ -1521,14 +1521,14 @@ class ChatActor:
                                          tool_scope=scope, generation=self.generation, model_slug=route.model_slug,
                                          hidden=hidden)
         from core.listener import port
-        from .prompts import system_prompt
+        from .prompts import base_prompt, chat_instructions
 
-        prompt = await system_prompt(session, chat)
+        prompt = await base_prompt(session, chat)
         tool_names = chat_tool_names(scope, hidden, profile_id=self.profile_id, chat_id=self.chat_id)
         needs_mcp = kind is None or bool(tool_names)
         spec = ev.SessionSpec(
             program=str(located.path), declared_env=declared, cwd=workspace,
-            system_prompt=prompt,
+            system_prompt=prompt + chat_instructions(chat),
             mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/" if needs_mcp else "",
             mcp_token=token if needs_mcp else "",
             tool_names=tool_names, model=route.model_id, effort=route.effort,
