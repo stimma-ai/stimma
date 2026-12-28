@@ -45,7 +45,7 @@ Steps
      can switch between by hand.
      Then print(await stimma.video.look(clip1, clip2, voice1, ...)) once with
      all of them: each one's length and size, how loud it is, when its sound
-     is heard, and one picture with frames of every clip for view_image.
+     is heard, and frames of every clip for view_image.
   2. Write the program to a workspace file with write_file, e.g. video.py.
   3. print(await stimma.video.check("video.py", slots={...})) runs it and
      shows the timeline: length, each item's id, start, length and take, the
@@ -420,7 +420,7 @@ _METHODS = {
     ),
     "video.look": (
         "await stimma.video.look(*clips, count=None) -> str",
-        "Length, size, loudness and frames of several clips and sounds at once; names one picture of them all for view_image.",
+        "Length, size, loudness and frames of several clips and sounds at once; names the pictures of them for view_image.",
     ),
     "video.tighten": (
         "await stimma.video.tighten(voice) -> str",

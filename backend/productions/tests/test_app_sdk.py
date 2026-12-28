@@ -243,7 +243,7 @@ print(await stimma.video.check("two.py", slots={{"a": [{a}]}}))
     from PIL import Image
 
     with Image.open(workspace / name) as img:
-        assert img.format == "JPEG" and img.height > 330  # a row for each clip
+        assert img.format == "JPEG" and img.height > 250  # a row for each clip
 
 
 def test_when_a_sound_is_heard():
@@ -307,3 +307,20 @@ print(json.dumps({{"media_id": r.media_id, "text": str(r)}}))
         # Shown without a title, it has the one it was saved under.
         revision = await session.scalar(select(AssetRevision).where(AssetRevision.primary_media_id == second["media_id"]))
         assert (await session.get(Asset, revision.asset_id)).title == "Two"
+
+
+def test_a_look_at_many_clips_is_split_so_each_can_be_seen(tmp_path):
+    import io
+
+    from PIL import Image
+
+    from productions.sdk import LOOK_SIDE, _look_sheets, _row_height
+
+    rows = []
+    for i, (w, h) in enumerate([(1536, 896)] * 9 + [(896, 1536)] * 5):
+        height = _row_height({"width": w, "height": h}, 5)
+        path = tmp_path / f"{i}.jpg"
+        Image.new("RGB", (round(height * w / h) * 5, height), "gray").save(path)
+        rows.append((f"media {i}", path, [0.5, 1.5, 2.5, 3.5, 4.5]))
+    sheets = [Image.open(io.BytesIO(d)) for d in _look_sheets(rows)]
+    assert 2 < len(sheets) <= 5 and all(max(s.size) <= LOOK_SIDE + 5 for s in sheets)

@@ -302,35 +302,53 @@ def _frames_sheet(strip: Path, times: list[float]) -> bytes:
     return out.getvalue()
 
 
-def _look_sheet(rows: list[tuple[str, Path, list[float]]]) -> bytes:
-    """A row of frames for each clip, named, each frame with its time."""
+def _row_height(facts: dict[str, Any], frames: int) -> int:
+    """How tall a row of frames can be to be as wide as a picture the agent sees whole."""
+    shape = (facts.get("width") or 16) / (facts.get("height") or 9)
+    return int(min(260, max(80, LOOK_SIDE / frames / shape)))
+
+
+LOOK_SIDE = 1024  # a picture larger than this is scaled down before the agent sees it
+
+
+def _look_sheets(rows: list[tuple[str, Path, list[float]]]) -> list[bytes]:
+    """A row of frames for each clip, named, each frame with its time: as many pictures as it takes to see them well."""
     import io
 
     from PIL import Image, ImageDraw
 
-    strips = []
+    bar, gap = 20, 6
+    drawn = []
     for name, path, times in rows:
         with Image.open(path) as img:
-            strips.append((name, img.convert("RGB"), times))
-    bar = 20
-    # Two columns of rows once one would be a very tall picture.
-    columns = 2 if len(strips) > 8 else 1
-    cell = max(img.width for _, img, _ in strips) + 8
-    lines = [strips[i:i + columns] for i in range(0, len(strips), columns)]
-    heights = [max(img.height for _, img, _ in line) + bar + 6 for line in lines]
-    sheet = Image.new("RGB", (cell * columns, sum(heights)), "#1a1a1a")
-    draw = ImageDraw.Draw(sheet)
-    y = 0
-    for line, height in zip(lines, heights):
-        for c, (name, img, times) in enumerate(line):
+            strip = img.convert("RGB")
+        if strip.width > LOOK_SIDE:
+            strip = strip.resize((LOOK_SIDE, max(1, round(strip.height * LOOK_SIDE / strip.width))), Image.LANCZOS)
+        drawn.append((name, strip, times))
+    pages: list[list] = [[]]
+    used = 0
+    for row in drawn:
+        height = row[1].height + bar + gap
+        if pages[-1] and used + height > LOOK_SIDE:
+            pages.append([])
+            used = 0
+        pages[-1].append(row)
+        used += height
+    out = []
+    for page in pages:
+        sheet = Image.new("RGB", (max(img.width for _, img, _ in page), sum(img.height + bar + gap for _, img, _ in page)), "#1a1a1a")
+        draw = ImageDraw.Draw(sheet)
+        y = 0
+        for name, img, times in page:
             w = img.width / len(times)
-            for i, t in enumerate(times):
-                draw.text((c * cell + i * w + 4, y + 3), f"{name}  {t:.1f} s" if i == 0 else f"{t:.1f} s", fill="#ffffff", font_size=13)
-            sheet.paste(img, (c * cell, y + bar))
-        y += height
-    out = io.BytesIO()
-    sheet.save(out, "JPEG", quality=85)
-    return out.getvalue()
+            for n, t in enumerate(times):
+                draw.text((n * w + 4, y + 3), f"{name}  {t:.1f} s" if n == 0 else f"{t:.1f} s", fill="#ffffff", font_size=13)
+            sheet.paste(img, (0, y + bar))
+            y += img.height + bar + gap
+        data = io.BytesIO()
+        sheet.save(data, "JPEG", quality=88)
+        out.append(data.getvalue())
+    return out
 
 
 def _rel(sdk, path: Path) -> str:
@@ -491,7 +509,7 @@ class StimmaVideoAPI:
     # -- shared steps -------------------------------------------------------
 
     async def look(self, *clips: Any, count: int | None = None) -> str:
-        """Facts and frames of several clips at once: length, size, how loud each is and when it is heard, and one picture of them all."""
+        """Facts and frames of several clips at once: length, size, how loud each is and when it is heard, and pictures of them."""
         from productions import probe, render
 
         flat = [c for clip in clips for c in (clip if isinstance(clip, (list, tuple)) else [clip])]
@@ -500,7 +518,7 @@ class StimmaVideoAPI:
         async with self._db_lock:
             media = [await self._media_for(c) for c in flat[:40]]
         gate = asyncio.Semaphore(4)
-        n = min(max(int(count), 1), 8) if count else (6 if len(media) <= 16 else 4)
+        n = min(max(int(count), 1), 8) if count else 5
 
         async def one(item: MediaItem, strip: Path):
             async with gate:
@@ -516,7 +534,7 @@ class StimmaVideoAPI:
                     times = [(i + 0.5) * duration / n for i in range(n)]
                     await render.render_frames_at(source, strip, times=times, duration=duration,
                                                   width=facts.get("width") or 0, height=facts.get("height") or 0,
-                                                  frame_height=150 if (facts.get("width") or 0) >= (facts.get("height") or 0) else 240)
+                                                  frame_height=_row_height(facts, n))
                     return facts, sound, times
                 return facts, sound, None
 
@@ -543,14 +561,17 @@ class StimmaVideoAPI:
                 lines.append(f"media {item.id}{f' ({file})' if file and not file.startswith('gen_job_') else ''}: " + ", ".join(said))
                 if times:
                     rows.append((f"media {item.id}" + (f" {Path(file).stem[:24]}" if file and not file.startswith("gen_job_") else ""), strip, times))
-            data = await asyncio.to_thread(_look_sheet, rows) if rows else None
-        if data:
-            out = _workspace_root(self._sdk) / f"look_{uuid.uuid4().hex[:6]}.jpg"
-            await asyncio.to_thread(out.write_bytes, data)
-            lines.append(f"Frames of each, in rows: view_image {_rel(self._sdk, out)!r}")
+            sheets = await asyncio.to_thread(_look_sheets, rows) if rows else []
+        if sheets:
+            stem, names = uuid.uuid4().hex[:6], []
+            for i, data in enumerate(sheets):
+                out = _workspace_root(self._sdk) / f"look_{stem}{f'_{i + 1}' if len(sheets) > 1 else ''}.jpg"
+                await asyncio.to_thread(out.write_bytes, data)
+                names.append(_rel(self._sdk, out))
+            lines.append(f"Frames of each, in rows: view_image {', '.join(map(repr, names))}" + (" (all of them, in one go)" if names[1:] else ""))
             if len(rows) > 3:
                 lines.append("Then write down in a few words what each one shows and its best moment: that is enough to cut from, "
-                             "and the picture goes out of view later.")
+                             "and the pictures go out of view later.")
         return "\n".join(lines)
 
     async def tighten(self, voice: Any) -> str:
