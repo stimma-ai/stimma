@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// "Let Stimma use other tools": the MCP servers this profile's agent can call.
+// "Tools Stimma can use": the MCP servers this profile's agent can call.
 // A server is added once it connects. Its token and keys go to the backend and
 // never come back, so a saved one shows as "Saved" and stays unless replaced.
 import axios from 'axios'
@@ -15,7 +15,7 @@ import Modal from '../../ui/Modal.vue'
 import SegmentedControl from '../../ui/SegmentedControl.vue'
 import SettingsDropdown from '../../ui/SettingsDropdown.vue'
 import Toggle from '../../ui/Toggle.vue'
-import ProviderRow from '../ProviderRow.vue'
+import SettingRow from '../SettingRow.vue'
 
 type Mode = 'off' | 'ask' | 'allow'
 interface Tool { name: string; title: string; description: string; mode: Mode; changed: boolean; fingerprint: string }
@@ -36,9 +36,11 @@ const MODES = [
   { value: 'ask', label: 'Ask' },
   { value: 'off', label: 'Off' },
 ]
+// Allowing is a choice about one tool, so it can't be made for all of them at once.
+const BULK_MODES = MODES.filter(mode => mode.value !== 'allow')
 const TRANSPORTS = [
-  { value: 'http', label: 'Address' },
-  { value: 'stdio', label: 'Command' },
+  { value: 'http', label: 'Connect to an address' },
+  { value: 'stdio', label: 'Run a command' },
 ]
 const field = 'w-full rounded-md border border-edge bg-surface-raised px-3 py-2 text-sm text-content focus:border-accent focus:outline-none'
 
@@ -52,6 +54,11 @@ const busy = ref(false)
 const openId = ref('')
 const removing = ref(false)
 const open = computed(() => servers.value.find(server => server.id === openId.value) || null)
+
+const allModes = computed(() => {
+  const modes = new Set(open.value?.tools.map(tool => tool.mode))
+  return modes.size === 1 ? [...modes][0] : 'mixed'
+})
 
 const editing = ref<'' | 'new' | 'change'>('')
 const form = ref(blank())
@@ -188,23 +195,19 @@ onUnmounted(() => { disposed = true })
 
 <template>
   <section aria-labelledby="mcp-servers-heading" data-testid="mcp-servers">
-    <h4 id="mcp-servers-heading" class="text-sm font-semibold text-content">Let Stimma use other tools</h4>
-    <p class="mt-1 text-xs leading-relaxed text-content-tertiary">
-      Connect MCP servers, and the agent in this profile can use their tools. For example, it could message your phone when work is done.
-    </p>
-    <p v-if="error && !open" role="alert" class="mt-3 text-sm text-red-400">{{ error }}</p>
+    <h4 id="mcp-servers-heading" class="text-xs font-semibold text-content-secondary">Tools Stimma can use</h4>
+    <p v-if="error && !open" role="alert" class="mt-1 text-xs text-red-400">{{ error }}</p>
 
-    <div v-if="loaded" class="mt-2 divide-y divide-edge-subtle">
-      <ProviderRow v-for="server in servers" :key="server.id" :name="server.name" :description="where(server)"
-        description-class="font-mono text-content-tertiary" :dimmed="!server.enabled" data-testid="mcp-server-row" @click="show(server)">
-        <template #icon><span class="h-2 w-2 !h-2 !w-2 rounded-full" :class="server.enabled ? 'bg-green-500' : 'bg-content-muted'" aria-hidden="true" /></template>
-        <template #status><span class="tabular-nums">{{ server.enabled ? summary(server) : 'Off' }}</span></template>
-      </ProviderRow>
-      <ProviderRow name="Add server" description="By address, or a command that runs it" verb="Add" accent-icon data-testid="mcp-server-add" @click="startAdd">
-        <template #icon>
-          <svg class="h-icon-nav w-icon-nav" fill="none" viewBox="0 0 24 24" stroke-width="1.75" stroke="currentColor"><path stroke-linecap="round" d="M12 5v14M5 12h14" /></svg>
-        </template>
-      </ProviderRow>
+    <div v-if="loaded" class="mt-1">
+      <SettingRow v-for="server in servers" :key="server.id" :label="server.name" data-testid="mcp-server-row">
+        <template #label><span class="block truncate" :class="!server.enabled && 'text-content-muted'">{{ server.name }}</span></template>
+        <template #description><span class="block truncate font-mono" :title="where(server)">{{ where(server) }}</span></template>
+        <span class="mr-1 whitespace-nowrap text-xs tabular-nums text-content-tertiary">{{ server.enabled ? summary(server) : 'Off' }}</span>
+        <Button variant="secondary" size="sm" class="w-20" :aria-label="`Manage ${server.name}`" @click="show(server)">Manage</Button>
+      </SettingRow>
+      <SettingRow label="Add an MCP server" description="Give this profile’s agent more tools, such as one that messages your phone.">
+        <Button variant="secondary" size="sm" class="w-20" aria-label="Add an MCP server" data-testid="mcp-server-add" @click="startAdd">Add</Button>
+      </SettingRow>
     </div>
 
     <Modal :show="!!open && !editing" size="lg" @close="openId = ''">
@@ -214,45 +217,39 @@ onUnmounted(() => { disposed = true })
           <Toggle v-if="open" :model-value="open.enabled" :disabled="busy" :label="`Use ${open.name}`" @update:model-value="setEnabled(open, $event)" />
         </div>
       </template>
-      <div v-if="open" class="max-h-[60vh] space-y-4 overflow-y-auto px-6 py-4" data-testid="mcp-server-details">
-        <p v-if="error" role="alert" class="text-sm text-red-400">{{ error }}</p>
-        <div class="flex items-start justify-between gap-4">
-          <code class="min-w-0 break-all pt-1 font-mono text-xs text-content-secondary select-text">{{ where(open) }}</code>
-          <Button variant="ghost" size="sm" class="shrink-0" :disabled="busy" @click="startEdit(open)">Edit</Button>
+      <div v-if="open" class="max-h-[60vh] overflow-y-auto px-6 py-3" data-testid="mcp-server-details">
+        <p v-if="error" role="alert" class="py-2 text-xs text-red-400">{{ error }}</p>
+        <SettingRow :label="open.transport === 'http' ? 'Address' : 'Command'" :divider="false">
+          <template #description><span class="select-text break-all font-mono">{{ where(open) }}</span></template>
+          <Button variant="secondary" size="sm" class="w-20" :disabled="busy" @click="startEdit(open)">Edit</Button>
+        </SettingRow>
+        <div class="mt-5 flex items-baseline justify-between gap-4">
+          <h5 class="text-xs font-semibold text-content-secondary">Tools</h5>
+          <button type="button" class="text-[11px] text-content-tertiary hover:text-content disabled:opacity-50" :disabled="busy" @click="refresh(open)">Refresh list</button>
         </div>
-        <div>
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <h5 class="text-xs font-semibold text-content-secondary">Tools</h5>
-            <div class="flex items-center gap-1">
-              <Button variant="ghost" size="sm" :disabled="busy || !open.tools.length" @click="setMode(open, null, 'ask')">Ask for all</Button>
-              <Button variant="ghost" size="sm" :disabled="busy || !open.tools.length" @click="setMode(open, null, 'off')">Turn all off</Button>
-              <Button variant="ghost" size="sm" :disabled="busy" @click="refresh(open)">Refresh</Button>
-            </div>
-          </div>
-          <p class="mt-1 text-xs leading-relaxed text-content-tertiary">
-            Ask shows you each call before it runs. Choose Allow for tools that should work while you’re away. The server wrote these descriptions.
-          </p>
-          <p v-if="!open.tools.length" class="mt-4 text-sm text-content-tertiary">This server has no tools.</p>
-          <div class="mt-2 divide-y divide-edge-subtle">
-            <div v-for="tool in open.tools" :key="tool.name" class="flex items-start justify-between gap-4 py-2.5" data-testid="mcp-tool-row">
-              <div class="min-w-0">
-                <p class="break-words text-[13px]" :class="tool.mode === 'off' ? 'text-content-muted' : 'text-content'">{{ tool.name }}</p>
-                <p v-if="tool.description" class="mt-0.5 line-clamp-2 text-xs text-content-tertiary" :title="tool.description">{{ tool.description }}</p>
-                <p v-if="tool.changed" class="mt-0.5 text-xs text-amber-400">Changed since you allowed it, so it asks again.</p>
-              </div>
-              <SettingsDropdown class="shrink-0" :model-value="tool.mode" :options="MODES" :disabled="busy" :aria-label="`Permission for ${tool.name}`" @update:model-value="setMode(open, tool, $event)" />
-            </div>
-          </div>
+        <p v-if="!open.tools.length" class="py-2.5 text-[13px] text-content-tertiary">This server has no tools.</p>
+        <div v-else class="mt-1">
+          <SettingRow label="All tools" description="Ask shows you each call before it runs. Allow lets a tool work while you’re away.">
+            <SettingsDropdown :model-value="allModes" :options="BULK_MODES" :placeholder="allModes === 'allow' ? 'Allow' : 'Mixed'" secondary :disabled="busy" aria-label="Permission for all tools" @update:model-value="setMode(open, null, $event)" />
+          </SettingRow>
+          <SettingRow v-for="tool in open.tools" :key="tool.name" :label="tool.name" data-testid="mcp-tool-row">
+            <template #label><span class="break-words" :class="tool.mode === 'off' && 'text-content-muted'">{{ tool.name }}</span></template>
+            <template v-if="tool.description || tool.changed" #description>
+              <span v-if="tool.description" class="line-clamp-2" :title="tool.description">{{ tool.description }}</span>
+              <span v-if="tool.changed" class="block text-amber-400">Changed since you allowed it, so it asks again.</span>
+            </template>
+            <SettingsDropdown :model-value="tool.mode" :options="MODES" secondary :disabled="busy" :aria-label="`Permission for ${tool.name}`" @update:model-value="setMode(open, tool, $event)" />
+          </SettingRow>
         </div>
       </div>
       <template #footer>
-        <Button variant="danger-ghost" class="mr-auto" :disabled="busy" @click="removing = true">Remove server</Button>
+        <Button variant="danger-ghost" class="-ml-3.5 mr-auto" :disabled="busy" @click="removing = true">Remove server</Button>
         <Button @click="openId = ''">Done</Button>
       </template>
     </Modal>
 
     <Modal :show="!!editing" size="md" :close-on-backdrop="false" @close="busy || (editing = '')">
-      <template #header><h4 class="text-base font-semibold text-content">{{ editing === 'new' ? 'Add MCP server' : `Edit ${open?.name || 'server'}` }}</h4></template>
+      <template #header><h4 class="text-base font-semibold text-content">{{ editing === 'new' ? 'Add an MCP server' : `Edit ${open?.name || 'server'}` }}</h4></template>
       <form class="max-h-[60vh] space-y-4 overflow-y-auto px-6 py-4" data-testid="mcp-server-form" @submit.prevent="submit">
         <label class="block"><span class="mb-1 block text-xs text-content-tertiary">Name</span>
           <input v-model="form.name" type="text" maxlength="60" placeholder="Phone" :class="field" /></label>
@@ -273,13 +270,13 @@ onUnmounted(() => { disposed = true })
           <p class="text-xs leading-relaxed text-content-tertiary">Runs on {{ host }} with your access to its files, so only add commands you trust.</p>
         </template>
         <div class="space-y-2">
-          <p class="text-xs text-content-tertiary">{{ form.transport === 'http' ? 'Headers' : 'Environment variables' }}</p>
+          <p v-if="pairs.length" class="text-xs text-content-tertiary">{{ form.transport === 'http' ? 'Headers' : 'Environment variables' }}</p>
           <div v-for="(pair, index) in pairs" :key="index" class="flex items-center gap-2">
             <input v-model="pair.name" type="text" spellcheck="false" autocapitalize="off" placeholder="Name" aria-label="Name" :readonly="pair.saved" :class="[field, 'min-w-0 flex-1 font-mono']" />
             <input v-model="pair.value" type="password" autocomplete="off" :placeholder="pair.saved ? 'Saved' : 'Value'" aria-label="Value" :class="[field, 'min-w-0 flex-1 font-mono']" />
             <IconButton title="Remove" aria-label="Remove" @click="pairs.splice(index, 1)"><TrashIcon class="h-icon-nav w-icon-nav" /></IconButton>
           </div>
-          <Button variant="ghost" size="sm" @click="pairs.push({ name: '', value: '', saved: false })">{{ form.transport === 'http' ? 'Add header' : 'Add variable' }}</Button>
+          <button type="button" class="text-xs text-content-secondary hover:text-content" @click="pairs.push({ name: '', value: '', saved: false })">{{ form.transport === 'http' ? 'Add a header' : 'Add an environment variable' }}</button>
         </div>
         <div v-if="failure.message" role="alert" class="rounded-lg bg-red-500/10 px-4 py-3" data-testid="mcp-server-failure">
           <p class="text-sm text-content">{{ failure.message }}</p>
