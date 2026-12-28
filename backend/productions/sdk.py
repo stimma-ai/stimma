@@ -485,13 +485,15 @@ class StimmaVideoAPI:
         async with self._db_lock:
             media = [await self._media_for(c) for c in flat[:40]]
         gate = asyncio.Semaphore(4)
-        n = min(max(int(count), 1), 8) if count else (4 if len(media) <= 8 else 3)
+        n = min(max(int(count), 1), 8) if count else (6 if len(media) <= 16 else 4)
 
         async def one(item: MediaItem, strip: Path):
             async with gate:
                 source = Path(item.file_path)
                 facts = await probe.probe_media(source)
                 sound = await probe.sound_facts(source, facts.get("duration")) if facts.get("has_audio") else None
+                if sound and sound.get("lufs") is not None:
+                    sound = {**sound, "loudest": probe.loudest_second(await probe.sound_peaks(source))}
                 if facts.get("kind") == "audio":
                     return facts, sound, None
                 duration = float(facts.get("duration") or 0.0)
@@ -499,7 +501,7 @@ class StimmaVideoAPI:
                     times = [(i + 0.5) * duration / n for i in range(n)]
                     await render.render_frames_at(source, strip, times=times, duration=duration,
                                                   width=facts.get("width") or 0, height=facts.get("height") or 0,
-                                                  frame_height=180 if (facts.get("width") or 0) >= (facts.get("height") or 0) else 280)
+                                                  frame_height=150 if (facts.get("width") or 0) >= (facts.get("height") or 0) else 240)
                     return facts, sound, times
                 return facts, sound, None
 
@@ -520,7 +522,10 @@ class StimmaVideoAPI:
                     if sound and sound.get("lufs") is not None and facts.get("duration") and (
                             sound["from"] > 0.1 or sound["to"] < facts["duration"] - 0.1):
                         said.append(f"heard {_num(sound['from'])}-{_num(sound['to'])} s")
-                lines.append(f"media {item.id}: " + ", ".join(said))
+                    if facts["kind"] == "clip" and sound and sound.get("loudest") is not None:
+                        said.append(f"loudest at {sound['loudest']:.1f} s")
+                file = item.original_filename or ""
+                lines.append(f"media {item.id}{f' ({file})' if file and not file.startswith('gen_job_') else ''}: " + ", ".join(said))
                 if times:
                     rows.append((f"media {item.id}", strip, times))
             data = await asyncio.to_thread(_look_sheet, rows) if rows else None

@@ -229,6 +229,22 @@ async def sound_peaks(path: Path, *, timeout: float = 60.0) -> bytes:
     return np.minimum(255, samples.reshape(-1, per).max(axis=1) >> 7).astype(np.uint8).tobytes()
 
 
+def loudest_second(peaks: bytes) -> float | None:
+    """The middle of the second in which the most is heard, in seconds."""
+    per = PEAKS_PER_SECOND
+    if not peaks:
+        return None
+    if len(peaks) <= per:
+        return round(len(peaks) / per / 2, 1)
+    total = best = sum(peaks[:per])
+    at = 0
+    for i in range(per, len(peaks)):
+        total += peaks[i] - peaks[i - per]
+        if total > best:
+            best, at = total, i - per + 1
+    return round((at + per / 2) / per, 1)
+
+
 def heard_ranges(peaks: bytes, *, gap: float = 0.35, before: float = 0.08, after: float = 0.15) -> list[tuple[float, float]]:
     """The stretches of a voice between its pauses, in seconds, each with a little air around it.
 

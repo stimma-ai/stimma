@@ -243,7 +243,7 @@ print(await stimma.video.check("two.py", slots={{"a": [{a}]}}))
     from PIL import Image
 
     with Image.open(workspace / name) as img:
-        assert img.format == "JPEG" and img.height > 380  # a row for each clip
+        assert img.format == "JPEG" and img.height > 330  # a row for each clip
 
 
 def test_when_a_sound_is_heard():
