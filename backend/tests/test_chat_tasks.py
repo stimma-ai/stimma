@@ -508,7 +508,9 @@ async def test_retry_of_failed_revision_keeps_requester(db_session, client, sign
         assert previous.status == "failed" and json.loads(retry.result)["summary"] == "Revised."
 
 
-@pytest.mark.parametrize(("count", "permission"), [(1, None), (2, None), (1, "during_turn"), (1, "after_turn")])
+@pytest.mark.parametrize(("count", "permission"), [
+    (1, None), (2, None), (1, "during_turn"), (1, "after_turn"), (1, "decline"), (1, "stop_chat"),
+])
 async def test_stop_last_background_run_settles_assignment(db_session, client, signals, monkeypatch, count, permission):
     from agent.v2 import background, service, tool_permission_gate as gate
 
@@ -549,9 +551,17 @@ async def test_stop_last_background_run_settles_assignment(db_session, client, s
             for run in runs:
                 await session.refresh(task)
                 assert task.status == ("waiting_for_user" if permission else "waiting_for_children") and not signals
-                assert (await client.post(f"/api/chats/{child.id}/background/{run.id}/cancel")).status_code == 200
+                if permission == "decline":
+                    card = json.loads(task.result)["approval_card_id"]
+                    response = await client.post(f"/api/chats/{child.id}/human-response", json={
+                        "request_item_id": card, "approved": False, "scope": "once"})
+                elif permission == "stop_chat":
+                    response = await client.post(f"/api/chats/{child.id}/stop")
+                else:
+                    response = await client.post(f"/api/chats/{child.id}/background/{run.id}/cancel")
+                    run.task.cancel()  # The code worker observes stop_requested.
+                assert response.status_code == 200
                 assert run.control.stop_requested and not run.wake
-                run.task.cancel()
                 assert await asyncio.wait_for(finished.get(), 3) == run.id
         finally:
             for run in runs:

@@ -397,8 +397,8 @@ async def stop_before_clear(session, chat_id):
 
     if await session.scalar(active().where(
             (ChatTask.chat_id == chat_id) | (ChatTask.requester_id == chat_id)).limit(1)):
-        close_chat_requests(chat_id)
         await chats.actor(chat_id).stop(keep_generating=False, stop_marker=False)
+        close_chat_requests(chat_id)
 
 
 async def settle_at_startup(session):
@@ -469,7 +469,6 @@ async def cancel(task_id: int, requester_id: int, *, keep_generating=False):
 async def claim_cancel(chat_id: int, task_id: int, reason=None):
     """Under the child's queue lock, before Stop, so a late cancel can't hit a new turn."""
     from agent.v2.timers import end_timers, note_stop
-    from agent.v2.tool_permission_gate import close_chat_requests
 
     async with _db().async_session_maker() as session:
         task = await current(session, chat_id)
@@ -479,12 +478,11 @@ async def claim_cancel(chat_id: int, task_id: int, reason=None):
         if not await _finish(session, chat, task, "cancelled", {"summary": reason or "Cancelled."}, wake=bool(reason)):
             return False
         note_stop(chat_id)
-        close_chat_requests(chat_id)
         await end_timers(session, chat_id, reason="stopped")
         return True
 
 
-async def stop_snapshot(chat_id: int):
+async def stop_snapshot(chat_id: int, *, claimed=False, keep_generating=False):
     """Close this assignment and capture the exact descendants to stop before releasing the queue."""
     async with _db().async_session_maker() as session:
         owned = list(await session.scalars(active().where(ChatTask.requester_id == chat_id)
@@ -493,6 +491,16 @@ async def stop_snapshot(chat_id: int):
         if task:
             chat = await session.get(Chat, chat_id)
             await _finish(session, chat, task, "cancelled", {"summary": "Stopped in child chat."})
+        if claimed or task:
+            from agent.v2 import background, tool_permission_gate
+
+            # Detached code is no longer in the turn's job ledger. Mark it
+            # stopped before releasing its card so the receipt cannot wake it.
+            if not keep_generating:
+                for run in background.list_runs(chat_id, include_finished=False):
+                    run.wake = False
+                    await run.control.cancel()
+            tool_permission_gate.close_chat_requests(chat_id, delegated_only=keep_generating)
         return owned
 
 

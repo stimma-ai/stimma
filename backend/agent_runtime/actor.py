@@ -963,7 +963,8 @@ class ChatActor:
                     mark_stopped=True,
                 )
                 queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
-                children = await chat_tasks.stop_snapshot(self.chat_id)
+                children = await chat_tasks.stop_snapshot(
+                    self.chat_id, claimed=assignment_id is not None, keep_generating=keep_generating)
             for item in not_run:
                 await _ws().broadcast("chat_item_updated", {"chat_id": self.chat_id, "item": item.to_dict()})
             await _ws().broadcast("chat_queue_updated", {
