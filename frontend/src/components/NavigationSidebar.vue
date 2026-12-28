@@ -577,10 +577,19 @@
                   >
                     Name this collection...
                   </span>
-                  <!-- Working: spinner. The dot is reserved for "finished since
-                       you last looked". -->
+                  <!-- Waiting for an answer: teal dot, above all else. Working:
+                       spinner. Other dots mean "finished since you last looked". -->
+                  <StatusDot
+                    v-if="tab.type === 'chat' && isChatWaiting(tab.entityId)"
+                    bucket="awaiting"
+                    pulse
+                    class="self-center"
+                    role="img"
+                    title="Waiting for you"
+                    aria-label="Waiting for you"
+                  />
                   <span
-                    v-if="tab.type === 'chat' && isTabStalled(tab)"
+                    v-else-if="tab.type === 'chat' && isTabStalled(tab)"
                     class="flex flex-shrink-0 self-center"
                     title="Waiting in the generation queue"
                   ><ClockIcon class="h-3.5 w-3.5 text-amber-500" /></span>
@@ -899,10 +908,19 @@
                   >
                     Name this collection...
                   </span>
-                  <!-- Working: spinner. The dot is reserved for "finished since
-                       you last looked". -->
+                  <!-- Waiting for an answer: teal dot, above all else. Working:
+                       spinner. Other dots mean "finished since you last looked". -->
+                  <StatusDot
+                    v-if="tab.type === 'chat' && isChatWaiting(tab.entityId)"
+                    bucket="awaiting"
+                    pulse
+                    class="self-center"
+                    role="img"
+                    title="Waiting for you"
+                    aria-label="Waiting for you"
+                  />
                   <span
-                    v-if="tab.type === 'chat' && isTabStalled(tab)"
+                    v-else-if="tab.type === 'chat' && isTabStalled(tab)"
                     class="flex flex-shrink-0 self-center"
                     title="Waiting in the generation queue"
                   ><ClockIcon class="h-3.5 w-3.5 text-amber-500" /></span>
@@ -1333,7 +1351,7 @@ const { isToolActive: isToolGenerating, isFeedScopeActive, isToolStalled, isFeed
 const { unseenKindFor } = useUnseenActivity()
 
 // Chat agent activity (primed on load/reconnect, cleared on disconnect)
-const { isChatWorking } = useAgentActivity()
+const { isChatWorking, isChatWaiting } = useAgentActivity()
 
 // Send to tool
 const { sendToTool } = useSendToTool()

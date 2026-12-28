@@ -95,3 +95,27 @@ test('a rejected start leaves the running turn running', async () => {
   await priming
   assert.equal(f.api.isChatGenerating(4), true)
 })
+
+test('a chat that asks the person something waits until the list drops it', async () => {
+  const f = fixture({ chat_ids: [4], background: [], waiting: [4] })
+  await f.prime()
+  assert.equal(f.api.isChatWaiting('4'), true) // right after a page load
+  f.emit('chats_waiting', { chat_ids: [6] })
+  assert.equal(f.api.isChatWaiting(4), false)
+  assert.equal(f.api.isChatWaiting(6), true)
+  f.emit('websocket_disconnected')
+  assert.equal(f.api.isChatWaiting(6), false)
+  await f.prime()
+  assert.equal(f.api.isChatWaiting(4), true)
+})
+
+test('an answer that lands while the snapshot is in flight wins over it', async () => {
+  const f = fixture({ chat_ids: [], background: [], waiting: [4] })
+  await f.prime()
+  const open = f.hold()
+  const priming = f.prime()
+  f.emit('chats_waiting', { chat_ids: [] })
+  open()
+  await priming
+  assert.equal(f.api.isChatWaiting(4), false)
+})

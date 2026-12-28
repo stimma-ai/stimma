@@ -13,12 +13,18 @@ import { useWebSocket } from './useWebSocket'
 // still running (backend agent/v2/background.py): the turn has ended, so
 // agent_stopped has fired, but generations go on. isChatWorking covers both;
 // isChatGenerating stays turn-only for logic that waits on the turn itself.
+//
+// A chat is waiting when it stopped to ask the person something. The backend
+// sends the whole list on every change ('chats_waiting').
 
 export type AgentRunEndListener = (chatId: number, reason: string) => void
 
 const generatingChatIds = ref<Set<number>>(new Set())
 // chat id -> ids of its background tasks still running.
 const backgroundTasksByChat = ref<Map<number, Set<string>>>(new Map())
+const waitingChatIds = ref<Set<number>>(new Set())
+// Set when a list arrives while a prime is in flight: it is the newer one.
+let waitingDuringPrime = false
 type BackgroundTaskState = { chat_id: number, task_id: string, state: string }
 // Task events that arrive while a prime is in flight; replayed onto its
 // snapshot, which may predate them.
@@ -35,6 +41,10 @@ let primeSeq = 0
 
 function replaceSet(next: Set<number>) {
   generatingChatIds.value = next
+}
+
+function setWaiting(ids: unknown) {
+  waitingChatIds.value = new Set((Array.isArray(ids) ? ids : []).filter(id => typeof id === 'number'))
 }
 
 function applyBackgroundTask(tasks: Map<number, Set<string>>, e: BackgroundTaskState) {
@@ -55,6 +65,7 @@ async function prime() {
   const seq = ++primeSeq
   backgroundEventsDuringPrime = []
   runEventsDuringPrime = []
+  waitingDuringPrime = false
   try {
     const res = await fetch('/api/chats/agent/running')
     if (!res.ok) return
@@ -75,6 +86,7 @@ async function prime() {
       else fresh.delete(chatId)
     }
     backgroundTasksByChat.value = freshBackground
+    if (!waitingDuringPrime) setWaiting(data?.waiting)
     for (const id of [...generatingChatIds.value, ...lostWhileDisconnected]) {
       if (!fresh.has(id)) emitRunEnd(id, 'completed')
     }
@@ -123,6 +135,11 @@ function init() {
     backgroundTasksByChat.value = next
   })
 
+  on('chats_waiting', (data: any) => {
+    waitingDuringPrime = true
+    setWaiting(data?.chat_ids)
+  })
+
   on('websocket_disconnected', () => {
     for (const id of generatingChatIds.value) lostWhileDisconnected.add(id)
     // A prime still in flight answers for a connection that is gone; the
@@ -133,6 +150,7 @@ function init() {
     if (!mobileRecoveryEnabled) {
       replaceSet(new Set())
       backgroundTasksByChat.value = new Map()
+      waitingChatIds.value = new Set()
     }
   })
 
@@ -157,6 +175,11 @@ export function useAgentActivity() {
     return generatingChatIds.value.has(id) || backgroundTasksByChat.value.has(id)
   }
 
+  // The chat asked the person something and can't go on without an answer.
+  function isChatWaiting(chatId: number | string): boolean {
+    return waitingChatIds.value.has(Number(chatId))
+  }
+
   function onAgentRunEnd(cb: AgentRunEndListener) {
     runEndListeners.push(cb)
   }
@@ -166,5 +189,5 @@ export function useAgentActivity() {
     return prime()
   }
 
-  return { generatingChatIds, isChatGenerating, isChatWorking, onAgentRunEnd, resyncAgentActivity }
+  return { generatingChatIds, isChatGenerating, isChatWorking, isChatWaiting, onAgentRunEnd, resyncAgentActivity }
 }
