@@ -429,6 +429,15 @@ def spoken_words(media: MediaItem) -> str | None:
     return " ".join(re.sub(r"\[[^\]]*\]", " ", made["prompt"]).split())[:300] or None
 
 
+def is_effect(media: MediaItem) -> bool:
+    """Whether a sound was made as music or an effect: nobody speaks in it."""
+    try:
+        made = json.loads(media.generation_metadata or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(made, dict) and made.get("task_type") in ("text-to-audio", "text-to-music")
+
+
 async def take_record(media: MediaItem, *, take_id: str, label: str | None, marks: Any,
                       session: AsyncSession | None = None) -> dict[str, Any]:
     """A stored take for ``media``, probing its file for length, size, rate and sound."""
@@ -463,6 +472,7 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
         "has_audio": bool(facts.get("has_audio")),
         "marks": clean_marks,
         **({"said": said} if said else {}),
+        **({"effect": True} if facts.get("kind") == "audio" and is_effect(media) else {}),
         **({"rhythm": rhythm} if rhythm else {}),
         **({"focus": focus} if focus else {}),
         **({"sound": {k: sound[k] for k in ("lufs", "from", "to")}} if sound and sound.get("lufs") is not None else {}),

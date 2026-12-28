@@ -261,6 +261,7 @@ class Take:
         rhythm = data.get("rhythm") if isinstance(data.get("rhythm"), dict) else {}
         self.bpm = _maybe_float(rhythm.get("bpm"))
         self.beats = [float(t) for t in rhythm.get("beats") or []]
+        self.effect = data.get("effect") is True  # music or an effect: nobody speaks in it
         # The words of a voice that was made from words; None for anything else.
         self.said = data.get("said") if isinstance(data.get("said"), str) else None
         # The middle of the faces in it, as fractions of the picture; None when there are none.
@@ -1284,7 +1285,7 @@ class Production:
             take = self.take(m["slot"])
             a, b = take.heard or (0.0, take.duration)
             spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
-                      if i["duration"] >= 0.6 and i["slot"] != m["slot"]]
+                      if i["duration"] >= 0.6 and i["slot"] != m["slot"] and not self.take(i["slot"]).effect]
             spoken += [(i["start"], i["start"] + i["duration"]) for i in self._items["V1"] if i["id"] in m["over"]]
             env = _dips(spoken, _bmin(0.0, m["under"] - m["level"]))
             step = _bmax(1.0, (b - a) - MUSIC_LAP)
@@ -1328,7 +1329,7 @@ class Production:
                     d["edited"].append("duck")
                 continue
             spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"]
-                      if i is not d and i["slot"] != d["slot"] and i["duration"] >= 0.6
+                      if i is not d and i["slot"] != d["slot"] and i["duration"] >= 0.6 and not self.take(i["slot"]).effect
                       and not _ov_num(i["ov"], "duck") and (i.get("media_duration") or 0) < 20]
             for i in self._items["V1"]:
                 if i["kind"] != "clip" or i.get("mute") or i["hold"] or not i.get("has_audio"):

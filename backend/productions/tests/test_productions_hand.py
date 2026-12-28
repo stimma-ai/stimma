@@ -740,3 +740,12 @@ async def test_a_shots_own_sound_by_itself_stays_in_step_with_the_picture():
     own = items(await run(edits, program(body)))["own"]
     # The first second went with the picture's.
     assert (own["start"], own["src_in"], own["duration"]) == (4.0, 1.0, 3.0)
+
+
+async def test_music_goes_down_under_voices_and_not_under_effects():
+    body = 'p.shot("a", "a")\np.shot("b", "b")\np.audio("boom", "fx", at=1)\np.music("music", "m")'
+    fx = take("f1", 8, duration=2.0, width=None, height=None, fps=None)
+    for effect, dips in ((True, False), (False, True)):
+        slots = {**SLOTS, "fx": {"kind": "audio", "takes": [{**fx, **({"effect": True} if effect else {})}]}}
+        tl = items(await run({}, program(body), slots=slots))
+        assert any(p["db"] < 0 for p in tl["music"]["envelope"]) is dips
