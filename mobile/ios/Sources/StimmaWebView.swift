@@ -231,7 +231,7 @@ struct StimmaWebView: UIViewRepresentable {
                 try? await Task.sleep(for: .milliseconds(2500))
                 guard !Task.isCancelled, let self, self.model.appActive, self.model.privacyCoverVisible else { return }
                 Logger(subsystem: "ai.stimma.mobile", category: "privacy").notice("resume_unconfirmed reload")
-                self.webView?.reload()
+                self.reloadPage()
             }
         }
 
@@ -559,7 +559,17 @@ struct StimmaWebView: UIViewRepresentable {
                   UIApplication.shared.applicationState == .active,
                   connectionScreen ? model.transport?.isListening == true : model.connectionState == "ready" else { return }
             pageNeedsReload = false
-            webView?.reload()
+            reloadPage()
+        }
+
+        /// Load the current page again as a new navigation. iOS can end a
+        /// suspended app's WebContent process, and WebKit's reload() of that
+        /// page leaves out the transport cookie, so the transport refuses it and
+        /// the page never boots. On a PIN profile that left the privacy cover up
+        /// until the app was force-quit.
+        private func reloadPage() {
+            guard let webView else { return }
+            webView.load(URLRequest(url: webView.url ?? webView.backForwardList.currentItem?.url ?? origin))
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
