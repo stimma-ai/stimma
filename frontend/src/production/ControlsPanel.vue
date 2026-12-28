@@ -1,25 +1,22 @@
 <template>
-  <section v-if="params.length" class="space-y-1" data-testid="production-controls">
-    <div class="text-xs font-semibold text-content-secondary">Controls</div>
-    <div class="divide-y divide-edge-subtle">
-      <div v-for="p in params" :key="p.name" class="py-1.5" :data-param="p.name">
-        <div v-if="p.kind === 'number'" class="flex items-center justify-between gap-3">
-          <span class="min-w-0 truncate text-xs text-content-secondary">{{ p.label || p.name }}</span>
-          <ScrubValue
-            :model-value="Number(p.value)"
-            :min="p.min ?? 0"
-            :max="p.max ?? 1"
-            :step="p.step || 0.05"
-            :label="p.label || p.name"
-            :default-value="Number(p.default)"
-            :non-default="Number(p.value) !== Number(p.default)"
-            @update:model-value="set(p.name, Math.round($event * 10000) / 10000)"
-          />
-        </div>
-        <div v-else-if="p.kind === 'toggle'" class="flex items-center justify-between gap-3">
-          <span class="min-w-0 truncate text-xs text-content-secondary">{{ p.label || p.name }}</span>
+  <section v-if="params.length" data-testid="production-controls">
+    <div class="space-y-1">
+      <div v-for="p in params" :key="p.name" :data-param="p.name">
+        <InspectorRow
+          v-if="p.kind === 'number'"
+          :label="p.label || p.name"
+          :value="Number(p.value)"
+          :min="p.min ?? 0"
+          :max="p.max ?? 1"
+          :step="p.step || 0.05"
+          :default-value="Number(p.default)"
+          :changed="Number(p.value) !== Number(p.default)"
+          @update="set(p.name, Math.round($event * 10000) / 10000)"
+          @reset="set(p.name, p.default)"
+        />
+        <InspectorRow v-else-if="p.kind === 'toggle'" :label="p.label || p.name" :changed="p.value !== p.default" @reset="set(p.name, p.default)">
           <Toggle :model-value="p.value === true" :label="p.label || p.name" @update:model-value="set(p.name, $event)" />
-        </div>
+        </InspectorRow>
         <div v-else-if="p.kind === 'choice'" class="space-y-1.5">
           <span class="block text-xs text-content-secondary">{{ p.label || p.name }}</span>
           <SegmentedControl
@@ -54,9 +51,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { CheckIcon } from '@heroicons/vue/24/outline'
-import ScrubValue from '../components/ui/ScrubValue.vue'
 import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import Toggle from '../components/ui/Toggle.vue'
+import InspectorRow from './InspectorRow.vue'
 import type { Param, ParamOption } from './types'
 import { setParam } from './edits'
 import { useEditor } from './useProductionEditor'

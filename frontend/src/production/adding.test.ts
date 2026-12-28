@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { addClips, addSound, addWords, cutsInside, duplicate, split, splitAtCuts, splitTime, swapClip } from './adding.ts'
+import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
+import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import type { AudioItem, Timeline, VisualItem } from './types'
+
+const clip = (over: Partial<VisualItem> = {}): VisualItem => ({
+  id: 'stalls', kind: 'clip', track: 'V1', label: 'Stalls', slot: 'stalls', take: 't1', media_id: 3, start: 2, duration: 3, src_in: 1, src_out: 4,
+  speed: 1, hold: false, media_duration: 5, area: { x: 0, y: 0, w: 1280, h: 720 }, source_crop: { x: 0, y: 0, w: 1, h: 1 },
+  frame: { mode: 'fill', zoom: 1, x: 0, y: 0 }, ...over,
+})
+const music: AudioItem = { id: 'music', kind: 'audio', track: 'audio', slot: 'm', take: 't1', media_id: 9, start: 1, duration: 4, src_in: 0.5, src_out: 4.5,
+  gain_db: 0, fade_in: 0, fade_out: 0, envelope: [], media_duration: 10 }
+const doc = (main: any[], audio: any[] = []): Timeline => ({
+  width: 1280, height: 720, fps: 24, background: '#000', duration: 8, params: [], orphans: [],
+  tracks: [{ id: 'V1', kind: 'video', items: main }, { id: 'audio', kind: 'audio', items: audio }],
+  slots: { stalls: { kind: 'clip', chosen: 't1', takes: [{ id: 't1', media_id: 3 }, { id: 't4', media_id: 8 }] } },
+})
+
+test('splitting a clip ends it at the cut and plays the rest behind it', () => {
+  const it = clip()
+  const d = doc([it])
+  assert.equal(splitTime(d, it, 3), 3)
+  assert.equal(splitTime(d, it, 2.05), null)
+  assert.equal(splitTime(d, music, 3), null)
+  const { id, change } = split(d, it, 3)
+  const e = change(emptyEdits())
+  assert.deepEqual(e.overrides, { stalls: { out_delta: -2, trim_take: 't1' } })
+  assert.deepEqual(e.added?.[id], { kind: 'shot', label: 'Stalls', slot: 'stalls', src: [2, 4], after: 'stalls', piece_of: 'stalls' })
+})
+
+test('the second piece keeps the speed, framing, sound and held end', () => {
+  const it = clip({ speed: 2, duration: 2.5, freeze: 1, frame: { mode: 'fit', zoom: 1.5, x: 0.2, y: 0 }, volume_db: -6, ov: { out_delta: -1, trim_take: 't1', freeze: 1 } })
+  const { id, change } = split(doc([it]), it, 3)
+  const e = change(emptyEdits())
+  assert.deepEqual(e.overrides.stalls, { out_delta: -2, trim_take: 't1', freeze: 0 })
+  assert.deepEqual(e.added?.[id], { kind: 'shot', label: 'Stalls', slot: 'stalls', src: [3, 4], dur: 0.5, fit: 'fit', volume_db: -6, after: 'stalls', piece_of: 'stalls' })
+  assert.deepEqual(e.overrides[id], { frame: { mode: 'fit', zoom: 1.5, x: 0.2, y: 0 }, freeze: 1, trim_take: 't1' })
+})
+
+test('a still and a card are split by their length', () => {
+  const still = clip({ kind: 'still', src_in: 0, src_out: 0, speed: 0, hold: true, media_duration: null })
+  const e = split(doc([still]), still, 3).change(emptyEdits())
+  assert.deepEqual(e.overrides.stalls, { dur_delta: -2 })
+  assert.equal(Object.values(e.added || {})[0]?.dur, 2)
+  const card = { id: 'end', kind: 'card' as const, track: 'V1', color: '#102030', start: 0, duration: 2 }
+  assert.deepEqual(Object.values(split(doc([card]), card, 1).change(emptyEdits()).added || {})[0], { kind: 'card', label: 'end', color: '#102030', dur: 1, after: 'end', piece_of: 'end' })
+})
+
+test('clips go in one behind the other; words and sound are added; a clip is swapped', () => {
+  const d = doc([clip()])
+  const made = addClips([21, 22], 'stalls')
+  const e = made.change(emptyEdits())
+  assert.deepEqual(made.ids.map(id => e.added?.[id]?.after), ['stalls', made.ids[0]])
+  assert.deepEqual(made.ids.map(id => e.clips?.[id]), [[21], [22]])
+  const w = addWords('stalls', 'title')
+  assert.equal(w.change(emptyEdits()).added?.[w.id]?.over, 'stalls')
+  const s = addSound(9, 1.5)
+  assert.deepEqual([s.change(emptyEdits()).added?.[s.id]?.at, s.change(emptyEdits()).clips?.[s.id]], [1.5, [9]])
+  assert.deepEqual(swapClip(d, 'stalls', 30)(emptyEdits()), { ...emptyEdits(), takes: { stalls: 't5' }, clips: { stalls: [30] } })
+  // One that is a take already is only picked.
+  assert.deepEqual(swapClip(d, 'stalls', 8)(emptyEdits()), { ...emptyEdits(), takes: { stalls: 't4' } })
+  assert.equal(Object.values(duplicate(d, clip()).change(emptyEdits()).added || {})[0]?.after, 'stalls')
+})
+
+test('added things travel through undo, merging and a saved version like any edit', () => {
+  const start = emptyEdits()
+  const made = addClips([21], null)
+  const after = made.change(start)
+  const id = made.ids[0]
+  assert.equal(hasEdits(after), true)
+  assert.deepEqual(normalizeEdits(JSON.parse(JSON.stringify(after))), after)
+  assert.deepEqual(patchEdits(after, after, start), start)
+  assert.equal(diffPaths(start, after).length, 2)
+  assert.deepEqual(editsSince(after, after), start)
+  assert.deepEqual(mergeEdits(after, setAdded(start, 'added', id, null)).added, { [id]: null })
+  // Undone after it was saved: the saved one is taken back.
+  assert.deepEqual(rebaseEdits(start, after, {}), { ...start, added: { [id]: null }, clips: { [id]: null } })
+})
+
+test('a sound slides, and either end of it trims with the rest staying in place', () => {
+  assert.equal(canSlide(music), true)
+  assert.deepEqual(planSlide(music, 1, 24).edits, { shift: 1 })
+  assert.equal(planSlide(music, -9, 24).start, 0)
+  const head = planSoundTrim(music, 'start', 1, 24)
+  assert.deepEqual([head.start, head.duration, head.edits], [2, 3, { in_delta: 1, trim_take: 't1' }])
+  assert.equal(planSoundTrim(music, 'start', -9, 24).start, 0.5)
+  assert.equal(planSoundTrim(music, 'end', 99, 24).duration, 9.5)
+})
+
+test('a flat video comes apart at its cuts', () => {
+  const it = clip({ id: 'clip', label: 'Shot 1', slot: 'clip', start: 0, duration: 5, src_in: 0, src_out: 5 })
+  const d = doc([it])
+  assert.deepEqual(cutsInside(it, [0.05, 1.5, 3, 4.95]), [1.5, 3])
+  const e = splitAtCuts(d, it, [1.5, 3])(emptyEdits())
+  assert.deepEqual(e.overrides, { clip: { out_delta: -3.5, trim_take: 't1' } })
+  const items = Object.entries(e.added || {})
+  assert.deepEqual(items.map(([, a]) => a?.label), [undefined, undefined])
+  assert.deepEqual(items.map(([, a]) => a?.src), [[1.5, 3], [3, 5]])
+  assert.deepEqual(items.map(([, a]) => a?.after), ['clip', items[0][0]])
+  assert.deepEqual(splitAtCuts(d, it, [])(emptyEdits()), emptyEdits())
+})
+
+test('words slide and stretch within the video, and keep their place in their shot', () => {
+  const words = { id: 'w', kind: 'text', track: 'text', text: 'Hi', over: ['stalls'], start: 2.5, duration: 2, ov: { in_delta: 0.25 } } as any
+  assert.deepEqual(planSlide(words, 1, 24, 8), { start: 3.5, duration: 2, edits: { in_delta: 1.25, out_delta: 1 }, changed: true })
+  assert.equal(planSlide(words, 99, 24, 8).start, 6)
+  assert.deepEqual(planTextTrim(words, 'end', 0.5, 24, 8).edits, { out_delta: 0.5 })
+  assert.equal(planTextTrim(words, 'end', -9, 24, 8).duration, 0.208333)
+  assert.equal(planTextTrim(words, 'start', -9, 24, 8).start, 0)
+  const d = doc([clip()])
+  d.tracks.push({ id: 'text', kind: 'text', items: [words] })
+  // The shot (2 to 5, first in the strip) gets a second shorter: the words lose it too.
+  const at = previewLayout(d, { durations: { stalls: 2 } }).at
+  assert.deepEqual(at.w, { start: at.stalls.start + 0.5, duration: 1 })
+})

@@ -4,7 +4,7 @@
 // Keyed by the video's asset, so every version of it shares one session.
 import { reactive } from 'vue'
 import { emptyHistory, type History } from './history'
-import type { Edits } from './types'
+import type { Edits, Timeline } from './types'
 
 export interface EditorSession {
   t: number
@@ -15,12 +15,18 @@ export interface EditorSession {
   /** The strip still fits the whole video in view: it fits again when its room changes, until a zoom. */
   fitted: boolean
   scrollLeft: number
+  /** The editor is open, not only the player. */
+  editing: boolean
   history: History
   /** The last length of each item's transition, for when a cut becomes one again. */
   transitionLengths: Record<string, number>
   /** The draft as last edited, and the media it is over: newer than the stored one while that is being saved. */
   draft: Edits | null
   draftMedia: number | null
+  /** The offer to take a flat video apart was turned down. */
+  flatSeen: boolean
+  /** A version just saved, with the timeline it was saved from: on screen while its own loads. */
+  handoff: { media: number; timeline: Timeline } | null
 }
 
 const sessions = new Map<string, EditorSession>()
@@ -32,7 +38,7 @@ export function sessionKey(assetId: number | null | undefined, mediaId: number):
 export function sessionFor(key: string): EditorSession {
   let s = sessions.get(key)
   if (!s) {
-    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null }) as EditorSession
+    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, flatSeen: false, handoff: null }) as EditorSession
     sessions.set(key, s)
   }
   return s
@@ -41,4 +47,10 @@ export function sessionFor(key: string): EditorSession {
 /** Forget every session (tests). */
 export function clearSessions() {
   sessions.clear()
+}
+
+/** What a message says about the video open beside it: the part selected in the editor is what "this" means. */
+export function withVideoSelection<T extends { asset_id?: number | null } | null | undefined>(context: T): T {
+  const s = context?.asset_id != null ? sessions.get(`asset:${context.asset_id}`) : null
+  return s?.editing && s.selected ? { ...context, video_selected: s.selected } as T : context
 }

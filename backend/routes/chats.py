@@ -24,6 +24,7 @@ from llm_resolver import (
     normalize_model_slug,
 )
 from llm_correlation import llm_correlation_context
+from productions import chats as video_chats
 
 log = get_logger(__name__)
 
@@ -251,7 +252,7 @@ def is_auto_generated_name(name: str) -> bool:
     """Check if a chat name is auto-generated (empty, Untitled, or Untitled N)."""
     if not name:  # Empty string counts as auto-generated
         return True
-    if name == "Untitled":
+    if name in ("Untitled", video_chats.FALLBACK_NAME):
         return True
     if name.startswith("Untitled "):
         try:
@@ -2302,7 +2303,7 @@ async def _get_live_chat_or_404(session: AsyncSession, chat_id: int, *, allow_sc
     chat = result.scalar_one_or_none()
     if chat is None:
         raise HTTPException(status_code=404, detail="Chat not found")
-    if not allow_scoped and chat.scope_kind is not None:
+    if not allow_scoped and chat.scope_kind is not None and not await video_chats.keep(session, chat):
         raise HTTPException(
             status_code=409,
             detail={"code": "scoped_chat", "message": "This conversation takes messages from its screen."},
@@ -2557,7 +2558,7 @@ async def create_chat_item(
 
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
-    if chat.scope_kind is not None:
+    if chat.scope_kind is not None and not await video_chats.keep(session, chat):
         # A scoped chat takes messages only through its owner (the tool screen's own route).
         raise HTTPException(status_code=409, detail={"code": "scoped_chat",
                                                      "message": "This conversation takes messages from its screen."})

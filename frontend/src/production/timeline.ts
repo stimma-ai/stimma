@@ -56,6 +56,20 @@ export function rowsOf(doc: Timeline | null | undefined): Rows {
   return rows
 }
 
+/** Items that overlap in time, put in as many rows as it takes for none to cover another. The little that a dissolve makes neighbors share does not count. */
+export function packRows<T extends { start: number; duration: number }>(items: readonly T[]): T[][] {
+  const out: T[][] = []
+  for (const it of [...items].sort((a, b) => a.start - b.start)) {
+    const row = out.find((r) => {
+      const last = r[r.length - 1]
+      return last.start + last.duration - it.start <= Math.min(1.2, 0.3 * Math.min(last.duration, it.duration)) + 1e-3
+    })
+    if (row) row.push(it)
+    else out.push([it])
+  }
+  return out
+}
+
 export function allItems(doc: Timeline | null | undefined): TimelineItem[] {
   return doc ? doc.tracks.flatMap(t => t.items) : []
 }
@@ -129,6 +143,25 @@ export function gainPoints(a: AudioItem, from: number): number[] {
   return [...new Set(points.filter(p => p > from && p <= end))].sort((x, y) => x - y)
 }
 
+/** The playhead is in an item: from its start up to its end, and at the video's very end in the last one. */
+export function holdsTime(item: TimelineItem, t: number, duration: number): boolean {
+  const end = itemEnd(item)
+  return t >= item.start - 1e-4 && (t < end - 1e-4 || (t >= duration - 1e-4 && end >= duration - 1e-4))
+}
+
+/** The main-track item on screen at t; in a transition, the one coming in. */
+export function shotAt(doc: Timeline | null | undefined, t: number): TimelineItem | null {
+  const main = rowsOf(doc).main
+  for (let i = main.length - 1; i >= 0; i--) if (t >= main[i].start - 1e-4) return main[i]
+  return main[0] || null
+}
+
+/** The other items that play the same slot, so a take picked for one changes them too. */
+export function sharesTake(doc: Timeline | null | undefined, item: TimelineItem): TimelineItem[] {
+  const slot = 'slot' in item ? item.slot : null
+  return slot ? allItems(doc).filter(i => i.id !== item.id && 'slot' in i && i.slot === slot) : []
+}
+
 // ---- cuts --------------------------------------------------------------------------------
 
 /** Where the main track changes shot, with the start and the end. */
@@ -158,10 +191,10 @@ export function snapToFrame(t: number, fps: number): number {
   return r6(Math.round(t * f) / f)
 }
 
-/** The start of the frame on screen at time t. */
+/** The start of the frame on screen at time t. Times come rounded to a microsecond, so one that is a hair under a frame is on it. */
 export function frameFloor(t: number, fps: number): number {
   const f = fps > 0 ? fps : 24
-  return r6(Math.floor(t * f + EPS) / f)
+  return r6(Math.floor(t * f + 1e-3) / f)
 }
 
 /** One frame earlier or later than the frame t is in. */
@@ -276,18 +309,33 @@ export function previewLayout(doc: Timeline, change: { durations?: Record<string
     const start = Math.min(...hit.map(h => h.start))
     return { start, duration: Math.max(...hit.map(h => h.start + h.duration)) - start }
   }
-  // A text or sound placed in time moves with the one shot it sits inside, when shots move.
+  // A text or sound placed in time moves with the shot it sits in, when shots move; a sound may run on past that shot's end.
   const carried = (it: TimelineItem) => {
     if (!change.order) return null
-    const home = rows.main.find(m => it.start >= m.start - EPS && it.start + it.duration <= m.start + m.duration + EPS)
+    const end = it.start + it.duration
+    const home = [...rows.main].reverse().find(m => it.start >= m.start - EPS && (end <= m.start + m.duration + EPS
+      || (it.kind === 'audio' && (doc.rules ?? 2) >= 2 && it.start < m.start + m.duration - EPS && 2 * it.duration < doc.duration)))
     return home && at[home.id] ? { start: r6(it.start + at[home.id].start - home.start), duration: it.duration } : null
+  }
+  // Words keep the place within their shots that they have now.
+  const now: Record<string, TimelineItem> = Object.fromEntries([...rows.main, ...rows.overlay].map(i => [i.id, i]))
+  const spanNow = (over: string[]) => {
+    const hit = over.map(id => now[id]).filter(Boolean)
+    if (!hit.length) return null
+    const start = Math.min(...hit.map(h => h.start))
+    return { start, duration: Math.max(...hit.map(h => h.start + h.duration)) - start }
+  }
+  const within = (it: TimelineItem, over: string[]) => {
+    const to = span(over)
+    const from = spanNow(over)
+    return to && from ? { start: r6(to.start + it.start - from.start), duration: Math.max(MIN_LENGTH, r6(to.duration + it.duration - from.duration)) } : to
   }
   for (const it of rows.overlay) {
     at[it.id] = span(it.over?.length ? it.over : it.follows ? [it.follows] : []) || { start: it.start, duration: it.duration }
   }
   for (const it of rows.text) {
     const over = it.kind === 'text' ? it.over : undefined
-    at[it.id] = (over?.length ? span(over) : carried(it)) || { start: it.start, duration: it.duration }
+    at[it.id] = (over?.length ? within(it, over) : carried(it)) || { start: it.start, duration: it.duration }
   }
   for (const it of rows.audio) at[it.id] = carried(it) || { start: it.start, duration: it.duration }
   const last = main[main.length - 1]
@@ -303,13 +351,20 @@ export const MAX_FREEZE = 10
 
 const isClip = (item: TimelineItem): item is VisualItem => item.kind === 'clip' && !item.hold
 
+/** What the length carried over from another take comes to, as an offset of this one's end. */
+function carriedOut(item: VisualItem): number {
+  const out = Number((item.base as { src_out?: number } | null | undefined)?.src_out)
+  return Number.isFinite(out) && item.edited?.includes('out_delta') ? r6(item.src_out - out) : 0
+}
+
 /** The trims stored on an item, as long as they belong to the take it shows. */
 function ownTrims(item: TimelineItem) {
   const ov = item.ov || {}
   const other = isClip(item) && ov.trim_take && ov.trim_take !== item.take
   return {
     inDelta: other ? 0 : Number(ov.in_delta) || 0,
-    outDelta: other ? 0 : Number(ov.out_delta) || 0,
+    // Another take keeps the length the shot was given, from its own start.
+    outDelta: other ? carriedOut(item) : Number(ov.out_delta) || 0,
     durDelta: Number(ov.dur_delta) || 0,
   }
 }
@@ -380,6 +435,68 @@ export function planTrim(item: TimelineItem, side: Side, dt: number, fps: number
     edits: { in_delta: r6(trims.inDelta + d * speed), trim_take: vi.take },
     changed: Math.abs(d) > frame / 2, limited: Math.abs(d - want) > frame / 2,
   }
+}
+
+/** Sounds and words: what can be slid along the video, and pulled at either end. */
+export function canSlide(item: TimelineItem): boolean {
+  return item.kind === 'audio' || item.kind === 'text'
+}
+
+export interface SlidePlan { start: number; duration: number; edits: Override; changed: boolean }
+
+/** Words moved by `din` at their start and `dout` at their end, within the video. */
+function planText(item: TimelineItem, din: number, dout: number, fps: number, duration: number): SlidePlan {
+  const end = item.start + item.duration
+  const start = snapToFrame(clamp(item.start + din, 0, Math.max(0, duration - MIN_LENGTH)), fps)
+  const until = snapToFrame(clamp(end + dout, start + MIN_LENGTH, Math.max(duration, start + MIN_LENGTH)), fps)
+  const ov = item.ov || {}
+  const edits: Override = {}
+  if (Math.abs(start - item.start) > 1e-4) edits.in_delta = r6((Number(ov.in_delta) || 0) + start - item.start)
+  if (Math.abs(until - end) > 1e-4) edits.out_delta = r6((Number(ov.out_delta) || 0) + until - end)
+  return { start, duration: r6(until - start), edits, changed: Object.keys(edits).length > 0 }
+}
+
+/** Moving one end of words by `dt` seconds. */
+export function planTextTrim(item: TimelineItem, side: Side, dt: number, fps: number, duration: number): SlidePlan {
+  return side === 'start'
+    ? planText(item, Math.min(dt, item.duration - MIN_LENGTH), 0, fps, duration)
+    : planText(item, 0, dt, fps, duration)
+}
+
+/** Sliding a sound or words by `dt` seconds. */
+export function planSlide(item: TimelineItem, dt: number, fps: number, duration = Infinity): SlidePlan {
+  if (item.kind === 'text') {
+    const d = clamp(dt, -item.start, Math.max(0, duration - item.start - item.duration))
+    return planText(item, d, d, fps, duration)
+  }
+  const start = Math.max(0, snapToFrame(item.start + dt, fps))
+  return {
+    start, duration: item.duration, changed: Math.abs(start - item.start) > 0.5 / (fps || 24),
+    edits: { shift: r6((Number(item.ov?.shift) || 0) + start - item.start) },
+  }
+}
+
+/** Moving one end of a sound by `dt` seconds: the rest of it stays where it is on the timeline. */
+export function planSoundTrim(item: AudioItem, side: Side, dt: number, fps: number): SlidePlan {
+  const trims = ownSoundTrims(item)
+  // A sound cut off by the end of the video: its end is where it is heard to end.
+  const out = Number((item.base as { src_out?: number } | null | undefined)?.src_out)
+  if (Number.isFinite(out) && trims.out + out > item.src_out + 0.05) trims.out = item.src_out - out
+  const min = Math.min(item.duration, MIN_LENGTH)
+  const snap = (v: number) => snapToFrame(v, fps)
+  if (side === 'end') {
+    const room = item.media_duration != null ? Math.max(0, item.media_duration - item.src_out) : 3600
+    const d = clamp(snap(dt), min - item.duration, room)
+    return { start: item.start, duration: item.duration + d, changed: Math.abs(d) > 0.5 / fps, edits: { out_delta: r6(trims.out + d), trim_take: item.take } }
+  }
+  const d = clamp(snap(dt), -Math.min(item.src_in, item.start), item.duration - min)
+  return { start: item.start + d, duration: item.duration - d, changed: Math.abs(d) > 0.5 / fps, edits: { in_delta: r6(trims.in + d), trim_take: item.take } }
+}
+
+function ownSoundTrims(item: AudioItem) {
+  const ov = item.ov || {}
+  const other = ov.trim_take && ov.trim_take !== item.take
+  return { in: other ? 0 : Number(ov.in_delta) || 0, out: other ? 0 : Number(ov.out_delta) || 0 }
 }
 
 /** How far (timeline seconds) an edge may move: [earliest, latest]. */
@@ -456,12 +573,13 @@ const CHANGE_GROUPS: ChangeGroup[] = [
   { name: 'fade', label: 'Fade', keys: ['fade', 'fade_in', 'fade_out'] },
   { name: 'volume', label: 'Volume', keys: ['gain_db', 'volume_db'] },
   { name: 'mute', label: 'Muted', keys: ['mute'] },
+  { name: 'moved', label: 'Place in time', keys: ['shift'] },
 ]
 
 // Trims made on another take do nothing while this one shows.
 const TRIM_KEYS = new Set<string>(['in_delta', 'out_delta', 'freeze'])
 // A zero trim or hold is no change at all.
-const ZERO_IS_NONE = new Set<string>(['in_delta', 'out_delta', 'freeze', 'dur_delta'])
+const ZERO_IS_NONE = new Set<string>(['in_delta', 'out_delta', 'freeze', 'dur_delta', 'shift'])
 
 /** The hand changes applied to an item, grouped as the person thinks of them. */
 export function itemChanges(item: TimelineItem): ChangeGroup[] {
@@ -470,7 +588,7 @@ export function itemChanges(item: TimelineItem): ChangeGroup[] {
   const present = new Set<string>(Object.entries(ov).filter(([k, v]) => {
     if (v == null) return false
     if (ZERO_IS_NONE.has(k) && Number(v) === 0) return false
-    if (otherTake && TRIM_KEYS.has(k)) return false
+    if (otherTake && TRIM_KEYS.has(k) && (k === 'freeze' || !item.edited?.includes('out_delta'))) return false
     return true
   }).map(([k]) => k))
   return CHANGE_GROUPS

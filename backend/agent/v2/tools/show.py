@@ -7,7 +7,7 @@ from hashlib import sha1
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from packages.manifest import is_package_format
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -670,6 +670,14 @@ async def _create_display_item(
             item_metadata=json.dumps({"display_data": display_data}),
         )
         session.add(display_item)
+        if media_ids:
+            # What the agent put together itself has no job to say which chat made it.
+            from database import MediaItem
+
+            await session.flush()
+            await session.execute(update(MediaItem).where(
+                MediaItem.id.in_(media_ids), MediaItem.chat_item_id.is_(None),
+            ).values(chat_item_id=display_item.id))
         await session.commit()
         item_event = "chat_item_created"
     if created is not None and not artifact_info:

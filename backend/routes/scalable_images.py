@@ -625,6 +625,8 @@ async def _commit_version(
                 }}),
             )
             session.add(display_item)
+            await session.flush()
+            media.chat_item_id = display_item.id
         await session.commit()
     except HTTPException:
         await session.rollback()

@@ -70,7 +70,7 @@ async def test_example_lays_out_the_timeline():
     assert it["stalls"]["start"] == pytest.approx(7.0 - 10 / 24)
     assert it["stalls"]["transition"] == {"kind": "dissolve", "duration": round(10 / 24, 6)}
     assert it["stalls"]["src_in"] == 0.5 and it["stalls"]["src_out"] == 4.0
-    assert it["cap-stalls"]["start"] == it["stalls"]["start"]
+    assert it["cap-stalls"]["start"] == pytest.approx(it["stalls"]["start"] + 5 / 24)  # halfway through its dissolve
     assert it["cap-stalls"]["over"] == ["stalls"]
     # A dip fades the previous shot out over its first half and this one in over the second, so
     # nothing overlaps. Its length is an even number of frames (0.3 s is 7.2 frames, so 8).
@@ -128,7 +128,7 @@ async def test_trim_reflows_everything_after():
     assert it["arrive"]["ov"] == {"in_delta": 0.5, "out_delta": -1.0}
     shift = base["stalls"]["start"] - it["stalls"]["start"]
     assert shift == pytest.approx(1.5)
-    assert it["cap-stalls"]["start"] == it["stalls"]["start"]
+    assert it["cap-stalls"]["start"] == pytest.approx(it["stalls"]["start"] + 5 / 24)  # halfway through its dissolve
     assert it["lantern"]["start"] == pytest.approx(base["lantern"]["start"] - 1.5)
     # The music was cut to p.now, which already saw the trim.
     assert it["music"]["duration"] == pytest.approx(base["music"]["duration"] - 1.5)

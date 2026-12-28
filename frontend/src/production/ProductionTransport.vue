@@ -1,56 +1,42 @@
 <template>
-  <div ref="rootRef" class="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 px-1" data-testid="production-transport">
-    <div class="flex flex-none items-center">
-      <IconButton title="Undo" aria-label="Undo" :disabled="!editor.canUndo.value" data-testid="production-undo" @click="editor.undo()">
-        <ArrowUturnLeftIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
-      <IconButton title="Redo" aria-label="Redo" :disabled="!editor.canRedo.value" data-testid="production-redo" @click="editor.redo()">
-        <ArrowUturnRightIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
-    </div>
-    <div class="flex flex-none items-center">
-      <IconButton title="Previous cut" aria-label="Previous cut" :disabled="!state.timeline" @click="editor.jumpCut(-1)">
-        <BackwardIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
-      <IconButton title="Back one frame" aria-label="Back one frame" :disabled="!state.timeline" @click="editor.stepFrames(-1)">
-        <ChevronLeftIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
-      <IconButton :title="state.playing ? 'Pause' : 'Play'" :aria-label="state.playing ? 'Pause' : 'Play'" :disabled="!state.timeline" @click="editor.togglePlayback()">
-        <PauseIcon v-if="state.playing" class="h-icon-canvas w-icon-canvas" />
-        <PlayIcon v-else class="h-icon-canvas w-icon-canvas" />
-      </IconButton>
-      <IconButton title="Forward one frame" aria-label="Forward one frame" :disabled="!state.timeline" @click="editor.stepFrames(1)">
-        <ChevronRightIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
-      <IconButton title="Next cut" aria-label="Next cut" :disabled="!state.timeline" @click="editor.jumpCut(1)">
-        <ForwardIcon class="h-icon-nav w-icon-nav" />
-      </IconButton>
-    </div>
-    <!-- Narrow, the clock and the scrubber take a row of their own under the buttons. -->
-    <div class="flex min-w-0 flex-1 items-center gap-1" :class="narrow ? 'order-last basis-full' : ''">
-    <span class="flex-none whitespace-nowrap px-1 font-mono text-xs tabular-nums text-content-secondary" data-testid="production-time">
-      {{ formatClock(state.t, true) }}<span class="text-content-muted"> / {{ formatClock(duration, true) }}</span>
+  <div class="min-w-0">
+  <!-- Without the strip there is no ruler, so the player has a scrubber. -->
+  <input
+    v-if="scrubber"
+    type="range"
+    min="0"
+    :max="duration || 1"
+    step="any"
+    :value="state.t"
+    aria-label="Position"
+    :aria-valuetext="formatClock(state.t)"
+    data-testid="production-scrubber"
+    class="mx-3 my-1 block h-1 w-[calc(100%-1.5rem)] cursor-pointer appearance-none rounded-full bg-overlay-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 [&::-moz-range-thumb]:h-3.5 [&::-moz-range-thumb]:w-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-content [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-content"
+    @input="editor.seek(Number(($event.target as HTMLInputElement).value))"
+  >
+  <div ref="rootRef" class="grid min-w-0 grid-cols-[1fr_auto_1fr] items-center gap-1 px-2" data-testid="production-transport">
+    <span class="min-w-0 whitespace-nowrap font-mono text-xs tabular-nums text-content" data-testid="production-time">
+      {{ formatClock(state.t, true) }}<span v-if="!narrow" class="text-content-muted"> / {{ formatClock(duration, true) }}</span>
     </span>
-    <!-- The scrubber: drag or click to move through the whole video. -->
-    <div
-      ref="trackRef"
-      class="group relative flex h-7 min-w-[96px] flex-1 cursor-pointer touch-none items-center rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-11"
-      role="slider"
-      tabindex="0"
-      aria-label="Position"
-      :aria-valuemin="0"
-      :aria-valuemax="Math.round(duration * 10) / 10"
-      :aria-valuenow="Math.round(state.t * 10) / 10"
-      :aria-valuetext="formatClock(state.t)"
-      @pointerdown="onDown"
-    >
-      <div class="relative h-1 w-full rounded-full bg-overlay-medium">
-        <div class="absolute inset-y-0 left-0 rounded-full bg-content-secondary" :style="{ width: percent + '%' }" />
-        <div class="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-content" :style="{ left: percent + '%' }" />
-      </div>
+    <div class="flex flex-none items-center gap-1">
+      <IconButton class="!h-10 !w-10 !text-content coarse:!h-11 coarse:!w-11" title="Go to the start (Home)" aria-label="Go to the start" :disabled="!state.timeline" @click="editor.goTo(0)">
+        <svg viewBox="0 0 24 24" fill="currentColor" class="h-6 w-6" aria-hidden="true"><path d="M5 5.5a1 1 0 0 1 2 0v13a1 1 0 0 1-2 0zM19 6.6v10.8a1 1 0 0 1-1.53.85L9 12.85a1 1 0 0 1 0-1.7l8.47-5.4A1 1 0 0 1 19 6.6z" /></svg>
+      </IconButton>
+      <IconButton v-if="!narrow" class="!h-10 !w-10 !text-content coarse:!h-11 coarse:!w-11" title="Previous shot (↑)" aria-label="Previous shot" :disabled="!state.timeline" @click="editor.jumpCut(-1)">
+        <BackwardIcon class="h-6 w-6" />
+      </IconButton>
+      <IconButton class="!h-11 !w-11 !rounded-full !bg-overlay-strong !text-content hover:!bg-surface-active" :title="state.playing ? 'Pause (Space)' : 'Play (Space)'" :aria-label="state.playing ? 'Pause' : 'Play'" :disabled="!state.timeline" @click="editor.togglePlayback()">
+        <PauseIcon v-if="state.playing" class="h-6 w-6" />
+        <PlayIcon v-else class="h-6 w-6" />
+      </IconButton>
+      <IconButton v-if="!narrow" class="!h-10 !w-10 !text-content coarse:!h-11 coarse:!w-11" title="Next shot (↓)" aria-label="Next shot" :disabled="!state.timeline" @click="editor.jumpCut(1)">
+        <ForwardIcon class="h-6 w-6" />
+      </IconButton>
+      <IconButton class="!h-10 !w-10 !text-content coarse:!h-11 coarse:!w-11" title="Go to the end (End)" aria-label="Go to the end" :disabled="!state.timeline" @click="editor.goTo(Infinity)">
+        <svg viewBox="0 0 24 24" fill="currentColor" class="h-6 w-6" aria-hidden="true"><path d="M17 5.5a1 1 0 0 1 2 0v13a1 1 0 0 1-2 0zM5 6.6v10.8a1 1 0 0 0 1.53.85L15 12.85a1 1 0 0 0 0-1.7L6.53 5.75A1 1 0 0 0 5 6.6z" /></svg>
+      </IconButton>
     </div>
-    </div>
-    <div class="flex flex-none items-center" :class="narrow ? 'ml-auto' : ''">
+    <div class="flex items-center justify-end">
       <IconButton title="Loop" aria-label="Loop" toggle :active="state.loop" :class="state.loop ? '!text-live' : ''" @click="editor.setLoop(!state.loop)">
         <ArrowPathRoundedSquareIcon class="h-icon-nav w-icon-nav" />
       </IconButton>
@@ -60,30 +46,32 @@
       </IconButton>
     </div>
   </div>
+  </div>
 </template>
 
 <script setup lang="ts">
-// Play, step and jump; the clock to the hundredth; undo and redo of hand edits.
+// Play, and the ways to the start, the end and the shots between; single frames are the arrow keys.
+// The clock reads to the hundredth. The ruler is the scrubber.
 // The keys for all of these live with the editor (see ProductionStage).
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { BackwardIcon, ForwardIcon, PlayIcon, PauseIcon } from '@heroicons/vue/24/solid'
 import {
-  ArrowPathRoundedSquareIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, ChevronLeftIcon, ChevronRightIcon, SpeakerWaveIcon, SpeakerXMarkIcon,
+  ArrowPathRoundedSquareIcon, SpeakerWaveIcon, SpeakerXMarkIcon,
 } from '@heroicons/vue/24/outline'
 import IconButton from '../components/ui/IconButton.vue'
 import { formatClock } from './timeline'
 import { useEditor } from './useProductionEditor'
 
+defineProps<{ scrubber?: boolean }>()
 const editor = useEditor()
 const state = editor.state
-const trackRef = ref<HTMLElement | null>(null)
 const rootRef = ref<HTMLElement | null>(null)
 const narrow = ref(false)
 let observer: ResizeObserver | null = null
 onMounted(() => {
   const el = rootRef.value
   if (!el) return
-  const measure = () => { narrow.value = el.clientWidth < 520 }
+  const measure = () => { narrow.value = el.clientWidth < 440 }
   measure()
   if (typeof ResizeObserver !== 'undefined') {
     observer = new ResizeObserver(measure)
@@ -92,26 +80,4 @@ onMounted(() => {
 })
 onBeforeUnmount(() => observer?.disconnect())
 const duration = computed(() => state.timeline?.duration || 0)
-const percent = computed(() => (duration.value > 0 ? Math.min(100, (state.t / duration.value) * 100) : 0))
-
-function seekAt(x: number) {
-  const r = trackRef.value?.getBoundingClientRect()
-  if (!r || r.width <= 0) return
-  editor.seek(((x - r.left) / r.width) * duration.value)
-}
-function onDown(e: PointerEvent) {
-  if (!duration.value) return
-  const el = e.currentTarget as HTMLElement
-  el.setPointerCapture?.(e.pointerId)
-  seekAt(e.clientX)
-  const move = (ev: PointerEvent) => seekAt(ev.clientX)
-  const up = () => {
-    el.removeEventListener('pointermove', move)
-    el.removeEventListener('pointerup', up)
-    el.removeEventListener('pointercancel', up)
-  }
-  el.addEventListener('pointermove', move)
-  el.addEventListener('pointerup', up)
-  el.addEventListener('pointercancel', up)
-}
 </script>

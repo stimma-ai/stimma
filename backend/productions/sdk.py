@@ -120,6 +120,8 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
             extras.append(f"{item['transition']} in")
         if item.get("text"):
             extras.append(repr(item["text"]))
+        if item.get("added"):
+            extras.append("added by hand")
         if item.get("edited"):
             extras.append("changed by hand: " + ", ".join(map(str, item["edited"])))
         if item.get("line"):
@@ -147,6 +149,11 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
         lines.append(
             f"Removed by hand: {', '.join(map(str, removed))}. The person took these out; keep them in the "
             "program and do not put them back unless they ask."
+        )
+    if any(isinstance(i, dict) and i.get("added") for i in summary.get("items") or []):
+        lines.append(
+            "Items marked 'added by hand' are the person's own. They keep their place by themselves: leave them "
+            "out of the program, and do not reuse their ids."
         )
     hand_order = summary.get("hand_order")
     if hand_order:
@@ -195,6 +202,29 @@ def _slug(text: str, fallback: str = "video") -> str:
 
 def _workspace_root(sdk) -> Path:
     return Path(sdk.workspace_dir).resolve()
+
+
+def _frames_sheet(strip: Path, times: list[float]) -> bytes:
+    """The frames of a strip in rows, each with its time above it."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    with Image.open(strip) as img:
+        frames = img.convert("RGB")
+    w, h = frames.width // len(times), frames.height
+    columns = 1 if len(times) == 1 else (2 if len(times) in (2, 4) else min(len(times), 3 if w >= h else 4))
+    rows = -(-len(times) // columns)
+    bar = 22
+    sheet = Image.new("RGB", (columns * (w + 6) - 6, rows * (h + bar + 6) - 6), "#1a1a1a")
+    draw = ImageDraw.Draw(sheet)
+    for i, t in enumerate(times):
+        x, y = (i % columns) * (w + 6), (i // columns) * (h + bar + 6)
+        draw.text((x + 6, y + 4), f"{t:.2f} s", fill="#ffffff", font_size=14)
+        sheet.paste(frames.crop((i * w, 0, (i + 1) * w, h)), (x, y + bar))
+    out = io.BytesIO()
+    sheet.save(out, "JPEG", quality=88)
+    return out.getvalue()
 
 
 def _rel(sdk, path: Path) -> str:
@@ -258,6 +288,32 @@ class StimmaVideoAPI:
         from productions.help import video_help
 
         return video_help(topic)
+
+    async def frames(self, video: Any, *, count: int = 6, times: list[float] | None = None) -> str:
+        """Frames of a clip or video in one picture, each with its time; returns its workspace path for view_image."""
+        from productions import probe, render
+
+        async with self._db_lock:
+            media = await self._media_for(video)
+            source = Path(media.file_path)
+        facts = await probe.probe_media(source)
+        if facts.get("kind") != "clip" or not facts.get("duration"):
+            raise ValueError("frames needs a video")
+        duration = float(facts["duration"])
+        if times:
+            at = [min(max(float(t), 0.0), max(0.0, duration - 0.02)) for t in list(times)[:12]]
+        else:
+            n = min(max(int(count), 1), 12)
+            at = [(i + 0.5) * duration / n for i in range(n)]
+        with tempfile.TemporaryDirectory(prefix="video-frames-") as tmp:
+            strip = Path(tmp) / "strip.jpg"
+            await render.render_frames_at(source, strip, times=at, duration=duration,
+                                          width=facts.get("width") or 0, height=facts.get("height") or 0)
+            data = await asyncio.to_thread(_frames_sheet, strip, at)
+        root = _workspace_root(self._sdk)
+        out = root / f"frames_{media.id}_{uuid.uuid4().hex[:6]}.jpg"
+        await asyncio.to_thread(out.write_bytes, data)
+        return _rel(self._sdk, out)
 
     # -- shared steps -------------------------------------------------------
 
@@ -338,7 +394,7 @@ class StimmaVideoAPI:
         profile = get_current_profile()
         session = self._sdk.session
         state: dict[str, Any] = {"slots": {}, "edits": B.empty_edits(), "base_asset_id": None,
-                                 "base_media_id": None, "had_draft": False}
+                                 "base_media_id": None, "had_draft": False, "rules": None}
         if base is not None:
             if isinstance(base, bool) or not isinstance(base, int):
                 raise TypeError("base must be the asset id of the video being changed")
@@ -346,7 +402,7 @@ class StimmaVideoAPI:
             try:
                 stored = await B.load_production_source(session, base_media_id, profile)
             except B.ProductionSourceMissing:
-                raise ValueError(f"Asset {base} is not a video made with stimma.video") from None
+                raise ValueError(f"Asset {base} is not a video") from None
             draft = await B.get_draft(session, base)
             state.update(
                 slots=dict(stored.get("slots") or {}),
@@ -354,19 +410,22 @@ class StimmaVideoAPI:
                 base_asset_id=int(base),
                 base_media_id=base_media_id,
                 had_draft=draft is not None,
+                rules=stored.get("rules"),
             )
         state["slots"] = await self._apply_slots(state["slots"], slots)
+        state["slots"] = await B.with_hand_clips(session, state["slots"], state["edits"])
         B.drop_stale_take_choices(state["edits"], state["slots"])
         self._apply_choose(state["edits"], state["slots"], choose)
         return state
 
     @staticmethod
-    async def _run(source: str, filename: str, slots: dict[str, Any], edits: dict[str, Any]) -> dict[str, Any]:
+    async def _run(source: str, filename: str, slots: dict[str, Any], edits: dict[str, Any],
+                   rules: int | None = None) -> dict[str, Any]:
         from productions import runner
 
         try:
             return await runner.run_program(
-                program_source=source, filename=Path(filename).name, slots=slots, edits=edits, timeout=_TIMEOUT_CHECK,
+                program_source=source, filename=Path(filename).name, slots=slots, edits=edits, timeout=_TIMEOUT_CHECK, rules=rules,
             )
         except runner.ProductionProgramError as exc:
             raise VideoProgramError(str(getattr(exc, "message", None) or exc), line=getattr(exc, "line", None),
@@ -395,7 +454,7 @@ class StimmaVideoAPI:
         source, filename = _read_program(self._sdk, file)
         async with self._db_lock:
             state = await self._prepare(slots=slots, base=base, choose=choose)
-        timeline = await self._run(source, filename, state["slots"], state["edits"])
+        timeline = await self._run(source, filename, state["slots"], state["edits"], state["rules"])
         return VideoCheck(self._summary(timeline))
 
     async def save(
@@ -413,7 +472,7 @@ class StimmaVideoAPI:
         source, filename = _read_program(self._sdk, file)
         async with self._db_lock:
             state = await self._prepare(slots=slots, base=base, choose=choose)
-        timeline = await self._run(source, filename, state["slots"], state["edits"])
+        timeline = await self._run(source, filename, state["slots"], state["edits"], state["rules"])
         return await self._save_prepared(source, filename, state, timeline, title=title, tags=tags)
 
     async def _save_prepared(self, source, filename, state, timeline, *, title, tags) -> VideoResult:
@@ -525,7 +584,7 @@ class StimmaVideoAPI:
             try:
                 stored = await B.load_production_source(session, media_id, get_current_profile())
             except B.ProductionSourceMissing:
-                raise ValueError(f"Asset {asset_id} is not a video made with stimma.video") from None
+                raise ValueError(f"Asset {asset_id} is not a video") from None
             draft = await B.get_draft(session, asset_id)
             if draft is not None:  # only what the current version has not already saved
                 draft = B.prune_draft(stored.get("edits"), draft)
@@ -555,8 +614,9 @@ class StimmaVideoAPI:
                 path = root / f"{Path(name).stem}_{asset_id}_{uuid.uuid4().hex[:6]}.py"
                 path.write_text(source, encoding="utf-8")
 
-        slots = stored.get("slots") or {}
         effective = B.merged_edits(stored.get("edits"), draft)
+        async with self._db_lock:
+            slots = await B.with_hand_clips(session, stored.get("slots") or {}, effective)
         out: dict[str, Any] = {
             "path": _rel(self._sdk, path),
             "asset_id": int(asset_id),
@@ -577,7 +637,7 @@ class StimmaVideoAPI:
             "draft": draft,
         }
         try:
-            timeline = await self._run(source, out["path"], slots, effective)
+            timeline = await self._run(source, out["path"], slots, effective, stored.get("rules"))
             out["timeline"] = self._summary(timeline)
         except VideoProgramError as exc:
             out["timeline"] = None

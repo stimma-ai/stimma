@@ -7,7 +7,8 @@
     <button
       type="button"
       @click="togglePlayback"
-      class="bg-transparent border-none text-white/60 cursor-pointer p-1 flex items-center justify-center rounded-md transition-all hover:bg-white/10 hover:text-white flex-shrink-0"
+      class="bg-transparent border-none cursor-pointer p-1 flex items-center justify-center rounded-md transition-all flex-shrink-0"
+      :class="onSurface ? 'text-content-secondary hover:bg-overlay-subtle hover:text-content' : 'text-white/60 hover:bg-white/10 hover:text-white'"
       :title="paused ? 'Play video' : 'Pause video'"
     >
       <PlayIcon v-if="paused" class="w-icon-canvas h-icon-canvas" />
@@ -69,7 +70,11 @@
 import { PlayIcon, PauseIcon } from '@heroicons/vue/24/solid'
 import type { VideoTransport } from '../../composables/useVideoTransport'
 
-const props = defineProps<{ transport: VideoTransport }>()
+const props = defineProps<{
+  /** Standing on the app's own surface, not over the picture. */
+  onSurface?: boolean
+  transport: VideoTransport
+}>()
 
 // The transport object is created once per host, so destructuring its refs
 // here keeps them reactive and auto-unwrapped in the template.

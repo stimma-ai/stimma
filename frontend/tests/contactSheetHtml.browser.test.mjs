@@ -105,3 +105,24 @@ test('the slideshow walks open sections, and a folded one only when opened from 
   assert.deepEqual(lists.fromFolded, [3, 1])
   assert.deepEqual(lists.all, [3, 1, 9], 'everything still counts for "new since you looked"')
 })
+
+test('a tag left open does not swallow the sheet', async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<html><body></body></html>' }))
+  await page.goto('http://app.test/')
+  await page.addScriptTag({ content: script })
+  const result = await page.evaluate(() => {
+    const { root } = window.SheetHtml.parseSheet(`<stimma-review labels="Good, Bad">
+      <stimma-section id="s1" label="One"><stimma-media-group>
+        <stimma-media id="a" ref="media:1"/><stimma-media id="b" ref="media:2"/><stimma-media id="c" ref="media:3"></stimma-media>
+      </stimma-media-group></stimma-section>`, '[data-x]')
+    return {
+      review: root.querySelector('stimma-review').childElementCount,
+      section: root.querySelector('#s1').parentElement === root,
+      tiles: [...root.querySelector('stimma-media-group').children].map(el => el.id),
+    }
+  })
+  assert.deepEqual(result, { review: 0, section: true, tiles: ['a', 'b', 'c'] })
+})

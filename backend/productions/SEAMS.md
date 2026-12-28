@@ -13,8 +13,9 @@ ordinary media and every version is an ordinary mp4, so nothing is stranded.
 - `backend/agent/v2/code_runtime.py` (`StimmaSDK.__init__`) — `self.video = StimmaSDK.NAMESPACES["video"](self)` — gives agent code `stimma.video`.
 - `backend/agent/v2/code_runtime.py` (end of module) — `import productions.sdk` — the module registers `StimmaVideoAPI` in `StimmaSDK.NAMESPACES` (code linter, SDK bridge).
 - `backend/agent/v2/sdk_help.py` (end of module) — wraps `get_sdk_quick_ref`, `get_sdk_method_help`, `get_sdk_overview` with `productions.help.gate_sdk_help` — mentions `stimma.video` only while the switch is on; off, the wrapped functions' output is returned unchanged.
-- `backend/agent_runtime/context_block.py` (`body`) — appends `await video_reminder(session, chat)` — tells the agent about `stimma.video` while the switch is on; it is `""` (dropped) when off.
+- `backend/agent_runtime/context_block.py` (`body`) — appends `await video_reminder(session, chat, artifact_context)` — tells the agent about `stimma.video` while the switch is on; it is `""` (dropped) when off.
 - `backend/agent/v2/service.py` (`_run_agentic_loop_inner`) — the same reminder for the older agent loop, added only when non-empty.
+- `backend/routes/chats.py` — imports `productions.chats as video_chats`; `and not await video_chats.keep(session, chat)` in the two scoped-chat guards (`_get_live_chat_or_404`, `create_chat_item`) — a chat opened only to edit a video becomes an ordinary one with its first message; `video_chats.FALLBACK_NAME` in `is_auto_generated_name` lets that message name it. Such unused chats are rows with `scope_kind = "video_edit"`; the scoped-chat sweep ends them.
 - `backend/main.py` — `include_router(productions.routes.router)` — serves `/api/productions`.
 - `backend/pyproject.toml` — adds `productions/tests` to `testpaths` — local runs and CI shards collect the feature's tests.
 

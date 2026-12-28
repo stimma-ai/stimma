@@ -14,6 +14,9 @@ Two things feed a run besides the program's own text:
   two edits that change the main track as a whole, removing a shot and the order of the shots,
   are applied once the program has run: the main track is laid out again and what is tied to
   its items moves with them.
+* Things added by hand: a shot, the later piece of a shot that was split, words over a shot, or a
+  sound. Each is declared after the program has run, under an id of its own, through the same calls
+  the program uses, so every other hand edit works on it too.
 
 Every start and length lands on the timeline's frame grid.
 
@@ -37,6 +40,12 @@ def _id_label(id):
     return (words[:1].upper() + words[1:]) if words else str(id)
 
 
+def _names_nothing(id):
+    """Whether an id says nothing about its shot: "clip", "shot-3", "clip-1f0ab"."""
+    head, *rest = str(id).split("-")
+    return head in ("shot", "clip") and len(rest) <= 3 and all(part.isalnum() and len(part) <= 5 for part in rest)
+
+
 def _words_label(text):
     first = str(text).strip().splitlines()[0] if str(text).strip() else ""
     return first if len(first) <= 40 else first[:39].rstrip() + "\u2026"
@@ -47,19 +56,19 @@ DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
-                 "fade_in", "fade_out")
+                 "fade_in", "fade_out", "shift")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
                   "trim_take", "freeze", "speed", "hidden"},
     "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden"},
     "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden"},
     "card": {"dur_delta", "transition", "hidden"},
-    "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take"},
-    "layer_hold": {"in_delta", "crop", "frame", "trim_take"},
-    "layer_still": {"crop", "frame"},
-    "text_over": {"text", "size", "position", "fade"},
-    "text_at": {"text", "dur_delta", "size", "position", "fade"},
-    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out"},
+    "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden"},
+    "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden"},
+    "layer_still": {"crop", "frame", "hidden"},
+    "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta"},
+    "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta"},
+    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift"},
 }
 _KIND_NAMES = {
     "shot_clip": "a shot of a clip", "shot_hold": "a held frame", "shot_still": "a shot of a still",
@@ -67,6 +76,18 @@ _KIND_NAMES = {
     "layer_still": "a layer of a still", "text_over": "text shown over items",
     "text_at": "text placed with at/dur", "audio": "an audio item",
 }
+# How hand edits are laid over a program. A saved video keeps the rules it was saved under, so a
+# finished video never changes when these do; everything new is made under the latest.
+#   1  a trim made on another take is set aside; a sound moves with a shot only when it lies inside it
+#   2  a shot keeps its length when another take is chosen; a sound moves with the shot it starts in and
+#      ends with the video; words change over halfway through a dissolve instead of showing through each other
+RULES = 2
+# Seconds a still, a held frame or a card added by hand is shown for.
+ADDED_STILL = 3.0
+# The hand edit of the video as a whole, kept beside the knobs: seconds it fades to black at its end.
+END_FADE = "@end_fade"
+END_FADE_MAX = 5.0
+MIN_TEXT = 0.2
 # Limits of the hand edits that take a number.
 MAX_FREEZE = 10.0
 SPEED_RANGE = (0.25, 4.0)
@@ -262,7 +283,8 @@ def _intersect(a, b):
 
 
 class Production:
-    def __init__(self, meta, slots, edits, fonts=None):
+    def __init__(self, meta, slots, edits, fonts=None, rules=None):
+        self._rules = int(rules or RULES)
         self.width = int(meta["width"])
         self.height = int(meta["height"])
         self.fps = meta["fps"]
@@ -274,6 +296,9 @@ class Production:
         self._take_edits = dict(edits.get("takes") or {})
         self._values = dict(edits.get("params") or {})
         self._hand_order = edits.get("order")
+        self._added = dict(edits.get("added") or {})
+        self._after = {}  # main-track items added by hand: id -> the item each follows, or None
+        self._program_end = None  # where the program's own main track ended, in frames
         self._fonts = list(fonts) if fonts else None
         self._params = []
         self._param_names = {}
@@ -282,6 +307,7 @@ class Production:
         self._ids = {}
         self._slots_used = {}
         self._warnings = []
+        self._end_fade = 0.0
         self._cursor = 0  # where the main track ends, in frames
         self._last_main = None
 
@@ -586,8 +612,17 @@ class Production:
             base["duration"] = _rt(dur if (hold or dur is not None) else src_out - src_in)
 
         # Hand trims are offsets from what the program asked for, so they keep meaning the same
-        # thing after the program changes. They belong to the take they were made on.
-        trims_ok = is_still or self._trims_apply(id, ov, take, ("in_delta", "out_delta", "freeze"))
+        # thing after the program changes. Which part of the take they picked belongs to the take they
+        # were made on; the length they gave the shot stays when another take is chosen.
+        if self._rules < 2:
+            trims_ok = is_still or self._trims_apply(id, ov, take, ("in_delta", "out_delta", "freeze"))
+        else:
+            trims_ok = is_still or ov.get("trim_take") in (None, take.id)
+        if self._rules >= 2 and not trims_ok and not hold and "out_delta" in applies:
+            longer = _ov_num(ov, "out_delta") - _ov_num(ov, "in_delta")
+            if longer:
+                src_out = _bmin(_bmax(src_out + longer, src_in + frame), take.duration)
+                edited.append("out_delta")
         if trims_ok and not is_still and ("in_delta" in ov or "out_delta" in ov) and "in_delta" in applies:
             di = _ov_num(ov, "in_delta")
             do = _ov_num(ov, "out_delta") if "out_delta" in applies else 0.0
@@ -763,7 +798,9 @@ class Production:
         if d["_hidden"]:
             d["edited"].append("hidden")
         d["track"] = "V1"
-        d["label"] = label or _id_label(d["id"])
+        # A shot nobody named is called by its place, which is only known once the order is.
+        d["_unnamed"] = d["kind"] != "card" and not label and _names_nothing(d["id"])
+        d["label"] = "Shot" if d["_unnamed"] else label or _id_label(d["id"])
         prev = self._last_main._d if self._last_main is not None else None
         self._cursor = self._lay(d, prev, self._cursor, warn=False)
         self._items["V1"].append(d)
@@ -886,6 +923,9 @@ class Production:
                 if dd:
                     d0 = _bmax(1.0 / self._F, d0 + dd)
                     edited.append("dur_delta")
+            if "shift" in ov:
+                sf = _bmax(0, self._fr(start + _ov_num(ov, "shift")))
+                edited.append("shift")
             ef = sf + self._fr(d0)
             over_ids = []
             role = "text_at"
@@ -990,6 +1030,9 @@ class Production:
                 else:
                     fade_out = v
                 edited.append(key)
+        if "shift" in ov:
+            at = _bmax(0.0, at + _ov_num(ov, "shift"))
+            edited.append("shift")
         # The start goes on the frame grid; the source moves with it so the sound stays in place.
         sf = self._fr(at)
         a2 = a + (sf / self._F - at)
@@ -1012,47 +1055,185 @@ class Production:
         self._decl.append(d)
         return Item(d)
 
+    def fade_out(self, seconds=1.0):
+        """Fade the picture and the sound out at the end of the video."""
+        self._end_fade = _num(seconds, "p.fade_out", minimum=0.0, maximum=END_FADE_MAX)
+
+    def _ending(self):
+        """The fade at the end: the last shot dips to black and nothing after it comes up again."""
+        hand = self._values.get(END_FADE)
+        fade = self._end_fade
+        if not isinstance(hand, bool) and isinstance(hand, (int, float)) and math.isfinite(hand):
+            fade = _bmin(_bmax(float(hand), 0.0), END_FADE_MAX)
+        self._end_fade = _r(fade)
+        shown = self._items["V1"]
+        if fade <= 0 or not shown:
+            return
+        last = shown[-1]
+        f = _bmin(self._fr(fade), int(0.9 * last["_nf"]))
+        if f < 1:
+            return
+        last["out"] = {"kind": "dip", "duration": self._sec(f), "color": "#000000"}
+        end = last["_sf"] + last["_nf"]
+        for a in self._items["audio"]:
+            if a["_sf"] + a["_nf"] >= end - 1:
+                a["_fades"] = (a["_fades"][0], _bmax(a["_fades"][1], f / self._F))
+                a["fade_out"] = _r(_bmin(a["_fades"][1], a["duration"]))
+
+    def _time_text(self):
+        """Give words the time on screen they were given by hand, within the video."""
+        for d in self._items["text"]:
+            di, do = _ov_num(d["ov"], "in_delta"), _ov_num(d["ov"], "out_delta")
+            sf, ef = d["_sf"], d["_sf"] + d["_nf"]
+            if self._rules >= 2 and d.get("over"):
+                # Over a dissolve the words of one shot leave in its first half, the next one's come in the second.
+                for edge, m, nxt in self._text_joins(d):
+                    f = m["_trf"] if m["transition"]["kind"] in ("dissolve", "wipe") else 0
+                    if edge == "in":
+                        sf += f // 2
+                    else:
+                        ef -= f - f // 2
+            if di or do:
+                least = _bmax(1, self._fr(MIN_TEXT))
+                sf = _bmin(_bmax(sf + self._fr(di), 0), _bmax(0, self._cursor - least))
+                ef = _bmin(_bmax(ef + self._fr(do), sf + least), _bmax(self._cursor, sf + least))
+                for key, v in (("in_delta", di), ("out_delta", do)):
+                    if v:
+                        d["edited"].append(key)
+            if ef <= sf:
+                continue
+            d["_sf"], d["_nf"] = sf, ef - sf
+            d["start"], d["duration"] = self._sec(sf), self._sec(ef - sf)
+
+    def _text_joins(self, d):
+        """The transitions at the two ends of what a text is shown over: ("in", shot, None), ("out", next shot, shot)."""
+        shown = self._items["V1"]
+        pos = {m["id"]: n for n, m in enumerate(shown)}
+        mains = [pos[i] for i in d.get("_on", d["over"]) if i in pos]
+        if not mains:
+            return
+        yield "in", shown[_bmin(mains)], None
+        if _bmax(mains) + 1 < len(shown):
+            yield "out", shown[_bmax(mains) + 1], shown[_bmax(mains)]
+
     # ---- hand order and removal ---------------------------------------------------------
 
     def _sequence(self, main):
         """The main track in the order the person set by hand (the program's order without one)."""
-        prog = [m["id"] for m in main]
+        by_id = {m["id"]: m for m in main}
+        prog = self._natural_order(main)
         order = self._hand_order
         if order is None:
-            return list(main)
+            return [by_id[i] for i in prog]
         if not isinstance(order, (list, tuple)) or not all(isinstance(i, str) for i in order):
             self._warnings.append("the hand order of the shots is not a list of item ids and was set aside")
-            return list(main)
+            return [by_id[i] for i in prog]
         seq = []
         for i in order:
             if i in prog and i not in seq:
                 seq.append(i)
         if not seq:
-            return list(main)
+            return [by_id[i] for i in prog]
         # An item the hand order does not mention keeps its place after the item it follows
         # in the program (first when it follows none).
         for n, i in enumerate(prog):
             if i in seq:
                 continue
             seq.insert(0 if n == 0 else seq.index(prog[n - 1]) + 1, i)
-        by_id = {m["id"]: m for m in main}
         return [by_id[i] for i in seq]
+
+    def _natural_order(self, main):
+        """The program's order, with each shot added by hand after the one it was put behind."""
+        out = [m["id"] for m in main if m["id"] not in self._after]
+        for i in (m["id"] for m in main if m["id"] in self._after):
+            anchor = self._after[i]
+            out.insert(0 if anchor is None else (out.index(anchor) + 1 if anchor in out else len(out)), i)
+        return out
+
+    def _add_by_hand(self):
+        """Declare what the person added, once the program has run."""
+        self._program_end = self._cursor
+        # A piece of a split shot can be split again, so an item may lean on one added later.
+        waiting = [(i, a) for i, a in self._added.items() if isinstance(a, dict) and i not in self._ids]
+        items = {d["id"]: d for d in self._decl}
+        while waiting:
+            later = []
+            for id, a in waiting:
+                lean = a.get("after") if a.get("kind") in ("shot", "card") else a.get("over")
+                if isinstance(lean, str) and lean not in items and any(lean == j for j, _ in waiting if j != id):
+                    later.append((id, a))
+                    continue
+                try:
+                    self._add_one(id, a, items)
+                except ProgramError as e:
+                    self._warnings.append(f"'{id}' was added by hand but cannot be shown: {e}")
+                    self._ids.setdefault(id, None)
+                else:
+                    if self._decl and self._decl[-1]["id"] == id:
+                        items[id] = self._decl[-1]
+                        items[id]["added"] = True
+            if len(later) == len(waiting):
+                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card")]
+            waiting = later
+
+    def _add_one(self, id, a, items):
+        kind = a.get("kind")
+        if kind in ("shot", "card"):
+            src, dur = a.get("src"), a.get("dur")
+            if kind == "card":
+                self.card(id, dur=dur if dur is not None else ADDED_STILL, color=a.get("color") or "#000000",
+                          label=a.get("label"))
+            else:
+                hold = a.get("hold") is True
+                if dur is None and (hold or self.take(a.get("slot")).kind == "still"):
+                    dur = ADDED_STILL
+                self.shot(id, a.get("slot"), src=tuple(src) if isinstance(src, (list, tuple)) else None, dur=dur,
+                          hold=hold, crop=a.get("crop"), box=a.get("box"), fit=a.get("fit") or "fill",
+                          volume_db=_ov_num(a, "volume_db"), mute=a.get("mute") is True, label=a.get("label"))
+            self._after[id] = a.get("after")
+            piece = a.get("piece_of")
+            if isinstance(piece, str) and piece in items:
+                # Words and layers shown over the whole shot stay over both pieces.
+                for d in self._decl:
+                    if piece in (d.get("over") or []):
+                        d["over"].append(id)
+        elif kind == "text":
+            over = a.get("over")
+            if over not in items:
+                return  # what it was shown over is gone, and so is it
+            self.text(id, a.get("text") if isinstance(a.get("text"), str) else "", over=Item(items[over]),
+                      style=a.get("style") or "caption", label=a.get("label"))
+        elif kind == "audio":
+            at = _ov_num(a, "at")
+            src = a.get("src")
+            self.audio(id, a.get("slot"), at=_bmax(0.0, at), src=tuple(src) if isinstance(src, (list, tuple)) else None,
+                       gain_db=_ov_num(a, "gain_db"), fade_in=_ov_num(a, "fade_in"), fade_out=_ov_num(a, "fade_out"),
+                       label=a.get("label"))
+            self._decl[-1]["_fixed"] = True
+        else:
+            raise ProgramError(f"it is of an unknown kind ({kind!r})")
 
     def _relayout(self):
         """Lay the main track out in its final order, then move what is tied to its items."""
         main = self._items["V1"]
         old = {m["id"]: (m["_sf"], m["_sf"] + m["_nf"]) for m in main}
-        old_end = self._cursor
-        # Sound and text placed in time move with a shot only when they lie inside that one shot.
+        old_end = self._cursor if self._program_end is None else self._program_end
+        # Sound and text placed in time move with the shot they lie in. A voice line may run on past its
+        # shot's end: it goes with the shot it starts in. What runs under much of the video stays put.
         attach = {}
         for d in self._items["text"] + self._items["audio"]:
-            if d.get("over"):
+            if d.get("over") or d.get("_fixed"):
                 continue
             s, e = d["_sf"], d["_sf"] + d["_nf"]
+            if self._after and d["track"] == "audio" and s <= 1 and e >= old_end - 1:
+                continue  # sound under the whole video belongs to no one shot
             best = None
             for m in main:
+                if m["id"] in self._after:
+                    continue
                 ms, me = old[m["id"]]
-                if ms <= s and e <= me and (best is None or ms > old[best][0]):
+                inside = e <= me or (self._rules >= 2 and d["track"] == "audio" and s < me and 2 * (e - s) < old_end)
+                if ms <= s and inside and (best is None or ms > old[best][0]):
                     best = m["id"]
             attach[d["id"]] = best
         seq = self._sequence(main)
@@ -1067,10 +1248,11 @@ class Production:
         self._cursor = cursor
         pos = {m["id"]: n for n, m in enumerate(shown)}
         gone = {m["id"] for m in main if m["_hidden"]}
+        gone |= {d["id"] for d in self._decl if d["track"] != "V1" and d["ov"].get("hidden") is True}
         by_id = {d["id"]: d for d in self._decl}
 
         for d in self._decl:
-            if d["track"] == "V1":
+            if d["track"] == "V1" or d["id"] in gone:
                 continue
             if d.get("over"):
                 present = [i for i in d["over"] if i not in gone]
@@ -1106,6 +1288,13 @@ class Production:
                         d["start"] = self._sec(d["_sf"])
                         for e in d.get("envelope") or []:
                             e["t"] = _r(e["t"] + shift / self._F)
+                elif d.get("_fixed"):
+                    pass  # added by hand at a time of its own
+                elif (d["track"] == "audio" and cursor > old_end and d["_sf"] + d["_nf"] >= old_end - 1
+                      and d["_sf"] < old_end and self._after):
+                    # Sound that ran to the end still does, as far as it lasts.
+                    more = int(math.floor((d["media_duration"] - d["src_in"]) * self._F + 1e-3))
+                    self._cut(d, _bmin(more, cursor - d["_sf"]))
                 elif changed and cursor < d["_sf"] + d["_nf"] <= old_end:
                     # Left in place in time; what ended with the shots still ends with them.
                     if d["_sf"] >= cursor:
@@ -1138,10 +1327,17 @@ class Production:
                 if mains:
                     first = shown[_bmin(pos[i] for i in mains)]
                     last = shown[_bmax(pos[i] for i in mains)]
-                    if first["_sf"] == d["_sf"]:
+                    # Halved at a dissolve, where the words change over in its middle.
+                    lap = 2 if self._rules >= 2 else 1
+                    if lap == 2 and not _ov_num(d["ov"], "in_delta") and first["transition"]["kind"] in ("dissolve", "wipe"):
+                        fi = first["transition"]["duration"] / 2
+                    elif first["_sf"] == d["_sf"]:
                         fi = self._fade_of(first["transition"])
                     nxt = shown[pos[last["id"]] + 1] if pos[last["id"]] + 1 < len(shown) else None
-                    if last["_sf"] + last["_nf"] == d["_sf"] + d["_nf"]:
+                    if lap == 2 and nxt is not None and nxt["transition"]["kind"] in ("dissolve", "wipe"):
+                        if not _ov_num(d["ov"], "out_delta"):
+                            fo = nxt["transition"]["duration"] / 2
+                    elif last["_sf"] + last["_nf"] == d["_sf"] + d["_nf"]:
                         if nxt is not None and nxt["transition"]["kind"] in ("dissolve", "wipe"):
                             fo = nxt["transition"]["duration"]
                         elif last.get("out"):
@@ -1162,21 +1358,32 @@ class Production:
     # ---- result -----------------------------------------------------------------------
 
     def document(self):
-        program_order = [m["id"] for m in self._items["V1"]]
+        self._add_by_hand()
+        natural = self._natural_order(self._items["V1"])
         removed = [{"id": m["id"], "label": m["label"], "kind": m["kind"], "line": m["line"],
                     **({"media_id": m["media_id"]} if m.get("media_id") is not None else {})}
-                   for m in self._items["V1"] if m["_hidden"]]
+                   for t in ("V1", "V2", "text", "audio") for m in self._items[t]
+                   if (m["_hidden"] if t == "V1" else m["ov"].get("hidden") is True)]
         seq, _ = self._relayout()
-        hand = [m["id"] for m in seq] != program_order
+        hand = [m["id"] for m in seq] != natural
+        self._ending()
+        self._time_text()
         self._text_fades()
         ends = [i["_sf"] + i["_nf"] for t in ("V1", "V2", "text") for i in self._items[t]]
         frames = _bmax([self._cursor] + ends)
         duration = self._sec(frames)
         for a in self._items["audio"]:
-            if a["_sf"] + a["_nf"] > frames:
+            if a["_sf"] + a["_nf"] > frames and self._rules >= 2 and a["_sf"] < frames:
+                self._cut(a, frames - a["_sf"])
+            elif a["_sf"] + a["_nf"] > frames:
                 self._warnings.append(f"'{a['id']}' runs past the end of the video ({duration:g}s) and is cut there")
         if frames <= 0:
             self._warnings.append("the program declared nothing to show, so the video is empty")
+        place = 0
+        for it in self._items["V1"]:
+            place += it["kind"] != "card"
+            if it["_unnamed"]:
+                it["label"] = f"Shot {place}"
         for t in self._items.values():
             for it in t:
                 for k in [k for k in it if k.startswith("_")]:
@@ -1197,18 +1404,20 @@ class Production:
             if name not in self._slots:
                 self._warnings.append(f"a take was chosen for slot '{name}', which no longer exists")
         for name in self._values:
-            if name not in self._param_names:
+            if name not in self._param_names and name != END_FADE:
                 self._warnings.append(f"knob '{name}' has an edited value but the program no longer has that knob")
         orphans = [{"id": i, "keys": sorted(o)} for i, o in self._overrides.items()
                    if i not in self._ids and isinstance(o, dict) and o]
         return {
             "width": self.width, "height": self.height, "fps": self.fps, "background": self.background,
+            "rules": self._rules,
+            "end_fade": self._end_fade,
             "duration": duration,
             "params": self._params,
             "tracks": [{"id": t, "kind": "video" if t in VIDEO_TRACKS else t, "items": self._items[t]}
                        for t in TRACK_ORDER],
             "slots": slots,
-            "order": {"program": program_order, "hand": hand},
+            "order": {"program": natural, "hand": hand},
             "removed": removed,
             "orphans": orphans,
             "warnings": self._warnings,
@@ -1258,8 +1467,8 @@ def production(width=1280, height=720, fps=24, background="#000000"):
     return wrap
 
 
-def build_timeline(fn, slots, edits, fonts=None):
+def build_timeline(fn, slots, edits, fonts=None, rules=None):
     """Run a decorated build function and return the timeline document."""
-    p = Production(fn.__production__, slots, edits, fonts)
+    p = Production(fn.__production__, slots, edits, fonts, rules)
     fn(p)
     return p.document()

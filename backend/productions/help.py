@@ -10,8 +10,9 @@ from __future__ import annotations
 OVERVIEW = '''\
 stimma.video: build one video from several clips with a small program
 
-Use it for any video made of more than one clip, or with titles, captions or
-music. A single clip from a video tool needs none of this.
+Use it for any video made of more than one clip, or with titles, captions,
+music or a voiceover. A single clip from a video tool needs none of this until
+something is added to it or changed.
 
 How it works: you generate the clips with the video tools, then write a short
 Python program that places them on a timeline: which clip plays when, which
@@ -34,15 +35,26 @@ Steps
      rendered.
   4. r = await stimma.video.save("video.py", slots={...}, title="Night market")
      renders and saves it. Printing r shows the timeline again.
+     To see how a clip or the saved video looks, print(await
+     stimma.video.frames(r)) and view_image the path it prints (times=[1.5, 4]
+     picks the moments). It needs no ffmpeg.
   5. stimma.show(r, role="final", artifact=True, title="Night market") shows
      it the first time.
      For every later version: stimma.show(r, role="final", revises=<asset id>,
      revision_note="what changed").
 
 Slots and takes
-  A slot is a named place for the clips one shot can use. slots= maps a slot
-  name to a list of takes; a take is a tool result, a media id, or
-  {"media": <result or id>, "label": "Wide", "marks": {"door": 2.4}}.
+  A slot is a named place for the clips one shot can use. Its takes are
+  alternatives for the same moment: any of them could play there. A clip that
+  shows something else belongs to another shot, so give it a slot of its own. slots= maps a slot
+  name to a list of takes; a take is a tool result, a media id, the path of a
+  workspace file (a sound you trimmed, say), or
+  {"media": <any of those>, "label": "Wide", "marks": {"door": 2.4}}. Never put
+  the pieces in the library with stimma.library.save: the video keeps them
+  itself, and the person's library is for finished things.
+  When you offered several candidates for a shot, put them all in its slot, not
+  only the one that was picked: choose= picks it, and the person can still
+  switch. Give every clip and take a label of a few words that says what is in it.
   In each slot the takes get ids t1, t2, ... in the order given, and an id
   never changes. The first take plays unless the person picked another;
   choose={"stalls": 1} (an index into the slot's takes) or
@@ -53,12 +65,26 @@ Changing a saved video
   Always pass base=<asset id> when you change a video you already showed:
       r = await stimma.video.save("video.py", base=42)
       stimma.show(r, role="final", revises=42, revision_note="Slower ending")
+  Another cut that should stand beside the original (a shorter one, one for
+  another channel) is a video of its own: save it with base=42 all the same, then
+  stimma.show(r, role="final", artifact=True, title="Night market, 8 s"). Asset 42
+  stays as it is.
   With base=, the slots, takes and the person's hand changes (saved and
   unsaved) carry over by themselves; you pass only what is new. If the program
   file is gone, info = await stimma.video.fetch(asset_id=42) writes it back
   into the workspace and returns the slots with their take ids and lengths,
   the saved hand changes ("edits"), the unsaved ones ("draft") and the
   timeline.
+
+Adding to a plain clip
+  A clip that was never built this way is a video of one shot: its item id and
+  its slot are both "clip". To put something after it, before it or over it:
+      info = await stimma.video.fetch(asset_id=42)   # writes video.py
+      # add p.shot("ending", "ending") under p.shot("clip", "clip")
+      r = await stimma.video.save("video.py", base=42, slots={"ending": [new]})
+      stimma.show(r, role="final", revises=42, revision_note="Added an ending")
+  It stays the same video, with the original as its first version. To make a
+  separate video instead, leave out base= and give the clip a slot of its own.
 
 More takes for a shot
   r = await stimma.video.save("video.py", base=42, slots={"stalls": [new1, new2]})
@@ -70,13 +96,15 @@ What the person can change by hand
   In the side panel the person can pick a take for a shot, trim either end of
   a shot, change its length, speed, transition, volume or mute it, hold its
   last frame longer, fit or fill the picture and zoom or move it, change the
-  words, size, place and fade of a text item, change the fades of a sound,
+  words, size, place, time on screen and fade of a text item, change the fades of a sound,
   remove a shot, reorder the shots, and turn the knobs your program declares.
   Those changes are tied to item ids, so keep every item's id the same when
   you rewrite the program, and the person's changes stay on it. They are kept
   automatically when you save again with base=. If an id disappears, its
   changes cannot apply; save reports them as hand edits that no longer match,
   so keep the old id or tell the person.
+  If you change the speed or length of a shot to hit a total the person asked
+  for, say so in your reply.
   When check or save reports shots removed or reordered by hand, leave them
   that way: do not put a shot back or re-sort the program unless asked.
 
@@ -108,6 +136,10 @@ stable across rewrites, because the person's hand changes are tied to it. Each
 item call returns an item with .id, .start, .duration and .end.
 
 Knobs (the person can turn these; the value is their setting, else the default)
+  A knob is for what no single hand change does: something that touches several
+  items at once, or a choice you planned. The length of one card or shot, the
+  words or size of one text and the volume of one sound already have controls of
+  their own; a knob for the same thing would disagree with them.
   Name a knob so that turning it up gives more of what its name says (a
   "Length" knob makes the video longer, not shorter), and give it a step that
   suits its range.
@@ -164,12 +196,19 @@ Above the main track
       frame. Text over items fades in and out with their dissolves and dips;
       fade=seconds sets its fade in and out instead.
 
+The end
+  p.fade_out(seconds=1.0)
+      fades the picture and the sound out at the end. A video that just stops
+      feels cut off: end on this, a card, or a shot that settles.
+
 Sound
   p.audio(id, slot, *, at, src=None, gain_db=0.0, fade_in=0.0, fade_out=0.0,
           envelope=(), label=None)
       a stretch of sound starting at at. envelope is a list of
       (time on the timeline, change in dB) points, linear between them, e.g.
-      to duck music under a voice. Clips keep their own sound; set volume_db or
+      to duck music under a voice. For a spoken line put at= at its shot's
+      start, so the line goes with the shot, and make label= the words spoken:
+      it is how the person tells the lines apart. Clips keep their own sound; set volume_db or
       mute=True on a shot to change it.
 
 Errors (an unknown slot, a repeated id, a shot with less than a frame of
@@ -242,19 +281,27 @@ def video_help(topic: str | None = None) -> str:
 
 REMINDER = (
     "<system-reminder>\n"
-    "Videos made of more than one clip, or with titles, captions or music, are built with "
+    "Videos made of more than one clip, or with titles, captions, music or a voiceover, are built with "
     "stimma.video inside run_code, like the rest of the stimma SDK: generate the clips with the "
     "video tools, write a small program that places them on a timeline, then "
-    "stimma.video.check / .save and stimma.show. Before the first one, call run_code with "
-    "print(stimma.video.help()) and follow it; do not join the clips into one file yourself. "
-    "The person can change such a video by hand afterwards; save the next version with "
-    "base=<asset id>.\n"
+    "stimma.video.check / .save and stimma.show with artifact=True. Before the first one, call run_code with "
+    "print(stimma.video.help()) and follow it. Never deliver such a video as one flat file from ffmpeg, "
+    "stimma.join_video or seamkit.join, whatever a skill says about joining shots: the person could not open its shots, "
+    "change its words or swap a take. seamkit is only for pieces that must play as one unbroken shot; "
+    "use what it returns as a single take.\n"
+    "Any video can be changed the same way, also a plain clip the person made or uploaded: to add to it, "
+    "trim it or put words or sound on it, use base=<asset id> (stimma.video.fetch(asset_id=...) writes its "
+    "program), and show the result with revises=<asset id>, so it stays the same video. The person can "
+    "change any video by hand too.\n"
+    "Show work early: look at each new clip once, put it in the video and show it. Remake a clip on your own only "
+    "when it plainly fails the request, and once at most; then show what you have, say what is off, and let "
+    "the person judge. They would rather pick between takes than wait for a perfect one.\n"
     "</system-reminder>"
 )
 
 QUICK_REF_LINE = (
     "\n  Videos from several clips: write video.py (@production), then await stimma.video.check('video.py', slots={...}) / "
-    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...); stimma.video.help(topic) (sync)."
+    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .frames(video); print(stimma.video.help(topic)) (sync)."
 )
 
 _METHODS = {
@@ -270,6 +317,10 @@ _METHODS = {
         "await stimma.video.fetch(*, asset_id, dest=None) -> dict",
         "Write a saved video's program back into the workspace; returns slots, takes, edits, draft and timeline.",
     ),
+    "video.frames": (
+        "await stimma.video.frames(video, *, count=6, times=None) -> str",
+        "A picture of frames of a clip or video, with their times, to look at with view_image. Returns its workspace path.",
+    ),
     "video.help": (
         "stimma.video.help(topic=None) -> str",
         "How to build a video from clips with a program; topics 'program' and 'example'.",
@@ -277,16 +328,96 @@ _METHODS = {
 }
 
 
-async def video_reminder(session, chat=None) -> str:
-    """The context reminder about stimma.video, or "" while the switch is off (and in flow chats)."""
+async def video_reminder(session, chat=None, artifact_context=None) -> str:
+    """The context reminder about stimma.video, or "" while the switch is off (and in flow chats).
+
+    With a video open beside the chat it goes on to say what that video is right now.
+    """
     from productions.switch import productions_enabled
 
     if getattr(chat, "flow_id", None) is not None:
         return ""
     try:
-        return REMINDER if await productions_enabled(session) else ""
+        if not await productions_enabled(session):
+            return ""
     except Exception:
         return ""
+    try:
+        shown = await open_video(session, artifact_context)
+    except Exception:  # the video on screen is a help to the agent, never a reason to stop a turn
+        from core.logging import get_logger
+
+        get_logger(__name__).warning("could not describe the open video", exc_info=True)
+        shown = ""
+    return "\n".join(part for part in (REMINDER, shown) if part)
+
+
+MAX_PROGRAM_CHARS = 6000
+MAX_SUMMARY_LINES = 80
+
+
+async def open_video(session, artifact_context) -> str:
+    """What the video open in the side panel is, with the changes by hand not saved yet, or ""."""
+    from core.profile_context import get_current_profile
+    from database import Asset, AssetRevision, MediaItem
+    from productions import bundle as B
+    from productions import runner
+    from productions.sdk import format_summary
+
+    asset_id, revision_id = ((artifact_context or {}).get(k) for k in ("asset_id", "revision_id"))
+    if not asset_id or not revision_id:
+        return ""
+    asset, revision = await session.get(Asset, int(asset_id)), await session.get(AssetRevision, int(revision_id))
+    if asset is None or asset.deleted_at is not None or revision is None or revision.asset_id != asset.id:
+        return ""
+    media = await session.get(MediaItem, revision.primary_media_id)
+    try:
+        stored = await B.load_production_source(session, revision.primary_media_id, get_current_profile())
+    except B.ProductionSourceMissing:
+        return ""
+    draft = None
+    if asset.current_revision_id == revision.id:
+        draft = B.prune_draft(stored.get("edits"), await B.get_draft(session, asset.id))
+        draft = draft if B.has_edits(draft) else None
+    edits = B.merged_edits(stored.get("edits"), draft)
+    slots = await B.with_hand_clips(session, stored.get("slots") or {}, edits)
+    title = f" \"{asset.title}\"" if asset.title else ""
+    lines = [
+        f"The video open beside this chat is asset {asset.id}{title}, version {revision.revision_number} "
+        f"(media_id={media.id}). \"The video\" and times like 0:05 mean this one."
+    ]
+    if draft:
+        lines.append("The person has changed it by hand and not saved yet. What follows includes those changes; "
+                     f"saving with base={asset.id} keeps them.")
+    source, filename = str(stored.get("program_source") or ""), B.safe_program_name(stored.get("filename"))
+    timeline = None
+    try:
+        timeline = await runner.run_program(program_source=source, filename=filename, slots=slots, edits=edits,
+                                            rules=stored.get("rules"))
+        summary = format_summary(runner.summarize_timeline(timeline))
+        lines.extend(summary[:MAX_SUMMARY_LINES])
+        if len(summary) > MAX_SUMMARY_LINES:
+            lines.append(f"  ... {len(summary) - MAX_SUMMARY_LINES} more lines: see stimma.video.fetch(asset_id={asset.id})")
+    except runner.ProductionProgramError as exc:
+        lines.append(f"Its program fails with these changes: {exc}")
+    if stored.get("plain_clip"):
+        lines.append("It is a plain clip, so far a video of that one shot.")
+    if len(source) <= MAX_PROGRAM_CHARS:
+        lines += ["Its program:", source.rstrip()]
+    lines.append(
+        f"To change it: await stimma.video.fetch(asset_id={asset.id}) writes that program to {filename}; edit the file, "
+        f"then r = await stimma.video.save(\"{filename}\", base={asset.id}, slots={{...new clips only...}}) and "
+        f"stimma.show(r, role=\"final\", revises={asset.id}, revision_note=\"...\")."
+    )
+    selected = artifact_context.get("video_selected")
+    if isinstance(selected, str) and timeline is not None:
+        item = next((i for i in B._timeline_items(timeline) if i.get("id") == selected), None)
+        if item is not None:
+            what = "words" if item.get("kind") == "text" else "sound" if item.get("kind") == "audio" else "shot"
+            lines.append(f"The person has one {what} selected in the editor right now: {selected} (\"{item.get('label')}\"). "
+                         f"\"This\", \"this one\" and \"it\" mean that {what} alone: change only {selected}, and leave the "
+                         "rest of the video as it is. A request that names something else, or the whole video, is about that.")
+    return "<system-reminder>\n" + "\n".join(lines) + "\n</system-reminder>"
 
 
 def gate_sdk_help(quick_ref, method_help, overview):
@@ -327,7 +458,7 @@ def gate_sdk_help(quick_ref, method_help, overview):
         if not productions_enabled_cached():
             return text
         marker = "\n  Library - "
-        line = "\n  Video - check, save, fetch, help for videos built from clips with a program"
+        line = "\n  Video - check, save, fetch, frames, help for videos built from clips with a program"
         return text.replace(marker, line + marker, 1) if marker in text else text + line
 
     return get_sdk_quick_ref, get_sdk_method_help, get_sdk_overview

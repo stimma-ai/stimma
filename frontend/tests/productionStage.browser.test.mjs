@@ -230,7 +230,7 @@ const icon = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>'
 const catalog = ['Favorite', 'Star'].map((name, i) => ({ id: i + 1, name, color: '#f43f5e', icon_svg: icon }))
 let media = null
 
-async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false } = {}) {
+async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true } = {}) {
   media ??= makeMedia()
   ;[W, H] = portrait ? [180, 320] : [320, 180]
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
@@ -312,7 +312,11 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
   const stage = page.getByTestId('production-stage')
   if (enabled) {
     await expect(stage).toBeVisible()
-    await expect(page.locator('[data-item="arrive"]')).toBeVisible()
+    if (edit) {
+      await page.getByTestId('production-edit').click()
+      await expect(page.locator('[data-item="arrive"]')).toBeVisible()
+      if (panel && await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+    }
   }
   return { page, calls, stage, versions }
 }
@@ -338,7 +342,7 @@ const timeNow = async page => {
 async function seekTo(page, t) {
   const ruler = page.getByTestId('production-ruler')
   const box = await ruler.boundingBox()
-  const duration = await page.evaluate(() => Number(document.querySelector('[data-testid="production-transport"] [role="slider"]').getAttribute('aria-valuemax')))
+  const duration = await page.evaluate(() => Number(document.querySelector('[data-testid="production-ruler"]').getAttribute('aria-valuemax')))
   // The ruler maps time onto its width less 8px of padding each side.
   await ruler.click({ position: { x: 8 + (t / duration) * (box.width - 16), y: 8 } })
 }
@@ -408,25 +412,25 @@ test('hand edits update the draft and ask for the timeline again', { timeout: 60
   const trimmed = calls.timeline.at(-1).overrides.arrive.out_delta
   assert.ok(trimmed < -0.1 && trimmed > -3, `trimmed ${trimmed}`)
   await expect.poll(() => calls.draftPuts.at(-1)?.overrides?.arrive?.out_delta).toBe(trimmed)
-  await expect(page.getByTestId('production-changes')).toContainText('End')
   await expect(page.getByTestId('production-save')).toBeVisible()
 
-  // The end goes back to the program's from its chip; the take it was made on goes with it.
+  // The length goes back to the program's from its row; the take it was made on goes with it.
   before = requests()
-  await page.getByRole('button', { name: 'Back to the original end' }).click()
+  await page.getByRole('button', { name: 'Back to the original length' }).click()
   await expect.poll(requests).toBe(before + 1)
   assert.equal(calls.timeline.at(-1).overrides.arrive?.out_delta, undefined)
   assert.equal(calls.timeline.at(-1).overrides.arrive?.trim_take, undefined)
 
-  // Choosing a take: the green take now plays in that shot, and the playhead goes to it.
-  await seekTo(page, 0.5)
+  // Choosing a take: the green take now plays in that shot, and the playhead stays where it was.
+  await seekTo(page, 2)
+  const watching = await timeNow(page)
   before = requests()
   await page.locator('[data-take="a2"]').click()
   await expect.poll(requests).toBe(before + 1)
   assert.equal(calls.timeline.at(-1).takes.arrive, 'a2')
   await expect.poll(() => calls.draftPuts.at(-1)?.takes?.arrive).toBe('a2')
-  await expect.poll(() => timeNow(page)).toBeGreaterThan(0.9)
   await expect.poll(async () => near(await colorAt(page), COLORS[12])).toBe(true)
+  assert.equal(await timeNow(page), watching)
 
   // Knobs: a toggle and a number.
   const controls = page.getByTestId('production-controls')
@@ -485,9 +489,142 @@ test('refer in chat puts the item, by its id, into the message', { timeout: 6000
   await expect(page.getByTestId('production-transition').locator('[aria-checked="true"]')).toHaveText('Dissolve')
 })
 
+test('it opens as a player; Edit brings the strip, with the properties in one line', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { edit: false, width: 760 })
+  await expect(page.getByTestId('production-timeline')).toHaveCount(0)
+  await expect(page.getByTestId('production-scrubber')).toBeVisible()
+  // Watching, no key changes the video.
+  await page.getByTestId('production-viewer').hover()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Delete')
+  await page.waitForTimeout(200)
+  assert.equal(calls.timeline.length, 1)
+  await page.getByTestId('production-edit').click()
+  await expect(page.locator('[data-item="arrive"]')).toBeVisible()
+  await expect(page.getByTestId('production-scrubber')).toHaveCount(0)
+  // The strip fills its width from the start.
+  const fill = await page.getByTestId('production-strip').evaluate(el => el.querySelector('[data-item="lantern"]').getBoundingClientRect().right / el.getBoundingClientRect().right)
+  assert.ok(fill > 0.97, `filled ${fill}`)
+
+  // The bar: takes, and values that open their own group.
+  await page.locator('[data-item="arrive"]').click()
+  await page.getByTestId('production-bar').locator('[data-take="a2"]').click()
+  await expect.poll(() => lastEdits(calls).takes.arrive).toBe('a2')
+  const pop = page.getByTestId('production-pop')
+  await page.locator('[data-join="stalls"]').click()
+  await expect(pop).toContainText('Transition from Arrive')
+  await pop.locator('[data-segment="wipe"]').click()
+  await expect.poll(() => lastEdits(calls).overrides.stalls?.transition?.kind).toBe('wipe')
+  await expect(pop).toBeVisible()
+  await page.locator('[data-item="arrive"]').click()
+  await expect(pop).toHaveCount(0)
+
+  // The panel stays open from shot to shot, and is there again next time.
+  await page.getByTestId('production-panel-open').click()
+  await expect(page.getByTestId('production-panel')).toBeVisible()
+  await expect(page.getByTestId('production-bar')).toHaveCount(0)
+  await page.locator('[data-item="lantern"]').click()
+  await expect(page.getByTestId('production-selected-name')).toHaveText('Lantern')
+  await page.getByTestId('production-done').click()
+  await expect(page.getByTestId('production-panel')).toHaveCount(0)
+  await page.getByTestId('production-edit').click()
+  await expect(page.getByTestId('production-panel')).toBeVisible()
+  await page.getByTestId('production-panel-close').click()
+  // Escape never throws you out of the editor; Done is the way back to watching.
+  await page.getByTestId('production-ruler').hover()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'edit')
+  await page.getByTestId('production-done').click()
+  await expect(page.getByTestId('production-timeline')).toHaveCount(0)
+  await expect(page.getByTestId('production-edit')).toBeVisible()
+})
+
+test('the panel is about the shot on screen, and its block is plainly marked', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  const name = page.getByTestId('production-selected-name')
+  const marked = page.locator('[data-item][aria-pressed="true"]')
+  // It opens on the shot under the playhead; moving the playhead brings the panel along.
+  await expect(name).toHaveText('Title card')
+  await seekTo(page, 2)
+  await expect(name).toHaveText('Arrive')
+  await expect(page.locator('[data-take]')).toHaveCount(2)
+  await seekTo(page, 4.8)
+  await expect(name).toHaveText('Stalls')
+  await expect(marked).toHaveAttribute('data-item', 'stalls')
+  // Never the takes of a shot that is not on screen.
+  await expect(page.locator('[data-take]')).toHaveCount(0)
+
+  // The mark is drawn over the frames, not under them: the block's edge is the selection's color.
+  await seekTo(page, 2)
+  await expect(page.locator('[data-item="arrive"] [data-selected]')).toBeVisible()
+  const edge = await page.locator('[data-item="arrive"]').evaluate(el => {
+    const r = el.getBoundingClientRect()
+    const mark = el.querySelector('[data-selected]')
+    return { last: el.lastElementChild === mark, width: getComputedStyle(mark).borderTopWidth, covers: mark.getBoundingClientRect().width / r.width }
+  })
+  assert.deepEqual(edge, { last: true, width: '2px', covers: 1 })
+  const strip = await page.locator('[data-item="arrive"]').screenshot()
+  const [r, g, b] = await page.evaluate(async b64 => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob())
+    const c = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')
+    c.drawImage(bitmap, 0, 0)
+    return [...c.getImageData(Math.floor(bitmap.width / 2), bitmap.height - 1, 1, 1).data]
+  }, strip.toString('base64'))
+  assert.ok(b > 200 && b > r + 60 && b > g + 60, `bottom edge ${[r, g, b]} over red frames`)
+
+  // While playing it holds still; stopped, it is the shot that was reached.
+  await seekTo(page, 3.2)
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  await expect.poll(() => timeNow(page), { timeout: 8000 }).toBeGreaterThan(4.3)
+  await expect(name).toHaveText('Arrive')
+  await page.getByRole('button', { name: 'Pause' }).click()
+  await expect(name).toHaveText('Stalls')
+  assert.equal(calls.draftPuts.length, 0)
+})
+
+test('while playing, a picked take plays from its start', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  const pause = page.getByRole('button', { name: 'Pause' })
+  await seekTo(page, 2)
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  await expect.poll(() => timeNow(page)).toBeGreaterThan(2.4)
+  await page.locator('[data-take="a2"]').click()
+  await expect.poll(() => lastEdits(calls).takes.arrive).toBe('a2')
+  // Back to the shot's start at 1 s, and on from there, in the new take.
+  await expect.poll(() => timeNow(page), { intervals: [30] }).toBeLessThan(1.8)
+  assert.ok(await timeNow(page) >= ARRIVE_START)
+  await expect(pause).toBeVisible()
+  await expect.poll(() => timeNow(page)).toBeGreaterThan(1.9)
+  assert.ok(near(await colorAt(page), COLORS[12]))
+  // The take that is already playing starts over too, and nothing is edited.
+  const n = calls.timeline.length
+  await page.locator('[data-take="a2"]').click()
+  await expect.poll(() => timeNow(page), { intervals: [30] }).toBeLessThan(1.6)
+  await expect(pause).toBeVisible()
+  assert.equal(calls.timeline.length, n)
+})
+
+test('a slider in the panel edits, and undo works right after it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  await page.locator('[data-item="arrive"]').click()
+  const volume = page.getByTestId('production-sound').locator('input[type="range"]')
+  await volume.scrollIntoViewIfNeeded()
+  const vb = await volume.boundingBox()
+  await page.mouse.click(vb.x + vb.width * 0.25, vb.y + vb.height / 2)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db < -20).toBe(true)
+  const at = await timeNow(page)
+  await page.keyboard.press('ArrowRight')
+  assert.equal(await timeNow(page), at)
+  await page.getByRole('button', { name: 'Back to the original volume' }).click()
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db ?? null).toBe(null)
+  await volume.focus()
+  await page.keyboard.press('Control+z')
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db < -20).toBe(true)
+})
+
 for (const width of [296, 320, 560, 1100]) {
   test(`at ${width}px nothing overflows sideways`, { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
-    const { page, stage } = await boot(t, { width, height: width <= 320 ? 640 : 700 })
+    const { page, stage } = await boot(t, { width, height: width <= 320 ? 640 : 700, panel: width >= 1100 })
     await page.locator('[data-item="stalls"]').click()
     await seekTo(page, 4.8)
     const report = await page.evaluate(() => {
@@ -499,16 +636,22 @@ for (const width of [296, 320, 560, 1100]) {
         const r = el.getBoundingClientRect()
         return r.width > 0 && r.right > edge + 1
       }).map(el => `${el.tagName.toLowerCase()}.${String(el.className).slice(0, 60)}`)
-      return { over, scroll: root.scrollWidth - root.clientWidth, placement: document.querySelector('[data-testid="production-stage"]').dataset.placement }
+      return { over, scroll: root.scrollWidth - root.clientWidth, placement: document.querySelector('[data-testid="production-stage"]').dataset.panel }
     })
     assert.deepEqual(report.over, [])
     assert.equal(report.scroll, 0)
-    assert.equal(report.placement, width >= 1100 ? 'beside' : 'below')
+    assert.equal(report.placement, width >= 1100 ? 'beside' : 'closed')
     if (SHOTS) {
       mkdirSync(SHOTS, { recursive: true })
       await page.locator('[data-testid="artifact-stage"]').screenshot({ path: join(SHOTS, `stage-${width}.png`) })
     }
     await expect(stage).toBeVisible()
+    // Another shot starts at the top of the panel, with its name in view.
+    if (width < 1100) return
+    const panel = page.getByTestId('production-panel')
+    await panel.evaluate(el => { el.scrollTop = 200 })
+    await page.locator('[data-item="arrive"]').click()
+    await expect.poll(() => panel.evaluate(el => el.scrollTop)).toBe(0)
   })
 }
 
@@ -595,11 +738,10 @@ test('each join has two handles of its own, whatever is selected', { timeout: 60
   // Side by side, never on top of each other.
   assert.ok(into.x + into.width <= out.x + 0.5 || out.x + out.width <= into.x + 0.5, `${JSON.stringify(out)} ${JSON.stringify(into)}`)
   // The dissolve is drawn over the join, as long as it lasts.
-  const marker = page.locator('[data-join="stalls"]')
-  await expect(marker).toHaveAttribute('data-kind', 'dissolve')
-  const mb = await marker.boundingBox()
+  await expect(page.locator('[data-join="stalls"]')).toHaveAttribute('data-kind', 'dissolve')
+  const mb = await page.locator('[data-join-span="stalls"]').boundingBox()
   const pps = (await box(page, 'arrive')).width / 3
-  assert.ok(Math.abs(mb.width - Math.max(10, 0.4 * pps)) < 2, `marker ${mb.width}`)
+  assert.ok(Math.abs(mb.width - (10 / 24) * pps) < 2, `marker ${mb.width}`)
   // With Stalls selected, the outgoing handle still trims Arrive.
   const before = calls.timeline.length
   await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -30)
@@ -743,7 +885,7 @@ test('the keys move through the video, never while typing', { timeout: 60000, sk
 })
 
 test('the place, the zoom and undo survive a rebuild and a saved version', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
-  const { page, calls } = await boot(t, { width: 760 })
+  const { page, calls } = await boot(t, { width: 860 })
   await page.locator('[data-item="arrive"]').click()
   await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -40)
   await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta < 0).toBe(true)
@@ -755,7 +897,7 @@ test('the place, the zoom and undo survive a rebuild and a saved version', { tim
   await page.keyboard.press('ArrowRight')
   const read = async () => ({
     time: await page.getByTestId('production-time').innerText(),
-    selected: await page.getByTestId('production-selection').locator('.text-sm').first().innerText(),
+    selected: await page.getByTestId('production-selected-name').innerText(),
     width: Math.round((await box(page, 'arrive')).width),
     scroll: await page.getByTestId('production-strip').evaluate(el => el.scrollLeft),
   })
@@ -794,19 +936,31 @@ test('dragging a shot along the strip changes the order', { timeout: 60000, skip
   await expect.poll(() => lastEdits(calls).order).toEqual(['title-card', 'stalls', 'arrive', 'lantern'])
   await expect.poll(async () => (await box(page, 'stalls')).x < (await box(page, 'arrive')).x).toBe(true)
   await expect(page.getByTestId('production-insert')).toHaveCount(0)
-  // Move later puts it back where the program had it: no order by hand.
-  await page.getByTestId('production-later').click()
-  await expect.poll(() => lastEdits(calls).order).toBe(null)
+  // Its menu moves it too: back where the program had it, nothing is left to save.
+  await page.locator('[data-item="stalls"]').click({ button: 'right' })
+  await page.getByText('Move right', { exact: true }).click()
+  await expect.poll(() => lastEdits(calls).order).toBe(undefined)
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
   await expect.poll(async () => (await box(page, 'stalls')).x > (await box(page, 'arrive')).x).toBe(true)
 })
 
 test('the picture and the words can be dragged into place in the viewer', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
   const { page, calls } = await boot(t)
-  // The caption: outlined where it is drawn; dragging it places it.
+  // The caption: a click on the words themselves selects them, outlined where
+  // they are drawn; another goes to the words; dragging places them.
   await page.locator('[data-item="caption"]').click()
   await seekTo(page, 4.8)
   const outline = page.getByTestId('production-text-outline')
   await expect(outline).toBeVisible()
+  const words = await outline.boundingBox()
+  await page.locator('[data-item="stalls"]').click()
+  await seekTo(page, 4.8)
+  await expect(outline).toHaveCount(0)
+  await page.mouse.click(words.x + words.width / 2, words.y + words.height / 2)
+  await expect(outline).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+  await page.mouse.click(words.x + words.width / 2, words.y + words.height / 2)
+  await expect(page.getByTestId('production-words')).toBeFocused()
   await shot(page, 'text-selected')
   await dragBy(page, outline, 30, -20)
   await expect.poll(() => lastEdits(calls).overrides.caption?.position != null).toBe(true)
@@ -879,10 +1033,51 @@ test('a transition keeps its length through a cut and back, and says when it was
 
 test('a portrait video keeps the panel beside it and the picture large', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
   const { page } = await boot(t, { width: 760, height: 700, portrait: true })
-  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-placement', 'beside')
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-panel', 'beside')
   const v = await page.getByTestId('production-viewer').boundingBox()
   // Exactly the video's shape.
   assert.ok(Math.abs(v.width / v.height - 180 / 320) < 0.002, `${v.width}x${v.height}`)
-  assert.ok(v.height > 380, `picture ${v.height} tall`)
+  assert.ok(v.height > 360, `picture ${v.height} tall`)
   await shot(page, 'portrait-760')
+})
+
+test('a shot is split at the playhead, and words are added over it and typed at once', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  await seekTo(page, 2.5)
+  await expect(page.getByTestId('production-split')).toBeEnabled()
+  await page.keyboard.press('s')
+  await expect.poll(() => Object.values(lastEdits(calls).added || {})[0]?.piece_of).toBe('arrive')
+  const piece = Object.values(lastEdits(calls).added)[0]
+  assert.ok(Math.abs(piece.src[0] - 1.5) < 0.1 && piece.src[1] === 3, JSON.stringify(piece))
+  assert.ok(Math.abs(lastEdits(calls).overrides.arrive.out_delta + 1.5) < 0.1)
+  await page.getByTestId('production-undo').click()
+  await expect.poll(() => lastEdits(calls).added).toBe(undefined)
+  assert.deepEqual(lastEdits(calls).overrides, {})
+
+  await page.getByTestId('production-add').click()
+  await page.locator('[data-escape-layer]').getByText('Caption', { exact: true }).click()
+  await expect.poll(() => Object.values(lastEdits(calls).added || {})[0]).toEqual({ kind: 'text', style: 'caption', over: 'arrive', text: 'Caption' })
+
+  // Words and sound can be taken out like a shot.
+  await page.locator('[data-item="music"]').click()
+  await page.keyboard.press('Delete')
+  await expect.poll(() => lastEdits(calls).overrides.music?.hidden).toBe(true)
+})
+
+test('a sound is dragged along the video', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  await dragBy(page, page.locator('[data-item="music"]'), 60)
+  await expect.poll(() => lastEdits(calls).overrides.music?.shift > 0.1).toBe(true)
+  await dragBy(page, page.locator('[data-edge-of="music"][data-edge="end"]'), -50)
+  await expect.poll(() => lastEdits(calls).overrides.music?.out_delta < -0.1).toBe(true)
+})
+
+test('changes can be saved as a new video', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  await page.locator('[data-item="stalls"]').click()
+  await page.keyboard.press('Delete')
+  await page.getByTestId('production-save-more').click()
+  await page.getByText('Save as a new video', { exact: true }).click()
+  await expect.poll(() => calls.revisions.at(-1)?.as_new_asset).toBe(true)
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
 })

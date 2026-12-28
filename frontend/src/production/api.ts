@@ -15,6 +15,22 @@ export async function fetchTimeline(mediaId: number, edits: Edits, signal?: Abor
   return data as TimelineResult
 }
 
+/** Where a clip that has several shots in it cuts between them, in seconds of the clip. */
+export async function fetchCuts(mediaId: number): Promise<number[]> {
+  const { data } = await axios.get(`${base()}/media/${mediaId}/cuts`)
+  return Array.isArray(data?.cuts) ? data.cuts.map(Number) : []
+}
+
+/** Media made in the same chats as this video's clips, newest first. */
+export async function fetchNearby(mediaId: number): Promise<number[]> {
+  const { data } = await axios.get(`${base()}/media/${mediaId}/nearby`)
+  return Array.isArray(data?.media_ids) ? data.media_ids.map(Number) : []
+}
+
+export async function renameVideo(assetId: number, title: string): Promise<void> {
+  await axios.put(`${base()}/assets/${assetId}/title`, { title })
+}
+
 export async function fetchDraft(assetId: number): Promise<Edits> {
   try {
     const { data } = await axios.get(`${base()}/assets/${assetId}/draft`)
@@ -35,7 +51,7 @@ export async function deleteDraft(assetId: number): Promise<void> {
 
 export interface SavedVersion { asset_id: number; revision_id: number; media_id: number; revision_number: number }
 
-export async function saveVersion(mediaId: number, body: { edits: Edits; note: string; chat_id: number | string | null }): Promise<SavedVersion> {
+export async function saveVersion(mediaId: number, body: { edits: Edits; note: string; chat_id: number | string | null; as_new_asset?: boolean }): Promise<SavedVersion> {
   const { data } = await axios.post(`${base()}/media/${mediaId}/revision`, body)
   return data as SavedVersion
 }

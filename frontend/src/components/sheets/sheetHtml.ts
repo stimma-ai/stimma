@@ -155,6 +155,11 @@ export function parseSheet(html: string, scope: string): ParsedSheet {
     },
   }) as string
   const doc = new DOMParser().parseFromString(`<body>${clean}</body>`, 'text/html')
+  // Tags that hold nothing, left open or written <like-this/>, take in everything
+  // after them. What they took in goes back to where it was written.
+  doc.body.querySelectorAll('stimma-review, stimma-media, stimma-compare, stimma-rating, stimma-field').forEach(el => {
+    if (el.firstElementChild) el.after(...Array.from(el.childNodes))
+  })
   // External pictures and links never load in a sheet.
   doc.body.querySelectorAll('[src], [srcset]').forEach(el => {
     const src = el.getAttribute('src') || ''

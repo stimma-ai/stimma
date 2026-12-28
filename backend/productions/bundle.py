@@ -56,6 +56,18 @@ def empty_edits() -> dict[str, Any]:
     return {"overrides": {}, "takes": {}, "params": {}}
 
 
+# What the person added by hand: ``added`` holds the items (a shot, words, a sound) by id, ``clips``
+# the media put into a slot by hand, by slot. Present only when there is any; None takes one back.
+HAND_ADDED = ("added", "clips")
+ADDED_KINDS = ("shot", "card", "text", "audio")
+
+
+def _valid_added(key: str, value: Any) -> bool:
+    if key == "added":
+        return isinstance(value, dict) and value.get("kind") in ADDED_KINDS
+    return isinstance(value, list) and all(isinstance(m, int) and not isinstance(m, bool) for m in value)
+
+
 def normalize_edits(edits: Any) -> dict[str, Any]:
     """``{"overrides", "takes", "params"}``, each a dict, whatever came in, plus ``order`` when given.
 
@@ -70,6 +82,9 @@ def normalize_edits(edits: Any) -> dict[str, Any]:
             value = edits.get(key)
             if isinstance(value, dict):
                 out[key] = copy.deepcopy(value)
+        for key in HAND_ADDED:
+            if isinstance(edits.get(key), dict) and edits[key]:
+                out[key] = {str(k): copy.deepcopy(v) for k, v in edits[key].items() if v is None or _valid_added(key, v)}
         if "order" in edits and (edits["order"] is None or valid_order(edits["order"])):
             out["order"] = copy.deepcopy(edits["order"])
     return out
@@ -161,6 +176,8 @@ def build_production_bundle(
         "meta": clean_meta,
         "edits": normalize_edits(edits),
         "slots": copy.deepcopy(slots or {}),
+        # The rules this timeline was laid out under: it is laid out the same way ever after.
+        "rules": timeline.get("rules"),
     }
     summary = {
         "format": PRODUCTION_SOURCE_FORMAT,
@@ -200,7 +217,7 @@ async def attach_production_source(
         program_source=program_source, filename=filename, meta=meta,
         edits=edits, slots=slots, timeline=timeline,
     )
-    data = json.dumps(bundle, sort_keys=True).encode("utf-8")
+    data = json.dumps(bundle).encode("utf-8")  # in the order things were added: it decides their place
     digest = hashlib.sha256(data).hexdigest()
     summary.update(sha256=digest, byte_size=len(data))
     await attach_sidecars(
@@ -241,8 +258,62 @@ async def production_summary(session: AsyncSession, media_id: int, profile_id: s
     )
 
 
+# ---------------------------------------------------------------------------
+# A plain clip as a video of one shot
+# ---------------------------------------------------------------------------
+
+CLIP_SHOT = "clip"
+
+
+def clip_frame(take: dict[str, Any]) -> dict[str, Any]:
+    """The size and rate of a video made around ``take``, on the even numbers an mp4 needs."""
+    longest = max(int(take["width"]), int(take["height"]))
+    scale = min(1.0, 3840 / longest)
+    width, height = (max(16, 2 * round(int(v) * scale / 2 - 0.25)) for v in (take["width"], take["height"]))
+    return {"width": width, "height": height, "fps": min(max(float(take.get("fps") or 24), 1.0), 120.0)}
+
+
+def program_head(meta: dict[str, Any]) -> str:
+    return (f'@production(width={meta["width"]}, height={meta["height"]}, fps={meta["fps"]:g}, background="#000000")\n'
+            "def build(p):\n")
+
+
+async def clip_bundle(media: MediaItem | None) -> dict[str, Any]:
+    """The program a plain clip stands for: one shot playing all of it.
+
+    Nothing is stored until a version is saved from it, so any video can be opened in the editor
+    or changed by the agent like one that was built from clips.
+    """
+    from productions import probe
+    from utils.query_builder import VIDEO_FORMATS
+
+    missing = ProductionSourceMissing(f"Media {getattr(media, 'id', None)} is not a video.")
+    if (media is None or media.deleted_at is not None or not media.file_path
+            or str(media.file_format or "").lower() not in VIDEO_FORMATS or not Path(media.file_path).is_file()):
+        raise missing
+    try:
+        take = await take_record(media, take_id="t1", label=None, marks=None)
+    except (ValueError, probe.ProbeError):
+        raise missing from None
+    if take["kind"] != "clip" or not take["duration"] or not take["width"] or not take["height"]:
+        raise missing
+    meta = clip_frame(take)
+    return {
+        "version": PRODUCTION_SOURCE_VERSION,
+        "filename": "video.py",
+        "program_source": program_head(meta) + f'    p.shot("{CLIP_SHOT}", "{CLIP_SHOT}")\n',
+        "meta": meta,
+        "edits": empty_edits(),
+        "slots": {CLIP_SHOT: {"kind": "clip", "takes": [take]}},
+        "plain_clip": True,
+    }
+
+
 async def load_production_source(session: AsyncSession, media_id: int, profile_id: str) -> dict[str, Any]:
-    """The stored bundle of ``media_id``; raises ``ProductionSourceMissing`` when it has none."""
+    """The stored bundle of ``media_id``, or the one-shot program a plain clip stands for.
+
+    Raises ``ProductionSourceMissing`` when it is not a video at all.
+    """
     from media_sidecars import companions_for_media
 
     companions = await companions_for_media(session, media_id, profile_id, include_paths=True)
@@ -251,11 +322,14 @@ async def load_production_source(session: AsyncSession, media_id: int, profile_i
         None,
     )
     if record is None or not record.get("file") or not Path(record["file"]).is_file():
-        raise ProductionSourceMissing(f"Media {media_id} is not a video made from clips with a program.")
+        if record is not None:
+            raise ProductionSourceMissing(f"The program of media {media_id} is no longer on disk.")
+        return await clip_bundle(await session.get(MediaItem, media_id))
     raw = await asyncio.to_thread(Path(record["file"]).read_text, encoding="utf-8")
     bundle = json.loads(raw)
     bundle["edits"] = normalize_edits(bundle.get("edits"))
     bundle.setdefault("slots", {})
+    bundle["rules"] = bundle.get("rules") or 1
     bundle.setdefault("meta", {})
     return bundle
 
@@ -376,6 +450,43 @@ async def add_takes(
     return slot
 
 
+_facts_cache: dict[tuple[int, str], dict[str, Any]] = {}
+
+
+async def with_hand_clips(session: AsyncSession, slots: dict[str, Any], edits: dict[str, Any]) -> dict[str, Any]:
+    """The slots with the clips the person put in by hand. Clips no longer there are left out."""
+    clips = (edits or {}).get("clips") or {}
+    if not clips:
+        return slots
+    out = dict(slots or {})
+    for name, media_ids in clips.items():
+        slot = copy.deepcopy(out.get(name)) if out.get(name) else {"takes": []}
+        have = {t.get("media_id") for t in slot["takes"]}
+        for media_id in media_ids or []:
+            if media_id in have:
+                continue
+            media = await session.get(MediaItem, media_id)
+            if media is None or media.deleted_at is not None or not media.file_path:
+                continue
+            key = (int(media.id), str(media.file_hash))
+            facts = _facts_cache.get(key)
+            if facts is None:
+                try:
+                    facts = await take_record(media, take_id="t1", label=None, marks=None)
+                except ValueError:
+                    continue
+                if len(_facts_cache) > 2000:
+                    _facts_cache.clear()
+                _facts_cache[key] = facts
+            number = next_take_number(slot["takes"])
+            slot["takes"].append({**copy.deepcopy(facts), "id": f"t{number}", "label": f"Take {number}"})
+            have.add(media_id)
+        if slot["takes"]:
+            slot.setdefault("kind", slot["takes"][0]["kind"])
+            out[name] = slot
+    return out
+
+
 def take_ids(slots: dict[str, Any], slot: str) -> list[str]:
     return [str(t.get("id")) for t in ((slots.get(slot) or {}).get("takes") or [])]
 
@@ -429,6 +540,10 @@ def prune_draft(saved: Any, draft: Any) -> dict[str, Any]:
             overrides[item_id] = kept
     out = {"overrides": overrides, "takes": _prune_flat(saved["takes"], draft["takes"]),
            "params": _prune_flat(saved["params"], draft["params"])}
+    for key in HAND_ADDED:
+        kept = _prune_flat(saved.get(key), draft.get(key))
+        if kept:
+            out[key] = kept
     if "order" in draft and draft["order"] != saved.get("order"):
         out["order"] = draft["order"]
     return out

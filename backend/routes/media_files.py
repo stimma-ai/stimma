@@ -1773,6 +1773,13 @@ async def _normalized_thumbnail_content(session, item: MediaItem) -> dict | None
     )
 
 
+def _is_blank(img: Image.Image) -> bool:
+    """One flat color, near enough."""
+    from PIL import ImageStat
+
+    return max(ImageStat.Stat(img.convert("RGB").resize((48, 48))).stddev) < 4
+
+
 def _generate_thumbnail_sync(
     file_path: str,
     file_format: str,
@@ -1872,15 +1879,32 @@ def _generate_thumbnail_sync(
         image_formats = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'}
 
         if format_lower in video_formats:
-            # Extract first frame from video
+            # The first frame. In a grid, a video that fades in or opens on a plain
+            # card is pictured by the first frame with something on it; a fitted
+            # picture is a player's poster and stays what playing starts from.
             import ffmpeg
-            out, _ = (
-                ffmpeg
-                .input(str(file_path), ss=0)
-                .output('pipe:', vframes=1, format='image2', vcodec='mjpeg')
-                .run(capture_stdout=True, capture_stderr=True, quiet=True)
-            )
-            img = Image.open(io.BytesIO(out))
+
+            def frame_at(seconds):
+                out, _ = (
+                    ffmpeg
+                    .input(str(file_path), ss=seconds)
+                    .output('pipe:', vframes=1, format='image2', vcodec='mjpeg')
+                    .run(capture_stdout=True, capture_stderr=True, quiet=True)
+                )
+                return Image.open(io.BytesIO(out)) if out else None
+
+            img = frame_at(0)
+            if mode == "crop" and img is not None and _is_blank(img):
+                for seconds in (1, 2, 4, 7):
+                    try:
+                        later = frame_at(seconds)
+                    except ffmpeg.Error:  # past the end
+                        break
+                    if later is None:
+                        break
+                    if not _is_blank(later):
+                        img = later
+                        break
         elif format_lower in image_formats:
             # Load image
             img = Image.open(file_path)

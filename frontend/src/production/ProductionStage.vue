@@ -1,107 +1,155 @@
 <template>
+  <!-- Out to the split view's edges: the editor has bars of its own. -->
   <div
     ref="rootRef"
-    class="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-    :class="place.beside ? 'flex-row' : 'flex-col'"
+    class="relative -mx-3 -mt-3 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     data-testid="production-stage"
-    :data-placement="place.beside ? 'beside' : 'below'"
+    :data-mode="session.editing ? 'edit' : 'watch'"
+    :data-panel="panel"
     @pointerenter="pointerInside = true"
     @pointerleave="pointerInside = false"
   >
-    <div class="flex min-h-0 min-w-0 flex-col" :class="place.beside ? 'flex-1' : 'flex-none'">
-      <ProductionViewer :class="place.beside ? 'flex-1' : 'flex-none'" :style="place.beside ? null : { height: place.viewer + 'px' }" />
-      <ProductionTransport class="flex-none pt-1" />
-      <ProductionTimeline class="flex-none pt-1" />
-    </div>
-    <div
-      class="custom-scrollbar min-h-0 min-w-0 overflow-y-auto overflow-x-hidden bg-surface px-3 py-3"
-      :class="place.beside ? 'w-72 flex-none border-l border-edge-subtle' : 'flex-1 border-t border-edge-subtle'"
-      data-testid="production-panel"
-    >
-      <div class="space-y-4">
-        <!-- What needs attention first: a failed run, changes that no longer fit, unsaved changes. -->
-        <div v-if="state.error" class="space-y-0.5 text-xs" role="alert" data-testid="production-error" :title="state.error.line ? `Line ${state.error.line}` : undefined">
-          <div class="font-medium text-red-400">Couldn't update the video</div>
-          <div class="break-words font-mono text-[11px] text-content-secondary">{{ state.error.error }}</div>
-        </div>
-        <div v-else-if="state.failure" class="text-xs text-red-400" role="alert">{{ state.failure }}</div>
+    <!-- In the split view's header: in and out of the editor, and keeping what was changed. -->
+    <Teleport v-if="actionsTarget" :to="actionsTarget">
+      <div class="flex items-center gap-1.5 pr-1.5" data-testid="production-actions">
+        <!-- On a phone the chat is a screen of its own: the way to it, and whether the agent is at work there. -->
+        <IconButton v-if="isCompact" :title="agentWorking ? 'The agent is working. Go to the chat' : 'Go to the chat'" :aria-label="agentWorking ? 'The agent is working. Go to the chat' : 'Go to the chat'" size="lg" class="relative" data-testid="production-to-chat" @click="emit('chat')">
+          <ChatBubbleLeftEllipsisIcon class="h-icon-canvas w-icon-canvas" />
+          <span v-if="agentWorking" class="absolute right-1.5 top-1.5 h-2 w-2 animate-pulse-soft rounded-full bg-accent-hi" />
+        </IconButton>
+        <Spinner v-if="state.updating && !state.saving && editor.dirty.value" size="sm" class="text-content-muted" />
+        <template v-if="editor.dirty.value || state.saving">
+          <Button v-if="session.editing" variant="ghost" size="sm" title="Drop the changes since the last version" :disabled="state.saving || !editor.dirty.value" @click="editor.reset()">Discard</Button>
+          <Button variant="secondary" size="sm" :loading="state.saving" :disabled="state.saving || !editor.dirty.value" data-testid="production-save" @click="save()">Save version</Button>
+          <IconButton title="More ways to save" aria-label="More ways to save" :disabled="state.saving || !editor.dirty.value" data-testid="production-save-more" @click.stop="openSaveMenu"><ChevronDownIcon class="h-icon-inline w-icon-inline" /></IconButton>
+        </template>
+        <Button v-if="session.editing" variant="primary" size="sm" title="Back to watching" data-testid="production-done" @click="setEditing(false)">Done</Button>
+        <Button v-else variant="primary" size="sm" data-testid="production-edit" @click="setEditing(true)">Edit</Button>
+      </div>
+    </Teleport>
 
-        <div v-if="orphans.length" class="flex items-center justify-between gap-2 text-xs text-content-secondary" data-testid="production-orphans">
-          <span class="min-w-0">{{ orphans.length === 1 ? 'One change' : `${orphans.length} changes` }} no longer {{ orphans.length === 1 ? 'matches' : 'match' }} anything.</span>
-          <Button variant="ghost" size="sm" class="flex-none" @click="discardStray">Discard</Button>
-        </div>
-
-        <div v-if="editor.dirty.value || state.saving" class="flex flex-wrap items-center gap-2" data-testid="production-save-row">
-          <Button variant="primary" size="sm" :loading="state.saving" :disabled="state.saving || !editor.dirty.value" data-testid="production-save" @click="save">Save version</Button>
-          <Button variant="ghost" size="sm" :disabled="state.saving || !editor.dirty.value" @click="editor.reset()">Reset</Button>
-          <Spinner v-if="state.updating && !state.saving" size="sm" class="text-content-muted" />
-        </div>
-
-        <SelectionPanel :title="title" @refer="emit('refer', $event)" />
-
-        <section v-if="removed.length" class="space-y-1" data-testid="production-removed">
-          <div class="text-xs font-semibold text-content-secondary">Removed</div>
-          <div class="divide-y divide-edge-subtle">
-            <div v-for="r in removed" :key="r.id" class="flex items-center gap-2 py-1.5" :data-removed="r.id">
-              <div v-if="r.media_id" class="h-6 w-10 flex-none overflow-hidden rounded-media bg-matte">
-                <MediaImage :media-id="r.media_id" :thumbnail-size="128" :enable-context-menu="false" :draggable="false" container-class="w-full h-full" img-class="object-cover" />
-              </div>
-              <span class="min-w-0 flex-1 truncate text-xs text-content-secondary">{{ r.label || 'Shot' }}</span>
-              <Button variant="ghost" size="sm" class="flex-none" @click="editor.restore(r.id)">Put back</Button>
-            </div>
-          </div>
-        </section>
-
-        <section v-if="warnings.length" class="space-y-1" data-testid="production-warnings">
-          <div class="text-xs font-semibold text-content-secondary">Notes</div>
-          <ul class="space-y-1 text-xs text-content-tertiary">
-            <li v-for="(w, i) in warnings" :key="i">{{ w }}</li>
-          </ul>
-        </section>
-
-        <ControlsPanel />
-
-        <details class="text-xs" @toggle="onCodeToggle">
-          <summary class="cursor-pointer select-none text-content-tertiary hover:text-content">Code</summary>
-          <div v-if="code.loading" class="mt-2"><Spinner size="sm" /></div>
-          <div v-else-if="code.failed" class="mt-2 text-content-muted">Couldn't load the code.</div>
-          <pre v-else-if="code.source" class="custom-scrollbar mt-2 max-h-72 overflow-auto rounded-md bg-field p-2 font-mono text-[11px] leading-relaxed text-content-secondary">{{ code.source }}</pre>
-        </details>
+    <div class="flex min-h-[120px] min-w-0 flex-1">
+      <ProductionViewer class="flex-1" />
+      <div v-if="panel === 'beside'" ref="panelRef" class="custom-scrollbar w-80 flex-none overflow-y-auto overflow-x-hidden border-l border-edge-subtle bg-surface" data-testid="production-panel">
+        <PanelHead @close="setPanel(false)" />
+        <div class="px-4 pb-4"><SelectionPanel :title="title" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
+        <div class="border-t border-edge-subtle px-4 py-4"><WholeVideo :media-id="mediaId" /></div>
       </div>
     </div>
+
+    <div class="flex-none bg-surface">
+      <ProductionTransport :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!session.editing || panel === 'below'" />
+      <template v-if="session.editing">
+        <div v-if="flat" class="flex items-center gap-2 border-t border-edge-subtle px-3 py-1.5 text-xs text-content-secondary" data-testid="production-flat">
+          <span class="min-w-0 flex-1 truncate">This clip has {{ flat.cuts.length + 1 }} shots in it.</span>
+          <Button variant="secondary" size="sm" @click="editor.splitAtCuts(flat.id, flat.cuts)">Split into shots</Button>
+          <IconButton title="Dismiss" aria-label="Dismiss" @click="session.flatSeen = true"><XMarkIcon class="h-icon-inline w-icon-inline" /></IconButton>
+        </div>
+        <div v-if="state.error || state.failure || orphans.length" class="space-y-2 border-t border-edge-subtle px-3 py-2">
+          <div v-if="state.error" class="space-y-0.5 text-xs" role="alert" data-testid="production-error" :title="state.error.line ? `Line ${state.error.line}` : undefined">
+            <div class="font-medium text-red-400">Couldn't update the video</div>
+            <div class="break-words font-mono text-[11px] text-content-secondary">{{ state.error.error }}</div>
+          </div>
+          <div v-else-if="state.failure" class="text-xs text-red-400" role="alert">{{ state.failure }}</div>
+
+          <div v-if="orphans.length" class="flex items-center justify-between gap-2 text-xs text-content-secondary" data-testid="production-orphans">
+            <span class="min-w-0">{{ orphans.length === 1 ? 'One change' : `${orphans.length} changes` }} no longer {{ orphans.length === 1 ? 'matches' : 'match' }} anything.</span>
+            <Button variant="ghost" size="sm" class="flex-none" @click="discardStray">Discard</Button>
+          </div>
+        </div>
+        <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle">
+          <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @menu="menu = $event" />
+        </div>
+        <div v-if="panel !== 'below'" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
+          <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" />
+          <TimelineToolbar
+            :can-zoom-in="stripRef?.canZoomIn ?? false"
+            :can-zoom-out="stripRef?.canZoomOut ?? false"
+            :narrow="box.width < 460"
+            @add="openAdd"
+            @zoom="stripRef?.zoomBy($event)"
+            @fit="stripRef?.fitAll()"
+          />
+        </div>
+      </template>
+    </div>
+
+    <!-- With no room beside the picture, the panel takes the strip's place and the picture stays in view. -->
+    <div v-if="panel === 'below'" ref="panelRef" class="custom-scrollbar h-1/2 flex-none overflow-y-auto overflow-x-hidden border-t border-edge-subtle bg-surface" data-testid="production-panel">
+      <PanelHead @close="setPanel(false)" />
+      <div class="px-4 pb-4"><SelectionPanel :title="title" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
+      <div class="border-t border-edge-subtle px-4 py-4"><WholeVideo :media-id="mediaId" /></div>
+    </div>
+
+    <!-- One group of properties, over the value in the bar that opened it. -->
+    <div
+      v-if="group && panel === 'closed' && session.editing"
+      ref="popRef"
+      class="absolute z-chrome w-72 max-w-[calc(100%-16px)] rounded-lg border border-edge-subtle bg-surface p-3 shadow-lg"
+      :style="popStyle"
+      data-testid="production-pop"
+    >
+      <SelectionPanel :title="title" :only="group" />
+    </div>
+
+    <ActionMenu v-if="menu" :x="menu.x" :y="menu.y" :actions="menuActions" @close="menu = null" />
+    <ActionMenu v-if="saveMenu" :x="saveMenu.x" :y="saveMenu.y" :actions="saveActions" @close="saveMenu = null" />
+    <ActionMenu v-if="adding" :x="adding.x" :y="adding.y" :actions="addActions" @close="adding = null" />
+    <ClipPicker ref="pickerRef" :media-id="mediaId" />
   </div>
 </template>
 
 <script setup lang="ts">
-// A video built from clips, opened as a live timeline: the picture, the transport and the
-// strip, with the selection and the knobs beside the picture when there is room for both,
-// under the strip when there is not.
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+// A video built from clips, in the chat's split view. Watching, it is a player.
+// Editing, the strip runs under the picture and the selected part's
+// properties are one line over it, or a panel beside the picture: open from
+// the start where the picture leaves that room empty, else when asked for.
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import ActionMenu from '../components/ActionMenu.vue'
+import { ChatBubbleLeftEllipsisIcon, ChevronDownIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import Button from '../components/ui/Button.vue'
+import IconButton from '../components/ui/IconButton.vue'
 import Spinner from '../components/ui/Spinner.vue'
-import { MediaImage } from '../components/media'
-import { addToast } from '../composables/useToasts'
-import { hasEscapeLayer } from '../utils/escapeLayers'
+import { useBackOverride } from '../composables/useBackOverride'
+import { useViewport } from '../composables/useViewport'
+import { useLightDismiss } from '../composables/useLightDismiss'
+import { addToast, reportActionError } from '../composables/useToasts'
+import { consumeEscape, hasEscapeLayer } from '../utils/escapeLayers'
 import ProductionViewer from './ProductionViewer.vue'
 import ProductionTransport from './ProductionTransport.vue'
+import TimelineToolbar from './TimelineToolbar.vue'
 import ProductionTimeline from './ProductionTimeline.vue'
 import SelectionPanel from './SelectionPanel.vue'
-import ControlsPanel from './ControlsPanel.vue'
+import PanelHead from './PanelHead.vue'
+import ShotBar from './ShotBar.vue'
+import ClipPicker from './ClipPicker.vue'
+import WholeVideo from './WholeVideo.vue'
+import { panelChoice, rememberPanel } from './panelChoice'
+import { sessionFor, sessionKey } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans } from './edits'
-import { fetchProgram, type SavedVersion } from './api'
-import { readableWarnings, rowsOf, type referenceFor } from './timeline'
+import { cutsInside } from './adding'
+import { fetchCuts, type SavedVersion } from './api'
+import type { PanelGroup } from './types'
+import { allItems, referenceFor, rowsOf } from './timeline'
 
 const props = defineProps<{
   mediaId: number
   assetId: number | null
   chatId?: number | string | null
   title?: string | null
+  /** The agent is at work in this chat. */
+  agentWorking?: boolean
+  /** Where in the split view's header the editor's buttons go. */
+  actionsTarget?: HTMLElement | null
 }>()
 const emit = defineEmits<{
   saved: [result: SavedVersion]
-  refer: [reference: ReturnType<typeof referenceFor>]
+  refer: [reference: ReturnType<typeof referenceFor> & { ask?: string }]
+  /** Back to the conversation. */
+  chat: []
 }>()
+const { isCompact } = useViewport()
 
 const editor = createProductionEditor({
   mediaId: () => props.mediaId,
@@ -110,76 +158,233 @@ const editor = createProductionEditor({
 })
 provideEditor(editor)
 const state = editor.state
+const session = editor.session
 onMounted(() => { void editor.load() })
 onBeforeUnmount(() => editor.dispose())
 
+// ---- watching and editing ---------------------------------------------------------------
+// Editing happens in the chat: everything around the video stays as it is.
+
+function setEditing(on: boolean) {
+  group.value = null
+  session.editing = on
+}
+useBackOverride(() => session.editing, () => setEditing(false))
+
+// ---- a video that was already cut together ----------------------------------------------
+// Several shots in one file come in as one; opening it for editing offers to take it apart.
+
+const cuts = ref<number[]>([])
+watch(() => session.editing && !!state.timeline?.plain_clip, async (look) => {
+  if (!look || cuts.value.length || session.flatSeen) return
+  try { cuts.value = await fetchCuts(props.mediaId) } catch { /* It stays one shot. */ }
+}, { immediate: true })
+const flat = computed(() => {
+  const main = rowsOf(state.timeline).main
+  if (session.flatSeen || !state.timeline?.plain_clip || main.length !== 1) return null
+  const inside = cutsInside(main[0], cuts.value)
+  return inside.length ? { id: main[0].id, cuts: inside } : null
+})
+async function splitAtItsCuts(id: string) {
+  const it = rowsOf(state.timeline).main.find(m => m.id === id)
+  if (it?.kind !== 'clip') return
+  try {
+    const found = cutsInside(it, await fetchCuts(it.media_id))
+    if (found.length) editor.splitAtCuts(id, found)
+    else addToast('This shot has no cuts in it.', 'info')
+  } catch (error) { reportActionError("Couldn't look for cuts.", error) }
+}
+
 // ---- layout ----------------------------------------------------------------------------
 
-const PANEL = 288
+const PANEL = 320
 const rootRef = ref<HTMLElement | null>(null)
+const stripRef = ref<InstanceType<typeof ProductionTimeline> | null>(null)
 const box = reactive({ width: 0, height: 0 })
+const tall = computed(() => box.height >= 780)
 let observer: ResizeObserver | null = null
 onMounted(() => {
+  const measure = () => {
+    box.width = rootRef.value?.clientWidth || 0
+    box.height = rootRef.value?.clientHeight || 0
+  }
+  measure()
   if (typeof ResizeObserver === 'undefined' || !rootRef.value) return
-  observer = new ResizeObserver(([entry]) => {
-    box.width = entry.contentRect.width
-    box.height = entry.contentRect.height
-  })
+  observer = new ResizeObserver(measure)
   observer.observe(rootRef.value)
 })
 onBeforeUnmount(() => observer?.disconnect())
 
-// The panel goes where the picture loses least: beside a picture that leaves
-// the width free, under the strip when the stage is narrow. Below, the picture
-// comes first and the panel scrolls in what is left; a tall or square video
-// prefers the panel beside it.
-const place = computed(() => {
-  const { width, height } = box
+const aspect = computed(() => {
   const doc = state.timeline
-  const aspect = doc && doc.width > 0 && doc.height > 0 ? doc.width / doc.height : 16 / 9
-  const chrome = 200 // transport and strip
-  if (!width || !height) return { beside: false, viewer: 180 }
-  const fitted = (w: number, h: number) => Math.max(0, Math.min(w, h * aspect))
-  // Below, the panel keeps enough height to show the first rows of every group.
-  const panel = Math.min(260, Math.max(112, height * 0.26))
-  const viewer = Math.round(Math.max(120, Math.min(width / aspect, height - chrome - panel)))
-  const room = width - PANEL >= 280 && height - chrome >= 160
-  const beside = room && (aspect <= 1.15 || fitted(width - PANEL, height - chrome) * 1.1 >= fitted(width, viewer))
-  return { beside, viewer }
+  return doc && doc.width > 0 && doc.height > 0 ? doc.width / doc.height : 16 / 9
+})
+/** The panel would only take room the picture leaves empty. */
+const roomy = computed(() => {
+  const height = box.height - (tall.value ? 260 : 220)
+  const fitted = (w: number, h: number) => Math.min(w, h * aspect.value)
+  return fitted(box.width - PANEL, height) >= 0.98 * fitted(box.width, height - 56)
+})
+const shape = computed(() => (aspect.value > 1.2 ? 'wide' : 'tall'))
+const panelOpen = computed(() => panelChoice[shape.value] ?? roomy.value)
+const panel = computed<'none' | 'closed' | 'beside' | 'below'>(() => {
+  if (!session.editing || !state.timeline) return 'none'
+  // Too narrow for both, it opens in the strip's place, and only for as long as it is wanted.
+  if (box.width < PANEL + 280) return below.value ? 'below' : 'closed'
+  return panelOpen.value ? 'beside' : 'closed'
+})
+const below = ref(false)
+function setPanel(open: boolean) {
+  group.value = null
+  if (box.width < PANEL + 280) below.value = open
+  else rememberPanel(shape.value, open)
+}
+
+// ---- one group over the bar -------------------------------------------------------------
+
+const group = ref<PanelGroup | null>(null)
+const barRef = ref<HTMLElement | null>(null)
+const popRef = ref<HTMLElement | null>(null)
+const popStyle = ref<Record<string, string>>({})
+function openGroup(next: PanelGroup | null, at?: HTMLElement | null) {
+  // With a keyboard over half the screen there is no room for words to float: the panel has them.
+  if (next === 'text' && isCompact.value) {
+    setPanel(true)
+    void nextTick(focusWords)
+    return
+  }
+  group.value = next
+  const root = rootRef.value?.getBoundingClientRect()
+  const bar = barRef.value?.getBoundingClientRect()
+  if (!next || !root || !bar) return
+  const width = Math.min(288, root.width - 16)
+  const left = Math.max(8, Math.min(root.width - width - 8, (at || barRef.value!).getBoundingClientRect().left - root.left))
+  popStyle.value = { left: `${left}px`, bottom: `${root.bottom - bar.top + 6}px` }
+}
+useLightDismiss({
+  isOpen: () => !!group.value,
+  inside: () => [popRef.value, barRef.value],
+  insideSelector: '.editor-picker',
+  close: () => { group.value = null },
+  // The press goes on to what it was meant for: another shot, or play.
+  consume: false,
+})
+watch(() => [state.selected, state.focus] as const, async ([, focus]) => {
+  group.value = null
+  // A join picked on the strip shows its transition.
+  if (focus !== 'transition' || panel.value !== 'closed') return
+  await nextTick()
+  openGroup('transition', barRef.value?.querySelector<HTMLElement>('[data-group="transition"]'))
+})
+
+function refer() {
+  const it = editor.selectedItem.value
+  if (!it) return
+  emit('refer', referenceFor(it, props.title))
+  addToast('Added to your message', 'success')
+}
+
+// ---- a part's menu: the way to do by tap what a drag or a key does ----------------------
+
+const menu = ref<{ x: number; y: number; id: string } | null>(null)
+const menuActions = computed(() => {
+  const id = menu.value?.id
+  const it = allItems(state.timeline).find(i => i.id === id)
+  if (!id || !it) return []
+  const main = rowsOf(state.timeline).main
+  const at = main.findIndex(m => m.id === id)
+  const remove = { id: 'remove', label: 'Remove from the video', shortcut: 'Del', danger: true, action: () => editor.remove(id) }
+  const swap = 'slot' in it ? [{ id: 'swap', label: it.kind === 'audio' ? 'Swap in another sound…' : 'Swap in another clip…', action: () => pickClips(it.kind === 'audio' ? 'audio' : 'video', ids => editor.swapClip(id, ids[0])) }] : []
+  const refer = { id: 'refer', label: 'Refer in chat', action: () => emit('refer', referenceFor(it, props.title)) }
+  // A message ready to send, about this part.
+  const ask = (label: string, text: string) => ({ id: 'ask', label, action: () => { emit('refer', { ...referenceFor(it, props.title), ask: text }) } })
+  const retake = it.kind === 'clip' && !it.hold ? [ask('Ask for another take', 'Make another take of this shot, and keep the ones it has.')]
+    : it.kind === 'audio' ? [ask('Ask for another take', 'Make another take of this sound, and keep the ones it has.')] : []
+  if (at < 0) return [refer, ...retake, ...swap, { id: 'divider' }, remove]
+  return [
+    refer,
+    ...retake,
+    { id: 'divider' },
+    { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() },
+    ...(it.kind === 'clip' && !it.hold ? [{ id: 'cuts', label: 'Split at its cuts', action: () => splitAtItsCuts(id) }] : []),
+    { id: 'duplicate', label: 'Duplicate', action: () => editor.duplicate(id) },
+    ...swap,
+    { id: 'after', label: 'Add clips after this…', action: () => pickClips('image', ids => editor.addClips(ids, id)) },
+    { id: 'divider' },
+    { id: 'left', label: 'Move left', disabled: at === 0, action: () => editor.moveItem(id, at - 1) },
+    { id: 'right', label: 'Move right', disabled: at === main.length - 1, action: () => editor.moveItem(id, at + 1) },
+    { id: 'divider' },
+    remove,
+  ]
+})
+
+// ---- adding ------------------------------------------------------------------------------
+
+const pickerRef = ref<InstanceType<typeof ClipPicker> | null>(null)
+const adding = ref<{ x: number; y: number; at: HTMLElement } | null>(null)
+let addedFrom: HTMLElement | null = null
+function openAdd(at: HTMLElement) {
+  const r = at.getBoundingClientRect()
+  addedFrom = at
+  adding.value = { x: r.left, y: r.top - 8, at }
+}
+function pickClips(accept: 'image' | 'video' | 'audio', done: (mediaIds: number[]) => void) {
+  pickerRef.value?.open(accept, addedFrom && document.contains(addedFrom) ? addedFrom : rootRef.value, done)
+}
+const addActions = computed(() => [
+  { id: 'clips', label: 'Clips and pictures…', action: () => pickClips('image', ids => editor.addClips(ids)) },
+  { id: 'title', label: 'Title', action: () => editor.addWords('title') },
+  { id: 'caption', label: 'Caption', action: () => editor.addWords('caption') },
+  { id: 'end', label: editor.state.timeline?.end_fade ? 'No fade at the end' : 'Fade out at the end', action: () => { editor.setEndFade(editor.state.timeline?.end_fade ? 0 : 1); editor.goTo(Math.max(0, (state.timeline?.duration || 0) - 1)) } },
+  { id: 'sound', label: 'Music or sound…', action: () => pickClips('audio', ids => editor.addSound(ids[0])) },
+])
+// New words are typed at once.
+watch(() => state.typing, async (id) => {
+  if (!id) return
+  state.typing = null
+  await nextTick()
+  if (panel.value === 'closed') openGroup('text', barRef.value?.querySelector<HTMLElement>('[data-group="text"]'))
+  await nextTick()
+  focusWords()
+})
+function focusWords() {
+  const field = rootRef.value?.querySelector<HTMLTextAreaElement>('[data-testid="production-words"]')
+  field?.focus()
+  field?.select()
+}
+
+// Another part starts at the top of its panel, where its name is; a transition scrolls to its own group.
+const panelRef = ref<HTMLElement | null>(null)
+watch(() => state.selected, () => {
+  if (state.focus !== 'transition') panelRef.value?.scrollTo({ top: 0 })
 })
 
 // ---- actions ---------------------------------------------------------------------------
 
 const orphans = computed(() => state.timeline?.orphans || [])
-const removed = computed(() => state.timeline?.removed || [])
-const warnings = computed(() => readableWarnings(state.timeline))
 function discardStray() {
   const list = orphans.value
   editor.edit(e => discardOrphans(e, list))
 }
 
-async function save() {
+const saveMenu = ref<{ x: number; y: number } | null>(null)
+const saveActions = [
+  { id: 'version', label: 'Save version', action: () => save() },
+  { id: 'new', label: 'Save as a new video', action: () => save(true) },
+]
+function openSaveMenu(e: MouseEvent) {
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  saveMenu.value = { x: Math.max(8, r.right - 200), y: r.bottom + 4 }
+}
+async function save(asNew = false) {
   try {
-    const saved = await editor.saveVersion('Edited by hand')
+    const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew)
     if (!saved) return
-    addToast(`Saved version ${saved.revision_number}`, 'success')
+    if (asNew) sessionFor(sessionKey(saved.asset_id, saved.media_id)).editing = true
+    addToast(asNew ? 'Saved as a new video. The original is as it was.' : `Saved version ${saved.revision_number}`, 'success')
     emit('saved', saved)
   } catch (error: any) {
     addToast(error?.response?.data?.detail || "Couldn't save the version", 'error')
-  }
-}
-
-const code = reactive({ loading: false, failed: false, source: '' })
-async function onCodeToggle(event: Event) {
-  if (!(event.target as HTMLDetailsElement).open || code.source || code.loading) return
-  code.loading = true
-  code.failed = false
-  try {
-    code.source = (await fetchProgram(props.mediaId)).source || ''
-  } catch {
-    code.failed = true
-  } finally {
-    code.loading = false
   }
 }
 
@@ -190,7 +395,7 @@ async function onCodeToggle(event: Event) {
 // act once, here.
 
 const pointerInside = ref(false)
-const FIELD = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])'
+const FIELD = 'input:not([type="range"]),textarea,select,[contenteditable]:not([contenteditable="false"])'
 let spaceTaken = false
 
 function ours(e: KeyboardEvent): boolean {
@@ -205,11 +410,23 @@ function ours(e: KeyboardEvent): boolean {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  // Escape lets go of a field or a popover, and never of the editor: Done does that.
+  if (e.key === 'Escape' && session.editing && !e.defaultPrevented && !hasEscapeLayer()) {
+    const field = (e.target as HTMLElement | null)?.closest?.<HTMLElement>(FIELD)
+    if ((field && rootRef.value?.contains(field)) || ours(e)) {
+      consumeEscape(e)
+      if (group.value) group.value = null
+      else if (field) field.blur()
+      return
+    }
+  }
   if (!ours(e)) return
   const mod = e.ctrlKey || e.metaKey
   const key = e.key.length === 1 ? e.key.toLowerCase() : e.key
   const take = () => { e.preventDefault(); e.stopPropagation() }
   const doc = state.timeline
+  // Only watching, nothing changes by a key.
+  if (!session.editing && (mod || key === 'Delete' || key === 'Backspace')) return
   if (mod) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
@@ -219,6 +436,8 @@ function onKeydown(e: KeyboardEvent) {
   const target = e.target as HTMLElement | null
   // A control in the panel keeps Space and Enter for itself.
   const panelControl = !!target?.closest?.('[data-testid="production-panel"] button, [data-testid="production-panel"] [role="button"], summary')
+  // A focused slider keeps the arrows, Home and End; the rest of the keys are the editor's.
+  if (target?.matches?.('input[type="range"]') && /^(Arrow|Home$|End$|Page)/.test(key)) return
   switch (key) {
     case ' ':
       if (panelControl) return
@@ -227,17 +446,18 @@ function onKeydown(e: KeyboardEvent) {
     case 'ArrowRight': take(); if (e.shiftKey) editor.stepSeconds(1); else editor.stepFrames(1); break
     case 'ArrowUp': take(); editor.jumpCut(-1); break
     case 'ArrowDown': take(); editor.jumpCut(1); break
-    case 'Home': take(); editor.pause(); editor.seek(0); break
-    case 'End': take(); editor.pause(); editor.seek(doc.duration); break
+    case 'Home': take(); editor.goTo(0); break
+    case 'End': take(); editor.goTo(Infinity); break
     case 'j': take(); editor.shuttleBack(); break
     case 'k': take(); editor.pause(); break
     case 'l': take(); editor.play(); break
     case 'Delete':
     case 'Backspace': {
       const id = state.selected
-      if (!id || !rowsOf(doc).main.some(m => m.id === id)) return
+      if (!id) return
       take(); editor.remove(id); break
     }
+    case 's': if (session.editing) { take(); editor.split() } break
   }
 }
 

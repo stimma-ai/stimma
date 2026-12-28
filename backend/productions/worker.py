@@ -163,7 +163,7 @@ def run(request):
             raise lib.ProgramError("more than one function is decorated with @production; keep exactly one",
                                    line=None)
         timeline = lib.build_timeline(builds[0], request.get("slots") or {}, request.get("edits") or {},
-                                      request.get("fonts"))
+                                      request.get("fonts"), rules=request.get("rules"))
     except _Reported:
         raise
     except lib.ProgramError as e:

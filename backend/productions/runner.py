@@ -80,10 +80,10 @@ def _fonts() -> list[str]:
 
 
 async def run_program(*, program_source: str, filename: str = "video.py", slots: dict,
-                      edits: dict | None = None, timeout: float = 5.0) -> dict:
+                      edits: dict | None = None, timeout: float = 5.0, rules: int | None = None) -> dict:
     """Run the program and return the timeline document. Text items carry no "image" yet."""
     request = {"program_source": program_source, "filename": filename or "video.py", "slots": slots or {},
-               "edits": edits or {}, "fonts": _fonts()}
+               "edits": edits or {}, "fonts": _fonts(), "rules": rules}
     payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
     work_dir = tempfile.mkdtemp(prefix="stimma-production-")
     cpu_limit = max(2, int(math.ceil(timeout)) + 1)
@@ -189,6 +189,10 @@ def merge_edits(saved: dict | None, draft: dict | None) -> dict:
         "takes": _merge_flat(saved.get("takes"), draft.get("takes")),
         "params": _merge_flat(saved.get("params"), draft.get("params")),
     }
+    for key in ("added", "clips"):
+        merged = _merge_flat(saved.get(key), draft.get(key))
+        if merged:
+            out[key] = merged
     order = draft["order"] if "order" in draft else saved.get("order")
     if valid_order(order):
         out["order"] = list(order)
@@ -236,6 +240,8 @@ def summarize_timeline(timeline: dict) -> dict:
                 row["label"] = it["label"]
             if it.get("edited"):
                 row["edited"] = list(it["edited"])
+            if it.get("added"):
+                row["added"] = True
             items.append(row)
     items.sort(key=lambda r: (r["start"] or 0.0, ["V1", "V2", "text", "audio"].index(r["track"])
                               if r["track"] in ("V1", "V2", "text", "audio") else 9))

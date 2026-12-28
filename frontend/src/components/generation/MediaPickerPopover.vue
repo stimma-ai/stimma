@@ -12,12 +12,21 @@
       <!-- Header: where to look (flat tabs) · narrow it (markers, prompt filter) · order -->
       <div class="flex items-center gap-4 px-3 border-b border-edge-subtle compact:flex-wrap compact:gap-y-0">
         <button
+          v-if="nearby"
+          type="button"
+          class="text-[11.5px] py-2.5 -mb-px border-b-[1.5px] transition-colors cursor-pointer whitespace-nowrap"
+          :class="showNearby ? 'text-accent-hi border-accent' : 'text-content-muted border-transparent hover:text-content-secondary'"
+          @click="showNearby = true"
+        >
+          {{ nearby.label }}
+        </button>
+        <button
           v-for="tab in PICKER_FEEDS"
           :key="tab.key"
           type="button"
-          @click="state.feed = tab.key"
+          @click="showNearby = false; state.feed = tab.key"
           class="text-[11.5px] py-2.5 -mb-px border-b-[1.5px] transition-colors cursor-pointer whitespace-nowrap"
-          :class="state.feed === tab.key
+          :class="state.feed === tab.key && !showNearby
             ? 'text-accent-hi border-accent'
             : 'text-content-muted border-transparent hover:text-content-secondary'"
         >
@@ -222,6 +231,8 @@ interface Props {
   allowVideoFrames?: boolean
   /** Parent actually exposes a drop target alongside this popover. */
   showDropHint?: boolean
+  /** Media close at hand that the library may not list (a chat's own clips), as a first tab. */
+  nearby?: { label: string; load: () => Promise<any[]> } | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -230,7 +241,9 @@ const props = withDefaults(defineProps<Props>(), {
   intentLabel: undefined,
   allowVideoFrames: true,
   showDropHint: true,
+  nearby: null,
 })
+const showNearby = ref(!!props.nearby)
 
 const emit = defineEmits<{
   (e: 'pick', mediaId: number): void
@@ -393,7 +406,7 @@ const nextPage = ref(1)
 const exhausted = ref(false)
 let generation = 0
 
-const hasMore = computed(() => state.feed !== 'used' && !exhausted.value && tiles.value.length > 0)
+const hasMore = computed(() => !showNearby.value && state.feed !== 'used' && !exhausted.value && tiles.value.length > 0)
 
 
 function slotOf(mediaId: number): number | null {
@@ -474,7 +487,7 @@ async function loadPage(gen: number) {
 }
 
 async function loadMore() {
-  if (loading.value || exhausted.value || state.feed === 'used') return
+  if (loading.value || exhausted.value || showNearby.value || state.feed === 'used') return
   const gen = generation
   loading.value = true
   try {
@@ -489,6 +502,7 @@ async function loadMore() {
 }
 
 /** Start the current view over; optionally page until `restoreTop` is reachable. */
+let tabUntouched = true
 async function reload(restoreTop = 0) {
   const gen = ++generation
   tiles.value = []
@@ -497,7 +511,15 @@ async function reload(restoreTop = 0) {
   exhausted.value = state.feed === 'used'
   loading.value = true
   try {
-    if (state.feed === 'used') {
+    if (showNearby.value && props.nearby) {
+      const items = (await props.nearby.load()).filter(item => acceptedKinds.value.includes(getMediaType(item) as RecentInputKind))
+      if (gen !== generation) return
+      // Nothing here to pick from: go straight to the library.
+      if (!items.length && tabUntouched) { showNearby.value = false; return }
+      tiles.value = items.map(toTile)
+      total.value = items.length
+      exhausted.value = true
+    } else if (state.feed === 'used') {
       await loadUsedBefore(gen)
     } else {
       await loadPage(gen)
@@ -538,6 +560,7 @@ function onScroll() {
   if (el.scrollTop + el.clientHeight > el.scrollHeight - 300) loadMore()
 }
 
+watch(showNearby, () => { tabUntouched = false; reload(0) })
 watch(
   () => [state.feed, state.markerIds.join(','), state.query.trim(), state.sort, state.seed],
   () => reload(0),

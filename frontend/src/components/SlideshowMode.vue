@@ -1325,6 +1325,7 @@
     <!-- Compact: the rest of the bar as a sheet -->
     <Sheet v-if="slideshowCompact" :show="compactMoreOpen" @close="compactMoreOpen = false">
       <div class="pb-2">
+        <button v-if="isVideo && canEditVideos && !isTrashView" type="button" class="sheet-row" @click="handleEditImage()"><PencilIcon class="sheet-row-icon" :stroke-width="1.75" /><span class="flex-1">Edit</span></button>
         <button v-if="currentPayloadId" type="button" class="sheet-row" @click="compactMoreOpen = false; openShareLink()"><LinkIcon class="sheet-row-icon" :stroke-width="1.75" /><span class="flex-1">Share link…</span></button>
         <button v-if="nativeShareSupported && currentPayloadId && !isSprite && !isPackage && !isSet && !isGrid && !isLayout" type="button" class="sheet-row" @click="nativeShareMediaId = currentPayloadId; compactMoreOpen = false"><ArrowUpTrayIcon class="sheet-row-icon" :stroke-width="1.75" /><span class="flex-1">Share file…</span></button>
         <button type="button" class="sheet-row" @click="toggleRandomize"><ArrowsRightLeftIcon class="sheet-row-icon" /><span class="flex-1">Shuffle</span><span class="sheet-row-detail" :class="isRandomized ? '!text-live' : ''">{{ isRandomized ? 'on' : 'off' }}</span></button>
@@ -1349,6 +1350,7 @@
       v-if="isVideo && showVideoTransport && !(slideshowCompact && compactImmersive)"
       :key="production.live.value ? 'live' : 'saved'"
       :transport="shownTransport"
+      :on-surface="slideshowCompact"
       :class="slideshowCompact
         ? 'relative order-1 w-full shrink-0 bg-slideshow-matt px-2 py-1'
         : 'absolute bg-black/40 backdrop-blur-xl border border-white/10 rounded-lg px-3 py-1.5 shadow-[0_4px_20px_rgba(0,0,0,0.3)] w-[620px]'"
@@ -1463,6 +1465,7 @@ import ControlRenderBar from './scalable/ControlRenderBar.vue'
 import ScalableControls from './scalable/ScalableControls.vue'
 import { useSlideshowProduction } from '../production/useSlideshowProduction'
 import SlideshowProductionPicture from '../production/SlideshowProductionPicture.vue'
+import { canEditVideos, openVideoEditor, useVideoEditHost } from '../production/openVideoEditor'
 import SlideshowProductionControls from '../production/SlideshowProductionControls.vue'
 import { useAssetApi } from '../composables/useAssetApi'
 import { useAssetTrash } from '../composables/useAssetTrash'
@@ -1652,6 +1655,7 @@ const { isDesktop, handleDragStart: desktopDragStart, prewarmDragSnapshot, revea
 // is an in-app transfer everywhere; the file-export modifier only applies in
 // the native (Tauri) app.
 const contextMenu = useMediaContextMenu()
+const videoEditHost = useVideoEditHost()
 const { printAssetDetail } = usePrint()
 
 // Track IDs of items we're deleting to avoid double-handling via WebSocket
@@ -5740,6 +5744,10 @@ function handleEditImage(mediaId = null) {
   compactMoreOpen.value = false
   const targetMediaId = mediaId || currentPayloadId.value
   if (!targetMediaId) return
+  if (mediaId == null || mediaId === currentPayloadId.value ? isVideo.value : false) {
+    void openVideoEditor(targetMediaId, videoEditHost)
+    return
+  }
   void openImageEditor(router, targetMediaId)
 }
 

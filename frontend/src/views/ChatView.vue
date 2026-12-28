@@ -1146,7 +1146,7 @@
             <ChatItemWrapper
               :item-id="item.id"
               :sent-at="item.created_at"
-              :class="docked || agentPanel || isCompact ? 'w-full min-w-0' : ''"
+              :class="docked || agentPanel || isCompact || artifactStage.stageOpen.value ? 'w-full min-w-0' : ''"
               align="left"
               :show-actions="true"
               @branch="branchFromHere(item.id)" @delete-from-here="deleteFromHere(item.id)"
@@ -1156,7 +1156,7 @@
               <!-- Active: show full interactive UI -->
               <HITLContainer
                 v-if="isActiveHITLRequest(item)"
-                :fit="docked || agentPanel || isCompact"
+                :fit="docked || agentPanel || isCompact || artifactStage.stageOpen.value"
                 :chat-id="chat?.id ?? chatId"
                 :request-item-id="item.id"
                 :action="parseHITLAction(item)"
@@ -1470,6 +1470,7 @@
           <ArtifactStage
             :active="!slideshowState.active"
             v-else-if="artifactStage.stageOpen.value"
+            :agent-working="agentRunning || agentPlanning"
             class="min-w-[320px] compact:absolute compact:inset-0 compact:z-chrome compact:min-w-0"
             :workspace-file="artifactStage.workspaceFile.value"
             :chat-id="chatId"
@@ -1490,7 +1491,7 @@
             @open-slideshow="openArtifactSlideshow"
             @open-members="openMemberSlideshow"
             @controls-saved="onControlsSaved"
-            @refer-item="useFlowReferences(chatId).add($event)"
+            @refer-item="referVideoItem"
           />
         </Transition>
       </template>
@@ -1629,6 +1630,8 @@ import ElementChatChip from '../components/elements/ElementChatChip.vue'
 import ElementAttachmentTile from '../components/elements/ElementAttachmentTile.vue'
 import { fileUrl, type WorkspaceFile } from '../utils/fileRefs'
 import ArtifactStage from '../components/chat/ArtifactStage.vue'
+import { withVideoSelection } from '../production/session'
+import { canEditVideos, provideVideoEditHost } from '../production/openVideoEditor'
 import ProductionRefTray from '../production/ProductionRefTray.vue'
 import ArtifactVersionChip from '../components/chat/ArtifactVersionChip.vue'
 import SheetChatChip from '../components/sheets/SheetChatChip.vue'
@@ -2206,6 +2209,20 @@ function openArtifact(assetId, revisionId = null) {
   if (props.docked || props.agentPanel) return expandToFull({ kind: 'asset', assetId, revisionId })
   return artifactStage.openOnAsset(assetId, revisionId)
 }
+// The slideshow over this chat edits a video in this chat's own panel.
+provideVideoEditHost({
+  chatId: () => (narrow.value ? null : (chatId.value == null ? null : Number(chatId.value))),
+  show: (assetId) => {
+    if (narrow.value) return false
+    if (slideshowState.active) closeSlideshow()
+    void artifactStage.openOnAsset(assetId)
+    return true
+  },
+}, async () => {
+  const ids = [...new Set(liveChatMediaIds.value.map(Number))].reverse().slice(0, 300)
+  const found = await getMediaItemsBatch(ids, { includeTrashed: false })
+  return ids.map(id => found.get(id)).filter(Boolean)
+})
 function selectArtifactChip(artifact) {
   if (props.docked || props.agentPanel) return expandToFull({ kind: 'asset', assetId: artifact.asset_id, revisionId: artifact.revision_id })
   artifactStage.selectFromChip(artifact)
@@ -4251,8 +4268,26 @@ const ridingControls = computed(() => {
   }
 })
 
+/** A part of the open video goes into the next message, with words for it when none are written yet. */
+function referVideoItem({ ask, ...reference }) {
+  useFlowReferences(chatId).add(reference)
+  if (ask && !messageInput.value.trim()) messageInput.value = ask
+  // On a phone the message is on another screen.
+  if (isCompact.value) artifactStage.close()
+  nextTick(() => chatInputBoxRef.value?.focus?.())
+}
+
+// The video open beside the chat goes along with a message, on its newest
+// version too: the agent hears what is in it and what is selected.
+function openVideoContext() {
+  const rev = artifactStage.viewedRevision.value
+  if (narrow.value || !artifactStage.stageOpen.value || artifactStage.workspaceFile.value || artifactStage.collectionItemId.value != null
+    || artifactStage.assetId.value == null || !rev || !canEditVideos.value || getMediaType({ file_format: rev.file_format }) !== 'video') return null
+  return withVideoSelection({ asset_id: artifactStage.assetId.value, revision_id: rev.id, revision_number: rev.revision_number ?? null })
+}
+
 function buildArtifactContext() {
-  const base = baseArtifactContext()
+  const base = openVideoContext() ?? baseArtifactContext()
   const riding = ridingControls.value
   return riding ? { ...base, ...riding } : base
 }

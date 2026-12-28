@@ -78,14 +78,136 @@ async def test_program_errors_come_back_as_ok_false_with_the_line(client, db_ses
 
 
 @pytest.mark.asyncio
-async def test_unknown_media_and_plain_videos(client, db_session, tmp_path, productions_routes):
+async def test_a_plain_clip_is_edited_like_any_video(client, db_session, tmp_path, productions_routes, fake_render):
+    from asset_service import create_asset_from_media
     from productions.tests.app_support import clip_media
 
     async with db_session() as session:
-        plain = await clip_media(session, tmp_path, "plain")
+        plain = await clip_media(session, tmp_path, "plain-edit", color="green")
+        more = await clip_media(session, tmp_path, "plain-more", color="purple", seconds=1.0)
+        asset = await create_asset_from_media(session, media_id=plain.id)
         await session.commit()
+        plain_id, more_id, asset_id = plain.id, more.id, asset.id
     assert (await client.post("/api/productions/media/999999/timeline", json={})).status_code == 404
-    assert (await client.post(f"/api/productions/media/{plain.id}/timeline", json={})).status_code == 400
+    timeline = (await client.post(f"/api/productions/media/{plain_id}/timeline", json={})).json()["timeline"]
+    assert list(_items(timeline)) == ["clip"] and timeline["duration"] == pytest.approx(2.0, abs=0.05)
+
+    # A clip put in by hand joins the video, and saving makes it the next version of the same asset.
+    edits = {"added": {"zoo": {"kind": "shot", "slot": "end", "after": "clip"}, "end": {"kind": "shot", "slot": "end", "after": "clip", "src": [0, 0.5]}},
+             "clips": {"end": [more_id]}}
+    saved = await client.post(f"/api/productions/media/{plain_id}/revision", json={"edits": edits})
+    assert saved.status_code == 200, saved.text
+    v2 = saved.json()
+    assert v2["asset_id"] == asset_id and v2["revision_number"] == 2
+    live = (await client.post(f"/api/productions/media/{v2['media_id']}/timeline", json={})).json()["timeline"]
+    # In the order they were put there: the later one right behind the clip.
+    assert [i["id"] for i in next(t for t in live["tracks"] if t["id"] == "V1")["items"]] == ["clip", "end", "zoo"]
+    assert live["duration"] == pytest.approx(3.5, abs=0.1)
+    async with db_session() as session:
+        stored = await B.load_production_source(session, v2["media_id"], "default")
+        assert B.take_media_ids(stored["slots"]) == [plain_id, more_id] and "plain_clip" not in stored
+        pins = set(await session.scalars(select(MediaOwner.media_id).where(
+            MediaOwner.root_id == str(v2["media_id"]), MediaOwner.role == "take", MediaOwner.deleted_at.is_(None))))
+        assert pins == {plain_id, more_id}
+
+
+@pytest.mark.asyncio
+async def test_the_editing_chat_is_kept_only_once_used(client, db_session, tmp_path, productions_routes):
+    from asset_service import create_asset_from_media
+    from productions.tests.app_support import clip_media
+
+    async with db_session() as session:
+        clip = await clip_media(session, tmp_path, "chat-clip", color="orange")
+        asset = await create_asset_from_media(session, media_id=clip.id, title="Paper boat")
+        await session.commit()
+        media_id, asset_id = clip.id, asset.id
+
+    async def listed():
+        return {c["id"] for c in (await client.get("/api/chats")).json()["items"]}
+
+    chat_id = (await client.post(f"/api/productions/media/{media_id}/edit")).json()["chat_id"]
+    assert chat_id not in await listed()
+    shown = (await client.get(f"/api/chats/{chat_id}/items")).json()["items"]
+    assert [i["media_id"] for i in shown] == [media_id]
+    # Coming back to it opens the same one, still unused.
+    assert (await client.post(f"/api/productions/media/{media_id}/edit")).json()["chat_id"] == chat_id
+    await client.put(f"/api/productions/assets/{asset_id}/draft", json={"edits": {}})
+    assert chat_id not in await listed()
+    # A change by hand keeps it, under the video's name.
+    await client.put(f"/api/productions/assets/{asset_id}/draft",
+                     json={"edits": {"overrides": {"clip": {"out_delta": -0.5}}}})
+    assert chat_id in await listed()
+    assert (await client.get(f"/api/chats/{chat_id}")).json()["name"] == "Paper boat"
+
+    # From then on it is the video's own chat: Edit goes back to it, until it is deleted.
+    again = (await client.post(f"/api/productions/media/{media_id}/edit")).json()
+    assert (again["chat_id"], again["unused"]) == (chat_id, False)
+    await client.delete(f"/api/chats/{chat_id}")
+
+    # A message keeps a fresh one too.
+    other = (await client.post(f"/api/productions/media/{media_id}/edit")).json()["chat_id"]
+    assert other != chat_id and other not in await listed()
+    sent = await client.post(f"/api/chats/{other}/items", json={"item_type": "user_message", "message_text": "Add an ending"})
+    assert sent.status_code == 200, sent.text
+    assert other in await listed()
+    assert (await client.post("/api/productions/media/999999/edit")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_clip_is_edited_in_the_chat_that_made_it(client, db_session, tmp_path, productions_routes):
+    from productions.tests.app_support import clip_media
+
+    async with db_session() as session:
+        clip = await clip_media(session, tmp_path, "made-in-chat", color="olive")
+        chat = Chat(name="Haul")
+        session.add(chat)
+        await session.flush()
+        session.add(MediaOwner(media_id=clip.id, root_kind="chat", root_id=str(chat.id), role="chat"))
+        await session.commit()
+        media_id, chat_id = clip.id, chat.id
+    opened = (await client.post(f"/api/productions/media/{media_id}/edit")).json()
+    assert (opened["chat_id"], opened["unused"]) == (chat_id, False)
+    await client.delete(f"/api/chats/{chat_id}")
+    fresh = (await client.post(f"/api/productions/media/{media_id}/edit")).json()
+    assert fresh["chat_id"] != chat_id and fresh["unused"] is True
+
+
+@pytest.mark.asyncio
+async def test_one_video_from_picked_clips(client, db_session, tmp_path, productions_routes, fake_render):
+    from productions.tests.app_support import clip_media
+
+    async with db_session() as session:
+        ids = [(await clip_media(session, tmp_path, f"pick{i}", color=c, seconds=1.0)).id
+               for i, c in enumerate(("red", "blue", "yellow"))]
+        await session.commit()
+    made = await client.post("/api/productions/compose", json={"media_ids": [ids[2], ids[0], ids[1], ids[0]]})
+    assert made.status_code == 200, made.text
+    body = made.json()
+    live = (await client.post(f"/api/productions/media/{body['media_id']}/timeline", json={})).json()["timeline"]
+    main = next(t for t in live["tracks"] if t["id"] == "V1")["items"]
+    assert [i["media_id"] for i in main] == [ids[2], ids[0], ids[1]]
+    async with db_session() as session:
+        assert (await session.get(Asset, body["asset_id"])).deleted_at is None
+        assert await B.asset_id_for_media(session, ids[0]) is None
+        chat = Chat(name="Picks")
+        session.add(chat)
+        await session.commit()
+        chat_id = chat.id
+    # A clip that is not in the library yet joins it when it is edited.
+    edit = (await client.post(f"/api/productions/media/{ids[0]}/edit", json={"find_chat": False})).json()
+    assert edit["asset_id"] and "chat_id" not in edit
+    # Made from a chat's picks, the video shows in that chat.
+    in_chat = (await client.post("/api/productions/compose", json={"media_ids": ids[:2], "chat_id": chat_id})).json()
+    shown = (await client.get(f"/api/chats/{chat_id}/items")).json()["items"]
+    assert [i["media_id"] for i in shown] == [in_chat["media_id"]]
+    assert (await client.post("/api/productions/compose", json={"media_ids": [999999]})).status_code == 422
+    # It is named after the chat, and renamed at will.
+    renamed = await client.put(f"/api/productions/assets/{in_chat['asset_id']}/title", json={"title": "  Three colors "})
+    assert renamed.json()["title"] == "Three colors"
+    assert (await client.get(f"/api/chats/{chat_id}")).json()["name"] == "Three colors"  # it had the video's name
+    async with db_session() as session:
+        assert (await session.get(Asset, body["asset_id"])).title == "New video"
+        assert (await session.get(Asset, in_chat["asset_id"])).title == "Three colors"
 
 
 @pytest.mark.asyncio
@@ -233,3 +355,46 @@ async def test_frames_sprite(client, db_session, tmp_path, productions_routes):
         await session.commit()
         still_id = still.id
     assert (await client.get(f"/api/productions/media/{still_id}/frames")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_cuts_in_a_flat_video_are_found(client, db_session, tmp_path, productions_routes):
+    import subprocess
+
+    from productions.tests.app_support import clip_media, make_clip
+
+    parts = [make_clip(tmp_path / f"cut{i}.mp4", color=c, seconds=1.0, audio=False) for i, c in enumerate(("red", "blue", "white"))]
+    (tmp_path / "list.txt").write_text("".join(f"file '{p}'\n" for p in parts))
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(tmp_path / "list.txt"),
+                    "-c", "copy", str(tmp_path / "flat.mp4")], check=True)
+    async with db_session() as session:
+        flat = await clip_media(session, tmp_path, "flat-row", color="black")
+        flat.file_path = str(tmp_path / "flat.mp4")
+        one = await clip_media(session, tmp_path, "one-shot", color="pink")
+        await session.commit()
+        flat_id, one_id = flat.id, one.id
+    cuts = (await client.get(f"/api/productions/media/{flat_id}/cuts")).json()["cuts"]
+    assert cuts == pytest.approx([1.0, 2.0], abs=0.05)
+    assert (await client.get(f"/api/productions/media/{one_id}/cuts")).json()["cuts"] == []
+    assert (await client.get("/api/productions/media/999999/cuts")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_changes_can_be_saved_as_a_video_of_their_own(client, db_session, tmp_path, productions_routes, fake_render):
+    async with db_session() as session:
+        media_id, asset_id, _, _ = await make_video(session, tmp_path, name="fork")
+        (await session.get(Asset, asset_id)).title = "Night market"
+        await session.commit()
+    edits = {"overrides": {"b": {"hidden": True}}}
+    await client.put(f"/api/productions/assets/{asset_id}/draft", json={"edits": edits})
+    saved = await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": edits, "as_new_asset": True})
+    assert saved.status_code == 200, saved.text
+    new = saved.json()
+    assert new["asset_id"] != asset_id and new["revision_number"] == 1
+    async with db_session() as session:
+        assert (await session.get(Asset, new["asset_id"])).title == "Night market copy"
+        original = await session.get(Asset, asset_id)
+        assert (await session.get(AssetRevision, original.current_revision_id)).primary_media_id == media_id
+        assert await B.get_draft(session, asset_id) is None
+    live = (await client.post(f"/api/productions/media/{new['media_id']}/timeline", json={})).json()["timeline"]
+    assert "b" not in _items(live)
