@@ -1096,6 +1096,66 @@ def test_non_utf8_blob_fts_hit_rejected_before_mutating_database(managed_install
         )
 
 
+def test_streaming_png_and_jpeg_scans_match_full_rewriter_and_skip_pixels(tmp_path):
+    png_path = tmp_path / "post_idat.png"
+    base_bytes = _make_png(png_path, "private subject")
+    # Insert an extra tEXt chunk after IDAT (right before IEND) to ensure the
+    # streaming scanner reads metadata chunks on both sides of IDAT.
+    iend_chunk = prompt_history_rewrite._pack_png_chunk(b"IEND", b"")
+    assert base_bytes.endswith(iend_chunk)
+    post_text = prompt_history_rewrite._pack_png_chunk(b"tEXt", b"After\x00private trailing note")
+    png_bytes = base_bytes[:-len(iend_chunk)] + post_text + iend_chunk
+    png_path.write_bytes(png_bytes)
+
+    plan = ReplacementPlan([Rule("private", "clean")])
+    assert prompt_history_rewrite.inspect_or_stage_file(png_path, plan) == rewrite_png_bytes(png_bytes, plan)[1] == 6
+
+    jpg_path = tmp_path / "photo.jpg"
+    exif = build_jpeg_exif("private subject\nSteps: 20", {"prompt": "private subject"})
+    Image.new("RGB", (64, 64), (40, 50, 60)).save(jpg_path, quality=95, exif=exif)
+    jpg_bytes = jpg_path.read_bytes()
+    assert prompt_history_rewrite.inspect_or_stage_file(jpg_path, plan) == rewrite_jpeg_bytes(jpg_bytes, plan)[1] == 2
+
+    # Non-matching large PNG should not trigger rewrite_png_bytes during scan.
+    clean_png = tmp_path / "clean.png"
+    Image.new("RGB", (512, 512), (10, 20, 30)).save(clean_png)
+    assert prompt_history_rewrite.inspect_or_stage_file(clean_png, plan) == 0
+
+
+def test_mp4_scan_skips_ffprobe_when_non_mdat_boxes_have_no_match(tmp_path, monkeypatch):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and FFprobe are required")
+    clean_mp4 = tmp_path / "clean.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:d=0.2",
+         "-c:v", "libx264", "-movflags", "use_metadata_tags",
+         "-metadata", 'prompt={"text":"ordinary video"}', str(clean_mp4)],
+        check=True, capture_output=True,
+    )
+    matching_mp4 = tmp_path / "matching.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:d=0.2",
+         "-c:v", "libx264", "-movflags", "use_metadata_tags",
+         "-metadata", 'prompt={"text":"Jos\\u00e9phrase"}', str(matching_mp4)],
+        check=True, capture_output=True,
+    )
+
+    plan = ReplacementPlan([Rule("Joséphrase", "cleanphrase")])
+    calls = []
+    real_mp4_metadata = prompt_history_rewrite.mp4_metadata
+
+    def tracked(path, p):
+        calls.append(path)
+        return real_mp4_metadata(path, p)
+
+    monkeypatch.setattr(prompt_history_rewrite, "mp4_metadata", tracked)
+
+    assert prompt_history_rewrite.inspect_or_stage_file(clean_mp4, plan) == 0
+    assert calls == []
+    assert prompt_history_rewrite.inspect_or_stage_file(matching_mp4, plan) == 1
+    assert calls == [matching_mp4]
+
+
 def test_real_directory_compat_path_rejected_before_mutating_database(managed_install, tmp_path):
     data, db = managed_install
     source_png = tmp_path / "source.png"
