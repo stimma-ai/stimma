@@ -360,6 +360,10 @@ def _reserve(sdk, root_fd, stem: str, suffix: str) -> Path:
     raise RuntimeError(f"Could not find a free workspace name for '{safe}{suffix}'")
 
 
+# What a video keeps of another it is made after: how things look and sound, not when they happen.
+LOOK_KEYS = {"look", "color", "font", "size", "position", "fade", "gain_db", "volume_db", "mute", "duck", "fade_in",
+             "fade_out", "transition"}
+
 PART_TOOLS = (
     ("Clips from words", "text-to-video"), ("Clips from a picture", "image-to-video"), ("Clips made longer", "video-extend"),
     ("Voices", "text-to-speech"), ("Music and sound effects", "text-to-audio"), ("Pictures", "text-to-image"),
@@ -649,12 +653,37 @@ class StimmaVideoAPI:
                 raise ValueError(f"choose: slot {name!r} has takes {', '.join(ids)}; no {which!r}")
             edits.setdefault("takes", {})[name] = take_id
 
-    async def _prepare(self, *, slots, base, choose) -> dict[str, Any]:
+    async def _from_model(self, like: Any, state: dict[str, Any]) -> None:
+        """Start from another video: its slots, and what the person made of its look by hand."""
+        if isinstance(like, bool) or not isinstance(like, int):
+            raise TypeError("like must be the asset id of the video to take after")
+        session = self._sdk.session
+        try:
+            stored = await B.load_production_source(
+                session, await B.current_media_id(session, like), get_current_profile())
+        except B.ProductionSourceMissing:
+            raise ValueError(f"Asset {like} is not a video") from None
+        edits = B.merged_edits(stored.get("edits"), await B.get_draft(session, like))
+        state["slots"] = dict(stored.get("slots") or {})
+        state["edits"]["params"] = dict(edits.get("params") or {})
+        for item, override in (edits.get("overrides") or {}).items():
+            kept = {k: v for k, v in override.items() if k in LOOK_KEYS} if isinstance(override, dict) else {}
+            if kept:
+                state["edits"]["overrides"][item] = kept
+
+    async def _prepare(self, *, slots, base, choose, like=None) -> dict[str, Any]:
         """Slots, effective edits and the base version for a run (holds the lock)."""
         profile = get_current_profile()
         session = self._sdk.session
         state: dict[str, Any] = {"slots": {}, "edits": B.empty_edits(), "base_asset_id": None,
                                  "base_media_id": None, "had_draft": False, "rules": None}
+        if like is not None:
+            if base is not None:
+                raise ValueError("Give base= to change a video, or like= to make a new one after it, not both")
+            await self._from_model(like, state)
+            # Its clips make way for the new ones; what is not replaced (the music, say) stays.
+            slots = {name: spec if isinstance(spec, dict) and set(spec) == {"replace"} else {"replace": spec}
+                     for name, spec in (slots or {}).items()}
         if base is not None:
             if isinstance(base, bool) or not isinstance(base, int):
                 raise TypeError("base must be the asset id of the video being changed")
@@ -711,12 +740,13 @@ class StimmaVideoAPI:
         slots: dict[str, Any] | None = None,
         base: int | None = None,
         choose: dict[str, Any] | None = None,
+        like: int | None = None,
     ) -> dict[str, Any]:
         """Run the program and summarize the timeline (duration, items, takes, knobs, warnings). Renders nothing."""
         await self._require_on()
         source, filename = _read_program(self._sdk, file)
         async with self._db_lock:
-            state = await self._prepare(slots=slots, base=base, choose=choose)
+            state = await self._prepare(slots=slots, base=base, choose=choose, like=like)
         timeline = await self._run(source, filename, state["slots"], state["edits"], state["rules"])
         return VideoCheck(await self._heard_summary(timeline, state.get("fresh")))
 
@@ -727,6 +757,7 @@ class StimmaVideoAPI:
         slots: dict[str, Any] | None = None,
         base: int | None = None,
         choose: dict[str, Any] | None = None,
+        like: int | None = None,
         title: str | None = None,
         tags: list[str] | None = None,
     ) -> VideoResult:
@@ -734,7 +765,7 @@ class StimmaVideoAPI:
         await self._require_on()
         source, filename = _read_program(self._sdk, file)
         async with self._db_lock:
-            state = await self._prepare(slots=slots, base=base, choose=choose)
+            state = await self._prepare(slots=slots, base=base, choose=choose, like=like)
         timeline = await self._run(source, filename, state["slots"], state["edits"], state["rules"])
         return await self._save_prepared(source, filename, state, timeline, title=title, tags=tags)
 

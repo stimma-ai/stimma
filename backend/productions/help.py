@@ -97,6 +97,18 @@ Changing a saved video
   the saved hand changes ("edits"), the unsaved ones ("draft") and the
   timeline.
 
+Another one like it (the next episode, the same for another product)
+  info = await stimma.video.fetch(asset_id=42)      # writes its program
+  # change the words in the program, keep its item ids and slot names
+  r = await stimma.video.save("video.py", like=42, slots={"hook": [new_clip],
+      "say-hook": [new_line], ...}, title="Episode 2")
+  stimma.show(r, role="final", artifact=True, title="Episode 2")
+  like= makes a new video and leaves 42 alone. The clips you pass take the
+  place of the old ones, slots you leave out keep theirs (the music, a logo),
+  and what the person did to the look by hand comes along: caption looks, sizes
+  and places, volumes, transitions, the shape. Find the earlier video with
+  stimma.library.search, or it is the one open beside the chat.
+
 Adding to a plain clip
   A clip that was never built this way is a video of one shot: its item id and
   its slot are both "clip". To put something after it, before it or over it:
@@ -376,11 +388,11 @@ QUICK_REF_LINE = (
 
 _METHODS = {
     "video.check": (
-        "await stimma.video.check(file, *, slots=None, base=None, choose=None) -> dict",
+        "await stimma.video.check(file, *, slots=None, base=None, like=None, choose=None) -> dict",
         "Run a video program and summarize its timeline. Renders nothing.",
     ),
     "video.save": (
-        "await stimma.video.save(file, *, slots=None, base=None, choose=None, title=None, tags=None) -> VideoResult",
+        "await stimma.video.save(file, *, slots=None, base=None, like=None, choose=None, title=None, tags=None) -> VideoResult",
         "Run, render and save a video built from clips; show it with stimma.show(r, role='final', artifact=True | revises=id).",
     ),
     "video.fetch": (

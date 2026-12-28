@@ -271,3 +271,36 @@ def test_a_new_take_that_nothing_plays_is_said():
 
     said = "\n".join(format_summary({"slots": {"quiz": {"chosen": "t1", "takes": 2}}, "not_playing": {"quiz": ["t2"]}}))
     assert "new take t2 of slot 'quiz'" in said and "choose={'quiz': 't2'}" in said
+
+
+@pytest.mark.asyncio
+async def test_a_new_video_like_another_keeps_its_look(db_session, tmp_path, switch_on, fake_render):
+    """like=: new clips in the old one's places, its hand-made look, and nothing of its timing; the old one stays."""
+    workspace, chat_id, (a, b, c) = await _setup(db_session, tmp_path, "like")
+    first = _payload(await _run(db_session, f"""\
+r = await stimma.video.save("video.py", slots={{"a": [{a}], "b": [{b}]}}, title="One")
+stimma.show(r, role="final", artifact=True, title="One")
+print(json.dumps({{"media_id": r.media_id}}))
+""", workspace, chat_id))
+    async with db_session() as session:
+        asset_id = (await session.scalar(select(AssetRevision).where(
+            AssetRevision.primary_media_id == first["media_id"]))).asset_id
+        await B.put_draft(session, asset_id, {
+            "overrides": {"cap-b": {"look": "box", "color": "#FFE14D", "out_delta": -0.2}, "b": {"out_delta": -0.5}},
+            "params": {"@shape": [180, 320]}})
+        await session.commit()
+    second = _payload(await _run(db_session, f"""\
+r = await stimma.video.save("video.py", like={asset_id}, slots={{"b": [{c}]}}, title="Two")
+stimma.show(r, role="final", artifact=True, title="Two")
+print(json.dumps({{"media_id": r.media_id, "text": str(r)}}))
+""", workspace, chat_id))
+    assert "artifact=True" in second["text"] and "180x320" in second["text"]
+    async with db_session() as session:
+        stored = await B.load_production_source(session, second["media_id"], "default")
+        assert stored["edits"]["overrides"] == {"cap-b": {"look": "box", "color": "#FFE14D"}}
+        assert [t["media_id"] for t in stored["slots"]["b"]["takes"]] == [c]
+        assert [t["media_id"] for t in stored["slots"]["a"]["takes"]] == [a]
+        old = await session.get(Asset, asset_id)
+        assert (await session.get(AssetRevision, old.current_revision_id)).primary_media_id == first["media_id"]
+        made = await session.get(MediaItem, second["media_id"])
+        assert made.width and made.height and made.duration
