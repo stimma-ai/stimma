@@ -26,14 +26,15 @@
 <script setup lang="ts">
 // The picture at the video's own aspect, as large as the room allows. A click
 // plays and pauses; with a shot selected that has room to move, dragging the
-// picture moves it; with text selected, dragging the words places them.
+// picture moves it. Editing, words on the picture are taken hold of directly: a
+// click selects them, another edits them, a drag places them.
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import Spinner from '../components/ui/Spinner.vue'
 import { useMediaApi } from '../composables/useMediaApi'
 import { Player } from './player'
 import { textImageUrl } from './api'
 import { useEditor } from './useProductionEditor'
-import { clamp } from './timeline'
+import { clamp, rowsOf } from './timeline'
 import { setOverride } from './edits'
 import type { Rect, TextItem, VisualItem } from './types'
 
@@ -104,7 +105,8 @@ watch(() => [editor.state.timeline?.width, editor.state.timeline?.height], fit)
 
 // ---- direct manipulation --------------------------------------------------------------
 
-const selected = editor.selectedItem
+// Only while editing; watching, a click plays and pauses.
+const selected = computed(() => (editor.session.editing ? editor.selectedItem.value : null))
 const doc = computed(() => editor.state.timeline)
 
 /** The selected picture, when it has room to move inside its area. */
@@ -141,17 +143,21 @@ const textBox = computed(() => {
   }
 })
 
-/** The selected text's words are under the pointer. */
-function overText(e: PointerEvent): boolean {
-  const it = selectedText.value
+/** The words under the pointer: the selected ones first, else the topmost. */
+function textAt(e: PointerEvent): TextItem | null {
   const d = doc.value
   const r = stageRef.value?.getBoundingClientRect()
-  if (!it || !d || !r || !textBox.value) return false
-  const b = it.image!.bbox!
+  if (!editor.session.editing || !d || !r) return null
   const fx = ((e.clientX - r.left) / r.width) * d.width
   const fy = ((e.clientY - r.top) / r.height) * d.height
   const pad = 6 * (d.width / r.width)
-  return fx >= b.x - pad && fx <= b.x + b.w + pad && fy >= b.y - pad && fy <= b.y + b.h + pad
+  const t = editor.state.t
+  const under = (rowsOf(d).text as TextItem[]).filter((it) => {
+    const b = it.image?.bbox
+    return !!b && t >= it.start && t < it.start + it.duration
+      && fx >= b.x - pad && fx <= b.x + b.w + pad && fy >= b.y - pad && fy <= b.y + b.h + pad
+  })
+  return under.find(it => it.id === selectedText.value?.id) || under[under.length - 1] || null
 }
 
 const hoverText = ref(false)
@@ -163,7 +169,7 @@ const inSelected = computed(() => {
   return !!it && t >= it.start && t < it.start + it.duration
 })
 function onHover(e: PointerEvent) {
-  if (!drag.value) hoverText.value = overText(e)
+  if (!drag.value) hoverText.value = !editor.state.playing && !!textAt(e)
 }
 
 function onDown(e: PointerEvent) {
@@ -174,7 +180,8 @@ function onDown(e: PointerEvent) {
   const scale = d ? d.width / r.width : 1
   const x0 = e.clientX
   const y0 = e.clientY
-  const text = overText(e) ? selectedText.value : null
+  const text = editor.state.playing ? null : textAt(e)
+  const again = !!text && text.id === selectedText.value?.id
   const pic = !text && inSelected.value ? movable.value : null
   let moved = false
   el.setPointerCapture?.(e.pointerId)
@@ -183,6 +190,7 @@ function onDown(e: PointerEvent) {
     const dy = ev.clientY - y0
     if (!moved && Math.hypot(dx, dy) < 4) return
     if (!moved && !text && !pic) return
+    if (!moved && text && !again) editor.select(text.id)
     moved = true
     drag.value = true
     if (text && d) {
@@ -199,7 +207,10 @@ function onDown(e: PointerEvent) {
     el.removeEventListener('pointercancel', up)
     drag.value = false
     if (!moved) {
-      if (ev.type === 'pointerup') editor.togglePlayback()
+      if (ev.type !== 'pointerup') return
+      if (!text) editor.togglePlayback()
+      else if (again) editor.state.typing = text.id
+      else editor.select(text.id)
       return
     }
     const dx = (ev.clientX - x0) * scale

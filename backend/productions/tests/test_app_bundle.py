@@ -34,7 +34,7 @@ async def test_attach_load_round_trip_and_summary_has_no_program(db_session, tmp
         assert stored["filename"] == "video.py"
         assert stored["meta"] == {"width": 320, "height": 180, "fps": 24}
         assert stored["edits"] == {"overrides": {}, "takes": {}, "params": {"pace": 1.5}}
-        assert stored["slots"] == slots
+        assert stored["slots"] == slots and stored["rules"] == timeline["rules"] == 2
         take = stored["slots"]["a"]["takes"][0]
         assert take["id"] == "t1" and take["label"] == "Take 1" and take["kind"] == "clip"
         assert take["has_audio"] is True and abs(take["duration"] - 2.0) < 0.1
@@ -51,9 +51,14 @@ async def test_attach_load_round_trip_and_summary_has_no_program(db_session, tmp
             MediaSidecar.media_id == media_id, MediaSidecar.format == B.PRODUCTION_SOURCE_FORMAT))
         assert "program_source" not in row.info_json and "@production" not in row.info_json
 
-        other = await clip_media(session, tmp_path, "plain")
+        # A plain clip is a video of one shot; nothing is stored for it.
+        other = await clip_media(session, tmp_path, "plain", color="green")
+        plain = await B.load_production_source(session, other.id, "default")
+        assert plain["plain_clip"] is True and plain["meta"] == {"width": 320, "height": 180, "fps": 24.0}
+        assert [t["media_id"] for t in plain["slots"]["clip"]["takes"]] == [other.id]
+        assert await B.production_summary(session, other.id, "default") is None
         with pytest.raises(B.ProductionSourceMissing):
-            await B.load_production_source(session, other.id, "default")
+            await B.load_production_source(session, 999999, "default")
 
 
 @pytest.mark.asyncio

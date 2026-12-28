@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -126,3 +127,37 @@ async def probe_media(path: Path) -> dict:
     except ValueError as e:
         raise ProbeError(f"unreadable ffprobe output: {e}") from e
     return facts_from_probe(info)
+
+
+CUT_SCORE = 0.3
+MIN_SHOT = 0.4
+_PTS = re.compile(r"pts_time:([0-9.]+)")
+
+
+async def find_cuts(path: Path, duration: float, *, timeout: float = 90.0) -> list[float]:
+    """The times (seconds) where the picture changes from one shot to another in one frame."""
+    from productions.render import ffmpeg_path
+
+    ffmpeg = ffmpeg_path()
+    if not ffmpeg:
+        raise ProbeError("ffmpeg is not installed")
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path), "-map", "0:v:0", "-an",
+        "-vf", f"scale=320:-2,select='gt(scene,{CUT_SCORE})',metadata=print:file=-", "-f", "null", "-",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException as exc:
+        proc.kill()
+        await proc.wait()
+        if isinstance(exc, asyncio.TimeoutError):
+            raise ProbeError("looking for cuts took too long") from None
+        raise
+    if proc.returncode != 0:
+        raise ProbeError((err or b"").decode("utf-8", "replace").strip()[-500:] or "ffmpeg failed")
+    cuts: list[float] = []
+    for found in _PTS.findall(out.decode("utf-8", "replace")):
+        t = float(found)
+        if t - (cuts[-1] if cuts else 0.0) >= MIN_SHOT and duration - t >= MIN_SHOT:
+            cuts.append(round(t, 4))
+    return cuts

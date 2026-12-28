@@ -1,0 +1,71 @@
+<template>
+  <!-- What belongs to no one shot: the video's own controls, what was taken out, notes, the code. -->
+  <section class="space-y-3" data-testid="production-whole">
+    <div class="text-sm font-semibold text-content">Whole video</div>
+    <div class="columns-[15rem] gap-x-10 [&>*]:mb-4 [&>*]:break-inside-avoid">
+      <ControlsPanel />
+
+      <InspectorRow label="Fade out at end" :value="endFade" :min="0" :max="3" :step="0.1" :format="formatSeconds" :changed="editor.state.draft.params['@end_fade'] !== undefined" data-testid="production-end-fade" @update="editor.setEndFade($event)" @reset="editor.edit(e => setParam(e, END_FADE, undefined))" />
+
+      <section v-if="removed.length" class="space-y-1" data-testid="production-removed">
+        <div class="text-xs font-semibold text-content">Removed</div>
+        <div class="divide-y divide-edge-subtle">
+          <div v-for="r in removed" :key="r.id" class="flex items-center gap-2 py-1.5" :data-removed="r.id">
+            <div v-if="r.media_id" class="h-6 w-10 flex-none overflow-hidden rounded-media bg-matte">
+              <MediaImage :media-id="r.media_id" :thumbnail-size="128" :enable-context-menu="false" :draggable="false" container-class="w-full h-full" img-class="object-cover" />
+            </div>
+            <span class="min-w-0 flex-1 truncate text-xs text-content-secondary">{{ r.label || 'Shot' }}</span>
+            <Button variant="ghost" size="sm" class="flex-none" @click="editor.restore(r.id)">Put back</Button>
+          </div>
+        </div>
+      </section>
+
+      <section v-if="warnings.length" class="space-y-1" data-testid="production-warnings">
+        <div class="text-xs font-semibold text-content">Notes</div>
+        <ul class="space-y-1 text-xs text-content-tertiary">
+          <li v-for="(w, i) in warnings" :key="i">{{ w }}</li>
+        </ul>
+      </section>
+
+      <details class="text-xs" @toggle="onCodeToggle">
+        <summary class="cursor-pointer select-none text-content-tertiary hover:text-content">Code</summary>
+        <div v-if="code.loading" class="mt-2"><Spinner size="sm" /></div>
+        <div v-else-if="code.failed" class="mt-2 text-content-muted">Couldn't load the code.</div>
+        <pre v-else-if="code.source" class="custom-scrollbar mt-2 max-h-72 overflow-auto rounded-md bg-field p-2 font-mono text-[11px] leading-relaxed text-content-secondary">{{ code.source }}</pre>
+      </details>
+    </div>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { computed, reactive } from 'vue'
+import Button from '../components/ui/Button.vue'
+import Spinner from '../components/ui/Spinner.vue'
+import { MediaImage } from '../components/media'
+import ControlsPanel from './ControlsPanel.vue'
+import { fetchProgram } from './api'
+import InspectorRow from './InspectorRow.vue'
+import { END_FADE, setParam } from './edits'
+import { formatSeconds, readableWarnings } from './timeline'
+import { useEditor } from './useProductionEditor'
+
+const props = defineProps<{ mediaId: number }>()
+const editor = useEditor()
+const removed = computed(() => editor.state.timeline?.removed || [])
+const endFade = computed(() => Math.round((editor.state.timeline?.end_fade || 0) * 100) / 100)
+const warnings = computed(() => readableWarnings(editor.state.timeline))
+
+const code = reactive({ loading: false, failed: false, source: '' })
+async function onCodeToggle(event: Event) {
+  if (!(event.target as HTMLDetailsElement).open || code.source || code.loading) return
+  code.loading = true
+  code.failed = false
+  try {
+    code.source = (await fetchProgram(props.mediaId)).source || ''
+  } catch {
+    code.failed = true
+  } finally {
+    code.loading = false
+  }
+}
+</script>

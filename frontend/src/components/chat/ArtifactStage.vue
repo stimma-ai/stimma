@@ -5,7 +5,8 @@
     <!-- Header -->
     <div v-if="!isEmpty" class="flex flex-wrap items-center gap-2.5 px-3.5 py-2 border-b border-edge-subtle bg-surface/60 flex-shrink-0">
       <div v-if="!workspaceArchive" class="min-w-0" :draggable="!!workspaceFile" @dragstart="workspaceFile && chatId != null && dragWorkspaceFile($event, chatId, workspaceFile)">
-        <div class="text-[12.5px] font-semibold text-content truncate">{{ workspaceFile?.name || asset?.title || 'Untitled' }}</div>
+        <VideoTitle v-if="isVideoNamed && !workspaceFile" :asset-id="asset!.id" :title="asset?.title" />
+        <div v-else class="text-[12.5px] font-semibold text-content truncate">{{ workspaceFile?.name || asset?.title || 'Untitled' }}</div>
         <div class="text-[10.5px] text-content-muted">
           <span v-if="workspaceFile" class="font-mono">{{ workspaceFile.path }} · {{ fileSize(workspaceFile.size) }}</span>
           <ElementKindLine v-else-if="heroKind === 'element' && viewedRevision" :media-id="viewedRevision.media_id" />
@@ -55,6 +56,8 @@
             <ArrowUpIcon class="w-3.5 h-3.5" />
             Jump to newest
           </button>
+          <div v-if="production" ref="productionActions" class="flex" />
+          <Button v-else-if="canEditVideo" variant="primary" size="sm" class="mr-1.5" data-testid="production-edit" @click="startEditingVideo">Edit</Button>
           <!-- Version dropdown. Trigger-ghost per §7: no border, no fill; the
                off-latest state earns the accent because it is a real state, not
                decoration. -->
@@ -171,7 +174,7 @@
           class="flex-1 min-h-0 !bg-transparent"
           @select-cell="onGridCellSelect"
         />
-        <ProductionStage v-else-if="production && active !== false" ref="productionRef" :key="'production-' + viewedRevision.media_id" :media-id="viewedRevision.media_id" :asset-id="asset?.id ?? null" :chat-id="chatId ?? null" :title="asset?.title" @saved="$emit('controls-saved', $event)" @refer="$emit('refer-item', $event)" />
+        <ProductionStage v-else-if="production && active !== false" ref="productionRef" :key="'production-' + viewedRevision.media_id" :media-id="viewedRevision.media_id" :asset-id="asset?.id ?? null" :chat-id="chatId ?? null" :title="asset?.title" :actions-target="productionActions" :agent-working="agentWorking" @chat="$emit('close')" @saved="$emit('controls-saved', $event)" @refer="$emit('refer-item', $event)" />
         <div
           v-else
           class="relative flex-1 min-h-0 rounded-media overflow-hidden"
@@ -323,10 +326,13 @@ import { mobileAutoplayAllowed } from '../../composables/useMobilePlaybackLifecy
 import { MseLoopPlayback } from '../../utils/mseLoopPlayback'
 import { useLightDismiss } from '../../composables/useLightDismiss'
 import ProductionStage from '../../production/ProductionStage.vue'
+import VideoTitle from '../../production/VideoTitle.vue'
 import { useProductionHero } from '../../production/stageSeam'
 
 const props = defineProps<{
   active?: boolean
+  /** The agent is at work in this chat. */
+  agentWorking?: boolean
   workspaceFile?: WorkspaceFile | null
   chatId?: number | string
   // The chat's project; the media menu acts in it. Looked up from the chat
@@ -353,7 +359,7 @@ const emit = defineEmits<{
   'controls-saved': [result: Record<string, unknown>]
   'refer-item': [reference: Record<string, unknown>]
 }>()
-const { production, productionRef } = useProductionHero(() => props.viewedRevision)
+const { production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null)
 
 const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem, getImageTierUrl } = useMediaApi()
 // The viewed version carries the program's props in its sidecars.

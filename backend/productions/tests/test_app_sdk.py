@@ -8,7 +8,7 @@ import subprocess
 import pytest
 from sqlalchemy import select
 
-from database import Asset, AssetRevision, Chat, MediaLineage, MediaOwner, UserPreference
+from database import Asset, AssetRevision, Chat, ChatItem, MediaItem, MediaLineage, MediaOwner, UserPreference
 from productions import bundle as B
 from productions.tests.app_support import (  # noqa: F401  (fixtures)
     PROGRAM,
@@ -75,6 +75,9 @@ print(json.dumps({{"items": [i["id"] for i in summary["items"]], "duration": sum
         assert revision is not None and revision.revision_number == 1
         asset_id = revision.asset_id
         assert (await session.get(Asset, asset_id)).title == "Test reel"
+        # The library can tell which chat made it.
+        made = await session.get(MediaItem, first["media_id"])
+        assert (await session.get(ChatItem, made.chat_item_id)).chat_id == chat_id
         stored = await B.load_production_source(session, first["media_id"], "default")
         assert stored["program_source"] == PROGRAM and stored["filename"] == "video.py"
         assert [t["media_id"] for t in stored["slots"]["b"]["takes"]] == [b]
@@ -174,3 +177,43 @@ print(json.dumps({{"media_id": r.media_id, "path": str(r.path), "duration": r.du
     assert float(probe["format"]["duration"]) == pytest.approx(3.25, abs=0.15)
     assert result["duration"] == pytest.approx(3.25, abs=0.05)
 
+
+
+@pytest.mark.asyncio
+async def test_the_agent_is_told_what_video_is_open_and_can_look_at_frames(db_session, tmp_path, switch_on):
+    from types import SimpleNamespace
+
+    from asset_service import create_asset_from_media
+    from productions import help as H
+
+    workspace, chat_id, (a, b, _) = await _setup(db_session, tmp_path, "open")
+    async with db_session() as session:
+        asset = await create_asset_from_media(session, media_id=a, title="Red wall")
+        await session.commit()
+        asset_id, revision_id = asset.id, asset.current_revision_id
+        shown = {"asset_id": asset_id, "revision_id": revision_id, "revision_number": 1}
+        chat = SimpleNamespace(flow_id=None)
+        text = await H.video_reminder(session, chat, shown)
+        assert text.startswith(H.REMINDER)
+        assert f'asset {asset_id} "Red wall", version 1' in text and "plain clip" in text and 'p.shot("clip", "clip")' in text
+        assert "not saved yet" not in text
+        await B.put_draft(session, asset_id, {
+            "added": {"end": {"kind": "shot", "slot": "end", "after": "clip"}}, "clips": {"end": [b]}})
+        await session.commit()
+        text = await H.video_reminder(session, chat, shown)
+        assert "changed it by hand and not saved yet" in text and "added by hand" in text and "length 4" in text
+        assert "selected in the editor" not in text
+        assert "right now: end (" in await H.video_reminder(session, chat, {**shown, "video_selected": "end"})
+        assert await H.video_reminder(session, chat, {"asset_id": 999999, "revision_id": 1}) == H.REMINDER
+
+    receipt = await _run(db_session, f"""\
+path = await stimma.video.frames({a}, times=[0.5, 1.5])
+print("AT", path)
+""", workspace, chat_id)
+    name = receipt.split("AT ")[1].split(".jpg")[0].strip() + ".jpg"
+    from PIL import Image
+
+    with Image.open(workspace / name) as img:
+        assert img.format == "JPEG" and img.width > 900
+        r, g, blue = img.convert("RGB").getpixel((100, 150))
+        assert r > 180 and g < 60 and blue < 60

@@ -19,6 +19,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dependencies import get_db_session
@@ -26,12 +27,14 @@ from core.logging import get_logger
 from core.profile_context import get_current_profile
 from database import AssetRevision, MediaItem
 from productions import bundle as B
+from productions import chats
 
 log = get_logger(__name__)
 
 router = APIRouter(prefix="/api/productions", tags=["productions"])
 
 DEFAULT_SAVE_NOTE = "Changed by hand"
+NEW_VIDEO = "New video"
 _TEXT_KEY_RE = re.compile(r"^[0-9a-f]{1,64}$")
 MAX_SPRITE_FRAMES = 64
 MIN_SPRITE_HEIGHT, MAX_SPRITE_HEIGHT = 24, 160
@@ -50,10 +53,22 @@ class DraftBody(BaseModel):
     edits: Optional[dict[str, Any]] = None
 
 
+class ComposeRequest(BaseModel):
+    media_ids: list[int]
+    project_id: Optional[int] = None
+    chat_id: Optional[int] = None
+
+
+class EditRequest(BaseModel):
+    project_id: Optional[int] = None
+    find_chat: bool = True
+
+
 class RevisionRequest(BaseModel):
     edits: Optional[dict[str, Any]] = None
     note: str = ""
     chat_id: Optional[int] = None
+    as_new_asset: bool = False
 
 
 async def _bundle(session: AsyncSession, media_id: int) -> dict[str, Any]:
@@ -68,21 +83,22 @@ async def _bundle(session: AsyncSession, media_id: int) -> dict[str, Any]:
     try:
         loaded = await B.load_production_source(session, media_id, key[0])
     except B.ProductionSourceMissing:
-        raise HTTPException(status_code=400, detail="Not a video timeline")
+        raise HTTPException(status_code=400, detail="Not a video")
     _bundle_cache[key] = loaded
     while len(_bundle_cache) > _CACHE_SIZE:
         _bundle_cache.popitem(last=False)
     return loaded
 
 
-async def _run(stored: dict[str, Any], edits: dict[str, Any]) -> dict[str, Any]:
+async def _run(session: AsyncSession, stored: dict[str, Any], edits: dict[str, Any]) -> dict[str, Any]:
     from productions import runner
 
     return await runner.run_program(
         program_source=str(stored.get("program_source") or ""),
         filename=str(stored.get("filename") or "video.py"),
-        slots=stored.get("slots") or {},
+        slots=await B.with_hand_clips(session, stored.get("slots") or {}, edits),
         edits=edits,
+        rules=stored.get("rules"),
     )
 
 
@@ -99,11 +115,56 @@ async def live_timeline(media_id: int, body: Optional[TimelineRequest] = None,
     stored = await _bundle(session, media_id)
     edits = B.merged_edits(stored.get("edits"), body.edits if body is not None else None)
     try:
-        timeline = await _run(stored, edits)
+        timeline = await _run(session, stored, edits)
     except runner.ProductionProgramError as exc:
         return _program_error(exc)
     await B.fill_text_images(timeline)
+    if stored.get("plain_clip"):
+        timeline["plain_clip"] = True
     return {"ok": True, "timeline": timeline}
+
+
+@router.get("/media/{media_id}/nearby")
+async def media_nearby(media_id: int, session: AsyncSession = Depends(get_db_session)):
+    """What else was made where this video's clips were: other takes of a step, the sounds, newest first."""
+    from database import MediaOwner
+
+    stored = await _bundle(session, media_id)
+    mine = {media_id, *B.take_media_ids(stored.get("slots") or {})}
+    owned = select(MediaOwner.root_id).where(
+        MediaOwner.root_kind == "chat", MediaOwner.media_id.in_(mine), MediaOwner.deleted_at.is_(None))
+    ids = await session.scalars(select(MediaItem.id).where(
+        MediaItem.deleted_at.is_(None),
+        MediaItem.id.in_(select(MediaOwner.media_id).where(
+            MediaOwner.root_kind == "chat", MediaOwner.root_id.in_(owned), MediaOwner.deleted_at.is_(None)))
+        | MediaItem.id.in_(mine - {media_id})).order_by(MediaItem.id.desc()).limit(300))
+    return {"media_ids": [int(i) for i in ids]}
+
+
+_cuts_cache: OrderedDict[str, list[float]] = OrderedDict()
+
+
+@router.get("/media/{media_id}/cuts")
+async def cuts_in_clip(media_id: int, session: AsyncSession = Depends(get_db_session)):
+    """Where a clip that already has several shots in it cuts from one to the next, in seconds of the clip."""
+    from productions import probe
+
+    media = await session.get(MediaItem, media_id)
+    if media is None or media.deleted_at is not None or not media.file_path or not Path(media.file_path).is_file():
+        raise HTTPException(status_code=404, detail="Not a video")
+    key = f"{media_id}:{media.file_hash}"
+    if key not in _cuts_cache:
+        try:
+            facts = await probe.probe_media(Path(media.file_path))
+            if facts.get("kind") != "clip" or not facts.get("duration"):
+                raise HTTPException(status_code=404, detail="Not a video")
+            _cuts_cache[key] = await probe.find_cuts(Path(media.file_path), float(facts["duration"]))
+        except probe.ProbeError as exc:
+            log.warning("Looking for cuts failed", media_id=media_id, error=str(exc))
+            raise HTTPException(status_code=422, detail="Unable to look for cuts in this clip.")
+        while len(_cuts_cache) > 256:
+            _cuts_cache.popitem(last=False)
+    return {"cuts": _cuts_cache[key]}
 
 
 @router.get("/media/{media_id}/program")
@@ -158,6 +219,73 @@ async def text_picture(key: str):
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
+@router.post("/media/{media_id}/edit")
+async def edit_video(media_id: int, body: Optional[EditRequest] = None,
+                     session: AsyncSession = Depends(get_db_session)):
+    """What the editor needs for a video shown anywhere: its asset, and with ``find_chat`` a chat to edit it in.
+
+    That is the video's own chat when it still has one; ``unused`` says it is a fresh one.
+
+    A clip a chat made but the library does not hold yet joins the library: it is about to be worked on.
+    """
+    from asset_service import create_asset_from_media
+
+    body = body or EditRequest()
+    await _bundle(session, media_id)
+    asset_id = await B.asset_id_for_media(session, media_id)
+    if asset_id is None:
+        asset = await create_asset_from_media(session, media_id=media_id, origin_type="video_edit",
+                                              idempotency_key=f"video-edit:{media_id}")
+        if body.project_id is not None:
+            from project_service import attach_media_to_projects
+
+            await attach_media_to_projects(session, [body.project_id], media_id)
+        await session.commit()
+        asset_id = int(asset.id)
+    out = {"asset_id": asset_id}
+    if body.find_chat:
+        own = await chats.own_chat(session, asset_id)
+        out["unused"] = own is None
+        if own is not None:
+            return {**out, "chat_id": own}
+        try:
+            out["chat_id"] = await chats.open_chat(session, asset_id, project_id=body.project_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Video not found")
+    return out
+
+
+class TitleBody(BaseModel):
+    title: str = ""
+
+
+@router.put("/assets/{asset_id}/title")
+async def rename_video(asset_id: int, body: TitleBody, session: AsyncSession = Depends(get_db_session)):
+    from database import Asset
+    from utils.websocket import ws_manager
+
+    asset = await session.get(Asset, asset_id)
+    if asset is None or asset.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Video not found")
+    was = asset.title
+    asset.title = body.title.strip()[:120] or None
+    # A chat that only had the video's name, or none of its own, goes by the new one.
+    renamed = []
+    if asset.title:
+        from database import Chat, ChatItem
+
+        renamed = list(await session.scalars(select(Chat).where(
+            Chat.deleted_at.is_(None), Chat.name.in_([n for n in (was, NEW_VIDEO, chats.FALLBACK_NAME) if n]),
+            Chat.id.in_(select(ChatItem.chat_id).where(ChatItem.asset_id == asset_id)))))
+        for chat in renamed:
+            chat.name = asset.title
+    await session.commit()
+    for chat in renamed:
+        await ws_manager.broadcast("chat_updated", {"chat_id": chat.id, "chat": chat.to_dict()})
+    await ws_manager.broadcast("assets_updated", {"asset_ids": [asset_id], "fields": ["title"]})
+    return {"asset_id": asset_id, "title": asset.title}
+
+
 # ---------------------------------------------------------------------------
 # Drafts
 # ---------------------------------------------------------------------------
@@ -189,6 +317,8 @@ async def get_draft(asset_id: int, session: AsyncSession = Depends(get_db_sessio
 async def put_draft(asset_id: int, body: DraftBody, session: AsyncSession = Depends(get_db_session)):
     edits = await B.put_draft(session, asset_id, body.edits)
     await session.commit()
+    if B.has_edits(edits):
+        await chats.keep_for_asset(session, asset_id)
     return {"asset_id": asset_id, "edits": edits}
 
 
@@ -204,12 +334,12 @@ async def delete_draft(asset_id: int, session: AsyncSession = Depends(get_db_ses
 # ---------------------------------------------------------------------------
 
 
-async def _render(stored: dict[str, Any], edits: dict[str, Any], session: AsyncSession, media_id: int):
+async def _render(stored: dict[str, Any], edits: dict[str, Any], session: AsyncSession, media_id: int | None):
     """``(mp4 bytes, timeline, facts)`` for the stored program with ``edits``."""
     from productions import render, runner
 
     try:
-        timeline = await _run(stored, edits)
+        timeline = await _run(session, stored, edits)
     except runner.ProductionProgramError as exc:
         detail = _program_error(exc)
         raise HTTPException(status_code=422, detail={"error": detail["error"], "line": detail["line"]})
@@ -229,10 +359,12 @@ async def _render(stored: dict[str, Any], edits: dict[str, Any], session: AsyncS
     return data, timeline, facts
 
 
-async def _upload_mp4(data: bytes, source_item: MediaItem) -> int:
+async def _upload_mp4(data: bytes, source_item: MediaItem | None, title: str | None = None) -> int:
     from upload_service import UploadError, UploadService
 
-    stem = Path(source_item.original_filename or source_item.file_path or f"video-{source_item.id}").stem
+    named = re.sub(r"[^\w -]+", "", title or "").strip()[:80]
+    stem = named or "video" if source_item is None or named else Path(
+        source_item.original_filename or source_item.file_path or f"video-{source_item.id}").stem
     try:
         uploaded, _ = await UploadService().upload_file(data, f"{stem}.mp4", materialize_asset=False)
     except UploadError as exc:
@@ -241,13 +373,14 @@ async def _upload_mp4(data: bytes, source_item: MediaItem) -> int:
 
 
 async def _record(session: AsyncSession, *, media: MediaItem, stored: dict[str, Any], edits: dict[str, Any],
-                  timeline: dict[str, Any], source_media_id: int) -> None:
+                  timeline: dict[str, Any], source_media_id: int | None) -> None:
     """Provenance, lineage, the program sidecar and take pins for a version saved by hand."""
     from generation_metadata import build_parameters, dump_generation_metadata
     from utils.lineage import propagate_tool_lineage, record_lineage_from_inputs
 
     source_inputs = [{"media_id": mid, "role": f"take:{slot}"} for slot, mid in B.used_take_media(timeline)]
-    source_inputs.append({"media_id": int(source_media_id), "role": "rerender_source"})
+    if source_media_id is not None:
+        source_inputs.append({"media_id": int(source_media_id), "role": "rerender_source"})
     params = {p.get("name"): p.get("value") for p in timeline.get("params") or [] if isinstance(p, dict)}
     params["program"] = stored.get("filename") or "video.py"
     media.tool_id = B.TOOL_ID
@@ -257,27 +390,29 @@ async def _record(session: AsyncSession, *, media: MediaItem, stored: dict[str, 
     )
     await record_lineage_from_inputs(session, media.id, source_inputs, B.TOOL_ID)
     await propagate_tool_lineage(session, media.id, [s["media_id"] for s in source_inputs], own_tool_id=B.TOOL_ID)
+    slots = await B.with_hand_clips(session, stored.get("slots") or {}, edits)
     await B.attach_production_source(
         session, media=media, profile_id=get_current_profile(),
         program_source=str(stored.get("program_source") or ""),
         filename=str(stored.get("filename") or "video.py"),
         meta={"width": timeline.get("width"), "height": timeline.get("height"), "fps": timeline.get("fps")},
-        edits=edits, slots=stored.get("slots") or {}, timeline=timeline,
+        edits=edits, slots=slots, timeline=timeline,
     )
 
 
 @router.post("/media/{media_id}/revision")
 async def save_revision(media_id: int, body: RevisionRequest, session: AsyncSession = Depends(get_db_session)):
-    """Render with the hand edits folded in and commit the next version of the asset; clears the draft."""
+    """Render with the hand edits folded in and commit the next version of the asset, or a video of its own; clears the draft."""
     from routes.scalable_images import _announce_version, _commit_version, _live_chat, _source_version
 
     source_item, source_revision, source_asset = await _source_version(session, media_id)
     chat = await _live_chat(session, body.chat_id)
+    await chats.keep(session, chat, name=True)
     stored = await _bundle(session, media_id)
     edits = B.merged_edits(stored.get("edits"), body.edits)
     data, timeline, _facts = await _render(stored, edits, session, media_id)
     edits = B.drop_program_order(edits, timeline)
-    new_media_id = await _upload_mp4(data, source_item)
+    new_media_id = await _upload_mp4(data, source_item, source_asset.title)
     note = (body.note or "").strip() or DEFAULT_SAVE_NOTE
     asset_id = int(source_asset.id)
 
@@ -296,11 +431,61 @@ async def save_revision(media_id: int, body: RevisionRequest, session: AsyncSess
         source_asset=source_asset,
         source_revision=source_revision,
         note=note,
-        as_new_asset=False,
+        as_new_asset=body.as_new_asset,
         chat=chat,
         origin="video-edits",
         origin_type="video_edits_save",
         before_commit=record,
     )
-    response = await _announce_version(done, media_id=new_media_id, as_new_asset=False, chat_id=body.chat_id)
+    if body.as_new_asset and source_asset.title and not done.target_asset.title:
+        done.target_asset.title = f"{source_asset.title} copy"
+        await session.commit()
+        await session.refresh(done.committed)
+    response = await _announce_version(done, media_id=new_media_id, as_new_asset=body.as_new_asset, chat_id=body.chat_id)
     return response.model_dump()
+
+
+@router.post("/compose")
+async def compose_video(body: ComposeRequest, session: AsyncSession = Depends(get_db_session)):
+    """A new video that plays the picked clips and pictures one after another."""
+    from asset_service import create_asset_from_media
+    from productions.compose import compose_bundle
+    from routes.scalable_images import _drop_provisional_owner, _live_chat
+    from utils.websocket import ws_manager
+
+    chat = await _live_chat(session, body.chat_id)
+    try:
+        stored = await compose_bundle(session, body.media_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    edits = B.empty_edits()
+    data, timeline, _facts = await _render(stored, edits, session, None)
+    media_id = await _upload_mp4(data, None)
+    try:
+        media = await session.get(MediaItem, media_id)
+        await _record(session, media=media, stored=stored, edits=edits, timeline=timeline, source_media_id=None)
+        asset = await create_asset_from_media(
+            session, media_id=media_id, title=(chat.name if chat is not None else None) or NEW_VIDEO, origin_type="video_from_clips", idempotency_key=f"video-from-clips:{media_id}",
+        )
+        if body.project_id is not None:
+            from project_service import attach_media_to_projects
+
+            await attach_media_to_projects(session, [body.project_id], media_id)
+        await _drop_provisional_owner(session, media_id)
+        item = None
+        if chat is not None:
+            item = chats.video_item(chat, asset, await session.get(AssetRevision, asset.current_revision_id), media)
+            session.add(item)
+            await session.flush()
+            media.chat_item_id = item.id
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+    asset_id = int(asset.id)
+    if item is not None:
+        await ws_manager.broadcast("chat_item_created", {"chat_id": chat.id, "item": item.to_dict()})
+    await ws_manager.broadcast("asset_created", {
+        "asset_id": asset_id, "revision_id": int(asset.current_revision_id), "media_id": media_id,
+    })
+    return {"asset_id": asset_id, "media_id": media_id}

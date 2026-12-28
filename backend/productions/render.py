@@ -604,14 +604,23 @@ async def render_frames_sprite(path: Path, out_path: Path, *, duration: float, w
 
     Frame i is the frame on screen at ``(i + 0.5) * duration / count``.
     """
+    await render_frames_at(path, out_path, times=[(i + 0.5) * duration / count for i in range(count)], duration=duration,
+                           width=width, height=height, frame_height=frame_height, timeout=timeout)
+
+
+async def render_frames_at(path: Path, out_path: Path, *, times: list[float], duration: float, width: int, height: int,
+                           frame_height: int | None = None, timeout: float = 120.0) -> None:
+    """A JPEG of the frames on screen at `times`, side by side; without a height they are sized to be looked at."""
+    count = len(times)
+    if frame_height is None:
+        frame_height = 270 if width >= height else 420
     ffmpeg = ffmpeg_path()
     if not ffmpeg:
         raise ProductionRenderError("ffmpeg is not installed")
     fw = max(2, round(frame_height * width / height)) if width and height else frame_height
     g = _Graph(fw, frame_height, 24.0, 1)
     labels = []
-    for i in range(count):
-        t = (i + 0.5) * duration / count
+    for t in times:
         idx, timing, _ = _source_frames(g, {"src_in": t, "hold": True, "media_duration": duration}, Path(path), 1)
         label = g.label("f")
         g.chains.append(f"[{idx}:v]{timing},scale={fw}:{frame_height}:flags=bicubic,setsar=1,format=yuvj444p[{label}]")

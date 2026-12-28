@@ -40,9 +40,41 @@ export interface Override {
   fade?: number | null
   fade_in?: number | null
   fade_out?: number | null
+  /** Sound and text placed in time: seconds later (or earlier). */
+  shift?: number | null
+}
+
+/** Something the person added: a shot or card behind another, words over a shot, a sound at a time. */
+export interface AddedItem {
+  kind: 'shot' | 'card' | 'text' | 'audio'
+  label?: string
+  /** Shots and cards: the item it follows; null puts it first. */
+  after?: string | null
+  /** The later piece of a shot that was split. */
+  piece_of?: string
+  slot?: string
+  src?: [number, number]
+  dur?: number
+  hold?: boolean
+  crop?: Rect
+  box?: Rect
+  fit?: 'fit' | 'fill'
+  volume_db?: number
+  mute?: boolean
+  color?: string
+  text?: string
+  style?: string
+  over?: string
+  at?: number
+  gain_db?: number
+  fade_in?: number
+  fade_out?: number
 }
 
 export type OverrideKey = keyof Override
+
+/** The groups of properties a part can have, as the panel and the bar name them. */
+export type PanelGroup = 'takes' | 'text' | 'timing' | 'transition' | 'picture' | 'sound'
 
 export interface Edits {
   overrides: Record<string, Override>
@@ -50,6 +82,10 @@ export interface Edits {
   params: Record<string, unknown>
   /** The main track's order by hand; null takes it back to the program's. */
   order?: string[] | null
+  /** What the person added, by item id; null takes a saved one back. */
+  added?: Record<string, AddedItem | null>
+  /** Media the person put into a slot, by slot. */
+  clips?: Record<string, number[] | null>
 }
 
 interface ItemBase {
@@ -60,6 +96,8 @@ interface ItemBase {
   duration: number
   line?: number | null
   edited?: string[]
+  /** The person put it there; the program knows nothing of it. */
+  added?: boolean
   base?: Record<string, unknown> | null
   ov?: Override | null
 }
@@ -179,6 +217,12 @@ export interface Timeline {
   /** Items removed by hand, in program order. */
   removed?: RemovedItem[]
   order?: { program: string[]; hand: boolean } | null
+  /** Seconds it fades to black at its end. */
+  end_fade?: number
+  /** The layout rules this video was saved under. */
+  rules?: number
+  /** An ordinary clip, not put together here yet. */
+  plain_clip?: boolean
 }
 
 export interface RemovedItem { id: string; label?: string | null; kind: string; media_id?: number | null; line?: number | null }

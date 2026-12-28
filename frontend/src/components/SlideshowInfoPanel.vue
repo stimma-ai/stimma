@@ -22,7 +22,7 @@
              (overflow), quieter at the right edge. -->
         <div class="-ml-2.5 flex min-w-0 flex-wrap items-center gap-0.5">
           <ActionRow
-            v-if="showEditAction && handles('edit-image') && isImageType(currentItem)"
+            v-if="showEditAction && handles('edit-image') && (isImageType(currentItem) || (canEditVideos && getMediaType(currentItem) === 'video'))"
             @click="$emit('edit-image', mediaIdOf(currentItem))"
           >
             <template #icon><PencilSquareIcon class="h-4 w-4 flex-shrink-0" /></template>
@@ -585,6 +585,7 @@ import { getApiBase, isDesktop } from '../apiConfig'
 import { formatRelativeTime, getRemainingTimeColor } from '../utils/timeFormat'
 import { formatPhysicalSize, getScalableSource, isScalableInternalSidecar } from '../utils/scalableImage'
 import { isProductionSidecar } from '../production/detect'
+import { canEditVideos } from '../production/openVideoEditor'
 import SlideshowProductionControls from '../production/SlideshowProductionControls.vue'
 import { controlSpecs } from '../composables/useScalableControls'
 import { useViewport } from '../composables/useViewport'

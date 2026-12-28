@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import {
   chooseTake, diffPaths, discardOrphans, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits,
-  sameEdits, setOrder, setOverride, setParam, undoOverride,
+  sameEdits, setOrder, tidyEdits, setOverride, setParam, undoOverride,
 } from './edits.ts'
 
 test('a draft from the wire is always well formed', () => {
@@ -105,4 +105,14 @@ test('a draft is restated over a saved version', () => {
   // A key the old version had saved goes back to that value, not the program's.
   assert.deepEqual(rebaseEdits(emptyEdits(), setParam(emptyEdits(), 'pace', 1.3), { '["p","pace"]': 1.1 }).params, { pace: 1.1 })
   assert.equal(hasEdits(rebaseEdits(submitted, submitted, base)), false)
+})
+
+test('a value put back to what it was is no change', () => {
+  const base = { '["t","s"]': 't1', '["o","a","out_delta"]': null, '["o","a","trim_take"]': null, '["o","b","mute"]': true, '["p","pace"]': 1 }
+  let e = chooseTake(emptyEdits(), 's', 't1')
+  e = setOverride(setOverride(e, 'a', 'out_delta', 0), 'a', 'trim_take', 't1')
+  e = setParam(setOverride(e, 'b', 'mute', true), 'pace', 1)
+  assert.deepEqual(tidyEdits(e, base), emptyEdits())
+  const kept = setOverride(chooseTake(emptyEdits(), 's', 't2'), 'b', 'mute', null)
+  assert.deepEqual(tidyEdits(kept, base), kept)
 })

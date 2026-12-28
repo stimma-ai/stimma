@@ -4,6 +4,7 @@
     <div v-if="sheet.selected.value.size" class="flex flex-none items-center gap-2 border-b border-edge-subtle px-4 py-1.5 compact:px-3">
       <span class="flex-1 font-mono text-xs tabular-nums text-selection">{{ sheet.selected.value.size }} selected</span>
       <Button variant="ghost" size="sm" @click="sheet.clearSelection()">Clear</Button>
+      <Button v-if="videoPicks.length" variant="secondary" size="sm" title="One video from these, in the sheet's order" data-testid="sheet-make-video" @click="makeVideo">Make a video</Button>
       <Button v-if="collections" variant="primary" size="sm" @click="attachSelection">Add to message</Button>
     </div>
 
@@ -70,6 +71,8 @@ import { ArrowDownIcon, ArrowUpIcon } from '@heroicons/vue/24/outline'
 import Button from '../ui/Button.vue'
 import { getApiBase } from '../../apiConfig'
 import { CHAT_MEDIA_COLLECTIONS } from '../../composables/useChatMediaCollections'
+import { useMediaApi } from '../../composables/useMediaApi'
+import { canBeOneVideo, canEditVideos, makeVideoFrom, useVideoEditHost } from '../../production/openVideoEditor'
 import { mediaIdOfRef, parseSheet, type SheetContent } from './sheetHtml'
 import SheetDocument from './SheetDocument.vue'
 import SheetCommentPopover from './SheetCommentPopover.vue'
@@ -176,6 +179,25 @@ function jumpToNew() {
   sheet.flashIds.value = [id]
   el.scrollIntoView({ behavior: 'smooth', block: 'center' })
   setTimeout(() => { if (sheet.flashIds.value[0] === id) sheet.flashIds.value = [] }, 2000)
+}
+
+// The picked clips as one video, in the order they stand on the sheet.
+const videoEditHost = useVideoEditHost()
+const { getMediaItemsBatch } = useMediaApi()
+const videoPicks = ref<number[]>([])
+watch(() => [...sheet.selected.value], async picked => {
+  videoPicks.value = []
+  if (!canEditVideos.value || picked.length < 2) return
+  const place = (id: string) => [...(sheet.root.value?.querySelectorAll('[id]') || [])].findIndex(el => el.id === id)
+  const ids = [...new Set([...picked].sort((a, b) => place(a) - place(b)).map(id => mediaIdOfRef(sheet.refOf(id))).filter((id): id is number => id != null))]
+  const items = await getMediaItemsBatch(ids)
+  const found = ids.map(id => items.get(id)).filter(Boolean)
+  if (sheet.selected.value.size === picked.length && found.length === ids.length && canBeOneVideo(found)) videoPicks.value = ids
+})
+function makeVideo() {
+  const ids = [...videoPicks.value]
+  sheet.clearSelection()
+  void makeVideoFrom(ids, videoEditHost)
 }
 
 function attachSelection() {

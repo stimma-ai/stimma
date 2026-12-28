@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  askedTransition, cutPoints, dropIndex, formatClock, formatShort, frameFloor, gainAt, gainPoints, isEdited, itemChanges, layoutMain,
+  packRows,
+  askedTransition, cutPoints, dropIndex, formatClock, formatShort, frameFloor, gainAt, gainPoints, holdsTime, isEdited, itemChanges, layoutMain,
   lengthEdit, moveTo, nextCut, orderEdit, planTrim, previewLayout, readableWarnings, referenceFor, rowsOf, rulerLabel, rulerStep,
-  seekTarget, snapToFrame, sourceTime, stepFrames, transitionOf, trimLimits,
+  seekTarget, sharesTake, shotAt, snapToFrame, sourceTime, stepFrames, transitionOf, trimLimits,
 } from './timeline.ts'
 
 const clip = (over: Record<string, any> = {}) => ({
@@ -79,6 +80,10 @@ test('a start trim ripples: the item keeps its start and gets shorter', () => {
 test('trims made on another take start from nothing', () => {
   const it = clip({ take: 't2', ov: { in_delta: 1, out_delta: -1, trim_take: 't1' } })
   assert.equal(planTrim(it, 'end', -0.5, 24).edits.out_delta, -0.5)
+  // The length it was given carries over; a trim goes on from there.
+  const carried = clip({ take: 't2', src_in: 0, src_out: 1, duration: 1, base: { src_out: 2 }, edited: ['out_delta'], ov: { in_delta: 0.5, out_delta: -0.5, trim_take: 't1' } })
+  assert.deepEqual(planTrim(carried, 'end', 0.5, 24).edits, { out_delta: -0.5, freeze: 0, trim_take: 't2' })
+  assert.deepEqual(itemChanges(carried).map(c => c.name), ['start', 'end'])
 })
 
 test('a still, a card or a held frame trims its length from either edge', () => {
@@ -227,4 +232,35 @@ test('hand changes group the override keys as the person names them', () => {
   assert.equal(rulerLabel(61, 1), '1:01')
   assert.equal(rulerLabel(1.5, 0.5), '0:01.5')
   assert.equal(rulerLabel(2, 0.5), '0:02.0')
+})
+
+test('a time rounded a hair under its frame is on that frame', () => {
+  assert.equal(frameFloor(4.041666, 24), 4.041667)
+  assert.equal(frameFloor(4.0416, 24), 4)
+})
+
+test('the shot on screen, and who else plays its clip', () => {
+  const doc = { duration: 7, slots: {}, tracks: [
+    { id: 'V1', kind: 'video', items: [
+      clip({ id: 'a', start: 0, duration: 3 }), clip({ id: 'b', start: 2.5, duration: 2.5, slot: 'other' }), clip({ id: 'c', start: 5, duration: 2 }),
+    ] },
+  ] } as any
+  const [a, b, c] = rowsOf(doc).main
+  // In a transition both are on screen; the one coming in is the one to pick.
+  assert.equal(holdsTime(a, 2.7, 7), true)
+  assert.equal(holdsTime(a, 3, 7), false)
+  assert.equal(shotAt(doc, 2.7)?.id, 'b')
+  assert.equal(shotAt(doc, 5)?.id, 'c')
+  // The video's very end is still its last shot.
+  assert.equal(holdsTime(c, 7, 7), true)
+  assert.equal(holdsTime(b, 7, 7), false)
+  assert.equal(shotAt(null, 0), null)
+  assert.deepEqual(sharesTake(doc, a).map(i => i.id), ['c'])
+  assert.deepEqual(sharesTake(doc, b), [])
+})
+
+test('what overlaps in time gets rows of its own', () => {
+  const at = (id: string, start: number, duration: number) => ({ id, start, duration })
+  const rows = packRows([at('music', 0, 10), at('v2', 3.6, 2), at('v1', 1, 3), at('v3', 4.5, 1)])
+  assert.deepEqual(rows.map(r => r.map(i => i.id)), [['music'], ['v1', 'v2'], ['v3']])
 })

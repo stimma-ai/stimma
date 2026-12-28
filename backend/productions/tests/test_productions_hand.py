@@ -37,8 +37,8 @@ PROGRAM = textwrap.dedent('''\
 ''')
 
 
-async def run(edits=None, src=PROGRAM):
-    return await run_program(program_source=src, slots=SLOTS, edits=edits)
+async def run(edits=None, src=PROGRAM, rules=None):
+    return await run_program(program_source=src, slots=SLOTS, edits=edits, rules=rules)
 
 
 def items(tl):
@@ -106,13 +106,14 @@ async def test_trims_belong_to_their_take():
     it = items(await run({"overrides": {"a": ov}}))["a"]
     assert (it["src_in"], it["src_out"], it["freeze"]) == (0.5, 3.0, 1.0)
     assert it["duration"] == 3.5 and set(it["edited"]) == {"in_delta", "out_delta", "freeze"}
-    # Another take shows untrimmed (clamped to its length), with a warning and no stray edits.
+    # Another take plays from its own start, for as long as the shot was made (or as it lasts).
     tl = await run({"overrides": {"a": ov}, "takes": {"a": "a2"}})
     it = items(tl)["a"]
     assert (it["src_in"], it["src_out"], it["freeze"], it["duration"]) == (0.0, 2.0, 0.0, 2.0)
-    assert it["edited"] == [] and tl["orphans"] == []
-    assert any("made on take 'a1'" in w for w in tl["warnings"])
-    assert not any("do not apply" in w for w in tl["warnings"])
+    assert tl["orphans"] == [] and tl["warnings"] == (await run({"takes": {"a": "a2"}}))["warnings"]
+    shorter = {"in_delta": 0.5, "out_delta": -0.5, "trim_take": "a1"}
+    it = items(await run({"overrides": {"a": shorter}, "takes": {"a": "a2"}}))["a"]
+    assert (it["src_in"], it["src_out"], it["duration"], it["edited"]) == (0.0, 1.0, 1.0, ["out_delta"])
     # Without trim_take a trim applies to any take.
     it = items(await run({"overrides": {"a": {"in_delta": 0.5}}, "takes": {"a": "a2"}}))["a"]
     assert it["src_in"] == 0.5
@@ -165,9 +166,12 @@ async def test_transition_records_what_was_asked_when_shortened():
 
 async def test_text_fades_with_its_shots_and_by_hand():
     it = items(await run())
-    # Over b: in with b's dissolve, out with the dip into c (its first half).
-    assert (it["tb"]["fade_in"], it["tb"]["fade_out"]) == (0.5, 0.25)
-    assert (it["tbc"]["fade_in"], it["tbc"]["fade_out"]) == (0.5, 0.0)
+    # Over b: in with the second half of b's dissolve, out with the dip into c (its first half).
+    assert it["tb"]["start"] == it["b"]["start"] + 0.25
+    assert (it["tb"]["fade_in"], it["tb"]["fade_out"]) == (0.25, 0.25)
+    assert (it["tbc"]["fade_in"], it["tbc"]["fade_out"]) == (0.25, 0.0)
+    was = items(await run(rules=1))
+    assert was["tb"]["start"] == was["b"]["start"] and was["tb"]["fade_in"] == 0.5
     assert (it["cap"]["fade_in"], it["cap"]["fade_out"]) == (0.0, 0.0)
     assert it["tb"]["size"] == 1.0 and it["tb"]["font_size"] == round(0.052 * 720)
     assert it["tb"]["position"] is None
@@ -229,8 +233,8 @@ async def test_hand_order_moves_transitions_layers_and_text_with_their_shots():
     assert it["a"]["start"] == 2.0 and it["b"]["start"] == 3.5 and it["b"]["transition"]["kind"] == "dissolve"
     assert it["pip"]["start"] == 2.0 and it["pip"]["follows"] == "a"
     # Text over b and c, which are no longer next to each other, stays on b.
-    assert (it["tbc"]["start"], it["tbc"]["duration"], it["tbc"]["fade_in"]) == (3.5, 2.0, 0.5)
-    assert it["tb"]["start"] == 3.5
+    assert (it["tbc"]["start"], it["tbc"]["duration"], it["tbc"]["fade_in"]) == (3.75, 1.75, 0.25)
+    assert it["tb"]["start"] == 3.75
     assert it["cap"]["start"] == 0.5  # inside c, so it moves with c
     assert tl["warnings"] == ["'tbc' was shown over 'b', 'c', which the hand order no longer keeps together, "
                               "so it is shown over 'b' only"]
@@ -266,3 +270,175 @@ def test_merge_edits_carries_the_hand_order():
     # Round 1 shapes are unchanged.
     assert merge_edits({"overrides": {"a": {"mute": True}}}, {}) == {
         "overrides": {"a": {"mute": True}}, "takes": {}, "params": {}}
+
+
+# ---- added by hand --------------------------------------------------------------------------
+
+async def test_added_shot_takes_its_place_and_can_be_moved_and_edited():
+    added = {"new": {"kind": "shot", "slot": "sq", "dur": 3, "after": "a"}}
+    tl = await run({"added": added})
+    assert main_ids(tl) == ["a", "new", "b", "c"]
+    assert tl["order"] == {"program": ["a", "new", "b", "c"], "hand": False}
+    it = items(tl)
+    assert it["new"]["added"] is True and it["new"]["duration"] == 3.0
+    plain = items(await run())
+    assert it["tb"]["start"] - 0.25 == it["b"]["start"] == pytest.approx(plain["b"]["start"] + 3.5 - 0.5, abs=0.05)
+
+    first = await run({"added": {"new": {**added["new"], "after": None}}})
+    assert main_ids(first) == ["new", "a", "b", "c"]
+    # What it stood behind is gone from the program: it goes last.
+    assert main_ids(await run({"added": {"new": {**added["new"], "after": "zzz"}}}))[-1] == "new"
+    moved = await run({"added": added, "order": ["b", "new", "a", "c"], "overrides": {"new": {"dur_delta": -1}}})
+    assert main_ids(moved) == ["b", "new", "a", "c"] and moved["order"]["hand"] is True
+    assert items(moved)["new"]["duration"] == 2.0
+    assert "added by hand" in "\n".join(format_summary(summarize_timeline(tl)))
+
+
+async def test_split_keeps_words_over_both_pieces_and_can_be_split_again():
+    # "b" plays 0-2 of its take; cut at 0.8 and then the second piece at 1.5.
+    edits = {
+        "overrides": {"b": {"out_delta": -1.2, "trim_take": "b1"}, "b2": {"out_delta": -0.5, "trim_take": "b1"}},
+        "added": {
+            "b3": {"kind": "shot", "slot": "b", "src": [1.5, 2.0], "after": "b2", "piece_of": "b2"},
+            "b2": {"kind": "shot", "slot": "b", "src": [0.8, 2.0], "after": "b", "piece_of": "b"},
+        },
+    }
+    before, tl = await run(), await run(edits)
+    assert main_ids(tl) == ["a", "b", "b2", "b3", "c"]
+    it, was = items(tl), items(before)
+    assert tl["duration"] == pytest.approx(before["duration"], abs=0.06)
+    assert it["tb"]["start"] == was["tb"]["start"]
+    assert it["tb"]["duration"] == pytest.approx(was["tb"]["duration"], abs=0.06)
+    assert it["b"]["src_out"] == pytest.approx(it["b2"]["src_in"], abs=0.05)
+    assert tl["orphans"] == [] and tl["warnings"] == before["warnings"]
+
+
+async def test_added_words_and_sound_and_removing_any_of_them():
+    edits = {"added": {
+        "hi": {"kind": "text", "text": "Hi", "style": "title", "over": "b"},
+        "bang": {"kind": "audio", "slot": "m", "at": 1.0, "src": [0, 2]},
+    }}
+    it = items(await run(edits))
+    assert (it["hi"]["start"], it["hi"]["duration"]) == (it["b"]["start"] + 0.25, it["b"]["duration"] - 0.25)
+    assert (it["bang"]["start"], it["bang"]["duration"]) == (1.0, 2.0)
+    # A sound added at a time stays there whatever moves; the words go with their shot.
+    moved = items(await run({**edits, "order": ["b", "a", "c"]}))
+    assert moved["hi"]["start"] == 0.0 and moved["bang"]["start"] == 1.0
+    shifted = items(await run({**edits, "overrides": {"bang": {"shift": 0.5}, "cap": {"shift": 0.25}}}))
+    assert shifted["bang"]["start"] == 1.5
+    assert shifted["cap"]["start"] == pytest.approx(it["cap"]["start"] + 0.25, abs=0.03)
+
+    tl = await run({**edits, "overrides": {i: {"hidden": True} for i in ("hi", "music", "tb", "pip")}})
+    assert not {"hi", "music", "tb", "pip"} & set(items(tl))
+    assert {r["id"] for r in tl["removed"]} == {"hi", "music", "tb", "pip"}
+    # Words over a shot that is gone go with it.
+    gone = await run({"added": {"hi": {**edits["added"]["hi"], "over": "zzz"}}})
+    assert "hi" not in items(gone)
+
+
+async def test_music_under_everything_runs_on_under_added_shots():
+    src = program('''
+        p.shot("a", "a", src=(0, 2))
+        p.audio("music", "m", at=0, src=(0, p.now), fade_out=1)
+    ''')
+    tl = await run({"added": {"new": {"kind": "shot", "slot": "b", "after": "a"}}}, src=src)
+    assert tl["duration"] == 7.0
+    music = items(tl)["music"]
+    assert music["duration"] == 7.0 and music["fade_out"] == 1.0
+
+
+async def test_an_added_item_that_cannot_be_shown_is_set_aside():
+    tl = await run({"added": {"x": {"kind": "shot", "slot": "nope", "after": "a"}}})
+    assert main_ids(tl) == ["a", "b", "c"] and any("'x' was added by hand" in w for w in tl["warnings"])
+    # The program now has an item of that name: it is the program's.
+    same = await run({"added": {"b": {"kind": "shot", "slot": "c", "after": "a"}}})
+    assert main_ids(same) == ["a", "b", "c"] and same["warnings"] == (await run())["warnings"]
+
+
+def test_added_items_merge_whole_and_none_takes_one_back():
+    saved = {"added": {"x": {"kind": "text", "text": "a", "over": "b"}}, "clips": {"x": [1]}}
+    merged = merge_edits(saved, {"added": {"x": None, "y": {"kind": "text", "text": "b", "over": "b"}}, "clips": {"x": None}})
+    assert set(merged["added"]) == {"y"} and "clips" not in merged
+
+
+async def test_unnamed_shots_are_called_by_their_place():
+    src = program('''
+        p.shot("shot-1", "a", src=(0, 1))
+        p.card("card", dur=1)
+        p.shot("shot-2", "b", src=(0, 1))
+        p.shot("ending", "c", src=(0, 1))
+    ''')
+    edits = {"order": ["shot-2", "shot-1", "card", "ending"], "added": {"clip-1f0ab": {"kind": "shot", "slot": "b", "src": [0, 1], "after": "ending"}}}
+    names = {i["id"]: i["label"] for i in items(await run(edits, src=src)).values()}
+    assert names == {"shot-2": "Shot 1", "shot-1": "Shot 2", "card": "Card", "ending": "Ending", "clip-1f0ab": "Shot 4"}
+
+
+async def test_a_voice_line_goes_with_the_shot_it_starts_in_and_music_stays():
+    src = program('''
+        for name in ("a", "b", "c"):
+            s = p.shot(name, name, src=(0, 2))
+            p.audio("vo-" + name, "m", at=s.start + 0.25, src=(0, 2.1))
+        p.audio("music", "m", at=0, src=(0, p.now))
+    ''')
+    it = items(await run({"order": ["c", "a", "b"]}, src=src))
+    for name in ("a", "b", "c"):
+        assert it["vo-" + name]["start"] == pytest.approx(it[name]["start"] + 0.25, abs=0.05)
+    assert it["music"]["start"] == 0.0 and it["music"]["duration"] == 6.0
+    gone = items(await run({"overrides": {"b": {"hidden": True}}}, src=src))
+    assert "vo-b" not in gone and gone["vo-c"]["start"] == pytest.approx(2.25, abs=0.05)
+
+
+async def test_a_video_saved_under_older_rules_keeps_them():
+    edits = {"overrides": {"a": {"out_delta": -1.0, "trim_take": "a1"}}, "takes": {"a": "a2"}}
+    old, new = await run(edits, rules=1), await run(edits)
+    assert (old["rules"], items(old)["a"]["duration"]) == (1, 2.0) and any("set aside" in w for w in old["warnings"])
+    assert (new["rules"], items(new)["a"]["duration"]) == (2, 1.0)
+
+
+async def test_words_never_show_through_each_other_at_a_dissolve():
+    src = program('''
+        a = p.shot("a", "a", src=(0, 2))
+        b = p.shot("b", "b", src=(0, 2), transition=("dissolve", 1))
+        p.text("one", "One", over=a)
+        p.text("two", "Two", over=b)
+    ''')
+    it = items(await run(src=src))
+    assert it["one"]["start"] + it["one"]["duration"] == it["two"]["start"] == 1.5
+    assert it["one"]["fade_out"] == it["two"]["fade_in"] == 0.5
+
+
+async def test_words_are_given_their_time_by_hand():
+    it = items(await run({"overrides": {"tb": {"in_delta": 0.5, "out_delta": -0.25}, "cap": {"in_delta": 0.25, "out_delta": 0.25}}}))
+    was = items(await run())
+    assert it["tb"]["start"] == was["tb"]["start"] + 0.5 and it["tb"]["duration"] == was["tb"]["duration"] - 0.75
+    assert (it["cap"]["start"], it["cap"]["duration"]) == (was["cap"]["start"] + 0.25, was["cap"]["duration"])
+    assert {"in_delta", "out_delta"} == set(it["tb"]["edited"]) and it["tb"]["fade_in"] == 0.0
+    # Within the video, and never gone.
+    tl = await run({"overrides": {"tb": {"in_delta": -99, "out_delta": 99}, "cap": {"out_delta": -99}}})
+    it = items(tl)
+    assert (it["tb"]["start"], it["tb"]["duration"]) == (0.0, tl["duration"]) and it["cap"]["duration"] >= 0.2
+
+
+async def test_the_video_fades_out_at_its_end():
+    tl = await run({"params": {"@end_fade": 1.0}})
+    it = items(tl)
+    assert tl["end_fade"] == 1.0 and it["c"]["out"] == {"kind": "dip", "duration": 1.0, "color": "#000000"}
+    assert it["tbc"]["fade_out"] == 1.0 and it["music"]["fade_out"] == 1.0 and tl["warnings"] == []
+    src = program('''
+        p.shot("a", "a", src=(0, 2))
+        p.audio("m", "m", at=0)
+        p.fade_out(0.5)
+    ''')
+    it = items(await run(src=src))
+    assert it["a"]["out"]["duration"] == 0.5 and (it["m"]["duration"], it["m"]["fade_out"]) == (2.0, 0.5)
+    assert items(await run({"params": {"@end_fade": 0}}, src=src))["a"]["out"] is None
+
+
+async def test_what_was_added_stays_put_whatever_the_order_it_is_stored_in():
+    added = {
+        "zz": {"kind": "shot", "slot": "b", "src": [1.0, 2.0], "after": "b", "piece_of": "b"},
+        "aa": {"kind": "text", "text": "x", "over": "b"},
+    }
+    edits = {"added": added, "overrides": {"b": {"out_delta": -1.0, "trim_take": "b1"}}}
+    it = items(await run(edits))
+    assert it["aa"]["duration"] < it["tb"]["duration"]

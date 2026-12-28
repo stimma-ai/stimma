@@ -45,9 +45,9 @@ async def clear_rendered_draft(session, asset_id, stamp):
             await B.delete_draft(session, asset_id)
 
 
-async def _run(program, slots, edits):
+async def _run(program, slots, edits, rules=None):
     try:
-        timeline = await runner.run_program(program_source=program, slots=slots, edits=edits)
+        timeline = await runner.run_program(program_source=program, slots=slots, edits=edits, rules=rules)
     except runner.ProductionProgramError as exc:
         if exc.error_type == "WorkerError":
             raise McpError("video_program_error", "The video runner was unable to check the program.") from exc
@@ -65,6 +65,8 @@ async def describe(caller, media, session):
         stored, _, draft, _ = await _load(caller, media, session)
     except B.ProductionSourceMissing:
         return {}
+    if stored.get("plain_clip"):
+        return {}
     slots = stored["slots"]
     result = {
         "program": stored["program_source"],
@@ -79,7 +81,9 @@ async def describe(caller, media, session):
         "draft": draft,
     }
     try:
-        timeline = await _run(result["program"], slots, B.merged_edits(stored["edits"], draft))
+        effective = B.merged_edits(stored["edits"], draft)
+        timeline = await _run(result["program"], await B.with_hand_clips(session, slots, effective), effective,
+                              stored.get("rules"))
         result["timeline"] = runner.summarize_timeline(timeline)
     except McpError as exc:
         # A broken draft must not prevent an assistant from recovering the source.
@@ -93,16 +97,17 @@ async def _prepare(caller, args, session):
     await require_enabled(session)
     program = args.get("program")
     slots, edits = {}, B.empty_edits()
-    base_asset_id = base_media_id = stamp = None
+    base_asset_id = base_media_id = stamp = rules = None
     if args.get("source_ref"):
         source = await media_row(caller, args["source_ref"], session)
         try:
             stored, base_asset_id, draft, stamp = await _load(caller, source, session)
         except B.ProductionSourceMissing:
-            raise McpError("invalid_arguments", "source_ref needs an editable video. Supply ordinary clips in slots.") from None
+            raise McpError("invalid_arguments", "source_ref needs a video.") from None
         base_media_id = source.id
         program = program or stored["program_source"]
         slots = stored["slots"]
+        rules = stored.get("rules")
         edits = B.merged_edits(stored["edits"], draft)
     if not program:
         raise McpError("invalid_arguments", "Supply a program or an editable video. See content_get video_help.")
@@ -117,13 +122,14 @@ async def _prepare(caller, args, session):
             raise McpError("invalid_arguments", f"Use a playable clip, still or sound in slot {name!r}.") from exc
     B.drop_stale_take_choices(edits, slots)
     edits = B.merged_edits(edits, args.get("edits"))
+    slots = await B.with_hand_clips(session, slots, edits)
     try:
         takes = args.get("edits", {}).get("takes", {})
         StimmaVideoAPI._apply_choose(edits, slots, {k: v for k, v in takes.items() if v is not None})
         StimmaVideoAPI._apply_choose(edits, slots, args.get("choose"))
     except ValueError as exc:
         raise McpError("invalid_arguments", _public_reason(exc)) from exc
-    timeline = await _run(program, slots, edits)
+    timeline = await _run(program, slots, edits, rules)
     state = dict(slots=slots, edits=edits, base_asset_id=base_asset_id, base_media_id=base_media_id, draft_stamp=stamp)
     return program, state, timeline
 

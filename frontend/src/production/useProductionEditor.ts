@@ -5,12 +5,13 @@
 // playhead, the selection and the steps live in the video's session, so they
 // outlast this editor.
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
-import type { Edits, Timeline, TimelineItem } from './types'
-import { emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, itemEnd, moveTo, nextCut, orderEdit, rowsOf, stepFrames as stepFramesFrom, transitionOf } from './timeline'
-import { record, redoStep, rebaseHistory, undoStep } from './history'
+import type { CardItem, Edits, Timeline, TimelineItem, VisualItem } from './types'
+import { END_FADE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
+import { allItems, frameFloor, holdsTime, itemEnd, moveTo, nextCut, orderEdit, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf } from './timeline'
+import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
+import * as adding from './adding'
 import type { Player } from './player'
 
 const DRAFT_SAVE_DELAY = 500
@@ -24,7 +25,7 @@ export interface EditorOptions {
 export function createProductionEditor(opts: EditorOptions) {
   const session = sessionFor(sessionKey(opts.assetId(), opts.mediaId()))
   const state = reactive({
-    timeline: null as Timeline | null,
+    timeline: (session.handoff?.media === opts.mediaId() ? session.handoff.timeline : null) as Timeline | null,
     /** The program could not make a timeline; the last good one stays up. */
     error: null as { error: string; line?: number | null } | null,
     /** The server could not be reached. */
@@ -36,6 +37,8 @@ export function createProductionEditor(opts: EditorOptions) {
     selected: session.selected,
     focus: session.focus,
     t: session.t,
+    /** The text just added, whose words are waiting to be typed. */
+    typing: null as string | null,
     playing: false,
     loop: false,
     muted: false,
@@ -51,6 +54,21 @@ export function createProductionEditor(opts: EditorOptions) {
 
   watch(() => state.t, t => { session.t = t })
   watch(() => [state.selected, state.focus] as const, ([selected, focus]) => { session.selected = selected; session.focus = focus })
+
+  // ---- the playhead and the selection --------------------------------------------------
+  // Stopped, the selected item is always one the playhead is in, so the panel
+  // is about the picture on screen. Moving the playhead out of it selects the
+  // shot it lands in; a timeline that moves the item takes the playhead along.
+  // While playing the selection holds still: a control must not change shots
+  // under the pointer.
+
+  const onScreen = (it: TimelineItem | null) => !!it && holdsTime(it, state.t, state.timeline?.duration || 0)
+  function followPlayhead() {
+    if (state.playing || !state.timeline || onScreen(selectedItem.value)) return
+    const shot = shotAt(state.timeline, state.t)
+    if (shot) select(shot.id)
+  }
+  watch(() => [state.t, state.playing] as const, followPlayhead)
 
   // ---- the timeline --------------------------------------------------------------------
 
@@ -100,11 +118,44 @@ export function createProductionEditor(opts: EditorOptions) {
       p.setTimeline(doc)
       if (!p.playing) p.seek(state.t)
     }
-    if (reveal) {
+    if (arriving && allItems(doc).some(i => i.id === arriving!.id)) {
+      select(arriving.id)
+      if (arriving.focus) state.typing = arriving.id
+      arriving = null
+    }
+    const from = replay
+    replay = null
+    if (from && state.playing) {
+      reveal = null
+      playFrom(from)
+    } else if (reveal) {
       const id = reveal
       reveal = null
       revealItem(id)
+    } else if (!state.playing && state.selected && !onScreen(selectedItem.value)) revealItem(state.selected)
+    followPlayhead()
+  }
+
+  /** While playing, go on from an item's start: a take just picked is seen from its beginning. */
+  let replay: string | null = null
+  function playFrom(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (it) seek(it.start)
+  }
+
+  /**
+   * Pick a take for an item. Playing, it is seen from its start, the current
+   * one too; stopped, the playhead stays put.
+   */
+  function pickTake(id: string, takeId: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    const slot = it && 'slot' in it ? it.slot : null
+    if (!slot) return
+    if (state.timeline?.slots?.[slot]?.chosen === takeId) {
+      if (state.playing) playFrom(id)
+      return
     }
+    edit(e => chooseTake(e, slot, takeId), { reveal: id, replay: id })
   }
 
   /** Bring the playhead into an item, unless it is already there. */
@@ -112,10 +163,12 @@ export function createProductionEditor(opts: EditorOptions) {
   function revealItem(id: string) {
     const it = allItems(state.timeline).find(i => i.id === id)
     if (!it) return
-    const lead = it.kind === 'text' ? it.fade_in || 0 : transitionOf(it).duration
-    if (state.t >= it.start + lead && state.t < itemEnd(it)) return
+    if (onScreen(it)) return
     player.value?.pause()
     const fps = state.timeline?.fps || 24
+    // Past its end (it got shorter), its last frame; else where it is fully there.
+    if (state.t >= itemEnd(it) && state.t - itemEnd(it) < 1) return seek(frameFloor(itemEnd(it) - 0.5 / fps, fps))
+    const lead = it.kind === 'text' ? it.fade_in || 0 : transitionOf(it).duration
     seek(frameFloor(Math.min(it.start + lead + 0.5 / fps, itemEnd(it) - 0.5 / fps), fps))
   }
 
@@ -175,23 +228,31 @@ export function createProductionEditor(opts: EditorOptions) {
       return v === undefined ? null : v
     }
     if (p[0] === 't') return doc.slots?.[p[1]]?.chosen ?? null
+    if (p[0] === 'p' && p[1] === END_FADE) return doc.end_fade || null
     if (p[0] === 'p') return doc.params.find(x => x.name === p[1])?.value ?? null
+    if (p[0] === 'added' || p[0] === 'clips') return null
     return doc.order?.hand ? rowsOf(doc).main.map(m => m.id) : null
   }
 
   /**
    * Apply one hand edit: instant locally, then the timeline, then the stored
    * draft. Changes with the same `group` in quick succession are one undo
-   * step; `reveal` brings the playhead into that item once the timeline is back.
+   * step; `reveal` brings the playhead into that item once the timeline is back, and
+   * `replay` plays on from its start if the video is playing then.
    */
-  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null } = {}) {
+  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null; replay?: string | null } = {}) {
     const before = state.draft
-    const next = change(before)
+    const wanted = change(before)
+    if (sameEdits(before, wanted)) return
+    // Put back to how it was, it is no change: nothing is left to save.
+    const { base } = record(session.history, before, wanted, { valueOf })
+    const next = tidyEdits(wanted, base)
     if (sameEdits(before, next)) return
-    session.history = record(session.history, before, next, { group: opts.group, valueOf })
+    session.history = { ...record(session.history, before, next, { group: opts.group, valueOf }), base }
     commit(next)
     if (editedDuringLoad) editedDuringLoad = change(editedDuringLoad)
     if (opts.reveal) reveal = opts.reveal
+    if (opts.replay) replay = opts.replay
   }
 
   function commit(next: Edits) {
@@ -221,12 +282,17 @@ export function createProductionEditor(opts: EditorOptions) {
     edit(() => emptyEdits())
   }
 
-  /** Take a main-track item out of the video, by hand. */
+  /** Take an item out of the video, by hand. */
   function remove(id: string) {
     const doc = state.timeline
     const main = rowsOf(doc).main
     const i = main.findIndex(m => m.id === id)
-    if (i < 0) return
+    if (i < 0) {
+      if (!allItems(doc).some(it => it.id === id)) return
+      edit(e => setOverride(e, id, 'hidden', true))
+      select(shotAt(doc, state.t)?.id ?? null)
+      return
+    }
     const neighbor = main[i + 1] || main[i - 1] || null
     edit(e => setOverride(e, id, 'hidden', true))
     select(neighbor ? neighbor.id : null)
@@ -250,19 +316,107 @@ export function createProductionEditor(opts: EditorOptions) {
     edit(e => setOrder(e, order), { reveal: id })
   }
 
-  async function saveVersion(note = ''): Promise<api.SavedVersion | null> {
+  // ---- adding ----------------------------------------------------------------------------
+
+  /** Apply a change that makes a new item, and select it once the timeline has it. */
+  function editAndSelect(change: adding.Change, id: string, focus: 'words' | null = null) {
+    arriving = { id, focus }
+    edit(change, { reveal: id })
+  }
+  let arriving: { id: string; focus: 'words' | null } | null = null
+
+  const shotAtPlayhead = () => {
+    const it = selectedItem.value
+    const main = rowsOf(state.timeline).main
+    return main.find(m => m.id === it?.id && holdsTime(m, state.t, state.timeline?.duration || 0))
+      || (shotAt(state.timeline, state.t) as VisualItem | CardItem | null)
+  }
+  /** Where the shot under the playhead would be cut; null when the playhead is too near an end of it. */
+  const splitAt = computed(() => adding.splitTime(state.timeline, shotAtPlayhead(), state.t))
+
+  /** Cut the shot under the playhead in two there. */
+  function split() {
+    const doc = state.timeline
+    const it = shotAtPlayhead() as VisualItem | CardItem | null
+    if (!doc || !it || splitAt.value == null) return
+    player.value?.pause()
+    const at = splitAt.value
+    const { id, change } = adding.split(doc, it, at)
+    arriving = { id, focus: null }
+    edit(change)
+    state.t = at
+  }
+
+  /** Take a clip apart where it cuts from one shot to another. */
+  function splitAtCuts(id: string, cuts: readonly number[]) {
+    const doc = state.timeline
+    const it = rowsOf(doc).main.find(m => m.id === id)
+    if (doc && it?.kind === 'clip') edit(adding.splitAtCuts(doc, it, cuts))
+  }
+
+  function duplicate(id: string) {
+    const doc = state.timeline
+    const it = rowsOf(doc).main.find(m => m.id === id)
+    if (!doc || !it) return
+    const made = adding.duplicate(doc, it)
+    editAndSelect(made.change, made.id)
+  }
+
+  /** Put clips and pictures into the video, behind the shot at the playhead unless told where. */
+  function addClips(mediaIds: number[], after?: string | null) {
+    if (!mediaIds.length) return
+    const behind = after === undefined ? shotAtPlayhead()?.id ?? null : after
+    const made = adding.addClips(mediaIds, behind)
+    // With the order set by hand, a new shot follows the one it was put behind there too.
+    editAndSelect(made.change, made.ids[0])
+  }
+
+  function addWords(style: 'title' | 'caption') {
+    const over = shotAtPlayhead()
+    if (!over) return
+    const made = adding.addWords(over.id, style)
+    editAndSelect(made.change, made.id, 'words')
+  }
+
+  function addSound(mediaId: number) {
+    const made = adding.addSound(mediaId, state.t >= (state.timeline?.duration || 0) - 0.1 ? 0 : frameFloor(state.t, state.timeline?.fps || 24))
+    editAndSelect(made.change, made.id)
+  }
+
+  /** Seconds the video fades to black at its end; 0 for none. */
+  function setEndFade(seconds: number) {
+    edit(e => setParam(e, END_FADE, Math.round(seconds * 100) / 100), { group: 'end-fade' })
+  }
+
+  function swapClip(id: string, mediaId: number) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    if (!state.timeline || !it || !('slot' in it)) return
+    edit(adding.swapClip(state.timeline, it.slot, mediaId), { reveal: id, replay: id })
+  }
+
+  /** Save the changes as the next version, or (`asNew`) as a video of its own, leaving this one as it was. */
+  async function saveVersion(note = '', asNew = false): Promise<api.SavedVersion | null> {
     if (state.saving || !hasEdits(state.draft)) return null
     if (draftTimer) { clearTimeout(draftTimer); draftTimer = null }
     const submitted = state.draft
     state.saving = true
     try {
-      const saved = await api.saveVersion(opts.mediaId(), { edits: submitted, note, chat_id: opts.chatId() })
+      const saved = await api.saveVersion(opts.mediaId(), { edits: submitted, note, chat_id: opts.chatId(), as_new_asset: asNew })
+      if (asNew) {
+        // The changes left with the new video.
+        state.draft = emptyEdits()
+        session.draft = state.draft
+        session.history = emptyHistory()
+        void refresh()
+        return saved
+      }
       // The server cleared the draft. Edits made while it rendered belong to the new version.
       const later = editsSince(state.draft, submitted)
       state.draft = later
       session.history = rebaseHistory(session.history, submitted)
       session.draft = later
       session.draftMedia = saved.media_id
+      session.handoff = state.timeline ? { media: saved.media_id, timeline: state.timeline } : null
       const assetId = opts.assetId()
       if (hasEdits(later) && assetId != null) await api.saveDraft(assetId, later).catch(() => {})
       return saved
@@ -318,6 +472,12 @@ export function createProductionEditor(opts: EditorOptions) {
     seek(nextCut(state.timeline, state.t, dir))
   }
 
+  /** To a time in the video, stopped there; past its end is its end. */
+  function goTo(t: number) {
+    pause()
+    seek(Math.min(t, state.timeline?.duration || 0))
+  }
+
   // J plays backward by stepping the paused picture: the clips cannot run in reverse.
   let shuttleRaf = 0
   function shuttleBack() {
@@ -362,8 +522,9 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, items, selectedItem, dirty, canUndo, canRedo,
-    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, saveVersion, dispose, select, seek,
-    togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, shuttleBack, stopShuttle, play, pause,
+    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
+    splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
+    togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }
 
