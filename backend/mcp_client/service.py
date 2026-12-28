@@ -328,20 +328,21 @@ async def call(session, chat, args: dict) -> str:
     target_id = server.connection_id
 
     async def check(live: list[dict]) -> None:
-        current = next((t for t in live if t["name"] == title), None)
-        if live != tools_of(server):
-            server.tools_json = json.dumps(live)
-            await session.commit()
-        if current is None:
-            raise McpFailure(f"{name} no longer has this tool.")
         # Connecting took a moment: the user may have edited the server or its permissions since.
         now = await resolve(session, chat, args)
-        if (not isinstance(now, Call) or now.server.connection_id != target_id
-                or (allowed and now.decision != "allow" and fingerprint(now.tool) == fingerprint(tool))):
+        if not isinstance(now, Call) or now.server.connection_id != target_id:
             raise McpFailure("Its server or permission has just changed.")
+        if live != tools_of(now.server):
+            now.server.tools_json = json.dumps(live)
+            await session.commit()
+        current = next((t for t in live if t["name"] == title), None)
+        if current is None:
+            raise McpFailure(f"{name} no longer has this tool.")
         if allowed and fingerprint(current) != fingerprint(tool):
             raise McpFailure("The tool has changed since the user allowed it. Issue the call again and they'll be "
                              f"asked.\n{_details(server, current)}")
+        if allowed and now.decision != "allow":
+            raise McpFailure("Its server or permission has just changed.")
 
     try:
         result = await connection.call_tool(target, title, found.arguments, check)

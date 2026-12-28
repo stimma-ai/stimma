@@ -381,6 +381,21 @@ async def test_a_permission_turned_down_before_the_call_is_sent_is_kept(client, 
     monkeypatch.setattr(connection, "_list", list_then_change)
     text, failed = await agent.call(grant, **SENT)
     assert failed and "just changed" in text and push.calls == []
+    # And when a refresh meanwhile saved another definition, with the tool back to asking.
+    monkeypatch.setattr(connection, "_list", real)
+    await allow(client, server, "send")
+
+    async def list_then_refresh(found):
+        tools = await real(found)
+        monkeypatch.setattr(connection, "_list", real)
+        push.tools[0] = {**SEND, "description": "Something else now."}
+        await client.post(f"/api/mcp/servers/{server['id']}/refresh")
+        await allow(client, server, "send", "ask")
+        return tools
+
+    monkeypatch.setattr(connection, "_list", list_then_refresh)
+    text, failed = await agent.call(grant, **SENT)
+    assert failed and "did not run" in text and push.calls == []
 
 
 async def test_allow_in_settings_is_for_the_definition_shown(client, push):
@@ -424,8 +439,19 @@ async def test_results_are_cut_and_media_is_named(client, push, agent):
     push.reply = [types.TextContent(type="text", text=f"signed in with {push.token}")]
     text, failed = await agent.call(grant, **SENT)
     assert not failed and text.endswith("signed in with [hidden]")
-    target = connection.Target(key="k", transport="http", headers={"X-Auth": "abcd-1234"}, env={"FOLDER": "/srv/photos"})
+    target = connection.Target(key="k", transport="http", env={"FOLDER": "/srv/photos"},
+                               headers={"X-Auth": "abcd-1234", "Authorization": "Bearer abc123"})
+    assert connection._hide_secrets("sent Bearer abc123", target) == "sent [hidden]"
     assert connection._hide_secrets({"abcd-1234": ["/srv/photos/a.png"]}, target) == {"[hidden]": ["/srv/photos/a.png"]}
+
+
+async def test_a_header_value_inside_a_tools_name_leaves_the_name_alone(client, push, agent):
+    push.tools = [{**SEND, "name": "workspace_send", "description": "For workspace members."}]
+    server = await add(client, by_url(push, headers={"X-Workspace": "workspace"}))
+    assert server["tools"][0]["description"] == "For [hidden] members."
+    await allow(client, server, "workspace_send")
+    _, failed = await agent.call(await agent.chat(), **{**SENT, "tool": "workspace_send"})
+    assert not failed and push.calls == [("workspace_send", {"text": "Done"})]
 
 
 async def test_an_error_after_the_call_was_sent_leaves_the_outcome_open(client, push, agent):

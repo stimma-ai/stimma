@@ -83,7 +83,7 @@ def _hide_secrets(value: Any, target: Target) -> Any:
 
     # Every header, but only variables named like a secret: others are often folders,
     # which a file server has to be able to name.
-    given = [v.removeprefix("Bearer ") for v in target.headers.values()]
+    given = [part for v in target.headers.values() for part in (v, v.removeprefix("Bearer "))]
     given += [v for name, v in target.env.items() if looks_secret(name)]
     given = sorted((v for v in given if len(v) >= 8), key=len, reverse=True)
 
@@ -326,10 +326,16 @@ async def _list(session: ClientSession) -> list[dict]:
                 return found[:MAX_TOOLS]
 
 
+def _shown(tools: list[dict], target: Target) -> list[dict]:
+    """Only the prose is cleaned: names and inputs are what the server has to be called with."""
+    return [{**t, "title": _hide_secrets(t["title"], target), "description": _hide_secrets(t["description"], target)}
+            for t in tools]
+
+
 async def list_tools(target: Target) -> list[dict]:
     """The server's tools: ``{name, title, description, input_schema}`` each."""
     async def use(session, at):
-        return _hide_secrets(await _list(session), target)
+        return _shown(await _list(session), target)
 
     return await _with_session(target, use)
 
@@ -341,7 +347,7 @@ async def call_tool(target: Target, name: str, arguments: dict,
     ``check`` gets the server's tools as they are now and raises to prevent the call.
     """
     async def use(session, at):
-        await check(_hide_secrets(await _list(session), target))
+        await check(_shown(await _list(session), target))
         at.phase = "call"
         result = await session.call_tool(name, arguments, read_timeout_seconds=timedelta(seconds=CALL_SECONDS))
         return _hide_secrets(result.model_dump(mode="json", by_alias=True), target)
