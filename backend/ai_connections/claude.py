@@ -40,9 +40,9 @@ from .terminal import Terminal
 log = get_logger(__name__)
 
 DOWNLOAD_BASE = "https://downloads.claude.ai/claude-code-releases"
-# The stable channel trails latest by about a week and skips releases with
-# known regressions.
-CHANNEL = "stable"
+# Latest, not stable: stable trails by about a week, which holds back new
+# models people already have in their own Claude Code.
+CHANNEL = "latest"
 
 PLAN_NAMES = {
     "pro": "Pro",
