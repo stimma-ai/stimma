@@ -140,7 +140,9 @@ What the person can change by hand
   a shot, change its length, speed, transition, volume or mute it, hold its
   last frame longer, fit or fill the picture and zoom or move it,
   let the shot move slowly over it, adjust its color, change the
-  words, size, font, color, look, place, time on screen and fade of a text item, change the fades of a sound,
+  words, size, font, color, look, place, time on screen and fade of a text item,
+  put a picture or clip on top of the shots, size and place it, and set how
+  see-through it is and when it is seen, change the fades of a sound,
   remove a shot, reorder the shots, and turn the knobs your program declares.
   Those changes are tied to item ids, so keep every item's id the same when
   you rewrite the program, and the person's changes stay on it. They are kept

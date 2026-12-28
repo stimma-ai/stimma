@@ -358,3 +358,12 @@ async def test_a_wrong_hand_adjustment_or_movement_is_set_aside():
     a = _shots(tl)[0]
     assert "adjust" not in a and "move" not in a and a["base"]["move"] == {"kind": "in", "amount": 0.15}
     assert any("adjustment was set aside" in w for w in tl["warnings"])
+
+
+async def test_a_picture_put_on_top_by_hand_is_where_and_when_it_was_put(media, tmp_path):
+    edits = {"added": {"top": {"kind": "layer", "slot": "quad", "over": "a"}},
+             "overrides": {"top": {"place": {"x": 0.5, "y": 0.5, "w": 0.25}, "from_delta": 0.5, "opacity": 0.5}}}
+    _, _, out = await _render(media, tmp_path, '    p.shot("a", "blue", src=(0, 1))\n', edits)
+    f = _frames(out)
+    assert near(px(f, 6, 140, 70), (0, 0, 255)) and near(px(f, 18, 140, 70), (127, 0, 127), 20)
+    assert near(px(f, 18, 115, 70), (0, 0, 255))  # 80 pixels wide around the middle

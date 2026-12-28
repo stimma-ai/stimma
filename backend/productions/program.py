@@ -57,16 +57,20 @@ DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
-                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot", "adjust", "move")
+                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot", "adjust", "move",
+                 "place", "opacity", "from_delta", "to_delta")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
                   "trim_take", "freeze", "speed", "hidden", "slot", "adjust", "move"},
     "shot_hold": {"in_delta", "dur_delta", "crop", "frame", "transition", "trim_take", "hidden", "slot", "adjust", "move"},
     "shot_still": {"dur_delta", "crop", "frame", "transition", "hidden", "slot", "adjust", "move"},
     "card": {"dur_delta", "transition", "hidden"},
-    "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden", "adjust"},
-    "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden", "adjust"},
-    "layer_still": {"crop", "frame", "hidden", "adjust"},
+    "layer_clip": {"in_delta", "out_delta", "crop", "frame", "volume_db", "mute", "trim_take", "hidden", "adjust", "place", "opacity",
+                   "from_delta", "to_delta", "slot"},
+    "layer_hold": {"in_delta", "crop", "frame", "trim_take", "hidden", "adjust", "place", "opacity",
+                   "from_delta", "to_delta", "slot"},
+    "layer_still": {"crop", "frame", "hidden", "adjust", "place", "opacity",
+                   "from_delta", "to_delta", "slot"},
     "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
                 "color", "font"},
@@ -597,6 +601,24 @@ class Production:
         edited.append("frame")
         return frame
 
+    def _placed(self, id, place, crop, take, area, framing, edited):
+        """The area of a picture on top that was placed by hand: the whole frame, or its center and width as
+        fractions of the frame, in the shape it has. It may reach past the frame."""
+        if place == {"full": True}:
+            framing["mode"] = "fill"
+            edited.append("place")
+            return {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)}
+        try:
+            x, y, w = (_num(place[k], f"place {k}", minimum=lo, maximum=hi)
+                       for k, lo, hi in (("x", -1.0, 2.0), ("y", -1.0, 2.0), ("w", 0.02, 4.0)))
+        except (KeyError, TypeError, ProgramError):
+            self._warnings.append(f"'{id}': where it was placed by hand is not valid and was set aside")
+            return area
+        shape = area["w"] / area["h"] if framing["mode"] == "fill" else crop["w"] * take.width / (crop["h"] * take.height)
+        wide = w * self._w
+        edited.append("place")
+        return {"x": x * self._w - wide / 2, "y": y * self._h - wide / shape / 2, "w": wide, "h": wide / shape}
+
     def _adjusted(self, id, ov, applies, asked, edited):
         """The picture's adjustments that are not zero, with the hand edit in place of the program's."""
         asked = _adjust(asked, f"'{id}' adjust")
@@ -897,6 +919,8 @@ class Production:
         area = {"x": 0.0, "y": 0.0, "w": float(self._w), "h": float(self._h)} if box is None \
             else self._in_frame(_box(box, f"'{id}' box"))
         framing = self._framing(id, ov, applies, fit, edited)
+        if "place" in applies and ov.get("place") is not None:
+            area = self._placed(id, ov["place"], crop, take, area, framing, edited)
         if self._rules >= 3 and take.focus and framing["mode"] == "fill" and crop == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}:
             self._keep_faces(take, area, framing, ov.get("frame") if isinstance(ov.get("frame"), dict) else {})
         out_box, out_crop, picture = self._place_picture(crop, take, area, framing)
@@ -1091,6 +1115,7 @@ class Production:
         """
         line = _caller_line()
         ov = self._claim(id, line)
+        slot = self._own_slot(ov, slot)
         items = _items_of(over, f"'{id}' over")
         sf, ef = self._span(items)
         if ef - sf < 1:
@@ -1099,6 +1124,10 @@ class Production:
                           role="layer", adjust=adjust)
         self._check_keys(id, ov, d["_role"])
         opacity = _num(opacity, f"'{id}' opacity", minimum=0.0, maximum=1.0)
+        d["base"]["opacity"] = _r(opacity, 4)
+        if ov.get("opacity") is not None:
+            opacity = _bmin(_bmax(_ov_num(ov, "opacity"), 0.0), 1.0)
+            d["edited"].append("opacity")
         d["opacity"] = _r(opacity, 4)
         d["_sf"], d["start"] = sf, self._sec(sf)
         self._fit_layer(d, ef - sf)
@@ -1473,6 +1502,22 @@ class Production:
             d["_sf"], d["_nf"] = sf, ef - sf
             d["start"], d["duration"] = self._sec(sf), self._sec(ef - sf)
 
+    def _time_layers(self):
+        """Give pictures on top the time on screen they were given by hand, within the video."""
+        starts = {m["id"]: m["_sf"] for m in self._items["V1"]}
+        for d in self._items["V2"]:
+            di, do = _ov_num(d["ov"], "from_delta"), _ov_num(d["ov"], "to_delta")
+            if not di and not do:
+                continue
+            least = _bmax(1, self._fr(MIN_TEXT))
+            sf = _bmin(_bmax(d["_sf"] + self._fr(di), 0), _bmax(0, self._cursor - least))
+            ef = _bmin(_bmax(d["_sf"] + d["_nf"] + self._fr(do), sf + least), _bmax(self._cursor, sf + least))
+            d["edited"] += [k for k, v in (("from_delta", di), ("to_delta", do)) if v]
+            if sf != starts.get(d.get("follows"), sf):
+                d["follows"] = None  # it no longer comes in with a shot, nor by its transition
+            d["_sf"], d["start"] = sf, self._sec(sf)
+            self._fit_layer(d, ef - sf)
+
     def _text_joins(self, d):
         """The transitions at the two ends of what a text is shown over: ("in", shot, None), ("out", next shot, shot)."""
         shown = self._items["V1"]
@@ -1527,6 +1572,9 @@ class Production:
         while waiting:
             later = []
             for id, a in waiting:
+                if a.get("through") is True and any(b.get("kind") in ("shot", "card") for _, b in waiting):
+                    later.append((id, a))  # over the whole video, whatever is still to come
+                    continue
                 lean = a.get("after") if a.get("kind") in ("shot", "card") else a.get("over")
                 if isinstance(lean, str) and lean not in items and any(lean == j for j, _ in waiting if j != id):
                     later.append((id, a))
@@ -1541,7 +1589,7 @@ class Production:
                         items[id] = self._decl[-1]
                         items[id]["added"] = True
             if len(later) == len(waiting):
-                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card")]
+                later = [(i, {**a, "after": None}) for i, a in later if a.get("kind") in ("shot", "card") or a.get("through") is True]
             waiting = later
 
     def _add_one(self, id, a, items):
@@ -1565,6 +1613,10 @@ class Production:
                 for d in self._decl:
                     if piece in (d.get("over") or []):
                         d["over"].append(id)
+        elif kind == "layer":
+            shots = [Item(d) for d in self._items["V1"] if a.get("through") is True or d["id"] == a.get("over")]
+            if shots:  # else what it was shown over is gone, and so is it
+                self.layer(id, a.get("slot"), over=shots, label=a.get("label"))
         elif kind == "text":
             over = a.get("over")
             if over not in items:
@@ -1848,6 +1900,7 @@ class Production:
         hand = [m["id"] for m in seq] != natural
         self._pieces()
         self._ending()
+        self._time_layers()
         self._time_text()
         self._text_fades()
         ends = [i["_sf"] + i["_nf"] for t in ("V1", "V2", "text") for i in self._items[t]]

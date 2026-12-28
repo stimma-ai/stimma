@@ -1,6 +1,6 @@
 // Pure time math over a timeline document: formatting, lookups, trims and
 // gains. No DOM, no Vue, so it runs under the plain node test runner.
-import type { Adjust, AudioItem, CardItem, Move, Override, OverrideKey, Timeline, TimelineItem, Transition, VisualItem } from './types'
+import type { Adjust, AudioItem, CardItem, Move, Override, OverrideKey, Rect, Timeline, TimelineItem, Transition, VisualItem } from './types'
 
 export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 export const dbToGain = (db: number) => Math.pow(10, db / 20)
@@ -353,7 +353,7 @@ export function previewLayout(doc: Timeline, change: { durations?: Record<string
     return to && from ? { start: r6(to.start + it.start - from.start), duration: Math.max(MIN_LENGTH, r6(to.duration + it.duration - from.duration)) } : to
   }
   for (const it of rows.overlay) {
-    at[it.id] = span(it.over?.length ? it.over : it.follows ? [it.follows] : []) || { start: it.start, duration: it.duration }
+    at[it.id] = within(it, it.over?.length ? it.over : it.follows ? [it.follows] : []) || { start: it.start, duration: it.duration }
   }
   for (const it of rows.text) {
     const over = it.kind === 'text' ? it.over : undefined
@@ -485,22 +485,30 @@ export function planRoll(out: TimelineItem, into: TimelineItem, dt: number, fps:
   return { moved, out: planTrim(out, 'end', moved, fps), into: planTrim(into, 'start', moved, fps) }
 }
 
-/** Sounds and words: what can be slid along the video, and pulled at either end. */
+/** A picture on top of the shots. */
+export const isLayer = (item: TimelineItem | null | undefined): item is VisualItem => item?.track === 'V2'
+
+/** Where a picture on top is, in output pixels; it may reach past the frame. */
+export const layerRect = (item: VisualItem): Rect | null => (item.frame?.mode === 'fit' ? item.picture : null) || item.area || item.box || null
+
+/** Sounds, words and pictures on top: what can be slid along the video, and pulled at either end. */
 export function canSlide(item: TimelineItem): boolean {
-  return item.kind === 'audio' || item.kind === 'text'
+  return item.kind === 'audio' || item.kind === 'text' || isLayer(item)
 }
 
 export interface SlidePlan { start: number; duration: number; edits: Override; changed: boolean }
 
-/** Words moved by `din` at their start and `dout` at their end, within the video. */
+/** Words or a picture on top moved by `din` at their start and `dout` at their end, within the video. */
 function planText(item: TimelineItem, din: number, dout: number, fps: number, duration: number): SlidePlan {
   const end = item.start + item.duration
   const start = snapToFrame(clamp(item.start + din, 0, Math.max(0, duration - MIN_LENGTH)), fps)
   const until = snapToFrame(clamp(end + dout, start + MIN_LENGTH, Math.max(duration, start + MIN_LENGTH)), fps)
   const ov = item.ov || {}
   const edits: Override = {}
-  if (Math.abs(start - item.start) > 1e-4) edits.in_delta = r6((Number(ov.in_delta) || 0) + start - item.start)
-  if (Math.abs(until - end) > 1e-4) edits.out_delta = r6((Number(ov.out_delta) || 0) + until - end)
+  // Those of a picture are the part of its clip that plays.
+  const [from, to] = isLayer(item) ? ['from_delta', 'to_delta'] as const : ['in_delta', 'out_delta'] as const
+  if (Math.abs(start - item.start) > 1e-4) edits[from] = r6((Number(ov[from]) || 0) + start - item.start)
+  if (Math.abs(until - end) > 1e-4) edits[to] = r6((Number(ov[to]) || 0) + until - end)
   return { start, duration: r6(until - start), edits, changed: Object.keys(edits).length > 0 }
 }
 
@@ -513,7 +521,7 @@ export function planTextTrim(item: TimelineItem, side: Side, dt: number, fps: nu
 
 /** Sliding a sound or words by `dt` seconds. */
 export function planSlide(item: TimelineItem, dt: number, fps: number, duration = Infinity): SlidePlan {
-  if (item.kind === 'text') {
+  if (item.kind === 'text' || isLayer(item)) {
     const d = clamp(dt, -item.start, Math.max(0, duration - item.start - item.duration))
     return planText(item, d, d, fps, duration)
   }
@@ -686,13 +694,15 @@ const CHANGE_GROUPS: ChangeGroup[] = [
   { name: 'length', label: 'Length', keys: ['dur_delta'] },
   { name: 'speed', label: 'Speed', keys: ['speed'] },
   { name: 'framing', label: 'Framing', keys: ['frame', 'crop'] },
+  { name: 'opacity', label: 'Opacity', keys: ['opacity'] },
+  { name: 'time', label: 'Time on screen', keys: ['from_delta', 'to_delta'] },
   { name: 'move', label: 'Movement', keys: ['move'] },
   { name: 'color', label: 'Color', keys: ['adjust'] },
   { name: 'transition', label: 'Transition', keys: ['transition'] },
   { name: 'text', label: 'Words', keys: ['text'] },
   { name: 'look', label: 'Look', keys: ['look', 'color', 'font'] },
   { name: 'size', label: 'Size', keys: ['size'] },
-  { name: 'position', label: 'Place', keys: ['position'] },
+  { name: 'position', label: 'Place', keys: ['position', 'place'] },
   { name: 'fade', label: 'Fade', keys: ['fade', 'fade_in', 'fade_out'] },
   { name: 'volume', label: 'Volume', keys: ['gain_db', 'volume_db'] },
   { name: 'mute', label: 'Muted', keys: ['mute'] },

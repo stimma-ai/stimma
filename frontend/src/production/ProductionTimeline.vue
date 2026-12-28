@@ -208,22 +208,20 @@
                 <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />
               </span>
             </button>
-            <!-- The ends of a sound or words: shown on the selected one, there to be pulled on the others too. -->
-            <template v-if="lane.kind !== 'overlay'">
-              <template v-for="it in lane.items" :key="'ends-' + it.id">
-                <span
-                  v-for="side in (state.picked.length ? [] : isSelected(it) || (canSlide(it) && it.duration * pps > 40) ? SIDES : [])"
-                  :key="side"
-                  class="absolute inset-y-0 flex cursor-ew-resize touch-none items-center justify-center coarse:hidden"
-                  :class="[side === 'end' ? 'rounded-r-md' : 'rounded-l-md', isSelected(it) ? 'bg-selection' : 'hover:bg-selection/60']"
-                  :style="{ left: (side === 'end' ? x(place(it).start + place(it).duration) - HANDLE : x(place(it).start)) + 'px', width: HANDLE + 'px', zIndex: isSelected(it) ? 110 : 2 }"
-                  :title="side === 'end' ? `End of ${label(it)}` : `Start of ${label(it)}`"
-                  :data-edge="side"
-                  :data-edge-of="it.id"
-                  @pointerdown="onSlideDown($event, it, side)"
-                  @click.stop="onBodyClick(it, $event)"
-                ><b v-if="isSelected(it)" class="h-3 w-0.5 rounded-full bg-accent-on" /></span>
-              </template>
+            <!-- The ends of a sound, words or a picture on top: shown on the selected one, there to be pulled on the others too. -->
+            <template v-for="it in lane.items" :key="'ends-' + it.id">
+              <span
+                v-for="side in (state.picked.length ? [] : isSelected(it) || (canSlide(it) && it.duration * pps > 40) ? SIDES : [])"
+                :key="side"
+                class="absolute inset-y-0 flex cursor-ew-resize touch-none items-center justify-center coarse:hidden"
+                :class="[side === 'end' ? 'rounded-r-md' : 'rounded-l-md', isSelected(it) ? 'bg-selection' : 'hover:bg-selection/60']"
+                :style="{ left: (side === 'end' ? x(place(it).start + place(it).duration) - HANDLE : x(place(it).start)) + 'px', width: HANDLE + 'px', zIndex: isSelected(it) ? 110 : 2 }"
+                :title="side === 'end' ? `End of ${label(it)}` : `Start of ${label(it)}`"
+                :data-edge="side"
+                :data-edge-of="it.id"
+                @pointerdown="onSlideDown($event, it, side)"
+                @click.stop="onBodyClick(it, $event)"
+              ><b v-if="isSelected(it)" class="h-3 w-0.5 rounded-full bg-accent-on" /></span>
             </template>
           </template>
         </div>
@@ -268,7 +266,7 @@ import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
+  beatTimes, canSlide, dropIndex, formatClock, formatSeconds, frameFloor, isEdited, isLayer, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
   isBed, sourceTime, transitionOf, type Layout, type RollPlan, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
@@ -694,13 +692,13 @@ function onSlideDown(e: PointerEvent, it: TimelineItem, side: Side | null = null
     if (!drag.value) editor.select(it.id)
     let dt = dx / pps.value
     // Its ends catch on the playhead and on the cuts.
-    const stops = [state.t, ...cutPoints(doc), ...(it.kind === 'text' || !isBed(it as AudioItem) ? beatStops.value : [])]
+    const stops = [state.t, ...cutPoints(doc), ...(it.kind !== 'audio' || !isBed(it) ? beatStops.value : [])]
     for (const edge of edges) {
       const near = stops.find(s => Math.abs(edge + dt - s) * pps.value < SNAP_PX)
       if (near != null) { dt = near - edge; break }
     }
     const plan = !side ? planSlide(it, dt, doc.fps, doc.duration)
-      : it.kind === 'text' ? planTextTrim(it, side, dt, doc.fps, doc.duration) : planSoundTrim(it as AudioItem, side, dt, doc.fps)
+      : it.kind === 'text' || isLayer(it) ? planTextTrim(it, side, dt, doc.fps, doc.duration) : planSoundTrim(it as AudioItem, side, dt, doc.fps)
     const layout = previewLayout(doc, {})
     layout.at[it.id] = { start: plan.start, duration: plan.duration }
     drag.value = { kind: 'slide', id: it.id, plan, layout }

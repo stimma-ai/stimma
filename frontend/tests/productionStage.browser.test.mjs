@@ -177,7 +177,14 @@ function makeTimeline(edits) {
   if (at.stalls) overlay.push(picture({ id: 'pip', label: 'Corner', kind: 'still', track: 'V2', slot: 'lantern', take: 'l1', media_id: 14, media_hash: 'h14', src_in: 0, src_out: 0, speed: 0, hold: true,
     opacity: 0.9, follows: 'stalls', over: ['stalls'], start: at.stalls.start, duration: at.stalls.duration, line: 11, ov: {}, edited: [], freeze: 0 }, {}))
   // Overlays keep their own box: a small picture in the corner.
-  if (overlay[0]) Object.assign(overlay[0], { area: { x: 224, y: 12, w: 84, h: 47 }, box: { x: 224, y: 12, w: 84, h: 47 } })
+  if (overlay[0]) {
+    const o = ov('pip')
+    const w = o.place ? o.place.w * W : 84
+    const h = o.place ? w * 47 / 84 : 47
+    const rect = o.place ? { x: o.place.x * W - w / 2, y: o.place.y * H - h / 2, w, h } : { x: 224, y: 12, w, h }
+    const from = o.from_delta || 0
+    Object.assign(overlay[0], { area: rect, box: rect, picture: rect, ov: o, opacity: o.opacity ?? 0.9, start: overlay[0].start + from, duration: overlay[0].duration - from + (o.to_delta || 0) })
+  }
   const fadeOf = (item, o) => {
     if (o.fade != null) return [o.fade, o.fade]
     const tr = item?.transition
@@ -895,8 +902,8 @@ test('the place, the zoom and undo survive a rebuild and a saved version', { tim
   await page.locator('[data-item="arrive"]').click()
   await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -40)
   await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta < 0).toBe(true)
-  await page.getByRole('button', { name: 'Zoom in' }).click()
-  await page.getByRole('button', { name: 'Zoom in' }).click()
+  await page.getByTestId('production-toolbar').getByRole('button', { name: 'Zoom in' }).click()
+  await page.getByTestId('production-toolbar').getByRole('button', { name: 'Zoom in' }).click()
   await page.locator('[data-item="stalls"]').click()
   await page.getByTestId('production-strip').evaluate(el => { el.scrollLeft = 140 })
   await page.getByTestId('production-strip').hover()
@@ -1278,4 +1285,37 @@ test('a shot moves over its picture and has its colors adjusted, for one shot or
   await panel.getByTestId('production-color-all').click()
   await expect.poll(() => ['arrive', 'stalls'].every(id => lastEdits(calls).overrides[id]?.adjust?.saturation < -0.9)).toBe(true)
   await expect(panel.getByTestId('production-color-all')).toHaveCount(0)
+})
+
+test('a picture on top is dragged to its place, sized by a corner and trimmed in time', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { width: 1100 })
+  const pip = () => lastEdits(calls)?.overrides.pip || {}
+  await page.locator('[data-item="pip"]').click()
+  const outline = page.getByTestId('production-layer-outline')
+  await expect(outline).toBeVisible()
+  const view = await page.getByTestId('production-viewer').boundingBox()
+  const at = await outline.boundingBox()
+  await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(view.x + view.width * 0.6, view.y + view.height * 0.4, { steps: 4 })
+  await page.mouse.move(view.x + view.width / 2, view.y + view.height / 2, { steps: 4 })
+  await page.mouse.up()
+  await expect.poll(() => [pip().place?.x, pip().place?.y].map(v => Math.round(v * 100) / 100)).toEqual([0.5, 0.5])
+
+  // The corner across from the one that is pulled stays where it is.
+  await expect.poll(async () => Math.round((await outline.boundingBox()).x + (await outline.boundingBox()).width / 2 - view.x - view.width / 2)).toBeLessThan(2)
+  const before = await outline.boundingBox()
+  const corner = await page.locator('[data-corner="bottom-right"]').boundingBox()
+  await page.mouse.move(corner.x + corner.width / 2, corner.y + corner.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(corner.x + corner.width / 2 + 60, corner.y + corner.height / 2 + 5, { steps: 6 })
+  await page.mouse.up()
+  await expect.poll(() => pip().place?.w).toBeGreaterThan(0.3)
+  const after = await outline.boundingBox()
+  assert.ok(Math.abs(after.x - before.x) < 2 && Math.abs(after.y - before.y) < 2, JSON.stringify([before, after]))
+
+  await dragBy(page, page.locator('[data-edge-of="pip"][data-edge="start"]'), 40)
+  await expect.poll(() => pip().from_delta).toBeGreaterThan(0.1)
+  await page.getByRole('button', { name: 'Whole frame', exact: true }).click()
+  await expect.poll(() => pip().place).toEqual({ full: true })
 })

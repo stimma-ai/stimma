@@ -812,3 +812,32 @@ async def test_music_changes_where_a_shot_begins():
     assert await spans({}) == [(0.0, 4.8), (4.0, 12.0)]
     # With the shots before it trimmed, the change goes along.
     assert await spans({"overrides": {"a": {"out_delta": -2.0, "trim_take": "a1"}}}) == [(0.0, 2.8), (2.0, 10.0)]
+
+
+async def test_a_picture_on_top_is_added_placed_and_timed_by_hand():
+    logo = {"kind": "still", "takes": [take("l1", 9, width=200, height=100, duration=None)]}
+    slots = {**SLOTS, "logo": logo}
+    body = 'p.shot("a", "a", src=(0, 2))\np.shot("b", "b", src=(0, 2), transition=("dissolve", 0.5))\np.shot("c", "a", src=(0, 1))'
+    w, h = 1280, 720
+
+    async def top(added, order=None, more=None, **ov):
+        edits = {"added": {"top": {"kind": "layer", "slot": "logo", **added}, **(more or {})}, "overrides": {"top": ov}}
+        tl = await run({**edits, **({"order": order} if order else {})}, program(body), slots=slots)
+        assert not tl["warnings"]
+        return items(tl).get("top")
+
+    it = await top({"over": "b"}, place={"x": 0.8, "y": 0.2, "w": 0.25}, opacity=0.5)
+    # In its own shape, a quarter of the frame wide, for as long as its shot and in with its transition.
+    assert it["area"] == {"x": 0.8 * w - 160, "y": 0.2 * h - 80, "w": 320.0, "h": 160.0} and it["opacity"] == 0.5
+    assert (it["start"], it["duration"], it["follows"]) == (1.5, 2.0, "b")
+    # The whole frame, and later than its shot: then it cuts in.
+    it = await top({"over": "b"}, place={"full": True}, from_delta=0.5, to_delta=-0.5)
+    assert (it["box"]["w"], it["box"]["h"], it["start"], it["duration"], it["follows"]) == (w, h, 2.0, 1.0, None)
+    # Over the whole video, whatever the order and what is added to it.
+    assert (await top({"through": True}))["duration"] == 4.5
+    assert (await top({"through": True}, order=["c", "a", "b"]))["duration"] == 4.5
+    extra = {"x": {"kind": "shot", "slot": "a", "src": [0, 1], "after": "c"}}
+    assert (await top({"through": True}, more=extra))["duration"] == 5.5
+    # Its shot taken out, it goes too.
+    gone = await run({"added": {"top": {"kind": "layer", "slot": "logo", "over": "b"}}, "overrides": {"b": {"hidden": True}}}, program(body), slots=slots)
+    assert "top" not in items(gone)

@@ -16,6 +16,18 @@
         :style="textBox"
         data-testid="production-text-outline"
       />
+      <!-- A picture on top: dragged to its place, and by a corner to its size. -->
+      <div v-if="layerBox" class="pointer-events-none absolute outline outline-1 outline-selection" :style="layerBox" data-testid="production-layer-outline">
+        <span
+          v-for="c in CORNERS"
+          :key="c.id"
+          class="pointer-events-auto absolute flex h-5 w-5 touch-none items-center justify-center coarse:h-11 coarse:w-11"
+          :class="c.class"
+          title="Size"
+          :data-corner="c.id"
+          @pointerdown.stop.prevent="onCorner($event, c)"
+        ><i class="h-2.5 w-2.5 rounded-sm border border-selection bg-surface" /></span>
+      </div>
     </div>
     <div v-if="editor.state.loading && !editor.state.timeline" class="absolute inset-0 flex items-center justify-center">
       <Spinner size="lg" />
@@ -34,9 +46,9 @@ import { useMediaApi } from '../composables/useMediaApi'
 import { Player } from './player'
 import { textImageUrl } from './api'
 import { useEditor } from './useProductionEditor'
-import { clamp, rowsOf } from './timeline'
+import { clamp, isLayer, layerRect, rowsOf } from './timeline'
 import { setOverride } from './edits'
-import type { Rect, TextItem, VisualItem } from './types'
+import type { Rect, TextItem, TimelineItem, VisualItem } from './types'
 
 const editor = useEditor()
 const { getMediaFileUrl, getThumbnailUrl } = useMediaApi()
@@ -113,7 +125,7 @@ const doc = computed(() => editor.state.timeline)
 /** The selected picture, when it has room to move inside its area. */
 const movable = computed(() => {
   const it = selected.value
-  if (!it || (it.kind !== 'clip' && it.kind !== 'still') || !doc.value) return null
+  if (!it || (it.kind !== 'clip' && it.kind !== 'still') || !doc.value || selectedLayer.value) return null
   const v = it as VisualItem
   const area = v.area || { x: 0, y: 0, w: doc.value.width, h: doc.value.height }
   const box = v.picture || v.box
@@ -127,6 +139,91 @@ const selectedText = computed(() => {
   const it = selected.value
   return it && it.kind === 'text' && it.image?.bbox ? it as TextItem : null
 })
+
+// ---- a picture on top --------------------------------------------------------------------
+
+const CORNERS = [
+  { id: 'top-left', x: 0, y: 0, class: 'left-0 top-0 -translate-x-1/2 -translate-y-1/2 cursor-nwse-resize' },
+  { id: 'top-right', x: 1, y: 0, class: 'right-0 top-0 translate-x-1/2 -translate-y-1/2 cursor-nesw-resize' },
+  { id: 'bottom-left', x: 0, y: 1, class: 'bottom-0 left-0 -translate-x-1/2 translate-y-1/2 cursor-nesw-resize' },
+  { id: 'bottom-right', x: 1, y: 1, class: 'bottom-0 right-0 translate-x-1/2 translate-y-1/2 cursor-nwse-resize' },
+] as const
+/** Where it is while it is dragged, until the new timeline has it there. */
+const layerAt = ref<Rect | null>(null)
+const onNow = (it: TimelineItem) => editor.state.t >= it.start && editor.state.t < it.start + it.duration
+/** Over the whole frame there is nothing to take hold of. */
+const covers = (r: Rect) => !!doc.value && r.x <= 1 && r.y <= 1 && r.x + r.w >= doc.value.width - 1 && r.y + r.h >= doc.value.height - 1
+const selectedLayer = computed(() => {
+  const it = selected.value
+  const rect = isLayer(it) ? layerRect(it) : null
+  return isLayer(it) && rect && !covers(rect) ? { item: it, rect } : null
+})
+const layerBox = computed(() => {
+  const d = doc.value
+  const s = selectedLayer.value
+  if (!s || !d || !onNow(s.item)) return null
+  const r = layerAt.value || s.rect
+  return { left: `${(r.x / d.width) * 100}%`, top: `${(r.y / d.height) * 100}%`, width: `${(r.w / d.width) * 100}%`, height: `${(r.h / d.height) * 100}%` }
+})
+/** The picture on top under the pointer: the selected one first, else the topmost. */
+function layerUnder(e: PointerEvent): { item: VisualItem; rect: Rect } | null {
+  const d = doc.value
+  const r = stageRef.value?.getBoundingClientRect()
+  if (!editor.session.editing || !d || !r) return null
+  const fx = ((e.clientX - r.left) / r.width) * d.width
+  const fy = ((e.clientY - r.top) / r.height) * d.height
+  const under = rowsOf(d).overlay.flatMap(item => {
+    const rect = layerRect(item)
+    return rect && onNow(item) && !covers(rect) && fx >= rect.x && fx <= rect.x + rect.w && fy >= rect.y && fy <= rect.y + rect.h ? [{ item, rect }] : []
+  })
+  return under.find(u => u.item.id === selected.value?.id) || under[under.length - 1] || null
+}
+function showLayer(id: string, rect: Rect) {
+  layerAt.value = rect
+  editor.player.value?.setDragBox(id, rect)
+}
+function placeLayer(id: string, rect: Rect) {
+  const d = doc.value!
+  const round = (v: number) => Math.round(v * 1e4) / 1e4
+  editor.edit(e => setOverride(e, id, 'place', { x: round((rect.x + rect.w / 2) / d.width), y: round((rect.y + rect.h / 2) / d.height), w: round(rect.w / d.width) }))
+  const stop = watch(doc, () => {
+    layerAt.value = null
+    editor.player.value?.setDragBox(id, null)
+    stop()
+  })
+}
+/** Pull a corner: the one across from it stays. */
+function onCorner(e: PointerEvent, corner: typeof CORNERS[number]) {
+  const s = selectedLayer.value
+  const d = doc.value
+  const view = stageRef.value?.getBoundingClientRect()
+  if (e.button !== 0 || !s || !d || !view) return
+  editor.pause()
+  const el = e.currentTarget as HTMLElement
+  const scale = d.width / view.width
+  const { rect } = s
+  let now: Rect | null = null
+  el.setPointerCapture?.(e.pointerId)
+  const move = (ev: PointerEvent) => {
+    const dx = (ev.clientX - e.clientX) * scale * (corner.x ? 1 : -1)
+    const dy = (ev.clientY - e.clientY) * scale * (corner.y ? 1 : -1)
+    // Along the diagonal, whichever way the pointer went further.
+    const w = clamp(rect.w + (Math.abs(dx) > Math.abs(dy) * (rect.w / rect.h) ? dx : dy * (rect.w / rect.h)), d.width * 0.03, d.width * 3)
+    const h = w * (rect.h / rect.w)
+    now = { x: corner.x ? rect.x : rect.x + rect.w - w, y: corner.y ? rect.y : rect.y + rect.h - h, w, h }
+    showLayer(s.item.id, now)
+  }
+  const up = (ev: PointerEvent) => {
+    el.removeEventListener('pointermove', move)
+    el.removeEventListener('pointerup', up)
+    el.removeEventListener('pointercancel', up)
+    if (now && ev.type === 'pointerup') placeLayer(s.item.id, now)
+    else if (now) { layerAt.value = null; editor.player.value?.setDragBox(s.item.id, null) }
+  }
+  el.addEventListener('pointermove', move)
+  el.addEventListener('pointerup', up)
+  el.addEventListener('pointercancel', up)
+}
 
 const textShift = reactive({ x: 0, y: 0 })
 const textBox = computed(() => {
@@ -162,15 +259,18 @@ function textAt(e: PointerEvent): TextItem | null {
 }
 
 const hoverText = ref(false)
+const hoverLayer = ref(false)
 const drag = ref(false)
-const grab = computed(() => hoverText.value || (!!movable.value && !selectedText.value && inSelected.value))
+const grab = computed(() => hoverText.value || hoverLayer.value || (!!movable.value && !selectedText.value && inSelected.value))
 const inSelected = computed(() => {
   const it = selected.value
   const t = editor.state.t
   return !!it && t >= it.start && t < it.start + it.duration
 })
 function onHover(e: PointerEvent) {
-  if (!drag.value) hoverText.value = !editor.state.playing && !!textAt(e)
+  if (drag.value) return
+  hoverText.value = !editor.state.playing && !!textAt(e)
+  hoverLayer.value = !editor.state.playing && !!layerUnder(e)
 }
 
 function onDown(e: PointerEvent) {
@@ -183,14 +283,16 @@ function onDown(e: PointerEvent) {
   const y0 = e.clientY
   const text = editor.state.playing ? null : textAt(e)
   const again = !!text && (text.id === selectedText.value?.id || editor.state.picked.includes(text.id))
-  const pic = !text && inSelected.value ? movable.value : null
+  const layer = editor.state.playing || text ? null : layerUnder(e)
+  const pic = !text && !layer && inSelected.value ? movable.value : null
   let moved = false
   el.setPointerCapture?.(e.pointerId)
   const move = (ev: PointerEvent) => {
     const dx = ev.clientX - x0
     const dy = ev.clientY - y0
     if (!moved && Math.hypot(dx, dy) < 4) return
-    if (!moved && !text && !pic) return
+    if (!moved && !text && !layer && !pic) return
+    if (!moved && layer && layer.item.id !== selected.value?.id) editor.select(layer.item.id)
     if (!moved && text && !again) editor.select(text.id)
     moved = true
     drag.value = true
@@ -198,6 +300,8 @@ function onDown(e: PointerEvent) {
       textShift.x = (dx * scale) / d.width
       textShift.y = (dy * scale) / d.height
       editor.player.value?.setTextShift(text.id, [textShift.x, textShift.y])
+    } else if (layer) {
+      showLayer(layer.item.id, movedLayer(layer.rect, dx * scale, dy * scale))
     } else if (pic) {
       editor.player.value?.setDragBox(pic.item.id, movedBox(pic, dx * scale, dy * scale))
     }
@@ -209,7 +313,8 @@ function onDown(e: PointerEvent) {
     drag.value = false
     if (!moved) {
       if (ev.type !== 'pointerup') return
-      if (!text) editor.togglePlayback()
+      if (!text && layer && layer.item.id !== selected.value?.id) editor.select(layer.item.id)
+      else if (!text) editor.togglePlayback()
       else if (again && text.id === selectedText.value?.id) editor.state.typing = text.id
       else editor.select(text.id)
       return
@@ -231,6 +336,8 @@ function onDown(e: PointerEvent) {
         editor.player.value?.setTextShift(text.id, null)
         stop()
       })
+    } else if (layer) {
+      placeLayer(layer.item.id, movedLayer(layer.rect, dx, dy))
     } else if (pic) {
       const box = movedBox(pic, dx, dy)
       const frame = { ...(pic.item.ov?.frame || {}) }
@@ -246,6 +353,12 @@ function onDown(e: PointerEvent) {
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', up)
   el.addEventListener('pointercancel', up)
+}
+
+/** A picture on top moved by (dx, dy), with some of it left in the frame. */
+function movedLayer(rect: Rect, dx: number, dy: number): Rect {
+  const d = doc.value!
+  return { ...rect, x: clamp(rect.x + dx, -rect.w * 0.8, d.width - rect.w * 0.2), y: clamp(rect.y + dy, -rect.h * 0.8, d.height - rect.h * 0.2) }
 }
 
 /** The picture's box moved by (dx, dy) output pixels, kept covering its area. */

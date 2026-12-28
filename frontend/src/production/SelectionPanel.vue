@@ -99,8 +99,24 @@
           <div v-else-if="noRoom" class="text-xs text-content-tertiary" data-testid="production-shortened">The shots around it are too short for a {{ noRoom }}.</div>
         </div>
 
+        <!-- Where a picture on top is, and when -->
+        <div v-if="shows('picture') && !many && layer" class="space-y-1" data-testid="production-layer">
+          <div :class="HEAD">
+            <span>Place</span>
+            <ResetButton :shown="hasChange('position') && !layer.added" what="Place" @reset="undo('position')" />
+          </div>
+          <div class="grid grid-cols-3 gap-1.5" role="group" aria-label="Place">
+            <button v-for="c in PLACES" :key="c.value" type="button" :class="[CHOICE, 'bg-overlay-subtle text-content-secondary hover:text-content']" @click="setPlace(c.value)">{{ c.label }}</button>
+          </div>
+          <InspectorRow v-if="layerWidth != null" label="Size" ratio :value="layerWidth" :min="3" :max="200" :step="1" :format="formatPercent" @update="setLayerWidth" />
+          <InspectorRow label="Opacity" :value="Math.round((layer.opacity ?? 1) * 100)" :min="0" :max="100" :step="1" :format="formatPercent" :changed="hasChange('opacity')" @update="setKey('opacity', round2($event / 100))" @reset="undo('opacity')" />
+          <InspectorRow v-if="layer.added" label="Shown over">
+            <SegmentedControl :model-value="layerShots > 1 ? 'all' : 'one'" :options="SPANS" aria-label="Shown over" @update:model-value="editor.layerThrough(layer!.id, $event === 'all')" />
+          </InspectorRow>
+        </div>
+
         <!-- Picture -->
-        <div v-if="shows('picture') && isPicture" data-testid="production-picture">
+        <div v-if="shows('picture') && isPicture && !layer" data-testid="production-picture">
           <div :class="HEAD">
             <span>Picture</span>
             <ResetButton :shown="hasChange('framing')" what="Framing" @reset="undo('framing')" />
@@ -177,11 +193,11 @@ import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import type { Adjust, Edits, Framing, Move, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
+  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, layerRect, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
-import { repeatsToEnd, unlikeTexts } from './adding'
+import { cornerPlace, repeatsToEnd, unlikeTexts } from './adding'
 import { useEditor } from './useProductionEditor'
 
 const props = defineProps<{
@@ -218,6 +234,19 @@ const ADJUSTMENTS = [
   { key: 'saturation', label: 'Saturation' },
   { key: 'warmth', label: 'Warmth' },
 ] as const
+const PLACES = [
+  { value: 'top-left', label: 'Top left' },
+  { value: 'top-right', label: 'Top right' },
+  { value: 'full', label: 'Whole frame' },
+  { value: 'bottom-left', label: 'Bottom left' },
+  { value: 'bottom-right', label: 'Bottom right' },
+  { value: 'center', label: 'Center' },
+] as const
+const SPANS = [
+  { value: 'one', label: 'This shot' },
+  { value: 'all', label: 'Whole video' },
+]
+const formatPercent = (v: number) => `${Math.round(v)}%`
 const CHOICE = 'h-7 truncate rounded-md px-2 text-xs transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-11'
 const FRAMINGS = [
   { value: 'fill', label: 'Fill' },
@@ -389,6 +418,24 @@ function setMove(change: Partial<Move>) {
   }, { group: 'amount' in change ? 'move' : undefined, fits: i => i.track === 'V1' && isPictureItem(i) })
 }
 
+const layer = computed(() => (isLayer(it.value) ? it.value : null))
+const layerShots = computed(() => layer.value?.over?.length || 0)
+/** Its width in the frame; none while it fills all of it. */
+const layerWidth = computed(() => {
+  const i = layer.value
+  const place = i?.ov?.place
+  const r = i && layerRect(i)
+  return r && state.timeline && !(place && 'full' in place) ? round2((r.w / state.timeline.width) * 100) : null
+})
+function setPlace(where: typeof PLACES[number]['value']) {
+  if (layer.value && state.timeline) setKey('place', where === 'full' ? { full: true } : cornerPlace(state.timeline, layer.value, where))
+}
+function setLayerWidth(percent: number) {
+  const r = layer.value && layerRect(layer.value)
+  const d = state.timeline
+  if (r && d) setKey('place', { x: round4((r.x + r.w / 2) / d.width), y: round4((r.y + r.h / 2) / d.height), w: round4(percent / 100) })
+}
+const round4 = (v: number) => Math.round(v * 1e4) / 1e4
 const isPictureItem = (i: TimelineItem): i is VisualItem => i.kind === 'clip' || i.kind === 'still'
 const adjust = computed<Adjust>(() => (it.value as VisualItem | null)?.adjust || {})
 /** Nothing left to adjust is as good as untouched, unless the program adjusts it. */

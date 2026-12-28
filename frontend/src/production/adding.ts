@@ -2,9 +2,9 @@
 // over one, a sound at a time, a copy of a shot, and the cut that makes two
 // shots of one. Each is a hand edit like the others: plain data over the
 // program, so it can be undone, moved, trimmed and saved the same way.
-import { setAdded, setOverride } from './edits.ts'
-import { MIN_LENGTH, frameFloor, isBed, isSpoken, itemLabel, rowsOf } from './timeline.ts'
-import type { AddedItem, AudioItem, CardItem, Edits, Override, Rect, SoundPlace, TextItem, Timeline, TimelineItem, VisualItem } from './types'
+import { setAdded, setOverride, undoOverride } from './edits.ts'
+import { MIN_LENGTH, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
+import type { AddedItem, AudioItem, CardItem, Edits, Override, Place, Rect, SoundPlace, TextItem, Timeline, TimelineItem, VisualItem } from './types'
 
 /** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
 export function splitSoundTime(doc: Timeline | null | undefined, item: AudioItem, t: number): number | null {
@@ -245,6 +245,36 @@ export function addClips(mediaIds: readonly number[], after: string | null): { i
     ), e),
   }
 }
+
+/** A picture or clip on top of a shot, in the upper right corner. */
+export function addLayer(mediaId: number, over: string): { id: string; change: Change } {
+  const id = newId('top')
+  return {
+    id,
+    change: e => withItem(setAdded(e, 'clips', id, [mediaId]), id, { kind: 'layer', slot: id, over, label: 'Picture on top' }, { place: { x: 0.79, y: 0.2, w: 0.34 } }),
+  }
+}
+
+/** A picture on top put in by hand, shown over the whole video or over one shot only. */
+export function layerThrough(item: VisualItem, through: boolean, shot: string | null): Change {
+  const spec: AddedItem = { kind: 'layer', slot: item.slot, label: itemLabel(item), ...(through ? { through: true } : { over: shot || item.over?.[0] }) }
+  return e => undoOverride(setAdded(e, 'added', item.id, spec), item.id, ['from_delta', 'to_delta'])
+}
+
+export const CORNERS = ['top-left', 'top-right', 'center', 'bottom-left', 'bottom-right'] as const
+/** The place that puts a picture on top into a corner, a little off the edges, or in the middle. */
+export function cornerPlace(doc: Timeline, item: VisualItem, where: typeof CORNERS[number]): Place {
+  const r = layerRect(item) || { x: 0, y: 0, w: doc.width, h: doc.height }
+  // Coming from the whole frame it gets small again.
+  const full = r.w >= doc.width * 0.98 && r.h >= doc.height * 0.98
+  const w = full ? doc.width * 0.34 : r.w
+  const h = w * (full && item.media_width && item.media_height ? item.media_height / item.media_width : r.h / r.w)
+  const off = 0.04 * Math.min(doc.width, doc.height)
+  const x = where === 'center' ? 0.5 : where.endsWith('left') ? (off + w / 2) / doc.width : 1 - (off + w / 2) / doc.width
+  const y = where === 'center' ? 0.5 : where.startsWith('top') ? (off + h / 2) / doc.height : 1 - (off + h / 2) / doc.height
+  return { x: round4(x), y: round4(y), w: round4(w / doc.width) }
+}
+const round4 = (v: number) => Math.round(v * 1e4) / 1e4
 
 /** Size of each kind of words before it is changed, as a fraction of the frame height. */
 const TEXT_SIZE: Record<string, number> = { title: 0.085, caption: 0.052, label: 0.036 }

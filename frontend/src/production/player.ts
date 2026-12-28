@@ -10,7 +10,7 @@
 // timeline time falls to its frame, and each clip shows the source frame on
 // screen at its source time, sought in the middle of that frame.
 import type { AudioItem, CardItem, Rect, TextItem, Timeline, TimelineItem, VisualItem } from './types'
-import { adjustFilter, clamp, dbToGain, frameFloor, gainAt, gainPoints, movedView, rowsOf, seekTarget, sourceTime, takeFps, transitionOf } from './timeline'
+import { adjustFilter, clamp, dbToGain, frameFloor, gainAt, gainPoints, layerRect, movedView, rowsOf, seekTarget, sourceTime, takeFps, transitionOf } from './timeline'
 
 export interface PlayerSources {
   /** The take's original file (Range-capable). */
@@ -402,9 +402,12 @@ export class Player {
         const W = doc.width
         const H = doc.height
         // The picture fills its box exactly; the area it was fitted to clips it.
-        const a = it.area || { x: 0, y: 0, w: W, h: H }
-        // While it is dragged, the whole picture is placed and the area crops it.
-        const b = dragBox || it.box || a
+        const rect = p.main ? null : layerRect(it)
+        // While it is dragged, the whole picture is placed and the area crops it; a picture on top moves with its area.
+        const a = (dragBox && rect ? dragBox : it.area) || { x: 0, y: 0, w: W, h: H }
+        const k = dragBox && rect ? dragBox.w / rect.w : 1
+        const whole = it.picture || it.box || a
+        const b = dragBox && rect ? { x: dragBox.x + (whole.x - rect.x) * k, y: dragBox.y + (whole.y - rect.y) * k, w: whole.w * k, h: whole.h * k } : dragBox || it.box || a
         const c = (dragBox ? it.source_crop : it.crop) || FULL
         Object.assign(L.area!.style, { left: pct(a.x / W), top: pct(a.y / H), width: pct(a.w / W), height: pct(a.h / H) })
         Object.assign(L.box!.style, { left: pct((b.x - a.x) / a.w), top: pct((b.y - a.y) / a.h), width: pct(b.w / a.w), height: pct(b.h / a.h) })
