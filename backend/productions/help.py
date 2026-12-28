@@ -241,8 +241,11 @@ Above the main track
       LiberationSerif-Bold, LiberationMono-Bold, Bangers-Regular (comic),
       PatrickHand-Regular (handwritten), Jua-Regular (round). Pick what suits
       the video, and keep all captions of one video alike and off the faces.
-      Long words wrap by themselves and the sizes suit the frame: leave size and
-      position out until frames show a reason.
+      Words wrap by themselves and the sizes suit the frame: leave size and
+      position out until frames show a reason. check says how many lines each
+      text takes; never measure letters yourself. For fewer lines use fewer
+      words or a smaller size= (pixels), the same for all of a kind; for one
+      height give them all the same position=.
       Text over items fades in and out with their dissolves and dips;
       fade=seconds sets its fade in and out instead.
 

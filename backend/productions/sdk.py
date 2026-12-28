@@ -124,6 +124,8 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
             extras.append(f"{item['transition']} in")
         if item.get("text"):
             extras.append(repr(item["text"]))
+        if item.get("lines", 1) > 1:
+            extras.append(f"{item['lines']} lines")
         if item.get("sound"):
             extras.append(item["sound"])
         if item.get("added"):
@@ -228,6 +230,19 @@ def add_sound(summary: dict[str, Any], timeline: dict[str, Any], measured: dict[
                 f"The shots' own sound jumps in level: {quiet[0]} at {quiet[1]:.0f} LUFS, {loud[0]} at {loud[1]:.0f}. "
                 "Bring them closer with volume_db, unless it is meant."
             )
+
+
+def add_lines(summary: dict[str, Any], timeline: dict[str, Any]) -> None:
+    """Put into a summary on how many lines each text comes out."""
+    from productions import text
+
+    items = {i["id"]: i for t in timeline.get("tracks") or [] for i in t.get("items") or [] if i.get("kind") == "text"}
+    for row in summary.get("items") or []:
+        item = items.get(row.get("id"))
+        if item:
+            box = text.layout_box(item, int(timeline["width"]), int(timeline["height"]))
+            size = text._font_size(item, int(timeline["height"]))
+            row["lines"] = max(1, round(box["h"] / (size * text.LINE_HEIGHT)))
 
 
 class VideoCheck(MediaRecord):
@@ -574,6 +589,10 @@ class StimmaVideoAPI:
     async def _heard_summary(self, timeline: dict[str, Any], fresh: dict[str, list[str]] | None = None) -> dict[str, Any]:
         """The summary with how each part sounds, and the new takes nothing plays; measuring never stops a check or a save."""
         summary = self._summary(timeline)
+        try:
+            await asyncio.to_thread(add_lines, summary, timeline)
+        except Exception:  # a count of lines is a help, never a reason to stop
+            pass
         chosen = {name: (info or {}).get("chosen") for name, info in (summary.get("slots") or {}).items()}
         waiting = {name: ids for name, ids in (fresh or {}).items() if ids and chosen.get(name) not in ids}
         if waiting:

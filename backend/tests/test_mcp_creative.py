@@ -260,7 +260,7 @@ async def test_video_setting_and_clip_assembly_are_independent(mcp_http, tmp_pat
 
 def unheard(timeline):
     """A rendered timeline also says how it sounds; a check does not."""
-    sound = ("sound", "levels")
+    sound = ("sound", "levels", "lines")
     plain = {k: v for k, v in timeline.items() if k not in sound}
     return {**plain, "items": [{k: v for k, v in item.items() if k not in sound} for item in plain["items"]]}
 

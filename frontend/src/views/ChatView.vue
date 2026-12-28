@@ -2245,6 +2245,7 @@ function expandToFull(intent = null) {
   router.push({ name: 'chat', params: { id: chatId.value } })
 }
 // Opened full size from the dock at an artifact: show it.
+let transcriptLoaded = false
 function applyStageIntent() {
   if (props.docked || props.agentPanel || chatId.value == null) return
   const intent = takeStageIntent(chatId.value)
@@ -7402,6 +7403,8 @@ onMounted(() => {
     checkPendingMedia()
     checkInitialMessage()
     checkDockInitialMessage()
+    // Only now: loading the transcript opens its newest artifact, which must not win over the one asked for.
+    transcriptLoaded = true
     applyStageIntent()
   })
   // Intercept link clicks in chat messages to open in system browser
@@ -7425,7 +7428,8 @@ onActivated(async () => {
   await nextTick()
   checkPendingMedia()
   checkInitialMessage()
-  applyStageIntent()
+  // The first activation comes with the mount, before there is a transcript.
+  if (transcriptLoaded) applyStageIntent()
 })
 
 // Handle KeepAlive deactivation (component going into cache)
