@@ -863,7 +863,9 @@ function coverTransform(item) {
 }
 // A video somebody made and named wears its name too: its versions and variants look alike.
 function hasPackageLabel(item) { return ['package', 'element', 'video'].includes(getMediaType(item)) && !!itemTitle(item) }
-function packageAge(item) { return formatRelativeTime(getMediaType(item) === 'element' ? (item.modified_date || item.created_date) : (item.asset_created_at || item.created_date)) }
+function packageAge(item) { return formatRelativeTime(getMediaType(item) === 'element' ? (item.modified_date || item.created_date) : (asUtc(item.asset_created_at) || item.created_date)) }
+/** The server's clock is UTC, whether or not it says so. */
+function asUtc(date) { return date && !/(Z|[+-]\d\d:?\d\d)$/i.test(date) ? `${date}Z` : date }
 
 function itemTitle(item) {
   return item?.asset_title || item?.title || ''

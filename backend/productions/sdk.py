@@ -542,12 +542,15 @@ class StimmaVideoAPI:
                 file = item.original_filename or ""
                 lines.append(f"media {item.id}{f' ({file})' if file and not file.startswith('gen_job_') else ''}: " + ", ".join(said))
                 if times:
-                    rows.append((f"media {item.id}", strip, times))
+                    rows.append((f"media {item.id}" + (f" {Path(file).stem[:24]}" if file and not file.startswith("gen_job_") else ""), strip, times))
             data = await asyncio.to_thread(_look_sheet, rows) if rows else None
         if data:
             out = _workspace_root(self._sdk) / f"look_{uuid.uuid4().hex[:6]}.jpg"
             await asyncio.to_thread(out.write_bytes, data)
             lines.append(f"Frames of each, in rows: view_image {_rel(self._sdk, out)!r}")
+            if len(rows) > 3:
+                lines.append("Then write down in a few words what each one shows and its best moment: that is enough to cut from, "
+                             "and the picture goes out of view later.")
         return "\n".join(lines)
 
     async def tighten(self, voice: Any) -> str:

@@ -33,8 +33,8 @@ Making a plan takes a minute, not ten:
     words (30 s: some 55 words in all).
   - Clips: ask for each clip a second longer than what is said over it takes
     (words / 2.5 + 1), so nothing has to be stretched.
-  - Music comes from the music and sound tool: describe an instrumental, 20 to
-    30 seconds. p.music repeats it, so one is enough.
+  - Music comes from the music and sound effects tool, whatever its name says:
+    describe an instrumental, 20 to 30 seconds. p.music repeats it, so one is enough.
   - Prompts, voice and captions: write them once and go. Everything can be
     remade later, one piece at a time.
 
@@ -207,7 +207,9 @@ The main track (one item after another)
       level= is how loud its own sound should be (see Sound).
       dur retimes that part to exactly this length (default: its own length).
       hold=True shows the frame at src[0] for dur. A still needs dur.
-      crop is a rect in fractions of the source frame (default FULL). box is
+      crop={"x": 0.1, "y": 0.0, "w": 0.8, "h": 0.6} is a part of the source
+      frame in fractions (default FULL); rarely needed, as a clip of another
+      shape is cut to fill by itself, around the faces in it. box is
       the area for the picture in output pixels (default: the whole frame).
       The picture always keeps its shape: fit="fill" covers the area and cuts
       off what falls outside it, fit="fit" fits it inside the area.
