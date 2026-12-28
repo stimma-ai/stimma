@@ -1631,3 +1631,10 @@ async def test_tools_run_prompt_handling_applies_to_each_item_and_reports_choice
     output = result["result"]["items"][0]["output"]
     assert output["choices"] == {"outfit": "a nun's habit"} and output["draw_seed"] == 81723
     assert output["sent_prompt"] == "a nun in a cloister"
+
+    # Takeover changes state after the request payload has been retired.
+    from mcp_server import jobs
+    await jobs.takeover("default", int(access.resolve(caller, result["chat_ref"], "chat")))
+    taken = await wait_job(mcp_http, result)
+    assert taken["state"] == "control_changed"
+    assert taken["progress"]["total"] == taken["progress"]["completed"] == 2

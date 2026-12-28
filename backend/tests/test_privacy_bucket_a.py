@@ -570,13 +570,16 @@ class TestA6AndA8DatabaseScrubbing:
             "input_media_ids": [12, 23], "input_images": ["prepared.png", "kept.png"],
             "_original_input_paths": ["old.png", "kept.png"],
             "_input_crops": [{"x": 8}, {"x": 12}],
-            "keyframes": [{"media": "media:12", "at": 1}, {"media": 23, "at": 12}],
+            "keyframes": [{"media": "media:12"}, {"media": "external.png"}, {"media": "old.png"},
+                          {"media": "prepared.png"}, {"media": 23, "at": 12}],
+            "keyframes_media_ids": [12, None, None, 12, 23],
             "seed": 12, "loras": [{"id": 12}],
         }
         assert scrub_media_parameters(params, {12}, {"old.png"})
         assert params["input_images"] == params["_original_input_paths"] == ["kept.png"]
         assert params["input_media_ids"] == [23] and params["_input_crops"] == [{"x": 12}]
-        assert params["keyframes"] == [{"media": 23, "at": 12}]
+        assert params["keyframes"] == [{"media": "external.png"}, {"media": 23, "at": 12}]
+        assert params["keyframes_media_ids"] == [None, 23]
         assert params["seed"] == 12 and params["loras"] == [{"id": 12}]
         assert not scrub_media_parameters(params, {12}, {"old.png"})
 

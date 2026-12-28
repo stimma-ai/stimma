@@ -2699,7 +2699,15 @@ async def _batch_scrub_references(session, media_ids: list[int]) -> None:
         if path
     }
 
-    # Tombstone lineage data FIRST — before we sever the MediaLineage links
+    # A file can have been used as an external input before it was imported.
+    # Compare the stored locators directly so both sides use portable paths.
+    await session.execute(
+        update(MediaLineage).where(
+            MediaLineage.source_media_id.is_(None),
+            MediaLineage.source_file_path.in_(select(MediaItem.file_path).where(MediaItem.id.in_(media_ids))),
+        ).values(source_file_path=None)
+    )
+    # The descendant walk includes those newly severed edges.
     await _tombstone_descendant_lineage(session, media_ids, deleted_paths)
 
     # Now sever the links
@@ -3123,24 +3131,28 @@ async def _scrub_chat_item_references(session, media_ids: list[int], deleted_pat
                 continue
             if (field == "tool_result" and isinstance(parsed, dict) and parsed.get("__view_image__")
                     and any(isinstance(parsed.get(k), str) and parsed[k] in snapshots for k in ("path", "source_path"))):
-                item.tool_result = json.dumps({"deleted": True})
-                if item.tool_call_id:
-                    from agent_runtime.ledger import Receipt
-                    from database import RuntimeJob
+                parsed = {"deleted": True}
+            elif not _tombstone_media_refs(parsed, deleted_set):
+                continue
+            setattr(item, field, json.dumps(parsed))
+            if field != "tool_result" or not item.tool_call_id:
+                continue
 
-                    for job in await session.scalars(select(RuntimeJob).where(
-                        RuntimeJob.chat_id == item.chat_id,
-                        RuntimeJob.tool_name == "view_image",
-                        RuntimeJob.tool_use_id.in_([item.tool_call_id, f"{item.tool_call_id}:approved"]),
-                        RuntimeJob.receipt.is_not(None),
-                    )):
-                        old = Receipt.from_json(job.receipt)
-                        unavailable = Receipt.text("Image no longer available.", is_error=True)
-                        unavailable.delivered = bool(old and old.delivered)
-                        job.receipt = unavailable.to_json()
-                        job.args_json = "{}"
-            elif _tombstone_media_refs(parsed, deleted_set):
-                setattr(item, field, json.dumps(parsed))
+            # An approved call still uses the original call ID in chat. Its
+            # separate replay receipt can contain paths or even inline pixels.
+            from agent_runtime.ledger import Receipt
+            from database import RuntimeJob
+
+            for job in await session.scalars(select(RuntimeJob).where(
+                RuntimeJob.chat_id == item.chat_id,
+                RuntimeJob.tool_use_id.in_([item.tool_call_id, f"{item.tool_call_id}:approved"]),
+                RuntimeJob.receipt.is_not(None),
+            )):
+                old = Receipt.from_json(job.receipt)
+                unavailable = Receipt.text("Media no longer available.", is_error=True)
+                unavailable.delivered = bool(old and old.delivered)
+                job.receipt = unavailable.to_json()
+                job.args_json = "{}"
 
 
 async def _tombstone_descendant_lineage(session, deleted_media_ids: list[int], paths: set[str]) -> None:

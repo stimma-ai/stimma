@@ -1688,16 +1688,26 @@ async def test_source_deleted_while_running_cannot_return_in_output_history(
         await session.commit()
     lineage = await generation_queue._resolve_lineage(params, "image-to-image", "default")
     assert "removed-source" in str(lineage)
-    async with generation_db_session() as session:
-        await _batch_scrub_references(session, [source.id])
-        await session.delete(await session.get(MediaItem, source.id))
-        await session.commit()
+    # A video probe can take time after the job was read, before the insert
+    # takes the write lock. Let permanent delete win in that window.
+    insert = generation_queue._insert_generated_file
+
+    async def delete_before_insert(*args, **kwargs):
+        async with generation_db_session() as session:
+            await _batch_scrub_references(session, [source.id])
+            await session.delete(await session.get(MediaItem, source.id))
+            await session.commit()
+        return await insert(*args, **kwargs)
+
+    monkeypatch.setattr(generation_queue, "_insert_generated_file", delete_before_insert)
     monkeypatch.setattr(generation_queue, "_update_grid_with_media_id", AsyncMock())
     await generation_queue._finalize_job(job, "default", result, str(path), params, "image-to-image", lineage,
                                          result, SimpleNamespace(provider_id="test"), datetime.utcnow())
     async with generation_db_session() as session:
         saved = await session.get(GenerationJob, job.id)
         assert saved.status == "completed"
+        assert json.loads(saved.parameters)["input_images"] == []
+        assert json.loads(saved.parameters)["inspired_by_media_id"] is None
         media = await session.get(MediaItem, saved.result_media_id)
         assert "removed-source" not in media.generation_metadata
         meta = json.loads(media.generation_metadata)

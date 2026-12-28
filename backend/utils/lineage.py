@@ -152,6 +152,8 @@ def scrub_media_parameters(obj, deleted: Collection[int], paths: set[str]) -> bo
             mid = value.get("media_id") or value.get("mediaId")
             if mid is None and media_field:
                 mid = value.get("media", value.get("id"))
+            if media_field and isinstance(value.get("media"), str) and value["media"] in paths:
+                return True
             path = value.get("path") or value.get("file_path") or value.get("source_path")
             return coerce_media_ref(mid) in deleted or (isinstance(path, str) and path in paths)
         return (isinstance(value, str) and value in paths) or (media_field and coerce_media_ref(value) in deleted)
@@ -163,6 +165,7 @@ def scrub_media_parameters(obj, deleted: Collection[int], paths: set[str]) -> bo
     for field, ids, companions in (
         ("input_images", "input_media_ids", IMAGE_PREPARATION_KEYS),
         ("input_videos", "input_video_media_ids", ()),
+        ("keyframes", "keyframes_media_ids", ()),
     ):
         values = obj.get(field)
         if not isinstance(values, list) or not values:
@@ -230,7 +233,10 @@ def scrub_lineage(meta: dict, deleted: dict[int, dict], paths: set[str]) -> bool
         inputs = step.get("source_inputs")
         if isinstance(inputs, list):
             for i, inp in enumerate(inputs):
-                if isinstance(inp, dict) and coerce_media_ref(inp.get("media_id")) in deleted:
+                if not isinstance(inp, dict):
+                    continue
+                path = inp.get("file_path")
+                if coerce_media_ref(inp.get("media_id")) in deleted or (isinstance(path, str) and path in paths):
                     inputs[i] = {"deleted": True, "role": inp.get("role")}
                     changed = True
         inspired = step.get("inspired_by")

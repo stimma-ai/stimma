@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.logging import get_logger
@@ -151,12 +151,12 @@ class Ledger:
     @staticmethod
     async def mark_delivered(session: AsyncSession, job_id: int) -> None:
         from database import RuntimeJob
-        job = await session.get(RuntimeJob, job_id)
-        receipt = Receipt.from_json(job.receipt) if job else None
-        if receipt is not None and not receipt.delivered:
-            receipt.delivered = True
-            job.receipt = receipt.to_json()
-            await session.commit()
+        # The harness can acknowledge a cached result after permanent delete
+        # scrubbed its content. Change only the delivery bit on the current row.
+        await session.execute(update(RuntimeJob).where(
+            RuntimeJob.id == job_id, func.json_valid(RuntimeJob.receipt),
+        ).values(receipt=func.json_set(RuntimeJob.receipt, "$.delivered", func.json("true"))))
+        await session.commit()
 
     # -- running ------------------------------------------------------------
 

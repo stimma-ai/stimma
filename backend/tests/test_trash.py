@@ -1071,6 +1071,34 @@ class TestTrashWebSocketEvents:
 class TestLineageTombstoning:
     """Tests for lineage tombstoning during permanent delete."""
 
+    async def test_permanent_delete_scrubs_path_only_lineage(self, client, db_session, tmp_path):
+        async with db_session() as session:
+            source = await create_trashable_media(session, file_path=tmp_path / "source.png")
+            ref = {"file_path": source.file_path, "role": "input_image"}
+            other = {"file_path": source.file_path + ".copy", "role": "input_image"}
+            child = await create_media_item(session, file_path=tmp_path / "edit.png",
+                generation_metadata=json.dumps({
+                    "source_inputs": [ref, other],
+                    "lineage_trace": [{"source_inputs": [ref]}],
+                }))
+            for i, entry in enumerate((ref, other)):
+                session.add(MediaLineage(media_id=child.id, source_file_path=entry["file_path"],
+                                         source_order=i, task_type="image-to-image"))
+            await session.commit()
+
+        await client.delete(f"/api/media/{source.id}")
+        response = await client.delete(f"/api/trash/{source.id}")
+        op = await wait_for_delete_operation(client, response.json()["operation"]["id"])
+        assert op["status"] == "completed"
+        async with db_session() as session:
+            paths = await session.scalars(select(MediaLineage.source_file_path).where(
+                MediaLineage.media_id == child.id).order_by(MediaLineage.source_order))
+            assert list(paths) == [None, other["file_path"]]
+            meta = json.loads((await session.get(MediaItem, child.id)).generation_metadata)
+            deleted = {"deleted": True, "role": "input_image"}
+            assert meta["source_inputs"] == [deleted, other]
+            assert meta["lineage_trace"][0]["source_inputs"] == [deleted]
+
     @pytest.mark.parametrize("delete_middle_first", [False, True])
     async def test_legacy_snapshots_survive_severed_edges_only_as_tombstones(
         self, client: AsyncClient, db_session, tmp_path, delete_middle_first
@@ -1393,6 +1421,44 @@ class TestLineageTombstoning:
             assert Receipt.from_json(saved.receipt).is_error
             assert json.loads((await session.get(ChatItem, result.id)).tool_result) == {"deleted": True}
             assert (await session.get(ChatItem, other.id)).tool_result == other.tool_result
+
+    async def test_permanent_delete_scrubs_tool_receipts(self, client, db_session, tmp_path):
+        from agent_runtime.ledger import Ledger, Receipt
+
+        async with db_session() as session:
+            source = await create_trashable_media(session, file_path=tmp_path / "output.png")
+            chat = Chat(name="tools")
+            session.add(chat)
+            await session.flush()
+            payload = {"media_id": source.id, "path": "workspace/output.png"}
+            session.add(ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id="generate",
+                                 tool_result=json.dumps({"output": payload})))
+            job = Ledger.new_row(chat.id, 1, "generate:approved", "call_tool", payload, state="done")
+            job.receipt = Receipt.text(json.dumps(payload)).to_json()
+            other = Ledger.new_row(chat.id, 1, "other", "call_tool", {}, state="done")
+            other.receipt = Receipt.text("kept").to_json()
+            session.add_all([job, other])
+            await session.commit()
+
+        await client.delete(f"/api/media/{source.id}")
+        response = await client.delete(f"/api/trash/{source.id}")
+        op = await wait_for_delete_operation(client, response.json()["operation"]["id"])
+        assert op["status"] == "completed"
+        async with db_session() as session:
+            saved = await Ledger.find(session, chat.id, job.tool_use_id)
+            assert saved.args_hash == job.args_hash and saved.args_json == "{}"
+            replay = Receipt.from_json(saved.receipt)
+            assert replay.is_error and not replay.delivered
+            assert "media_id" not in saved.receipt and "output.png" not in saved.receipt
+            assert (await Ledger.find(session, chat.id, "other")).receipt == other.receipt
+        async with db_session() as session:
+            # The harness may acknowledge a result it read before the delete.
+            session.add(job)
+            await Ledger.mark_delivered(session, job.id)
+            await session.refresh(job)
+            delivered = Receipt.from_json(job.receipt)
+            assert delivered.delivered and delivered.is_error
+            assert "output.png" not in job.receipt
 
     async def test_bulk_delete_tombstones_all(self, client: AsyncClient, db_session, tmp_path):
         """Bulk deleting multiple parents should tombstone all in one pass."""

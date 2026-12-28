@@ -82,11 +82,12 @@ def envelope(caller, job):
     progress = {}
     if job.operation == "tools_run":
         items = (result or {}).get("items", [])
-        if job.state == "succeeded":
-            total = len(items)
-        else:
-            args = json.loads(job.input_json)
+        args = json.loads(job.input_json)
+        if args:
             total = len(args.get("batch") or [args.get("parameters", {})]) + len(args.get("chain", []))
+        else:
+            # A desktop takeover changes state even after inputs were retired.
+            total = len(items)
         progress = {"progress": {"total": total, "completed": sum(i.get("state") == "succeeded" for i in items), "failed": sum(i.get("state") == "failed" for i in items), "interrupted": sum(i.get("state") == "interrupted" for i in items), "remaining": max(0, total - len(items)), "active_index": (result or {}).get("active_index") if job.state in ("running", "input_required") else None}}
     return {
         **progress,
@@ -94,7 +95,7 @@ def envelope(caller, job):
         "state": job.state,
         "controller_version": job.controller_version,
         "chat_ref": access.ref(caller, "chat", job.chat_id) if job.chat_id else None,
-        "result": json.loads(job.result_json) if job.result_json else None,
+        "result": result,
     }
 
 

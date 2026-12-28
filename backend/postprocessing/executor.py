@@ -17,12 +17,13 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from core.logging import get_logger
 from core.profile_context import set_current_profile
-from database import MediaItem, PostProcessingChainRun
+from database import GenerationJob, MediaItem, PostProcessingChainRun
 from database_registry import get_database_registry
+from utils.lineage import decode_metadata, existing_media_ids
 
 log = get_logger(__name__)
 
@@ -79,7 +80,6 @@ def _step_type(step: Dict[str, Any]) -> str:
 
 
 async def _load_base_job(db, job_id: int):
-    from database import GenerationJob
     try:
         async with db.async_session_maker() as session:
             result = await session.execute(
@@ -112,31 +112,6 @@ async def _generation_time_seconds(db, media_id: int) -> float:
         return 0.0
     params = meta.get("parameters") or {}
     return float(meta.get("generation_time") or params.get("generation_time") or 0.0)
-
-
-async def _apply_chain_total_generation_time(db, media_id: int, total_seconds: float) -> None:
-    """Overwrite the final media's recorded generation_time with the chain
-    total (base generation + every executed post-processing step) so the
-    result-tile badge reflects the whole invocation, not just the last step."""
-    async with db.async_session_maker() as session:
-        result = await session.execute(
-            select(MediaItem.generation_metadata).where(MediaItem.id == media_id)
-        )
-        row = result.first()
-        if not row or not row[0]:
-            return
-        try:
-            meta = json.loads(row[0]) if isinstance(row[0], str) else row[0]
-        except (TypeError, ValueError):
-            return
-        params = meta.setdefault("parameters", {})
-        params["generation_time"] = round(total_seconds, 2)
-        await session.execute(
-            update(MediaItem)
-            .where(MediaItem.id == media_id)
-            .values(generation_metadata=json.dumps(meta))
-        )
-        await session.commit()
 
 
 async def _settle_pipeline_for_run(
@@ -184,6 +159,11 @@ async def start_chain_for_job(
 
     db = get_database_registry().get_database(profile_id)
     async with db.async_session_maker() as session:
+        # Finalizing the base generation and starting the chain are separate
+        # commits. Never create retry data after its base has been deleted.
+        await session.execute(text("BEGIN IMMEDIATE"))
+        if not await existing_media_ids(session, [base_media_id]):
+            return None
         run = PostProcessingChainRun(
             job_id=job.id,
             base_media_id=base_media_id,
@@ -210,6 +190,8 @@ async def retry_chain_run(chain_run_id: int, profile_id: str, websocket_manager)
     media as input. Returns False if the run isn't retryable."""
     db = get_database_registry().get_database(profile_id)
     async with db.async_session_maker() as session:
+        # Read and reset the failed step without racing a deletion scrub.
+        await session.execute(text("BEGIN IMMEDIATE"))
         result = await session.execute(
             select(PostProcessingChainRun).where(
                 PostProcessingChainRun.id == chain_run_id,
@@ -224,19 +206,11 @@ async def retry_chain_run(chain_run_id: int, profile_id: str, websocket_manager)
         step_results = json.loads(run.step_results or "[]")
         if run.step_index < len(step_results):
             step_results[run.step_index] = {"status": "queued"}
-        # Conditional claim: of two concurrent retries only one spawns.
-        claimed = await session.execute(
-            update(PostProcessingChainRun)
-            .where(
-                PostProcessingChainRun.id == chain_run_id,
-                PostProcessingChainRun.status.in_(("paused", "failed")),
-                PostProcessingChainRun.deleted_at.is_(None),
-            )
-            .values(status="running", error=None, step_results=json.dumps(step_results))
-        )
+        # BEGIN IMMEDIATE also serializes concurrent Retry clicks.
+        run.status = "running"
+        run.error = None
+        run.step_results = json.dumps(step_results)
         await session.commit()
-        if not claimed.rowcount:
-            return False
 
     log.info(f"[postproc] Retrying chain run {chain_run_id} from step {run.step_index}")
     try:
@@ -276,7 +250,6 @@ async def reconcile_interrupted_runs(profile_id: str) -> int:
 
 
 async def _base_job_instance_id(session, job_id: int) -> Optional[str]:
-    from database import GenerationJob
     result = await session.execute(
         select(GenerationJob.generator_instance_id).where(GenerationJob.id == job_id)
     )
@@ -326,6 +299,7 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
             if not run:
                 log.error(f"[postproc] Chain run {run_id} not found")
                 return
+            run_created_at = run.created_at
             steps: List[Dict[str, Any]] = json.loads(run.chain)
             step_results: List[Dict[str, Any]] = json.loads(run.step_results or "[]")
             while len(step_results) < len(steps):
@@ -335,7 +309,6 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
             project_id = run.project_id
             job_id = run.job_id
             base_media_id = run.base_media_id
-            run_created_at = run.created_at
 
         from telemetry import get_telemetry_client
         exec_started = time.perf_counter()
@@ -379,12 +352,14 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
                     f"{needs} input but chain output is {current_type}; skipping"
                 )
                 step_results[idx] = {"status": "skipped_incompatible"}
-                await _save_progress(db, run_id, idx, step_results, "running", current_media_id)
+                if not await _save_progress(db, run, idx, step_results, "running", current_media_id):
+                    return
                 await _broadcast(websocket_manager, db, run_id, profile_id, job_instance_id)
                 continue
 
             step_results[idx] = {"status": "running"}
-            await _save_progress(db, run_id, idx, step_results, "running", current_media_id)
+            if not await _save_progress(db, run, idx, step_results, "running", current_media_id):
+                return
             await _broadcast(websocket_manager, db, run_id, profile_id, job_instance_id)
 
             started = time.perf_counter()
@@ -420,9 +395,8 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
                     "error": str(e),
                     "duration_ms": int((time.perf_counter() - started) * 1000),
                 }
-                await _save_progress(
-                    db, run_id, idx, step_results, "paused", current_media_id, error=str(e)
-                )
+                if not await _save_progress(db, run, idx, step_results, "paused", current_media_id, error=str(e)):
+                    return
                 await _broadcast(websocket_manager, db, run_id, profile_id, job_instance_id)
 
                 # Telemetry: categorical step failure + chain/pipeline settle.
@@ -450,7 +424,8 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
             current_media_id = out_media_id
             # Filters preserve the media type (image->image, video->video).
             current_type = current_type if step.get("kind") == "filter" else _step_output_type(step)
-            await _save_progress(db, run_id, idx, step_results, "running", current_media_id)
+            if not await _save_progress(db, run, idx, step_results, "running", current_media_id):
+                return
             await _broadcast(websocket_manager, db, run_id, profile_id, job_instance_id)
             log.info(
                 f"[postproc] Run {run_id} step {idx} ({_step_label(step)}) -> media {out_media_id} "
@@ -463,39 +438,14 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
         steps_total_ms = sum(
             sr.get("duration_ms", 0) for sr in step_results if sr.get("status") == "done"
         )
+        total = None
         if steps_total_ms:
-            base_time_s = await _generation_time_seconds(db, base_media_id)
-            await _apply_chain_total_generation_time(
-                db, current_media_id, base_time_s + steps_total_ms / 1000.0
-            )
+            total = await _generation_time_seconds(db, base_media_id) + steps_total_ms / 1000.0
+        if not await _save_progress(db, run, len(steps), step_results, "completed", current_media_id,
+                                    total_seconds=total):
+            return
 
-        # Finalize only after final-media metadata is settled. Tests and UI
-        # poll for "completed", so this status must mean the final media is
-        # ready to read.
-        async with db.async_session_maker() as session:
-            finished = await session.execute(
-                update(PostProcessingChainRun)
-                .where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
-                .values(
-                    status="completed",
-                    final_media_id=current_media_id,
-                    last_good_media_id=current_media_id,
-                    step_index=len(steps),
-                    step_results=json.dumps(step_results),
-                    updated_at=datetime.utcnow(),
-                )
-            )
-            await session.commit()
-
-            if not finished.rowcount:
-                return
-
-        # The base job IS the result-strip item: point it at the chain's final
-        # output and re-broadcast it, so its tile becomes the final image (the
-        # base and intermediates stay reachable via lineage). Do this before
-        # the chain-completed broadcast so the tile never flashes the base.
-        await _finalize_base_job(db, profile_id, job_id, current_media_id, websocket_manager)
-
+        await _broadcast_base_job(profile_id, job_id, websocket_manager)
         await _broadcast(websocket_manager, db, run_id, profile_id, job_instance_id)
         log.info(f"[postproc] Run {run_id} completed; final media {current_media_id} (base {base_media_id}, job {job_id})")
 
@@ -518,7 +468,8 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
             async with db.async_session_maker() as session:
                 await session.execute(
                     update(PostProcessingChainRun)
-                    .where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
+                    .where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None),
+                           PostProcessingChainRun.created_at == run_created_at)
                     .values(status="paused", error=str(e), updated_at=datetime.utcnow())
                 )
                 await session.commit()
@@ -534,17 +485,8 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
             pass
 
 
-async def _finalize_base_job(db, profile_id: str, job_id: int, final_media_id: int, websocket_manager) -> None:
-    from database import GenerationJob
-
+async def _broadcast_base_job(profile_id: str, job_id: int, websocket_manager) -> None:
     try:
-        async with db.async_session_maker() as session:
-            await session.execute(
-                update(GenerationJob)
-                .where(GenerationJob.id == job_id)
-                .values(result_media_id=final_media_id)
-            )
-            await session.commit()
         if websocket_manager:
             from generation_queue import get_generation_queue
             job_dict = await get_generation_queue().get_job(job_id, profile_id=profile_id)
@@ -554,32 +496,61 @@ async def _finalize_base_job(db, profile_id: str, job_id: int, final_media_id: i
                     "generator_instance_id": job_dict.get("generator_instance_id"),
                 })
     except Exception as e:
-        log.warning(f"[postproc] Failed to point job {job_id} at final media {final_media_id}: {e}")
+        log.warning(f"[postproc] Failed to broadcast completed job {job_id}: {e}")
 
 
 async def _save_progress(
     db,
-    run_id: int,
+    worker_run: PostProcessingChainRun,
     step_index: int,
     step_results: List[Dict[str, Any]],
     status: str,
     last_good_media_id: int,
     error: Optional[str] = None,
-) -> None:
+    *,
+    total_seconds: Optional[float] = None,
+) -> bool:
     async with db.async_session_maker() as session:
-        await session.execute(
-            update(PostProcessingChainRun)
-            .where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None))
-            .values(
-                step_index=step_index,
-                step_results=json.dumps(step_results),
-                status=status,
-                last_good_media_id=last_good_media_id,
-                error=error,
-                updated_at=datetime.utcnow(),
-            )
-        )
+        # The worker keeps a copy across tool calls. A delete may have
+        # scrubbed an earlier step, or claimed an output we just produced.
+        await session.execute(text("BEGIN IMMEDIATE"))
+        run = await session.get(PostProcessingChainRun, worker_run.id)
+        if (not run or run.deleted_at is not None or run.created_at != worker_run.created_at
+                or run.base_media_id != worker_run.base_media_id):
+            return False
+        previous = json.loads(run.step_results or "[]")
+        live = await existing_media_ids(session, [last_good_media_id, *(s.get("media_id") for s in step_results)])
+        saved = []
+        for i, step in enumerate(step_results):
+            mid = step.get("media_id")
+            if i < len(previous) and previous[i].get("deleted"):
+                saved.append(previous[i])
+                live.discard(mid)
+            elif mid is not None and mid not in live:
+                saved.append({"status": step.get("status"), "deleted": True})
+            else:
+                saved.append(step)
+        run.step_index = step_index
+        run.step_results = json.dumps(saved)
+        run.status = status
+        run.last_good_media_id = last_good_media_id if last_good_media_id in live else None
+        run.error = error
+        run.updated_at = datetime.utcnow()
+        if status == "completed":
+            # Publish the result tile and timing in the same write as the
+            # completion, while the final output is still known to exist.
+            run.final_media_id = run.last_good_media_id
+            if run.final_media_id is not None:
+                await session.execute(update(GenerationJob).where(GenerationJob.id == run.job_id)
+                                      .values(result_media_id=run.final_media_id))
+                if total_seconds is not None:
+                    media = await session.get(MediaItem, run.final_media_id)
+                    meta = decode_metadata(media.generation_metadata)
+                    if meta and isinstance(meta.setdefault("parameters", {}), dict):
+                        meta["parameters"]["generation_time"] = round(total_seconds, 2)
+                        media.generation_metadata = json.dumps(meta)
         await session.commit()
+        return True
 
 
 async def _broadcast(websocket_manager, db, run_id: int, profile_id: str, job_instance_id: Optional[str]) -> None:
