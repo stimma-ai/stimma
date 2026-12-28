@@ -569,7 +569,8 @@ struct StimmaWebView: UIViewRepresentable {
         /// until the app was force-quit.
         private func reloadPage() {
             guard let webView else { return }
-            webView.load(URLRequest(url: webView.url ?? webView.backForwardList.currentItem?.url ?? origin))
+            let initial = connectionScreen ? origin.appendingPathComponent("mobile.html") : origin
+            webView.load(URLRequest(url: webView.url ?? webView.backForwardList.currentItem?.url ?? initial))
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
