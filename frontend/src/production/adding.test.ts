@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, split, splitAtCuts, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
+import { addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
 import { canSlide, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
@@ -185,4 +185,12 @@ test('a new recording of a voice is played whole, whatever part of the old one w
   const voice = { ...music, base: { src_in: 0.5, src_out: 4.5 } }
   const e = replaceSound({ ...doc([clip()], [voice]), slots: { m: { kind: 'audio', chosen: 't1', takes: [{ id: 't1', media_id: 9 }] } } }, voice, 50, 2.5)(emptyEdits())
   assert.deepEqual([e.takes, e.clips, e.overrides.music], [{ m: 't2' }, { m: [50] }, { in_delta: -0.5, out_delta: -2, trim_take: 't2' }])
+})
+
+test('a new sound comes in at a level that suits it', () => {
+  const song = { ...music, id: 'song', media_duration: 30 }
+  const line = { ...music, id: 'line', media_duration: 4 }
+  assert.equal(settledGain(doc([clip()], [song]), song, -12), -8)
+  assert.equal(settledGain(doc([clip()], [song, line]), song, -12), -18)
+  assert.equal(settledGain(doc([clip()], [song, line]), line, -22), 6)
 })

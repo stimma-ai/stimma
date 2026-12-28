@@ -361,17 +361,41 @@ PART_TOOLS = (
 _TOLD = ("prompt", "duration", "extend_seconds", "width", "height", "megapixels", "generate_audio", "speaker")
 
 
+def _reach(tool_id: str | None, name: str) -> str:
+    """The range a tool takes for a parameter, " (2 to 20)", or "" when it does not say."""
+    if not tool_id:
+        return ""
+    try:
+        from providers.registry import ProviderRegistry
+
+        found = ProviderRegistry().get_tool(tool_id)
+        spec = ((found[1].parameter_schema or {}).get("properties") or {}).get(name) if found else None
+    except Exception:
+        return ""
+    spec = spec if isinstance(spec, dict) else {}
+    if spec.get("enum"):
+        return f" (one of {', '.join(str(v) for v in spec['enum'][:12])})"
+    low, high = spec.get("minimum"), spec.get("maximum")
+    return f" ({low:g} to {high:g})" if isinstance(low, (int, float)) and isinstance(high, (int, float)) else ""
+
+
 def part_tools(folder: Path) -> str:
     """The person's tools for the parts of a video, each with its arguments, read from the workspace's tool files."""
     import ast
 
+    try:
+        known = json.loads((folder.parent / ".manifest.json").read_text(encoding="utf-8")).get("tools") or {}
+    except (OSError, ValueError):
+        known = {}
     lines: list[str] = []
     for title, task in PART_TOOLS:
         rows = []
         for path in sorted((folder / task).glob("*.py"))[:12]:
             try:
                 made = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(n, ast.AsyncFunctionDef))
-                args = [a.arg if d is None else f"{a.arg}={ast.unparse(d)}"
+                tool_id = ((known.get(task.replace("-", "_")) or {}).get(made.name) or {}).get("tool_id")
+                args = [a.arg if d is None else
+                        f"{a.arg}={ast.unparse(d)}{_reach(tool_id, a.arg) if a.arg in ('duration', 'extend_seconds') else ''}"
                         for a, d in zip(made.args.kwonlyargs, made.args.kw_defaults)
                         if a.arg in _TOLD or a.arg.startswith("input_")]
                 about = [line.strip() for line in (ast.get_docstring(made) or "").splitlines() if line.strip()]

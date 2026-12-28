@@ -473,10 +473,21 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function addSound(mediaId: number) {
     const made = adding.addSound(mediaId, state.t >= (state.timeline?.duration || 0) - 0.1 ? 0 : frameFloor(state.t, state.timeline?.fps || 24))
-    // Music that the end of the video cuts off fades out there, rather than stopping dead.
-    editAndSelect(made.change, made.id, null, it => {
-      if (it.kind === 'audio' && (it.media_duration || 0) > it.src_out + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, it.duration / 3)), { group: `add:${it.id}` })
-    })
+    editAndSelect(made.change, made.id, null, it => { if (it.kind === 'audio') void settleSound(it) })
+  }
+
+  /**
+   * A sound just added comes in at a level that suits it: music low, lower still
+   * with a voice in the video, an effect plain to hear. Cut off by the end, it fades out there.
+   */
+  async function settleSound(it: AudioItem) {
+    const group = `add:${it.id}`
+    if ((it.media_duration || 0) > it.src_out + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, it.duration / 3)), { group })
+    const level = await api.fetchLoudness([it.media_id]).then(l => l[it.media_id]).catch(() => null)
+    const now = allItems(state.timeline).find(i => i.id === it.id)
+    if (level == null || now?.kind !== 'audio' || now.gain_db) return
+    const gain = adding.settledGain(state.timeline, now, level)
+    if (gain) edit(e => setOverride(e, it.id, 'gain_db', gain), { group })
   }
 
   /** Seconds the video fades to black at its end; 0 for none. */

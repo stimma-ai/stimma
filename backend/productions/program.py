@@ -593,19 +593,22 @@ class Production:
         # A whisper of room tone is not lifted all the way: that is mostly hiss.
         return _bmin(_bmax(gain_db + _bmin(level - take.lufs, 18.0), -80.0), 24.0)
 
+    def _wanted(self, id, last):
+        """Seconds of what something is to last for: a number, or a voice and a little air."""
+        if isinstance(last, Take):
+            if last.duration is None:
+                raise ProgramError(f"'{id}': last= takes seconds, a sound or a take of one")
+            return (last.heard[1] if last.heard else last.duration) + VOICE_AIR
+        if isinstance(last, Item):
+            return last.duration + VOICE_AIR
+        return _num(last, f"'{id}' last", minimum=0.05, maximum=3600.0)
+
     def _lasting(self, id, slot, src, last):
         """(src, dur, hold after): the part of a clip, its length and the held end that make it `last` seconds.
 
         A longer clip is cut; a shorter one is slowed a little, then holds its last frame.
         """
-        if isinstance(last, Take):
-            if last.duration is None:
-                raise ProgramError(f"'{id}': last= takes seconds, a sound or a take of one")
-            want = (last.heard[1] if last.heard else last.duration) + VOICE_AIR
-        elif isinstance(last, Item):
-            want = last.duration + VOICE_AIR
-        else:
-            want = _num(last, f"'{id}' last", minimum=0.05, maximum=3600.0)
+        want = self._wanted(id, last)
         take = self.take(slot)
         if take.kind == "still" or take.duration is None:
             return src, want, 0.0
@@ -895,10 +898,14 @@ class Production:
         self._sound(d, ov, self._gain(id, self.take(slot), level, volume_db), mute, d["_role"])
         return self._place_main(d, transition, ov, label)
 
-    def card(self, id, *, dur, color="#000000", transition=None, label=None):
+    def card(self, id, *, dur=None, last=None, color="#000000", transition=None, label=None):
         """A main-track item that is a solid color."""
         line = _caller_line()
         ov = self._claim(id, line)
+        if (dur is None) == (last is None):
+            raise ProgramError(f"'{id}' needs dur= (seconds on screen) or last= (a voice it lasts for)")
+        if dur is None:
+            dur = self._wanted(id, last)
         self._check_keys(id, ov, "card")
         dur = _num(dur, f"'{id}' dur")
         if dur < 1.0 / self.fps - 1e-6:

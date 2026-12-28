@@ -27,6 +27,17 @@ Get to a first version fast. Do not work out the timing beforehand: write the
 program, let check say how it falls, and adjust once. The person would rather
 see a rough cut in two minutes than wait for a careful one.
 
+Making a plan takes a minute, not ten:
+  - Length: a narrator says about two and a half words a second. A narrated
+    video of N seconds with a title and an end card has room for about 1.8 x N
+    words (30 s: some 55 words in all).
+  - Clips: ask for each clip a second longer than what is said over it takes
+    (words / 2.5 + 1), so nothing has to be stretched.
+  - Music comes from the music and sound tool: describe an instrumental, 20 to
+    30 seconds. p.music repeats it, so one is enough.
+  - Prompts, voice and captions: write them once and go. Everything can be
+    remade later, one piece at a time.
+
 Steps
   1. Generate the clips with the video tools (run several in parallel, in the
      background when they take minutes). When the person asks for options,
@@ -192,8 +203,9 @@ The main track (one item after another)
       one before out to the color and this one back in from it, half the
       length each, so it does not change the video's length.
       Times snap to whole frames.
-  p.card(id, *, dur, color="#000000", transition=None, label=None)
-      a solid color on the main track
+  p.card(id, *, dur=None, last=None, color="#000000", transition=None,
+         label=None)
+      a solid color on the main track, for dur seconds, or last= like a shot
 
 Above the main track
   p.layer(id, slot, *, over, src=None, dur=None, hold=False, crop=None,

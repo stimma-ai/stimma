@@ -499,6 +499,17 @@ function ownSoundTrims(item: AudioItem) {
   return { in: other ? 0 : Number(ov.in_delta) || 0, out: other ? 0 : Number(ov.out_delta) || 0 }
 }
 
+/** Playing another part of the same recording, `ds` seconds of it later, for as long and in the same place. */
+export function planSlip(item: VisualItem | AudioItem, ds: number, fps: number): { srcIn: number; srcOut: number; changed: boolean; edits: Override } {
+  const max = item.media_duration ?? item.src_out
+  const d = r6(clamp(snapToFrame(ds, fps), -item.src_in, Math.max(-item.src_in, max - item.src_out)))
+  const own = item.kind === 'audio' ? ownSoundTrims(item) : { in: ownTrims(item).inDelta, out: ownTrims(item).outDelta }
+  const edits: Override = { in_delta: r6(own.in + d), out_delta: r6(own.out + d), trim_take: item.take }
+  // A sound's start is where its recording starts: it goes back by as much as the part went on.
+  if (item.kind === 'audio') edits.shift = r6((Number(item.ov?.shift) || 0) - d)
+  return { srcIn: r6(item.src_in + d), srcOut: r6(item.src_out + d), changed: Math.abs(d) > 0.5 / fps, edits }
+}
+
 /** How far (timeline seconds) an edge may move: [earliest, latest]. */
 export function trimLimits(item: TimelineItem, side: Side, fps = 24): [number, number] {
   const lo = planTrim(item, side, -1e6, fps)

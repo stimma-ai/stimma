@@ -61,7 +61,7 @@
           <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @menu="menu = $event" />
         </div>
         <div v-if="panel !== 'below'" v-show="!cramped" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
-          <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" />
+          <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" @open="openPart" />
           <TimelineToolbar
             :can-zoom-in="stripRef?.canZoomIn ?? false"
             :can-zoom-out="stripRef?.canZoomOut ?? false"
@@ -85,7 +85,7 @@
     <div
       v-if="group && panel === 'closed' && session.editing"
       ref="popRef"
-      class="absolute z-chrome w-72 max-w-[calc(100%-16px)] rounded-lg border border-edge-subtle bg-surface p-3 shadow-lg"
+      class="absolute z-chrome max-w-[calc(100%-16px)] rounded-lg border border-edge-subtle bg-surface p-3 shadow-lg"
       :style="popStyle"
       data-testid="production-pop"
     >
@@ -268,9 +268,10 @@ function openGroup(next: PanelGroup | null, at?: HTMLElement | null) {
   const root = rootRef.value?.getBoundingClientRect()
   const bar = barRef.value?.getBoundingClientRect()
   if (!next || !root || !bar) return
-  const width = Math.min(288, root.width - 16)
+  // A clip's whole length wants more room than a slider.
+  const width = Math.min(next === 'timing' ? 420 : 288, root.width - 16)
   const left = Math.max(8, Math.min(root.width - width - 8, (at || barRef.value!).getBoundingClientRect().left - root.left))
-  popStyle.value = { left: `${left}px`, bottom: `${root.bottom - bar.top + 6}px` }
+  popStyle.value = { width: `${width}px`, left: `${left}px`, bottom: `${root.bottom - bar.top + 6}px` }
 }
 useLightDismiss({
   isOpen: () => !!group.value,
@@ -287,6 +288,18 @@ watch(() => [state.selected, state.focus] as const, async ([, focus]) => {
   await nextTick()
   openGroup('transition', barRef.value?.querySelector<HTMLElement>('[data-group="transition"]'))
 })
+
+/** A double click on a part goes to what is changed in it most: the part of the clip it plays, its words, its volume. */
+async function openPart(id: string) {
+  const it = allItems(state.timeline).find(i => i.id === id)
+  if (!it) return
+  editor.select(id)
+  if (it.kind === 'text') { state.typing = id; return }
+  if (panel.value !== 'closed') { panelRef.value?.scrollTo({ top: 0 }); return }
+  await nextTick()
+  const name = it.kind === 'audio' ? 'sound' : 'timing'
+  openGroup(name, barRef.value?.querySelector<HTMLElement>(`[data-group="${name}"]`))
+}
 
 function refer() {
   const it = editor.selectedItem.value

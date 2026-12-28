@@ -78,7 +78,8 @@
 
         <!-- Timing -->
         <div v-if="shows('timing') && onMain" data-testid="production-timing">
-          <div :class="HEAD">Timing</div>
+          <div v-if="!only" :class="HEAD">Timing</div>
+          <ClipWindow v-if="!many && isClip && (it as VisualItem).media_duration" :item="it as VisualItem" class="pb-1.5" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="minLength" :max="maxLength" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end') || hasChange('length')" @update="setLength" @reset="undo('start', 'end', 'length')" />
           <InspectorRow v-if="isClip" label="Speed" ratio :value="speed" :min="0.25" :max="4" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('speed')" @update="setSpeed" @reset="undo('speed')" />
           <div v-if="frozenFor > 0" class="text-xs text-content-tertiary">Last frame held for <span class="font-mono tabular-nums">{{ formatSeconds(frozenFor) }}</span></div>
@@ -116,6 +117,7 @@
             <Toggle :model-value="muted" label="Mute" @update:model-value="setMute" />
           </InspectorRow>
           <template v-if="it.kind === 'audio'">
+            <ClipWindow v-if="!many && (it.media_duration || 0) > it.duration + 0.3" :item="it" class="py-1.5" />
             <InspectorRow label="Fade in" :value="round2(it.fade_in || 0)" :max="maxFade" :format="formatSeconds" :changed="hasKey('fade_in')" @update="setKey('fade_in', round2($event))" @reset="undoChange(['fade_in'])" />
             <InspectorRow label="Fade out" :value="round2(it.fade_out || 0)" :max="maxFade" :format="formatSeconds" :changed="hasKey('fade_out')" @update="setKey('fade_out', round2($event))" @reset="undoChange(['fade_out'])" />
             <Button v-if="!many && repeatsToEnd(state.timeline, it)" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-repeat" @click="editor.repeatToEnd(it.id)">Repeat to the end of the video</Button>
@@ -137,6 +139,7 @@ import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import Toggle from '../components/ui/Toggle.vue'
 import { MediaImage } from '../components/media'
 import InspectorRow from './InspectorRow.vue'
+import ClipWindow from './ClipWindow.vue'
 import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
 import ResetButton from './ResetButton.vue'

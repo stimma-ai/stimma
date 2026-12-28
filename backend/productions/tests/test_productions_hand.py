@@ -510,6 +510,8 @@ async def test_a_shot_lasts_as_long_as_its_voice():
     assert it["v"]["gain_db"] == 6.0
     assert (it["b"]["duration"], it["b"]["src_out"], it["b"]["speed"]) == (2.5, 2.5, 1.0)
     assert (it["c"]["duration"], it["c"]["freeze"]) == (8.0, 3.0)  # slower, then its last frame
+    card = items(await voiced('p.card("t", last=p.take("say"))'))
+    assert card["t"]["duration"] == 5.0
     # Trimmed by hand, the hold goes like any other.
     held = items(await voiced('p.shot("c", "x", last=8)', {"overrides": {"c": {"freeze": 0, "trim_take": "t1"}}}))
     assert (held["c"]["duration"], held["c"]["freeze"]) == (5.0, 0.0)

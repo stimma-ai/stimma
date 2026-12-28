@@ -265,6 +265,14 @@ export function evenSound(doc: Timeline, levels: Readonly<Record<string, number 
   return { count: next.length, change: e => next.reduce((n, [id, db]) => setOverride(n, id, 'volume_db', db), e) }
 }
 
+/** The gain a new sound comes in with: `level` is how loud the recording is. */
+export function settledGain(doc: Timeline | null | undefined, item: AudioItem, level: number): number {
+  const others = rowsOf(doc).audio.filter(a => a.id !== item.id)
+  // Long is music (or a bed of sound), short is an effect or a line.
+  const want = (item.media_duration || 0) < 8 ? -16 : others.some(a => (a.media_duration || 0) < 20) ? -30 : -20
+  return Math.round(Math.min(12, Math.max(-40, want - level)) * 2) / 2
+}
+
 /** Seconds one repeat of a sound runs into the next. */
 const LAP = 0.8
 

@@ -68,6 +68,7 @@
               :data-item="it.id"
               @pointerdown="onBodyDown($event, it)"
               @click="onBodyClick(it, $event)"
+              @dblclick="emit('open', it.id)"
               @contextmenu.prevent.stop="openMenu($event, it)"
             >
               <span class="flex w-full flex-none items-center gap-1.5 overflow-hidden text-[11px] font-medium" :class="barClass(it)" :style="barStyle(it, i)" data-bar>
@@ -185,6 +186,7 @@
               :data-item="it.id"
               @pointerdown="onSlideDown($event, it)"
               @click="onBodyClick(it, $event)"
+              @dblclick="emit('open', it.id)"
               @contextmenu.prevent.stop="openMenu($event, it)"
             >
               <svg v-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/50' : 'text-accent/60'" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
@@ -267,7 +269,7 @@ const props = withDefaults(defineProps<{
   /** There is height to spare: the shots' frames are drawn larger. */
   tall?: boolean
 }>(), { tall: false })
-const emit = defineEmits<{ menu: [at: { x: number; y: number; id: string }]; add: [at: HTMLElement] }>()
+const emit = defineEmits<{ open: [id: string]; menu: [at: { x: number; y: number; id: string }]; add: [at: HTMLElement] }>()
 const SIDES: Side[] = ['start', 'end']
 
 const PAD = 8
