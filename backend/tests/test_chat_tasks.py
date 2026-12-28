@@ -509,7 +509,8 @@ async def test_retry_of_failed_revision_keeps_requester(db_session, client, sign
 
 
 @pytest.mark.parametrize(("count", "permission"), [
-    (1, None), (2, None), (1, "during_turn"), (1, "after_turn"), (1, "decline"), (1, "stop_chat"),
+    (1, None), (2, None), (1, "during_turn"), (1, "after_turn"), (1, "turn_ends_during_cleanup"),
+    (1, "decline"), (1, "stop_chat"),
 ])
 async def test_stop_last_background_run_settles_assignment(db_session, client, signals, monkeypatch, count, permission):
     from agent.v2 import background, service, tool_permission_gate as gate
@@ -539,7 +540,7 @@ async def test_stop_last_background_run_settles_assignment(db_session, client, s
             asyncio.create_task(work()), reason="long", wake=True, on_finished=receipt,
         ) for _ in range(count)]
         try:
-            if permission != "during_turn":
+            if permission not in ("during_turn", "turn_ends_during_cleanup"):
                 await finish(session, child, "Generating.")
             if permission:
                 generate.set()
@@ -547,6 +548,18 @@ async def test_stop_last_background_run_settles_assignment(db_session, client, s
             if permission == "during_turn":
                 await session.refresh(task)
                 await finish(session, child, "Generating.")
+            if permission == "turn_ends_during_cleanup":
+                # The gate saw a running turn, but its write lands after that
+                # turn has already committed its wait for the detached job.
+                monkeypatch.setattr(chats, "is_running", lambda chat_id: True)
+                transition = tasks._transition
+
+                async def end_turn(db, row, *conditions, **values):
+                    if row.id == task.id and values.get("status") == "working":
+                        await finish(session, child, "Generating.")
+                    return await transition(db, row, *conditions, **values)
+
+                monkeypatch.setattr(tasks, "_transition", end_turn)
             signals.clear()
             for run in runs:
                 await session.refresh(task)

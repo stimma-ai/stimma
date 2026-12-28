@@ -197,11 +197,11 @@ async def acknowledge(session, task, reader_id):
         await session.commit()
 
 
-async def _transition(session, task, **values):
+async def _transition(session, task, *conditions, **values):
     """A stale turn or permission callback must never reopen a cancelled assignment."""
     previous = _uid(task) if task.status == "waiting_for_user" else None
     claimed = await session.execute(update(ChatTask).where(
-        ChatTask.id == task.id, ChatTask.finished_at.is_(None), ChatTask.deleted_at.is_(None)
+        ChatTask.id == task.id, ChatTask.finished_at.is_(None), ChatTask.deleted_at.is_(None), *conditions
     ).values(**values))
     if not claimed.rowcount:
         await session.commit()
@@ -281,7 +281,10 @@ async def permission_card(session_maker, chat_id, card_id=None):
             idle = (not chats.is_running(chat_id) and await _has_work(session, chat_id)
                     and not await inputs.queued(session, chat_id))
             status = "waiting_for_children" if idle else "working"
-            if await _transition(session, task, status=status, result=None):
+            # The turn may have ended or asked a new question since the read.
+            # Clear only the exact live-card wait we observed.
+            if await _transition(session, task, ChatTask.status == "waiting_for_user", ChatTask.pause_id.is_(None),
+                                 ChatTask.result == task.result, status=status, result=None):
                 await session.commit()
                 await changed(chat, task)
 
@@ -333,7 +336,7 @@ async def _settle(session, chat, task, *, error=None, recovering=False):
     if await _has_work(session, chat.id):
         if await inputs.queued(session, chat.id):
             return
-        if not await _transition(session, task, status="waiting_for_children"):
+        if not await _transition(session, task, status="waiting_for_children", result=None, pause_id=None):
             return
         # A cancellation can win the write after the first lookup. In that
         # case there is no later completion to wake us. Recheck under the
