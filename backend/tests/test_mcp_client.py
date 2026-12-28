@@ -451,7 +451,10 @@ async def test_results_are_cut_and_media_is_named(client, push, agent):
     text, failed = await agent.call(grant, **SENT)
     assert not failed and text.endswith("delivered as [hidden]")
     target = connection.Target(key="k", transport="http", env={"FOLDER": "/srv/photos"},
-                               headers={"X-Auth": "abcd-1234", "Authorization": "bearer abc123"})
+                               headers={"X-Auth": "abcd-1234", "Authorization": "bearer abc123",
+                                        "Cookie": 'session="abc12345"'})
+    structured = service._result_text({"structuredContent": {"sent": 'session="abc12345"'}})
+    assert connection.hide_secrets(structured, target) == '{"sent": "[hidden]"}'
     assert connection.hide_secrets("bearer abc123, abc123, abcd-1234, /srv/photos/a.png", target) == (
         "[hidden], [hidden], [hidden], /srv/photos/a.png")
 

@@ -8,6 +8,7 @@ change and when Stimma quits.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -89,6 +90,7 @@ def hide_secrets(text: str, target: Target) -> str:
     for name, header in target.headers.items():
         if name.lower() == "authorization" or looks_secret(name) or len(header) >= 8:
             given |= {header, re.sub(r"^bearer\s+", "", header, flags=re.IGNORECASE)}
+    given |= {json.dumps(secret, ensure_ascii=False)[1:-1] for secret in given}  # as written inside JSON
     for secret in sorted(given - {""}, key=len, reverse=True):
         text = text.replace(secret, "[hidden]")
     return text
