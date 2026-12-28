@@ -41,8 +41,11 @@ void loadProductionsPreference().then(() => createApp({
         onControlsSaved: (r: any) => {
           saved.push(r)
           const next = revision(r.revision_id, r.media_id)
-          revisions.value = [...revisions.value, next]
-          viewed.value = next
+          // The chat fetches the version before it shows it.
+          setTimeout(() => {
+            revisions.value = [...revisions.value, next]
+            viewed.value = next
+          }, 80)
         },
       }),
     ]),

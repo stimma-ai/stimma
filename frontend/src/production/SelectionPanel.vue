@@ -83,7 +83,7 @@
           <div v-if="!only" :class="HEAD">Timing</div>
           <ClipWindow v-if="!many && isClip && (it as VisualItem).media_duration" :item="it as VisualItem" class="pb-1.5" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="minLength" :max="maxLength" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end') || hasChange('length')" @update="setLength" @reset="undo('start', 'end', 'length')" />
-          <InspectorRow v-if="isClip" label="Speed" ratio :value="speed" :min="0.25" :max="4" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('speed')" @update="setSpeed" @reset="undo('speed')" />
+          <InspectorRow v-if="isClip" label="Speed" ratio :value="speed" :min="0.25" :max="4" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('speed')" @update="setSpeed" @reset="undoSpeed" />
           <div v-if="frozenFor > 0" class="text-xs text-content-tertiary">Last frame held for <span class="font-mono tabular-nums">{{ formatSeconds(frozenFor) }}</span></div>
         </div>
 
@@ -157,7 +157,7 @@ import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import type { Edits, Framing, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake,
+  MIN_LENGTH, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
@@ -330,7 +330,14 @@ function setTextLength(want: number) {
 }
 
 function setSpeed(v: number) {
-  setKey('speed', round2(v))
+  editAll((e, i) => Object.entries(speedEdit(i as VisualItem, round2(v))).reduce(
+    (next, [key, value]) => setOverride(next, i.id, key as OverrideKey, value as any), e), { group: 'speed', fits: FITS.speed })
+}
+function undoSpeed() {
+  editAll((e, i) => {
+    const { speed: _, ...trim } = speedEdit(i as VisualItem, 1)
+    return undoOverride(Object.entries(trim).reduce((next, [key, value]) => setOverride(next, i.id, key as OverrideKey, value as any), e), i.id, ['speed'])
+  }, { fits: FITS.speed })
 }
 
 function setFrame(change: Framing) {

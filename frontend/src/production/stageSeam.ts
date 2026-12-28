@@ -1,6 +1,6 @@
 // What the chat's split view needs to show a video as its timeline: whether
 // the viewed version is one, and a handle on the editor for the Space key.
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { productionsEnabled } from './useExperimentalProductions'
 import { isProductionRevision } from './detect'
 import { hasEdits } from './edits'
@@ -26,13 +26,23 @@ export function useProductionHero(
   const productionRef = ref<{ togglePlayback: () => void; savedMedia: () => Promise<number | null>; dirty: () => boolean } | null>(null)
   /** The place in the header for the editor's buttons. */
   const productionActions = ref<HTMLElement | null>(null)
+  /** Once the version with this media is the one on screen, or something else is after a few seconds. */
+  function shown(mediaId: number): Promise<void> {
+    if (revision()?.media_id === mediaId) return nextTick()
+    return new Promise(resolve => {
+      const finish = () => { clearTimeout(timer); stop(); resolve() }
+      const timer = setTimeout(finish, 5000)
+      const stop = watch(() => revision()?.media_id, id => { if (id === mediaId) finish() }, { flush: 'post' })
+    })
+  }
+
   /** The media that is all of what is on screen, saved first where it is not; null when it could not be. */
   async function savedMedia(): Promise<number | null> {
     const asset = assetId()
     for (;;) {
       const id = await productionRef.value?.savedMedia() ?? null
       // A saved version is shown by an editor of its own, which has what was changed while it was saved.
-      await nextTick()
+      if (id != null) await shown(id)
       if (id == null || assetId() !== asset || !productionRef.value?.dirty()) return id
     }
   }

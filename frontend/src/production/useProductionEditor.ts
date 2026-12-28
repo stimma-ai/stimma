@@ -6,7 +6,7 @@
 // outlast this editor.
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
-import { END_FADE, SHAPE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
+import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
 import { allItems, frameFloor, holdsTime, isBed, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
@@ -577,7 +577,7 @@ export function createProductionEditor(opts: EditorOptions) {
         return saved
       }
       // The server cleared the draft. Edits made while it rendered belong to the new version.
-      const later = editsSince(state.draft, submitted)
+      const later = rebaseEdits(state.draft, submitted, session.history.base)
       state.draft = later
       session.history = rebaseHistory(session.history, submitted)
       session.draft = later

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  chooseTake, diffPaths, discardOrphans, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits,
+  chooseTake, diffPaths, discardOrphans, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits,
   sameEdits, setOrder, tidyEdits, setOverride, setParam, undoOverride,
 } from './edits.ts'
 
@@ -56,8 +56,8 @@ test('a draft merges over saved edits key by key', () => {
 test('edits made while a version saves are what remain after it', () => {
   const submitted = setParam(setOverride(emptyEdits(), 'a', 'in_delta', 0.2), 'pace', 1.2)
   const later = chooseTake(setOverride(setParam(submitted, 'pace', 1.3), 'a', 'mute', true), 's', 't2')
-  assert.deepEqual(editsSince(later, submitted), { overrides: { a: { mute: true } }, takes: { s: 't2' }, params: { pace: 1.3 } })
-  assert.equal(hasEdits(editsSince(submitted, submitted)), false)
+  assert.deepEqual(rebaseEdits(later, submitted, {}), { overrides: { a: { mute: true } }, takes: { s: 't2' }, params: { pace: 1.3 } })
+  assert.equal(hasEdits(rebaseEdits(submitted, submitted, {})), false)
   assert.ok(sameEdits({ overrides: {}, takes: {}, params: { a: 1, b: 2 } }, { params: { b: 2, a: 1 }, takes: {}, overrides: {} }))
 })
 
@@ -73,8 +73,8 @@ test('the order by hand is part of the draft', () => {
   assert.deepEqual(mergeEdits(setOrder(emptyEdits(), ['a', 'b']), setOrder(emptyEdits(), ['b', 'a'])).order, ['b', 'a'])
   assert.deepEqual(mergeEdits(setOrder(emptyEdits(), ['a', 'b']), emptyEdits()).order, ['a', 'b'])
   assert.equal(sameEdits(setOrder(emptyEdits(), ['a', 'b']), setOrder(emptyEdits(), ['b', 'a'])), false)
-  assert.deepEqual(editsSince(setOrder(emptyEdits(), ['b', 'a']), emptyEdits()).order, ['b', 'a'])
-  assert.equal('order' in editsSince(setOrder(emptyEdits(), ['b', 'a']), setOrder(emptyEdits(), ['b', 'a'])), false)
+  assert.deepEqual(rebaseEdits(setOrder(emptyEdits(), ['b', 'a']), emptyEdits(), {}).order, ['b', 'a'])
+  assert.equal('order' in rebaseEdits(setOrder(emptyEdits(), ['b', 'a']), setOrder(emptyEdits(), ['b', 'a']), {}), false)
 })
 
 test('new keys merge and undo like the others', () => {

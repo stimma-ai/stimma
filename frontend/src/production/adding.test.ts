@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
-import { diffPaths, editsSince, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
+import { diffPaths, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
 import { beatTimes, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
 
@@ -73,7 +73,7 @@ test('added things travel through undo, merging and a saved version like any edi
   assert.deepEqual(normalizeEdits(JSON.parse(JSON.stringify(after))), after)
   assert.deepEqual(patchEdits(after, after, start), start)
   assert.equal(diffPaths(start, after).length, 2)
-  assert.deepEqual(editsSince(after, after), start)
+  assert.deepEqual(rebaseEdits(after, after, {}), start)
   assert.deepEqual(mergeEdits(after, setAdded(start, 'added', id, null)).added, { [id]: null })
   // Undone after it was saved: the saved one is taken back.
   assert.deepEqual(rebaseEdits(start, after, {}), { ...start, added: { [id]: null }, clips: { [id]: null } })

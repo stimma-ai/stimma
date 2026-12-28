@@ -584,6 +584,17 @@ export function lengthEdit(item: TimelineItem, want: number, fps = 24): Override
   return planTrim(item, 'end', Math.max(MIN_LENGTH, want) - item.duration, fps).edits
 }
 
+/**
+ * The hand edits that play a clip at another speed. One trimmed by hand whose
+ * end is at a set time stays as long as it was trimmed to: a trim is kept in
+ * seconds of the clip, so it is written anew for the new speed.
+ */
+export function speedEdit(item: VisualItem, speed: number): Override {
+  const { inDelta, outDelta } = ownTrims(item)
+  if (!item.until || inDelta === outDelta) return { speed }
+  return { speed, out_delta: r6(inDelta + (outDelta - inDelta) * (speed / (item.speed || 1))), trim_take: item.take }
+}
+
 // ---- reordering ----------------------------------------------------------------------
 
 /** `ids` with `id` taken out and put back at `index` (an index into the rest). */

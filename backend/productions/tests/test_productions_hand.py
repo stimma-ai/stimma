@@ -742,6 +742,8 @@ async def test_a_cut_at_a_set_time_stays_when_a_shot_changes_speed_or_length():
     # The same for one that was slowed or trimmed itself.
     assert (await lengths(a={"out_delta": 1.0}, b={"speed": 0.5}))[0] == [3.0, 1.0, 2.0, 1.0]
     assert (await lengths(a={"out_delta": 1.4}, b={"out_delta": -1.0}))[0][1] == 0.5
+    # One trimmed by hand is as long at another speed, with its trim written for that speed.
+    assert (await lengths(a={"out_delta": -2.0, "speed": 2.0}))[0][0] == 1.0
     # A trim made on purpose is kept, however short.
     assert (await lengths(b={"out_delta": -1.7}))[0][1] == 0.29
     # A video saved under the rules before keeps its layout.

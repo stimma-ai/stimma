@@ -1203,3 +1203,21 @@ test('what is changed while a version is saved is in the file too', { timeout: 6
   assert.equal(calls.revisions.length, 2)
   assert.equal(calls.revisions[1].edits.overrides.lantern.hidden, true)
 })
+
+test('a deletion undone while it is saved is undone after it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  let rendered
+  calls.rendering = new Promise(resolve => { rendered = resolve })
+  await page.locator('[data-item="stalls"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await page.getByTestId('production-done').click()
+  await expect.poll(() => calls.revisions.length).toBe(1)
+  await page.getByTestId('production-undo').click()
+  await expect(page.locator('[data-item="stalls"]')).toBeVisible()
+  rendered()
+  await expect.poll(() => page.evaluate(() => window.stage.saved.length)).toBe(1)
+  await expect(page.locator('[data-item="stalls"]')).toBeVisible()
+  await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'edit')
+  await expect(page.getByTestId('production-save')).toBeVisible()
+})

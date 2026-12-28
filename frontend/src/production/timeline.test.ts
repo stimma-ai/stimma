@@ -4,7 +4,7 @@ import test from 'node:test'
 import {
   packRows,
   askedTransition, cutPoints, dropIndex, formatClock, formatShort, frameFloor, gainAt, gainPoints, holdsTime, isEdited, itemChanges, layoutMain,
-  lengthEdit, moveTo, nextCut, orderEdit, planTrim, previewLayout, readableWarnings, referenceFor, rowsOf, rulerLabel, rulerStep,
+  lengthEdit, moveTo, nextCut, orderEdit, planTrim, previewLayout, readableWarnings, referenceFor, rowsOf, rulerLabel, rulerStep, speedEdit,
   seekTarget, sharesTake, shotAt, snapToFrame, sourceTime, stepFrames, transitionOf, trimLimits,
 } from './timeline.ts'
 
@@ -263,4 +263,11 @@ test('what overlaps in time gets rows of its own', () => {
   const at = (id: string, start: number, duration: number) => ({ id, start, duration })
   const rows = packRows([at('music', 0, 10), at('v2', 3.6, 2), at('v1', 1, 3), at('v3', 4.5, 1)])
   assert.deepEqual(rows.map(r => r.map(i => i.id)), [['music'], ['v1', 'v2'], ['v3']])
+})
+
+test('a shot trimmed by hand that ends at a set time is as long at another speed', () => {
+  const it = clip({ until: true, ov: { in_delta: 0.5, out_delta: -0.5, trim_take: 't1' } } as any)
+  assert.deepEqual(speedEdit(it, 2), { speed: 2, out_delta: -1.5, trim_take: 't1' })
+  assert.deepEqual(speedEdit(clip({ until: true } as any), 2), { speed: 2 })
+  assert.deepEqual(speedEdit(clip({ ov: { out_delta: -0.5 } }), 2), { speed: 2 })
 })

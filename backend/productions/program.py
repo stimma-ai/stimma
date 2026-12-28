@@ -658,8 +658,9 @@ class Production:
             made = _transition(transition, f"'{id}' transition")
             was = self._made_end - (made["duration"] if self._made_end and made["kind"] in ("dissolve", "wipe") else 0.0)
             trimmed = _bmax(0.0, _ov_num(ov, "in_delta") - _ov_num(ov, "out_delta") - _ov_num(ov, "dur_delta"))
-            least = _bmin(LEAST_LEFT + trimmed / (_hand_speed(ov) or 1.0), end - was - 1.0 / self._F)
-            if end - start < least:
+            least = _bmin(LEAST_LEFT + trimmed / (_hand_speed(ov) or 1.0), end - was)
+            # Less by a frame is only the frame grid.
+            if end - start < least - 1.5 / self._F:
                 return least
         if end - start < 0.2:
             self._warnings.append(f"'{id}' would have to end at {end:g}s but starts at {_r(start, 2):g}s, so it is shown for a moment only")
@@ -995,7 +996,9 @@ class Production:
                 # The cut stays: at another speed it shows more or less of the clip.
                 want, a = self._wanted(id, last), src[0] if src else 0.0
                 b = _bmin(self.take(slot).duration, a + want * speed)
-                src, dur, rest = (a, b), None, want - (b - a) / speed
+                shown = self._fr(want)
+                played = _bmin(shown, int(math.floor((b - a) / speed * self._F + 1e-3)))
+                src, dur, rest = (a, b), None, self._sec(shown - played)
         d = self._picture(id, slot, line, ov, src=src, dur=dur, hold=hold, crop=crop, box=box, fit=fit,
                           role="shot", freeze_for=rest)
         self._check_keys(id, ov, d["_role"])
