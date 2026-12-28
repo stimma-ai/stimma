@@ -290,13 +290,13 @@
             <ForeverModeButton
               v-if="!versioningNow"
               :is-active="uiState.generateForeverMode"
-              :concurrency="uiState.generateForeverConcurrency"
+              :concurrency="foreverConcurrencySetting"
               :idle-limit="foreverIdleLimit"
               :idle-count="foreverModeIdleCount"
               :is-stimma-cloud="isStimmaCloudTool"
               @toggle="stopForeverMode"
               @start="startForeverMode"
-              @update:concurrency="uiState.generateForeverConcurrency = $event"
+              @update:concurrency="setForeverConcurrency($event)"
               @update:idle-limit="setForeverIdleLimit($event)"
             />
             <div v-if="jobsManager && isFromScratch" class="relative flex items-center">
@@ -1248,14 +1248,14 @@
             :batch-size="uiState.batchSize"
             :can-submit="canSubmit"
             :forever-active="uiState.generateForeverMode"
-            :concurrency="uiState.generateForeverConcurrency"
+            :concurrency="foreverConcurrencySetting"
             :idle-limit="foreverIdleLimit"
             :is-mac="isMac"
             @run="submitJob()"
             @update:batch-size="uiState.batchSize = $event"
             @start-forever="startForeverMode"
             @stop-forever="stopForeverMode"
-            @update:concurrency="uiState.generateForeverConcurrency = $event"
+            @update:concurrency="setForeverConcurrency($event)"
             @update:idle-limit="setForeverIdleLimit($event)"
             :output-settings="isCompact && !versioningNow"
             :single="versioningNow"
@@ -2502,6 +2502,18 @@ const FOREVER_PAID_IDLE_LIMIT = 50
 const foreverIdleLimit = computed(() =>
   uiState.value.generateForeverIdleLimit ?? (isPaidTool.value ? FOREVER_PAID_IDLE_LIMIT : 0))
 
+// Forever concurrency: local tools (ComfyUI, Draw Things) default to Auto so
+// every GPU stays busy; paid tools default to 2 to keep spending in check.
+const FOREVER_PAID_CONCURRENCY = 2
+const foreverConcurrencySetting = computed(() =>
+  uiState.value.generateForeverConcurrency
+  ?? (isPaidTool.value ? FOREVER_PAID_CONCURRENCY : FOREVER_CONCURRENCY_AUTO))
+
+function setForeverConcurrency(value: number) {
+  uiState.value.generateForeverConcurrency = value
+  uiState.value.generateForeverConcurrencyChosen = true
+}
+
 function setForeverIdleLimit(limit: number) {
   uiState.value.generateForeverIdleLimit = limit
   uiState.value.generateForeverIdleLimitChosen = true
@@ -3206,7 +3218,7 @@ function resolveForeverConcurrency(setting: number | null | undefined): number {
 const foreverRunConcurrency = ref<number | null>(null)
 const foreverConcurrency = computed(() =>
   (uiState.value.generateForeverMode ? foreverRunConcurrency.value : null)
-  ?? resolveForeverConcurrency(uiState.value.generateForeverConcurrency))
+  ?? resolveForeverConcurrency(foreverConcurrencySetting.value))
 
 watch(
   () => uiState.value.generateForeverMode ? foreverConcurrency.value : null,
@@ -6692,7 +6704,7 @@ async function stopForeverModeAtLimit() {
     `Forever stopped at ${limit}: ${toolDisplayName.value}`,
     'info',
     0,
-    { label: 'Keep going', onClick: () => { void startForeverMode(uiState.value.generateForeverConcurrency) } },
+    { label: 'Keep going', onClick: () => { void startForeverMode(foreverConcurrencySetting.value) } },
   )
 }
 
@@ -7823,9 +7835,9 @@ async function runTool(name: string, args: any): Promise<string> {
     }
     case 'start_forever_mode': {
       if (args.concurrency != null) {
-        uiState.value.generateForeverConcurrency = Math.max(1, Math.round(Number(args.concurrency)))
+        setForeverConcurrency(Math.max(1, Math.round(Number(args.concurrency))))
       }
-      await startForeverMode(uiState.value.generateForeverConcurrency)
+      await startForeverMode(foreverConcurrencySetting.value)
       return `Started forever mode (concurrency ${foreverConcurrency.value}).`
     }
     case 'stop_forever_mode': {
@@ -8391,7 +8403,7 @@ function handleKeyDown(event: KeyboardEvent) {
       if (uiState.value.generateForeverMode) {
         stopForeverMode()
       } else {
-        startForeverMode(uiState.value.generateForeverConcurrency)
+        startForeverMode(foreverConcurrencySetting.value)
       }
     } else if (canSubmit.value) {
       submitJob()
@@ -8623,7 +8635,7 @@ onMounted(async () => {
   // Dev-only: resume generate-forever if an HMR swap interrupted an active
   // session (see the matching dispose-side stash in onUnmounted).
   if (import.meta.hot && import.meta.hot.data.resumeForeverMode && tool.value) {
-    const concurrency = import.meta.hot.data.resumeForeverConcurrency ?? uiState.value.generateForeverConcurrency
+    const concurrency = import.meta.hot.data.resumeForeverConcurrency ?? foreverConcurrencySetting.value
     import.meta.hot.data.resumeForeverMode = false
     import.meta.hot.data.resumeForeverConcurrency = undefined
     await startForeverMode(concurrency)
@@ -8690,7 +8702,7 @@ onUnmounted(async () => {
   // so this never resumes after a cold reload — only across an HMR swap.
   if (import.meta.hot && tool.value && uiState.value.generateForeverMode) {
     import.meta.hot.data.resumeForeverMode = true
-    import.meta.hot.data.resumeForeverConcurrency = uiState.value.generateForeverConcurrency
+    import.meta.hot.data.resumeForeverConcurrency = foreverConcurrencySetting.value
   }
 
   if (tool.value && uiState.value.generateForeverMode) {

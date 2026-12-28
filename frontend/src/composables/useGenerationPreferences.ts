@@ -117,8 +117,12 @@ export interface UIState {
   promptSettingsExpanded: boolean
   generateForeverMode: boolean
   // Max concurrent forever-mode jobs. 0 = unlimited; FOREVER_CONCURRENCY_AUTO =
-  // the tool provider's own concurrency.
-  generateForeverConcurrency: number
+  // the tool provider's own concurrency; null = the tool's default (Auto for
+  // local tools, 2 for paid ones — see foreverConcurrencySetting in ToolView).
+  generateForeverConcurrency: number | null
+  // True once the user picks a concurrency themselves. Before this existed every
+  // tool saved the old blanket default of 2; an unpicked 2 reads as null.
+  generateForeverConcurrencyChosen?: boolean
   // Generate Forever auto-stop: images with no user changes. 0 = no limit;
   // null = the tool's default (50 for paid tools, none for local ones — see
   // foreverIdleLimitDefault in ToolView).
@@ -187,7 +191,7 @@ export function useGenerationPreferences(options: UseGenerationPreferencesOption
     aiPromptExpanded: true,
     promptSettingsExpanded: false,
     generateForeverMode: false,
-    generateForeverConcurrency: 2,
+    generateForeverConcurrency: null,  // The tool's default; resolved in ToolView
     generateForeverIdleLimit: null,  // The tool's default; resolved in ToolView
     batchSize: 1,
     saveAsVersion: null,
@@ -216,7 +220,11 @@ export function useGenerationPreferences(options: UseGenerationPreferencesOption
           // Never restored across reloads, and never taken from another client:
           // it's running here or it isn't.
           generateForeverMode: uiState.value.generateForeverMode,
-          generateForeverConcurrency: data.generateForeverConcurrency ?? 2,
+          generateForeverConcurrency: (
+            typeof data.generateForeverConcurrency === 'number'
+            && (data.generateForeverConcurrencyChosen || data.generateForeverConcurrency !== 2)
+          ) ? data.generateForeverConcurrency : null,
+          generateForeverConcurrencyChosen: data.generateForeverConcurrencyChosen === true,
           generateForeverIdleLimit: (
             typeof data.generateForeverIdleLimit === 'number'
             && (data.generateForeverIdleLimitChosen || data.generateForeverIdleLimit !== 50)
@@ -381,7 +389,7 @@ export function useGenerationPreferences(options: UseGenerationPreferencesOption
       aiPromptExpanded: true,
       promptSettingsExpanded: false,
       generateForeverMode: false,
-      generateForeverConcurrency: 2,
+      generateForeverConcurrency: null,
       generateForeverIdleLimit: null,
       batchSize: 1,
       saveAsVersion: null,
