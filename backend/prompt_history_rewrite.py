@@ -41,6 +41,7 @@ from typing import Iterable, Iterator, Sequence
 import piexif
 from filelock import FileLock, Timeout
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -218,11 +219,11 @@ class ReplacementPlan:
         # old value has disappeared when it has merely been reintroduced.
         for rule in rules:
             replacement = normalize(rule.new)
-            for old in normalized:
+            for other_rule, old in zip(rules, normalized):
                 if old in replacement:
                     raise RewriteError(
-                        "A replacement contains a search term; the requested rewrite "
-                        "cannot finish with zero matches"
+                        f"A replacement contains a search term ({rule.new!r} for {rule.old!r} "
+                        f"contains {other_rule.old!r}); the requested rewrite cannot finish with zero matches"
                     )
 
         flags = re.IGNORECASE if ignore_case else 0
@@ -555,6 +556,8 @@ class LocationResult:
     location: str
     occurrences: int
     values: int = 1
+    rule_counts: dict[str, int] = field(default_factory=dict)
+    samples: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -570,9 +573,125 @@ class ScanReport:
     def values(self) -> int:
         return sum(item.values for item in self.locations)
 
-    def add(self, location: str, occurrences: int, values: int = 1) -> None:
+    def add(
+        self,
+        location: str,
+        occurrences: int,
+        values: int = 1,
+        *,
+        rule_counts: dict[str, int] | None = None,
+        samples: Sequence[str] | None = None,
+    ) -> None:
         if occurrences:
-            self.locations.append(LocationResult(location, occurrences, values))
+            self.locations.append(
+                LocationResult(
+                    location,
+                    occurrences,
+                    values,
+                    dict(rule_counts) if rule_counts else {},
+                    list(samples) if samples else [],
+                )
+            )
+
+
+def _db_label(database: Path, data_dir: Path | None = None) -> str:
+    if data_dir is not None:
+        try:
+            return database.relative_to(data_dir).as_posix()
+        except ValueError:
+            pass
+    return database.name
+
+
+def _sanitize_excerpt(text: str, start: int, end: int, *, radius: int = 32) -> str:
+    left = max(0, start - radius)
+    right = min(len(text), end + radius)
+    prefix = "…" if left > 0 else ""
+    suffix = "…" if right < len(text) else ""
+    before = text[left:start]
+    hit = text[start:end]
+    after = text[end:right]
+    raw = f"{prefix}{before}«{hit}»{after}{suffix}"
+    return (
+        raw.replace("\\", "\\\\")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+
+
+def _find_rule_snippet_in_text(
+    text: str, plan: ReplacementPlan, rule_old: str | None = None, *, radius: int = 32
+) -> tuple[str, str] | None:
+    """Return (rule.old, context_snippet) for the first match in text (including JSON strings)."""
+    if rule_old is not None:
+        flags = re.IGNORECASE if plan.ignore_case else 0
+        match = re.search(re.escape(rule_old), text, flags)
+        if match is not None:
+            return rule_old, _sanitize_excerpt(text, match.start(), match.end(), radius=radius)
+    else:
+        match = plan._pattern.search(text)
+        if match is not None:
+            matched_rule = plan._ordered[match.lastindex - 1].old
+            return matched_rule, _sanitize_excerpt(text, match.start(), match.end(), radius=radius)
+
+    # Check JSON-decoded strings/keys (handles \uXXXX-escaped matches).
+    stripped = text.strip()
+    if len(stripped) >= 2 and stripped[0] in '{["':
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            parsed = None
+        if parsed is not None:
+            stack: list[tuple[str, object]] = [("", parsed)]
+            while stack:
+                path_label, node = stack.pop()
+                if isinstance(node, str):
+                    found = _find_rule_snippet_in_text(node, plan, rule_old=rule_old, radius=radius)
+                    if found is not None:
+                        r_old, excerpt = found
+                        return r_old, (f"{path_label}={excerpt}" if path_label else excerpt)
+                elif isinstance(node, dict):
+                    for k, v in reversed(list(node.items())):
+                        if isinstance(k, str):
+                            found = _find_rule_snippet_in_text(k, plan, rule_old=rule_old, radius=radius)
+                            if found is not None:
+                                r_old, excerpt = found
+                                return r_old, f"key {excerpt}"
+                        child_label = f"{path_label}.{k}" if path_label else str(k)
+                        stack.append((child_label, v))
+                elif isinstance(node, list):
+                    for idx in range(len(node) - 1, -1, -1):
+                        stack.append((f"{path_label}[{idx}]", node[idx]))
+    return None
+
+
+def _matched_rule_snippets(
+    text: str, plan: ReplacementPlan, *, limit: int = 5
+) -> list[tuple[str, str]]:
+    """Return [(rule_old, snippet), ...] for distinct rules matching text."""
+    results: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in plan._pattern.finditer(text):
+        rule_old = plan._ordered[match.lastindex - 1].old
+        if rule_old in seen:
+            continue
+        seen.add(rule_old)
+        results.append((rule_old, _sanitize_excerpt(text, match.start(), match.end())))
+        if len(results) >= limit:
+            return results
+    if not results:
+        counts = rewrite_structured_text(text, plan)[1]
+        for rule_old in counts:
+            if rule_old in seen:
+                continue
+            seen.add(rule_old)
+            found = _find_rule_snippet_in_text(text, plan, rule_old=rule_old)
+            snippet = found[1] if found is not None else _sanitize_excerpt(text, 0, min(len(text), 40), radius=0)
+            results.append((rule_old, snippet))
+            if len(results) >= limit:
+                break
+    return results
 
 
 @dataclass(frozen=True)
@@ -1057,15 +1176,20 @@ def _column_text_has_match(
     return structured_text_has_match(text, plan)
 
 
-def _assert_media_text_search_will_clear(
-    connection: sqlite3.Connection, database: Path, plan: ReplacementPlan
-) -> None:
-    """Verify media_text_search (case/accent-insensitive FTS5) will clear after rewrite."""
+def _collect_media_text_search_blockers(
+    connection: sqlite3.Connection,
+    database: Path,
+    plan: ReplacementPlan,
+    *,
+    db_label: str | None = None,
+) -> list[str]:
+    """Return diagnostics for any rule that would still match media_text_search after rewrite."""
     from sqlalchemy import select
     from sqlalchemy.dialects import sqlite
     from database import Asset, AssetRevision, MediaItem
     from utils.query_builder import asset_text_predicate
 
+    label = db_label or database.name
     candidates: dict[int, tuple[int, int, object, int, str | None, object, object]] = {}
     for rule in plan.rules:
         if not any(character.isalnum() for character in rule.old):
@@ -1107,8 +1231,10 @@ def _assert_media_text_search_will_clear(
                 break
 
     if not candidates:
-        return
+        return []
 
+    blockers: list[str] = []
+    rewritten_by_asset: dict[int, tuple[int, object, object, object]] = {}
     with closing(sqlite3.connect(":memory:")) as mem:
         mem.executescript(
             """
@@ -1142,6 +1268,7 @@ def _assert_media_text_search_will_clear(
                 if metadata_text is not None
                 else generation_metadata
             )
+            rewritten_by_asset[asset_id] = (media_id, new_title, new_extracted, new_metadata)
             mem.execute(
                 "INSERT INTO assets(id, current_revision_id, title, deleted_at) VALUES (?, ?, ?, NULL)",
                 (asset_id, rev_id, new_title),
@@ -1175,29 +1302,207 @@ def _assert_media_text_search_will_clear(
                 ),
             )
         for rule in plan.rules:
-            if library_search_hit(mem, rule.old):
+            hit_asset_id = _library_search_hit_id(mem, rule.old)
+            if hit_asset_id is not None:
                 hint = " (try --ignore-case)" if not plan.ignore_case else ""
-                raise RewriteError(
-                    f"{database.name}: media_text_search would still return a target search hit after rewrite{hint}"
+                detail = f"asset_id={hit_asset_id}"
+                rec = rewritten_by_asset.get(hit_asset_id)
+                if rec is not None:
+                    media_id, new_title, new_extracted, new_metadata = rec
+                    detail = f"asset_id={hit_asset_id}, media_id={media_id}"
+                    ci_plan = ReplacementPlan([rule], ignore_case=True)
+                    for fname, fval in (
+                        ("title", new_title),
+                        ("extracted_prompt", new_extracted),
+                        ("generation_metadata", new_metadata),
+                    ):
+                        ftext = _decoded_text(fval)
+                        if ftext is None:
+                            continue
+                        found = _find_rule_snippet_in_text(ftext, ci_plan, rule_old=rule.old)
+                        if found is not None:
+                            detail += f", {fname}={found[1]}"
+                            break
+                blockers.append(
+                    f"{label}: media_text_search would still return a target search hit after rewrite "
+                    f"for {rule.old!r} ({detail}){hint}"
                 )
+    return blockers
 
 
-def _assert_no_preserved_db_matches(
-    databases: Sequence[Path], plan: ReplacementPlan
+def _assert_media_text_search_will_clear(
+    connection: sqlite3.Connection,
+    database: Path,
+    plan: ReplacementPlan,
+    *,
+    db_label: str | None = None,
 ) -> None:
-    """Reject plans that match preserved structural/runtime DB values before mutating anything."""
+    blockers = _collect_media_text_search_blockers(
+        connection, database, plan, db_label=db_label
+    )
+    if blockers:
+        raise RewriteError("\n".join(blockers))
+
+
+@dataclass(frozen=True)
+class _DbPreflightChunkTask:
+    db_path: str
+    db_label: str
+    table_name: str
+    col_names: tuple[str, ...]
+    is_struct_flags: tuple[bool, ...]
+    has_rowid: bool
+    rowid_range: tuple[int, int] | None
+
+
+def _scan_preflight_chunk_worker(
+    task: _DbPreflightChunkTask,
+) -> list[tuple[str, str, str, str, int, object, str]]:
+    plan = _WORKER_PLAN
+    assert plan is not None
+    conn = _WORKER_DB_CONNS.get(task.db_path)
+    if conn is None:
+        uri = f"{Path(task.db_path).as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.execute("PRAGMA query_only = ON")
+        _WORKER_DB_CONNS[task.db_path] = conn
+    return _scan_preflight_table_chunk(
+        conn,
+        task.db_label,
+        task.table_name,
+        task.col_names,
+        task.is_struct_flags,
+        task.has_rowid,
+        task.rowid_range,
+        plan,
+    )
+
+
+def _scan_preflight_table_chunk(
+    connection: sqlite3.Connection,
+    db_label: str,
+    table_name: str,
+    col_names: tuple[str, ...],
+    is_struct_flags: tuple[bool, ...],
+    has_rowid: bool,
+    rowid_range: tuple[int, int] | None,
+    plan: ReplacementPlan,
+    *,
+    max_per_chunk: int = 25,
+) -> list[tuple[str, str, str, str, int, object, str]]:
     def _has_residual(text: str) -> bool:
         return plan.has_match(text) or structured_text_has_match(text, plan)
 
+    grouped: dict[tuple[str, str, str, str], list[object]] = {}
+    sql, params = _build_table_select_sql(
+        table_name, col_names, "", rowid_range, include_rowid=has_rowid
+    )
+    may_match = plan.may_match_text
+    offset = 1 if has_rowid else 0
+    for row in connection.execute(sql, params):
+        rowid = row[0] if has_rowid else None
+        for idx, value in enumerate(row[offset:]):
+            if value is None:
+                continue
+            if isinstance(value, str):
+                text = value
+            else:
+                decoded = _database_value_text(value)
+                if decoded is None:
+                    continue
+                text = decoded[0]
+            if not may_match(text):
+                continue
+            col_name = col_names[idx]
+            if is_struct_flags[idx]:
+                if not _has_residual(text):
+                    continue
+                kind = "preserved structural value"
+                check_text = text
+            else:
+                rewritten, _counts = _rewrite_column_text(
+                    table_name, col_name, text, plan
+                )
+                if not _has_residual(rewritten):
+                    continue
+                kind = "preserved value"
+                check_text = rewritten
+            matches = _matched_rule_snippets(check_text, plan)
+            if not matches:
+                matches = [("<matched>", _sanitize_excerpt(check_text, 0, min(len(check_text), 48), radius=0))]
+            loc = f"{table_name}.{col_name}"
+            for rule_old, snippet in matches:
+                key = (db_label, kind, loc, rule_old)
+                entry = grouped.get(key)
+                if entry is None:
+                    if len(grouped) < max_per_chunk:
+                        grouped[key] = [1, rowid, snippet]
+                else:
+                    entry[0] = int(entry[0]) + 1
+    return [
+        (db_l, kind, loc, rule_old, int(entry[0]), entry[1], str(entry[2]))
+        for (db_l, kind, loc, rule_old), entry in grouped.items()
+    ]
+
+
+def _collect_preserved_db_blockers(
+    databases: Sequence[Path],
+    plan: ReplacementPlan,
+    *,
+    data_dir: Path | None = None,
+    workers: int = 1,
+    max_blockers: int = 25,
+) -> list[str]:
+    """Collect diagnostics for preserved structural/runtime/schema/FTS5 DB blockers."""
+    def _has_residual(text: str) -> bool:
+        return plan.has_match(text) or structured_text_has_match(text, plan)
+
+    # Deduplicate by (db_label, kind, location, rule_old) -> [count, first_rowid, snippet]
+    grouped: dict[tuple[str, str, str, str], list[object]] = {}
+    extra_blockers: list[str] = []
+    chunk_tasks: list[_DbPreflightChunkTask] = []
+    proc_workers = min(workers, os.cpu_count() or 4)
+
+    def _merge_grouped(
+        db_label: str,
+        kind: str,
+        location: str,
+        rule_old: str,
+        count: int,
+        rowid: object,
+        snippet: str,
+    ) -> None:
+        key = (db_label, kind, location, rule_old)
+        entry = grouped.get(key)
+        if entry is None:
+            if len(grouped) < max_blockers:
+                grouped[key] = [count, rowid, snippet]
+        else:
+            entry[0] = int(entry[0]) + count
+
+    def _record_text_blocker(
+        db_label: str, kind: str, location: str, rowid: object, text: str
+    ) -> None:
+        matches = _matched_rule_snippets(text, plan)
+        if not matches:
+            matches = [("<matched>", _sanitize_excerpt(text, 0, min(len(text), 48), radius=0))]
+        for rule_old, snippet in matches:
+            _merge_grouped(db_label, kind, location, rule_old, 1, rowid, snippet)
+
     for database in databases:
+        db_label = _db_label(database, data_dir)
         with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as connection:
             connection.execute("PRAGMA query_only = ON")
-            for (sql,) in connection.execute(
-                "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL"
+            for obj_type, obj_name, sql in connection.execute(
+                "SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL"
             ):
                 if plan.has_match(sql):
-                    raise RewriteError(
-                        f"{database.name}: search term matches SQLite schema definition"
+                    _record_text_blocker(
+                        db_label,
+                        "SQLite schema definition",
+                        f"{obj_type} {obj_name}",
+                        None,
+                        sql,
                     )
             by_table: dict[str, list[tuple[str, bool]]] = {}
             for table_name, column_name, is_structural in _iter_classified_columns(connection):
@@ -1209,77 +1514,93 @@ def _assert_no_preserved_db_matches(
                     not is_structural and _column_row_filter(connection, table_name, col_name)
                     for col_name, is_structural in col_specs
                 )
+                has_rowid = True
+                try:
+                    bounds = connection.execute(
+                        f"SELECT MIN(rowid), MAX(rowid) FROM {quoted_table}"
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    has_rowid = False
+                    bounds = None
+
                 if not has_filtered:
                     col_names = tuple(col_name for col_name, _ in col_specs)
                     is_struct_flags = tuple(is_structural for _, is_structural in col_specs)
-                    sql, params = _build_table_select_sql(table_name, col_names, "", None)
-                    may_match = plan.may_match_text
-                    for row in connection.execute(sql, params):
-                        for idx, value in enumerate(row):
-                            if value is None:
-                                continue
-                            if isinstance(value, str):
-                                text = value
-                            else:
-                                decoded = _database_value_text(value)
-                                if decoded is None:
-                                    continue
-                                text = decoded[0]
-                            if not may_match(text):
-                                continue
-                            col_name = col_names[idx]
-                            if is_struct_flags[idx]:
-                                if _has_residual(text):
-                                    raise RewriteError(
-                                        f"{database.name}: search term matches preserved structural value "
-                                        f"in {table_name}.{col_name}"
-                                    )
-                            else:
-                                rewritten, _counts = _rewrite_column_text(
-                                    table_name, col_name, text, plan
+                    if not has_rowid:
+                        chunk_tasks.append(
+                            _DbPreflightChunkTask(
+                                str(database), db_label, table_name, col_names, is_struct_flags, False, None
+                            )
+                        )
+                    elif bounds is not None and bounds[0] is not None:
+                        min_id, max_id = int(bounds[0]), int(bounds[1])
+                        span = max_id - min_id + 1
+                        if span <= _DB_SCAN_ROWID_CHUNK or proc_workers <= 1:
+                            chunk_tasks.append(
+                                _DbPreflightChunkTask(
+                                    str(database), db_label, table_name, col_names, is_struct_flags, True, (min_id, max_id)
                                 )
-                                if _has_residual(rewritten):
-                                    raise RewriteError(
-                                        f"{database.name}: search term matches preserved value "
-                                        f"in {table_name}.{col_name}"
+                            )
+                        else:
+                            target_chunks = min(256, max(proc_workers * 4, span // _DB_SCAN_ROWID_CHUNK))
+                            step = max(1, (span + target_chunks - 1) // target_chunks)
+                            for start in range(min_id, max_id + 1, step):
+                                end = min(max_id, start + step - 1)
+                                chunk_tasks.append(
+                                    _DbPreflightChunkTask(
+                                        str(database), db_label, table_name, col_names, is_struct_flags, True, (start, end)
                                     )
+                                )
                     continue
 
+                rowid_prefix = "rowid, " if has_rowid else ""
                 for column_name, is_structural in col_specs:
                     quoted_column = _quote(column_name)
                     key = (table_name.lower(), column_name.lower())
                     if is_structural:
-                        for (value,) in connection.execute(
-                            f"SELECT {quoted_column} FROM {quoted_table} "
+                        for row in connection.execute(
+                            f"SELECT {rowid_prefix}{quoted_column} FROM {quoted_table} "
                             f"WHERE typeof({quoted_column}) IN ('text', 'blob')"
                         ):
+                            rowid = row[0] if has_rowid else None
+                            value = row[1] if has_rowid else row[0]
                             decoded = _database_value_text(value)
                             if decoded is not None and _has_residual(decoded[0]):
-                                raise RewriteError(
-                                    f"{database.name}: search term matches preserved structural value "
-                                    f"in {table_name}.{column_name}"
+                                _record_text_blocker(
+                                    db_label,
+                                    "preserved structural value",
+                                    f"{table_name}.{column_name}",
+                                    rowid,
+                                    decoded[0],
                                 )
                         continue
 
                     row_filter = _column_row_filter(connection, table_name, column_name)
                     if row_filter:
                         predicate = COLUMN_ROW_FILTERS[key]
-                        for (value,) in connection.execute(
-                            f"SELECT {quoted_column} FROM {quoted_table} "
+                        for row in connection.execute(
+                            f"SELECT {rowid_prefix}{quoted_column} FROM {quoted_table} "
                             f"WHERE typeof({quoted_column}) IN ('text', 'blob') "
                             f"AND ({predicate}) IS NOT 1"
                         ):
+                            rowid = row[0] if has_rowid else None
+                            value = row[1] if has_rowid else row[0]
                             decoded = _database_value_text(value)
                             if decoded is not None and _has_residual(decoded[0]):
-                                raise RewriteError(
-                                    f"{database.name}: search term matches pending runtime state "
-                                    f"in {table_name}.{column_name}"
+                                _record_text_blocker(
+                                    db_label,
+                                    "pending runtime state",
+                                    f"{table_name}.{column_name}",
+                                    rowid,
+                                    decoded[0],
                                 )
 
-                    for (value,) in connection.execute(
-                        f"SELECT {quoted_column} FROM {quoted_table} "
+                    for row in connection.execute(
+                        f"SELECT {rowid_prefix}{quoted_column} FROM {quoted_table} "
                         f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter}"
                     ):
+                        rowid = row[0] if has_rowid else None
+                        value = row[1] if has_rowid else row[0]
                         decoded = _database_value_text(value)
                         if decoded is None:
                             continue
@@ -1290,12 +1611,104 @@ def _assert_no_preserved_db_matches(
                             table_name, column_name, text, plan
                         )
                         if _has_residual(rewritten):
-                            raise RewriteError(
-                                f"{database.name}: search term matches preserved value "
-                                f"in {table_name}.{column_name}"
+                            _record_text_blocker(
+                                db_label,
+                                "preserved value",
+                                f"{table_name}.{column_name}",
+                                rowid,
+                                rewritten,
                             )
             if "media_text_search" in fts_tables(connection):
-                _assert_media_text_search_will_clear(connection, database, plan)
+                extra_blockers.extend(
+                    _collect_media_text_search_blockers(
+                        connection, database, plan, db_label=db_label
+                    )
+                )
+
+    if chunk_tasks:
+        if proc_workers > 1 and len(chunk_tasks) >= 4:
+            start_method = (
+                "forkserver"
+                if "forkserver" in multiprocessing.get_all_start_methods()
+                else "spawn"
+            )
+            mp_context = multiprocessing.get_context(start_method)
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=proc_workers,
+                mp_context=mp_context,
+                initializer=_init_scan_worker,
+                initargs=(plan.rules, plan.ignore_case),
+            ) as executor:
+                for chunk_hits in executor.map(_scan_preflight_chunk_worker, chunk_tasks):
+                    for item in chunk_hits:
+                        _merge_grouped(*item)
+        else:
+            conns: dict[str, sqlite3.Connection] = {}
+            try:
+                for task in chunk_tasks:
+                    conn = conns.get(task.db_path)
+                    if conn is None:
+                        uri = f"{Path(task.db_path).as_uri()}?mode=ro"
+                        conn = sqlite3.connect(uri, uri=True)
+                        conn.execute("PRAGMA query_only = ON")
+                        conns[task.db_path] = conn
+                    for item in _scan_preflight_table_chunk(
+                        conn,
+                        task.db_label,
+                        task.table_name,
+                        task.col_names,
+                        task.is_struct_flags,
+                        task.has_rowid,
+                        task.rowid_range,
+                        plan,
+                    ):
+                        _merge_grouped(*item)
+            finally:
+                for conn in conns.values():
+                    conn.close()
+
+    lines: list[str] = []
+    for (db_label, kind, location, rule_old), entry in grouped.items():
+        count, first_rowid, snippet = entry
+        if kind == "SQLite schema definition":
+            lines.append(
+                f"{db_label}: search term {rule_old!r} matches SQLite schema definition "
+                f"({location}): {snippet}"
+            )
+        else:
+            row_info = (
+                f"{count} rows; first rowid={first_rowid}"
+                if first_rowid is not None and int(count) > 1
+                else (
+                    f"rowid={first_rowid}"
+                    if first_rowid is not None
+                    else (f"{count} rows" if int(count) > 1 else "1 row")
+                )
+            )
+            lines.append(
+                f"{db_label}: search term {rule_old!r} matches {kind} in {location} "
+                f"({row_info}): {snippet}"
+            )
+    lines.extend(extra_blockers)
+    return lines
+
+
+def _assert_no_preserved_db_matches(
+    databases: Sequence[Path],
+    plan: ReplacementPlan,
+    *,
+    data_dir: Path | None = None,
+    workers: int = 1,
+) -> None:
+    """Reject plans that match preserved structural/runtime DB values before mutating anything."""
+    blockers = _collect_preserved_db_blockers(
+        databases, plan, data_dir=data_dir, workers=workers
+    )
+    if blockers:
+        if len(blockers) == 1:
+            raise RewriteError(blockers[0])
+        joined = "\n  • ".join(blockers)
+        raise RewriteError(f"{len(blockers)} preflight blockers prevent rewrite:\n  • {joined}")
 
 
 def _column_row_filter(
@@ -1331,12 +1744,16 @@ def _build_table_select_sql(
     columns: Sequence[str],
     row_filter: str,
     rowid_range: tuple[int, int] | None,
+    *,
+    include_rowid: bool = False,
 ) -> tuple[str, tuple[object, ...]]:
     select_exprs = ", ".join(
         f"CASE WHEN typeof({qc}) = 'text' THEN {qc} "
         f"WHEN typeof({qc}) = 'blob' AND instr({qc}, x'00') = 0 THEN {qc} END"
         for qc in (_quote(col) for col in columns)
     )
+    if include_rowid:
+        select_exprs = f"rowid, {select_exprs}"
     where_parts: list[str] = []
     params: list[object] = []
     if rowid_range is not None:
@@ -1357,10 +1774,12 @@ def _scan_table_chunk(
     row_filter: str,
     rowid_range: tuple[int, int] | None,
     plan: ReplacementPlan,
-) -> list[tuple[str, int, int]]:
+) -> list[tuple[str, int, int, dict[str, int], list[str]]]:
     sql, params = _build_table_select_sql(table_name, columns, row_filter, rowid_range)
     occ_counts = [0] * len(columns)
     val_counts = [0] * len(columns)
+    per_rule: list[Counter[str]] = [Counter() for _ in columns]
+    samples: list[list[str]] = [[] for _ in columns]
     col_names = tuple(columns)
     may_match = plan.may_match_text
     for row in connection.execute(sql, params):
@@ -1376,20 +1795,37 @@ def _scan_table_chunk(
                 if decoded is None or not may_match(decoded[0]):
                     continue
                 text = decoded[0]
-            count = sum(_rewrite_column_text(table_name, col_names[idx], text, plan)[1].values())
-            if count:
-                occ_counts[idx] += count
+            counts = _rewrite_column_text(table_name, col_names[idx], text, plan)[1]
+            if counts:
+                occ_counts[idx] += sum(counts.values())
                 val_counts[idx] += 1
+                per_rule[idx].update(counts)
+                if len(samples[idx]) < 3:
+                    for rule_old in counts:
+                        found = _find_rule_snippet_in_text(text, plan, rule_old=rule_old)
+                        if found is not None:
+                            entry = f"{rule_old}: {found[1]}"
+                            if entry not in samples[idx]:
+                                samples[idx].append(entry)
+                                if len(samples[idx]) >= 3:
+                                    break
     prefix = f"{db_name}:" if db_name else ""
     return [
-        (f"{prefix}{table_name}.{col_names[idx]}", occ_counts[idx], val_counts[idx])
+        (
+            f"{prefix}{table_name}.{col_names[idx]}",
+            occ_counts[idx],
+            val_counts[idx],
+            dict(per_rule[idx]),
+            samples[idx],
+        )
         for idx in range(len(col_names))
         if occ_counts[idx]
     ]
 
 
-def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
+def scan_database(path: Path, plan: ReplacementPlan, *, data_dir: Path | None = None) -> ScanReport:
     report = ScanReport()
+    db_label = _db_label(path, data_dir)
     uri = f"{path.as_uri()}?mode=ro"
     # closing() as well as the connection context manager: sqlite3's own
     # __exit__ only commits, it never closes, and a leaked reader keeps the
@@ -1397,10 +1833,10 @@ def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("PRAGMA query_only = ON")
         for table_name, row_filter, columns in _grouped_table_text_columns(connection):
-            for loc, occ, vals in _scan_table_chunk(
-                connection, path.name, table_name, columns, row_filter, None, plan
+            for loc, occ, vals, rule_counts, samples in _scan_table_chunk(
+                connection, db_label, table_name, columns, row_filter, None, plan
             ):
-                report.add(loc, occ, vals)
+                report.add(loc, occ, vals, rule_counts=rule_counts, samples=samples)
     return report
 
 
@@ -1449,7 +1885,7 @@ def rewrite_database(
             if not matched_columns:
                 continue
             quoted_table = _quote(table_name)
-            for loc, occurrences, value_count in matched_columns:
+            for loc, occurrences, value_count, rule_counts, samples in matched_columns:
                 column_name = loc.split(".", 1)[1]
                 quoted_column = _quote(column_name)
                 connection.execute(
@@ -1458,7 +1894,13 @@ def rewrite_database(
                     f"AND stimma_has_rewrite(?, ?, {quoted_column})",
                     (table_name, column_name, table_name, column_name),
                 )
-                report.add(f"{path.name}:{table_name}.{column_name}", occurrences, value_count)
+                report.add(
+                    f"{path.name}:{table_name}.{column_name}",
+                    occurrences,
+                    value_count,
+                    rule_counts=rule_counts,
+                    samples=samples,
+                )
 
         remaining = scan_database_connection(connection, plan)
         if remaining.occurrences:
@@ -1530,10 +1972,10 @@ def vacuum_database(path: Path) -> None:
 def scan_database_connection(connection: sqlite3.Connection, plan: ReplacementPlan) -> ScanReport:
     report = ScanReport()
     for table_name, row_filter, columns in _grouped_table_text_columns(connection):
-        for loc, occ, vals in _scan_table_chunk(
+        for loc, occ, vals, rule_counts, samples in _scan_table_chunk(
             connection, "", table_name, columns, row_filter, None, plan
         ):
-            report.add(loc, occ, vals)
+            report.add(loc, occ, vals, rule_counts=rule_counts, samples=samples)
     return report
 
 
@@ -2117,6 +2559,7 @@ def backup_databases(paths: Iterable[Path], *, data_dir: Path, backup_dir: Path)
 class RewriteSummary:
     database_report: ScanReport = field(default_factory=ScanReport)
     file_report: ScanReport = field(default_factory=ScanReport)
+    preflight_blockers: list[str] = field(default_factory=list)
 
     @property
     def occurrences(self) -> int:
@@ -2186,10 +2629,11 @@ class _DbChunkTask:
 
 
 def _plan_db_scan_chunks(
-    databases: Sequence[Path], proc_workers: int
+    databases: Sequence[Path], proc_workers: int, *, data_dir: Path | None = None
 ) -> list[_DbChunkTask]:
     chunks: list[_DbChunkTask] = []
     for db in databases:
+        db_label = _db_label(db, data_dir)
         uri = f"{db.as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             connection.execute("PRAGMA query_only = ON")
@@ -2201,7 +2645,7 @@ def _plan_db_scan_chunks(
                     ).fetchone()
                 except sqlite3.OperationalError:
                     chunks.append(
-                        _DbChunkTask(str(db), db.name, table_name, columns, row_filter, None)
+                        _DbChunkTask(str(db), db_label, table_name, columns, row_filter, None)
                     )
                     continue
                 if bounds is None or bounds[0] is None:
@@ -2211,7 +2655,7 @@ def _plan_db_scan_chunks(
                 if span <= _DB_SCAN_ROWID_CHUNK:
                     chunks.append(
                         _DbChunkTask(
-                            str(db), db.name, table_name, columns, row_filter, (min_id, max_id)
+                            str(db), db_label, table_name, columns, row_filter, (min_id, max_id)
                         )
                     )
                     continue
@@ -2221,7 +2665,7 @@ def _plan_db_scan_chunks(
                     end = min(max_id, start + step - 1)
                     chunks.append(
                         _DbChunkTask(
-                            str(db), db.name, table_name, columns, row_filter, (start, end)
+                            str(db), db_label, table_name, columns, row_filter, (start, end)
                         )
                     )
     return chunks
@@ -2229,7 +2673,7 @@ def _plan_db_scan_chunks(
 
 def _scan_db_chunk_worker(
     task: _DbChunkTask,
-) -> tuple[str, list[tuple[str, int, int]]]:
+) -> tuple[str, list[tuple[str, int, int, dict[str, int], list[str]]]]:
     plan = _WORKER_PLAN
     assert plan is not None
     conn = _WORKER_DB_CONNS.get(task.db_path)
@@ -2252,10 +2696,10 @@ def _scan_db_chunk_worker(
 
 def _scan_file_batch(
     paths: list[str],
-) -> tuple[int, str, list[tuple[str, int, int]], list[str]]:
+) -> tuple[int, str, list[tuple[str, int, int, dict[str, int], list[str]]], list[str]]:
     plan = _WORKER_PLAN
     assert plan is not None
-    locations: list[tuple[str, int, int]] = []
+    locations: list[tuple[str, int, int, dict[str, int], list[str]]] = []
     errors: list[str] = []
     last_name = ""
     for raw in paths:
@@ -2263,13 +2707,19 @@ def _scan_file_batch(
         last_name = path.name
         report = scan_managed_payload(path, plan)
         for item in report.locations:
-            locations.append((item.location, item.occurrences, item.values))
+            locations.append(
+                (item.location, item.occurrences, item.values, item.rule_counts, item.samples)
+            )
         errors.extend(report.errors)
     return len(paths), last_name, locations, errors
 
 
-def _scan_job(job: ScanJob, plan: ReplacementPlan) -> tuple[str, ScanReport]:
+def _scan_job(
+    job: ScanJob, plan: ReplacementPlan, *, data_dir: Path | None = None
+) -> tuple[str, ScanReport]:
     if job.surface == "database":
+        if scan_database is _DEFAULT_SCAN_DATABASE:
+            return job.surface, scan_database(job.path, plan, data_dir=data_dir)
         return job.surface, scan_database(job.path, plan)
     return job.surface, scan_managed_payload(job.path, plan)
 
@@ -2283,6 +2733,7 @@ def _parallel_scan_jobs(
     db_task_id,
     file_task_id,
     summary: RewriteSummary,
+    data_dir: Path | None = None,
 ) -> None:
     """Run a bounded set of read-only scan jobs across all cores and merge on the main thread."""
     if not jobs:
@@ -2293,7 +2744,7 @@ def _parallel_scan_jobs(
     can_parallel_dbs = workers > 1 and scan_database is _DEFAULT_SCAN_DATABASE
     can_parallel_files = workers > 1 and scan_managed_payload is _DEFAULT_SCAN_MANAGED_PAYLOAD
     db_chunks = (
-        _plan_db_scan_chunks([job.path for job in db_jobs], proc_workers)
+        _plan_db_scan_chunks([job.path for job in db_jobs], proc_workers, data_dir=data_dir)
         if can_parallel_dbs and db_jobs
         else []
     )
@@ -2312,7 +2763,7 @@ def _parallel_scan_jobs(
         ) as executor:
             for _ in range(min(max_pending, len(jobs))):
                 job = next(job_iterator)
-                pending[executor.submit(_scan_job, job, plan)] = job
+                pending[executor.submit(_scan_job, job, plan, data_dir=data_dir)] = job
 
             while pending:
                 done, _not_done = concurrent.futures.wait(
@@ -2327,7 +2778,7 @@ def _parallel_scan_jobs(
                     surface, report = future.result()
                     if surface == "database":
                         _merge_report(summary.database_report, report)
-                        progress.update(db_task_id, description=f"DB: {job.path.name}")
+                        progress.update(db_task_id, description=f"DB: {_db_label(job.path, data_dir)}")
                         progress.advance(db_task_id)
                     else:
                         _merge_report(summary.file_report, report)
@@ -2338,7 +2789,7 @@ def _parallel_scan_jobs(
                         next_job = next(job_iterator)
                     except StopIteration:
                         continue
-                    pending[executor.submit(_scan_job, next_job, plan)] = next_job
+                    pending[executor.submit(_scan_job, next_job, plan, data_dir=data_dir)] = next_job
         return
 
     if can_parallel_dbs:
@@ -2372,7 +2823,8 @@ def _parallel_scan_jobs(
         else "spawn"
     )
     mp_context = multiprocessing.get_context(start_method)
-    db_totals: dict[str, list[int]] = {}
+    # loc -> [occ, vals, Counter(rule_counts), list(samples)]
+    db_totals: dict[str, list[object]] = {}
 
     with (
         concurrent.futures.ThreadPoolExecutor(
@@ -2387,7 +2839,7 @@ def _parallel_scan_jobs(
         ) as proc_executor,
     ):
         thread_pending: dict[concurrent.futures.Future, ScanJob] = {
-            thread_executor.submit(_scan_job, job, plan): job for job in thread_jobs
+            thread_executor.submit(_scan_job, job, plan, data_dir=data_dir): job for job in thread_jobs
         }
         proc_pending: dict[concurrent.futures.Future, str] = {}
 
@@ -2421,7 +2873,7 @@ def _parallel_scan_jobs(
                     surface, report = future.result()
                     if surface == "database":
                         _merge_report(summary.database_report, report)
-                        progress.update(db_task_id, description=f"DB: {job.path.name}")
+                        progress.update(db_task_id, description=f"DB: {_db_label(job.path, data_dir)}")
                         progress.advance(db_task_id)
                     else:
                         _merge_report(summary.file_report, report)
@@ -2432,19 +2884,28 @@ def _parallel_scan_jobs(
                     kind = proc_pending.pop(future)
                     if kind == "db_chunk":
                         label, locations = future.result()
-                        for loc, occ, vals in locations:
+                        for loc, occ, vals, rule_counts, samples in locations:
                             entry = db_totals.get(loc)
                             if entry is None:
-                                db_totals[loc] = [occ, vals]
+                                db_totals[loc] = [occ, vals, Counter(rule_counts), list(samples[:3])]
                             else:
-                                entry[0] += occ
-                                entry[1] += vals
+                                entry[0] = int(entry[0]) + occ
+                                entry[1] = int(entry[1]) + vals
+                                entry[2].update(rule_counts)
+                                existing_samples: list[str] = entry[3]
+                                for sample in samples:
+                                    if len(existing_samples) >= 3:
+                                        break
+                                    if sample not in existing_samples:
+                                        existing_samples.append(sample)
                         progress.update(db_task_id, description=f"DB: {label}")
                         progress.advance(db_task_id)
                     else:
                         count, last_name, locations, errors = future.result()
-                        for loc, occ, vals in locations:
-                            summary.file_report.add(loc, occ, vals)
+                        for loc, occ, vals, rule_counts, samples in locations:
+                            summary.file_report.add(
+                                loc, occ, vals, rule_counts=rule_counts, samples=samples
+                            )
                         summary.file_report.errors.extend(errors)
                         if file_task_id is not None:
                             progress.update(file_task_id, description=f"Files: {last_name}")
@@ -2452,8 +2913,10 @@ def _parallel_scan_jobs(
                     _submit_next_proc()
 
     for loc in sorted(db_totals):
-        occ, vals = db_totals[loc]
-        summary.database_report.add(loc, occ, vals)
+        occ, vals, rule_counts, samples = db_totals[loc]
+        summary.database_report.add(
+            loc, int(occ), int(vals), rule_counts=dict(rule_counts), samples=samples
+        )
 
 
 def fts_tables(connection: sqlite3.Connection) -> list[str]:
@@ -2465,35 +2928,52 @@ def fts_tables(connection: sqlite3.Connection) -> list[str]:
     ]
 
 
-def verify_database(path: Path, plan: ReplacementPlan) -> None:
+def verify_database(
+    path: Path, plan: ReplacementPlan, *, data_dir: Path | None = None
+) -> None:
+    label = _db_label(path, data_dir)
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
         remaining = scan_database_connection(connection, plan)
         if remaining.occurrences:
-            raise RewriteError(f"{path.name}: {remaining.occurrences} remaining SQLite matches")
+            locs = ", ".join(f"{item.location} ({item.occurrences})" for item in remaining.locations[:5])
+            raise RewriteError(f"{label}: {remaining.occurrences} remaining SQLite matches ({locs})")
         for table in fts_tables(connection):
             quoted = _quote(table)
             for rule in plan.rules:
                 if table == "media_text_search":
-                    found = library_search_hit(connection, rule.old)
+                    hit_id = _library_search_hit_id(connection, rule.old)
+                    if hit_id is not None:
+                        raise RewriteError(
+                            f"{label}: {table} still returns a target search hit for {rule.old!r} "
+                            f"(asset_id={hit_id})"
+                        )
                 else:
                     phrase = '"' + rule.old.replace('"', '""') + '"'
                     found = connection.execute(
-                        f"SELECT 1 FROM {quoted} WHERE {quoted} MATCH ? LIMIT 1", (phrase,)
+                        f"SELECT rowid FROM {quoted} WHERE {quoted} MATCH ? LIMIT 1", (phrase,)
                     ).fetchone()
-                if found:
-                    raise RewriteError(f"{path.name}: {table} still returns a target search hit")
-    if raw_match(path, plan):
-        raise RewriteError(f"{path.name}: target bytes remain after vacuum (possibly a structural value)")
+                    if found:
+                        raise RewriteError(
+                            f"{label}: {table} still returns a target search hit for {rule.old!r} "
+                            f"(rowid={found[0]})"
+                        )
+    raw_hit = raw_match_detail(path, plan)
+    if raw_hit is not None:
+        rule_old, encoding, byte_offset, snippet = raw_hit
+        raise RewriteError(
+            f"{label}: target bytes remain after vacuum for {rule_old!r} "
+            f"({encoding} at offset {byte_offset}: {snippet}) (possibly a structural value)"
+        )
 
 
-def library_search_hit(connection: sqlite3.Connection, term: str) -> bool:
+def _library_search_hit_id(connection: sqlite3.Connection, term: str) -> int | None:
     from sqlalchemy import select
     from sqlalchemy.dialects import sqlite
     from database import Asset, AssetRevision, MediaItem
     from utils.query_builder import asset_text_predicate
 
     if not any(character.isalnum() for character in term):
-        return False
+        return None
     query = (
         select(Asset.id)
         .join(AssetRevision, AssetRevision.id == Asset.current_revision_id)
@@ -2502,26 +2982,38 @@ def library_search_hit(connection: sqlite3.Connection, term: str) -> bool:
         .limit(1)
         .compile(dialect=sqlite.dialect(), compile_kwargs={"render_postcompile": True})
     )
-    return connection.execute(str(query), tuple(query.params[key] for key in query.positiontup)).fetchone() is not None
+    row = connection.execute(
+        str(query), tuple(query.params[key] for key in query.positiontup)
+    ).fetchone()
+    return int(row[0]) if row is not None else None
 
 
-def raw_match(path: Path, plan: ReplacementPlan) -> bool:
-    """Look for literal text in opaque payloads without reading them into memory."""
+def library_search_hit(connection: sqlite3.Connection, term: str) -> bool:
+    return _library_search_hit_id(connection, term) is not None
+
+
+def raw_match_detail(
+    path: Path, plan: ReplacementPlan
+) -> tuple[str, str, int, str] | None:
+    """Return (rule_old, encoding, byte_offset, snippet) for the first literal match, or None."""
     file_size = path.stat().st_size
     if not file_size:
-        return False
-    needles = set()
+        return None
+    specs: list[tuple[bytes, str, str]] = []
+    seen: set[bytes] = set()
     for rule in plan.rules:
-        needles.add(rule.old.encode("utf-8"))
-        needles.add(rule.old.encode("utf-16-le"))
-        needles.add(rule.old.encode("utf-16-be"))
-        needles.add(json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii"))
-    if plan.ignore_case:
-        lower_needles = tuple({needle.lower() for needle in needles})
-        overlap = max(len(needle) for needle in lower_needles)
-    else:
-        exact_needles = tuple(needles)
-        overlap = max(len(needle) for needle in exact_needles)
+        candidates = (
+            (rule.old.encode("utf-8"), "utf-8"),
+            (rule.old.encode("utf-16-le"), "utf-16-le"),
+            (rule.old.encode("utf-16-be"), "utf-16-be"),
+            (json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii"), "json-escaped"),
+        )
+        for needle, encoding in candidates:
+            key = needle.lower() if plan.ignore_case else needle
+            if key not in seen:
+                seen.add(key)
+                specs.append((key, rule.old, encoding))
+    overlap = max(len(needle) for needle, _, _ in specs)
 
     chunk_size = 4 * 1024 * 1024
     fd, _size, times = _open_scan_fd(path)
@@ -2532,21 +3024,36 @@ def raw_match(path: Path, plan: ReplacementPlan) -> bool:
             chunk = _pread_exact(fd, min(chunk_size, file_size - offset), offset)
             if not chunk:
                 break
+            window_start = offset - len(tail)
             offset += len(chunk)
             window = tail + chunk
-            if plan.ignore_case:
-                low = window.lower()
-                if any(low.find(needle) >= 0 for needle in lower_needles):
-                    return True
-            else:
-                if any(window.find(needle) >= 0 for needle in exact_needles):
-                    return True
+            haystack = window.lower() if plan.ignore_case else window
+            for needle, rule_old, encoding in specs:
+                pos = haystack.find(needle)
+                if pos >= 0:
+                    left = max(0, pos - 32)
+                    right = min(len(window), pos + len(needle) + 32)
+                    decode_enc = encoding if encoding in ("utf-8", "utf-16-le", "utf-16-be") else "utf-8"
+                    raw_slice = window[left:right]
+                    snippet = raw_slice.decode(decode_enc, errors="replace")
+                    snippet = (
+                        snippet.replace("\x00", "\\0")
+                        .replace("\r", "\\r")
+                        .replace("\n", "\\n")
+                        .replace("\t", "\\t")
+                    )
+                    return rule_old, encoding, window_start + pos, snippet
             tail = window[-overlap:] if overlap > 1 else b""
-        return False
+        return None
     finally:
         os.close(fd)
         if times is not None and _file_times_ns(path)[0] != times[0]:
             _restore_file_times(path, times)
+
+
+def raw_match(path: Path, plan: ReplacementPlan) -> bool:
+    """Look for literal text in opaque payloads without reading them into memory."""
+    return raw_match_detail(path, plan) is not None
 
 
 def object_key(digest: str) -> str:
@@ -2807,16 +3314,135 @@ def inspect_or_stage_file(path: Path, plan: ReplacementPlan, destination: Path |
     return 0
 
 
+def _collect_file_match_details(
+    path: Path, plan: ReplacementPlan
+) -> tuple[dict[str, int], list[str]]:
+    """Collect per-rule counts and sample snippets for a matched file (called only when count > 0)."""
+    rule_counts: Counter[str] = Counter()
+    samples: list[str] = []
+
+    def _record(label: str, text: str) -> None:
+        counts = rewrite_structured_text(text, plan)[1]
+        if not counts:
+            return
+        rule_counts.update(counts)
+        if len(samples) < 3:
+            for rule_old in counts:
+                found = _find_rule_snippet_in_text(text, plan, rule_old=rule_old)
+                if found is not None:
+                    entry = f"{rule_old} ({label}): {found[1]}"
+                    if entry not in samples:
+                        samples.append(entry)
+                        if len(samples) >= 3:
+                            break
+
+    fd, file_size, times = _open_scan_fd(path)
+    try:
+        head_buf = _pread_exact(fd, min(file_size, 65536), 0)
+        header = head_buf[:16]
+        if header.startswith(PNG_HEADER):
+            offset = len(PNG_HEADER)
+            while offset < file_size:
+                if offset + 12 > file_size:
+                    break
+                chunk_header = _read_at(fd, head_buf, offset, 8)
+                if len(chunk_header) != 8:
+                    break
+                length, chunk_type = struct.unpack(">I4s", chunk_header)
+                end = offset + 12 + length
+                if end > file_size:
+                    break
+                if chunk_type in (b"IDAT", b"IEND"):
+                    break
+                if chunk_type in _PNG_METADATA_CHUNKS:
+                    payload = _read_at(fd, head_buf, offset + 8, length)
+                    if chunk_type == b"tEXt" and b"\x00" in payload:
+                        kw, txt = payload.split(b"\x00", 1)
+                        label = f"tEXt[{kw.decode('latin-1', errors='replace')}]"
+                        _record(label, kw.decode("latin-1", errors="replace"))
+                        _record(label, txt.decode("utf-8", errors="replace"))
+                    elif chunk_type == b"zTXt" and b"\x00" in payload:
+                        kw, comp = payload.split(b"\x00", 1)
+                        if comp and comp[0] == 0:
+                            label = f"zTXt[{kw.decode('latin-1', errors='replace')}]"
+                            _record(label, kw.decode("latin-1", errors="replace"))
+                            _record(label, zlib.decompress(comp[1:]).decode("utf-8", errors="replace"))
+                    elif chunk_type == b"iTXt" and b"\x00" in payload:
+                        kw, rem = payload.split(b"\x00", 1)
+                        if len(rem) >= 2:
+                            flag, rest = rem[:1], rem[2:]
+                            parts = rest.split(b"\x00", 2)
+                            if len(parts) == 3:
+                                txt = zlib.decompress(parts[2]) if flag == b"\x01" else parts[2]
+                                label = f"iTXt[{kw.decode('latin-1', errors='replace')}]"
+                                _record(label, kw.decode("latin-1", errors="replace"))
+                                _record(label, parts[1].decode("utf-8", errors="replace"))
+                                _record(label, txt.decode("utf-8", errors="replace"))
+                    elif chunk_type == b"eXIf":
+                        _record("eXIf", payload.decode("utf-8", errors="ignore"))
+                offset = end
+        elif header.startswith(JPEG_HEADER):
+            offset = len(JPEG_HEADER)
+            while offset < file_size:
+                b0 = _read_at(fd, head_buf, offset, 1)
+                if not b0 or b0[0] != 0xFF:
+                    break
+                offset += 1
+                marker = 0
+                while True:
+                    nxt = _read_at(fd, head_buf, offset, 1)
+                    if not nxt:
+                        marker = 0xDA
+                        break
+                    offset += 1
+                    if nxt[0] != 0xFF:
+                        marker = nxt[0]
+                        break
+                if marker == 0xDA:
+                    break
+                if marker in {0x01, *range(0xD0, 0xDA)}:
+                    continue
+                raw_len = _read_at(fd, head_buf, offset, 2)
+                if len(raw_len) != 2:
+                    break
+                length = struct.unpack(">H", raw_len)[0]
+                if length < 2 or offset + length > file_size:
+                    break
+                if marker in (0xE1, 0xFE):
+                    payload = _read_at(fd, head_buf, offset + 2, length - 2)
+                    label = "JPEG-COM" if marker == 0xFE else "JPEG-APP1"
+                    _record(label, payload.decode("utf-8", errors="ignore"))
+                offset += length
+        elif header[4:8] != b"ftyp":
+            data = head_buf if file_size <= len(head_buf) else _pread_exact(fd, file_size, 0)
+            decoded = _database_value_text(data)
+            if decoded is not None:
+                _record("text", decoded[0])
+    except Exception:
+        pass
+    finally:
+        os.close(fd)
+        if times is not None and _file_times_ns(path)[0] != times[0]:
+            _restore_file_times(path, times)
+    return dict(rule_counts), samples
+
+
 def scan_managed_payload(path: Path, plan: ReplacementPlan) -> ScanReport:
     report = ScanReport()
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode):
         raise RewriteError(f"Symlink inside managed payload {path.name}")
     if stat.S_ISREG(st.st_mode):
-        report.add(str(path), inspect_or_stage_file(path, plan))
+        count = inspect_or_stage_file(path, plan)
+        if count:
+            rule_counts, samples = _collect_file_match_details(path, plan)
+            report.add(str(path), count, rule_counts=rule_counts, samples=samples)
         return report
     for member in payload_members(path):
-        report.add(str(path), inspect_or_stage_file(member, plan))
+        count = inspect_or_stage_file(member, plan)
+        if count:
+            rule_counts, samples = _collect_file_match_details(member, plan)
+            report.add(str(path), count, rule_counts=rule_counts, samples=samples)
     return report
 
 
@@ -3167,13 +3793,18 @@ def run_rewrite(
             db_task_id=db_task,
             file_task_id=file_task,
             summary=summary,
+            data_dir=data_dir,
         )
     if not apply:
+        _phase(console, "Checking preflight blockers...")
+        summary.preflight_blockers = _collect_preserved_db_blockers(
+            databases, plan, data_dir=data_dir, workers=workers
+        )
         return summary
 
     matching_paths = {Path(item.location) for item in summary.file_report.locations}
     matches = [obj for obj in objects if obj.path in matching_paths]
-    _assert_no_preserved_db_matches(databases, plan)
+    _assert_no_preserved_db_matches(databases, plan, data_dir=data_dir, workers=workers)
     with ExitStack() as stack:
         prepared = _prepare_managed_objects(matches, data_dir, plan, stack)
         if backup_dir is not None:
@@ -3198,15 +3829,82 @@ def run_rewrite(
     _phase(console, "Verifying SQLite search, database bytes, and managed metadata.")
     for database in databases:
         vacuum_database(database)
-        verify_database(database, plan)
+        verify_database(database, plan, data_dir=data_dir)
     # Unchanged objects have already been checked by the read-only pass.
     return summary
 
 
-def _print_summary(console: Console, summary: RewriteSummary, *, apply: bool) -> None:
+def _print_summary(
+    console: Console,
+    summary: RewriteSummary,
+    *,
+    apply: bool,
+    plan: ReplacementPlan | None = None,
+) -> None:
+    rule_totals: Counter[str] = Counter()
+    rule_locations: dict[str, Counter[str]] = defaultdict(Counter)
+    rule_samples: dict[str, list[str]] = defaultdict(list)
+    for report in (summary.database_report, summary.file_report):
+        for item in report.locations:
+            for rule_old, count in item.rule_counts.items():
+                rule_totals[rule_old] += count
+                rule_locations[rule_old][item.location] += count
+            for sample in item.samples:
+                if ": " in sample:
+                    prefix, _rest = sample.split(": ", 1)
+                    rule_key = prefix.split(" (", 1)[0]
+                    if len(rule_samples[rule_key]) < 3 and sample not in rule_samples[rule_key]:
+                        rule_samples[rule_key].append(sample)
+
+    if rule_totals:
+        rule_map = {r.old: r.new for r in plan.rules} if plan is not None else {}
+        rule_table = Table(title="Per-rule breakdown")
+        rule_table.add_column("Rule")
+        rule_table.add_column("Occurrences", justify="right")
+        rule_table.add_column("Top locations")
+        for rule_old, total in rule_totals.most_common():
+            label = (
+                f"{rule_old!r} -> {rule_map[rule_old]!r}"
+                if rule_old in rule_map
+                else repr(rule_old)
+            )
+            top_locs = "\n".join(
+                f"{loc} ({cnt})" for loc, cnt in rule_locations[rule_old].most_common(4)
+            )
+            rule_table.add_row(
+                rich_escape(label),
+                str(total),
+                rich_escape(top_locs),
+            )
+        console.print(rule_table)
+
+        sample_lines: list[str] = []
+        for rule_old, _total in rule_totals.most_common():
+            shown = 0
+            for report in (summary.database_report, summary.file_report):
+                for item in report.locations:
+                    if rule_old not in item.rule_counts:
+                        continue
+                    for sample in item.samples:
+                        prefix = sample.split(": ", 1)[0].split(" (", 1)[0]
+                        if prefix != rule_old:
+                            continue
+                        sample_lines.append(f"{rule_old!r} in {item.location}: {sample.split(': ', 1)[1]}")
+                        shown += 1
+                        break
+                    if shown >= 3:
+                        break
+                if shown >= 3:
+                    break
+        if sample_lines:
+            console.print("[bold]Sample matches (up to 3 per rule):[/bold]")
+            for line in sample_lines:
+                console.print(f"  • {rich_escape(line)}")
+
     table = Table(title="Prompt history rewrite" if apply else "Prompt history rewrite dry run")
     table.add_column("Surface")
     table.add_column("Location")
+    table.add_column("Rules")
     table.add_column("Values", justify="right")
     table.add_column("Occurrences", justify="right")
     for surface, report in (
@@ -3214,9 +3912,23 @@ def _print_summary(console: Console, summary: RewriteSummary, *, apply: bool) ->
         ("file/media", summary.file_report),
     ):
         for item in report.locations:
-            table.add_row(surface, item.location, str(item.values), str(item.occurrences))
+            rules_text = (
+                ", ".join(
+                    f"{k!r} ({v})"
+                    for k, v in sorted(item.rule_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+                )
+                if item.rule_counts
+                else "—"
+            )
+            table.add_row(
+                surface,
+                rich_escape(item.location),
+                rich_escape(rules_text),
+                str(item.values),
+                str(item.occurrences),
+            )
     if not summary.occurrences:
-        table.add_row("—", "No matches", "0", "0")
+        table.add_row("—", "No matches", "—", "0", "0")
     console.print(table)
     verb = "Replaced" if apply else "Would replace"
     console.print(f"{verb} [bold]{summary.occurrences}[/bold] occurrences.")
@@ -3227,9 +3939,16 @@ def _print_summary(console: Console, summary: RewriteSummary, *, apply: bool) ->
             f"{'s' if len(warnings) != 1 else ''}:[/yellow]"
         )
         for warning in warnings[:20]:
-            console.print(f"  [yellow]•[/yellow] {warning}")
+            console.print(f"  [yellow]•[/yellow] {rich_escape(warning)}")
         if len(warnings) > 20:
             console.print(f"  … and {len(warnings) - 20} more")
+    if not apply and summary.preflight_blockers:
+        console.print(
+            f"[red]Preflight blockers ({len(summary.preflight_blockers)} — "
+            "these would prevent --apply):[/red]"
+        )
+        for blocker in summary.preflight_blockers:
+            console.print(f"  [red]•[/red] {rich_escape(blocker)}")
     if apply:
         if warnings:
             console.print(
@@ -3302,7 +4021,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 summary = run_rewrite(data_dir, plan, **rewrite_options)
         else:
             summary = run_rewrite(data_dir, plan, **rewrite_options)
-        _print_summary(console, summary, apply=args.apply)
+        _print_summary(console, summary, apply=args.apply, plan=plan)
         return 0
     except Timeout:
         console.print("A prompt rewrite is already running for this install")

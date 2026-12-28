@@ -1322,8 +1322,79 @@ def test_parallel_chunked_database_scan_aggregates_columns_and_skips_binary_blob
     summary = run_rewrite(data_dir, plan, apply=False, workers=4, console=_quiet_console())
     by_loc = {item.location: (item.occurrences, item.values) for item in summary.database_report.locations}
     assert by_loc == {
-        "stimma_v1.db:items.embedding": (1, 1),
-        "stimma_v1.db:items.notes": (1, 1),
-        "stimma_v1.db:items.prompt": (3, 3),
-        "stimma_v1.db:kv_norowid.val": (1, 1),
+        "profile/stimma_v1.db:items.embedding": (1, 1),
+        "profile/stimma_v1.db:items.notes": (1, 1),
+        "profile/stimma_v1.db:items.prompt": (3, 3),
+        "profile/stimma_v1.db:kv_norowid.val": (1, 1),
     }
+    by_rule = {item.location: item.rule_counts for item in summary.database_report.locations}
+    assert by_rule["profile/stimma_v1.db:items.prompt"] == {"secretterm": 3}
+    assert any("«SecretTerm»" in s for item in summary.database_report.locations for s in item.samples)
+
+
+def test_diagnostics_report_per_rule_context_profiles_and_preflight_blockers(tmp_path):
+    data_dir = tmp_path / "install"
+    for prof in ("profile-a", "profile-b"):
+        pdir = data_dir / prof
+        pdir.mkdir(parents=True)
+        db = pdir / "stimma_v1.db"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executescript(
+                """
+                CREATE TABLE media_items (
+                    id INTEGER PRIMARY KEY,
+                    file_path TEXT,
+                    generation_metadata TEXT
+                );
+                CREATE TABLE cached_provider_tools (
+                    id INTEGER PRIMARY KEY,
+                    tool_id TEXT,
+                    parameter_schema TEXT
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO media_items VALUES (1, 'objects/media/sam_01.png', ?)",
+                (json.dumps({"sampler": "euler", "prompt": "portrait of Zara"}),),
+            )
+            conn.execute(
+                "INSERT INTO cached_provider_tools VALUES (1, 'comfy:sampler', ?)",
+                (json.dumps({"sampler_name": "euler"}),),
+            )
+
+    plan = ReplacementPlan([Rule("sam", "bob"), Rule("zara", "clara")], ignore_case=True)
+    summary = run_rewrite(data_dir, plan, apply=False, workers=2, console=_quiet_console())
+    locs = {item.location for item in summary.database_report.locations}
+    assert "profile-a/stimma_v1.db:cached_provider_tools.parameter_schema" in locs
+    assert "profile-b/stimma_v1.db:cached_provider_tools.parameter_schema" in locs
+    # Dry-run surfaces preflight blockers with exact rule, profile DB, column, rowid, and snippet.
+    assert any(
+        "profile-a/stimma_v1.db" in b
+        and "'sam'" in b
+        and "media_items.file_path" in b
+        and "rowid=1" in b
+        and "«sam»" in b
+        for b in summary.preflight_blockers
+    )
+    assert any(
+        "'sam'" in b and "cached_provider_tools.tool_id" in b
+        for b in summary.preflight_blockers
+    )
+    # Apply fails with the full diagnostic listing before mutating anything.
+    with pytest.raises(RewriteError, match="preserved structural value") as exc_info:
+        run_rewrite(data_dir, plan, apply=True, workers=2, console=_quiet_console())
+    err = str(exc_info.value)
+    assert "'sam'" in err
+    assert "media_items.file_path" in err
+    assert "cached_provider_tools.tool_id" in err
+    assert "«sam»" in err
+
+    # Verify CLI rendering escapes Rich brackets cleanly and shows per-rule breakdown + blockers.
+    buf = io.StringIO()
+    con = Console(file=buf, width=160, force_terminal=False)
+    prompt_history_rewrite._print_summary(con, summary, apply=False, plan=plan)
+    rendered = buf.getvalue()
+    assert "Per-rule breakdown" in rendered
+    assert "profile-a/stimma_v1.db:cached_provider_tools.parameter_schema" in rendered
+    assert "Preflight blockers" in rendered
+    assert "«sam»" in rendered
