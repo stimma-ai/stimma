@@ -331,7 +331,7 @@ test.describe('project world', () => {
     await addMediaToProject(page, q.id, [media.id]);
     await page.goto(`/projects/${q.id}/assets`);
     await expectContext(page, q.name);
-    await page.goto(`/lineage/${assetId}`);
+    await page.goto(`/lineage/${media.id}`);
     await expectContext(page, q.name);
   });
 
