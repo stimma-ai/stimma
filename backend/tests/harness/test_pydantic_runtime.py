@@ -342,7 +342,7 @@ async def test_history_and_this_turn_together_stay_within_the_image_cap(client, 
     assert _image_parts(requests[-1]) == MAX_TAIL_IMAGES, [_image_parts(r) for r in requests]
     assert all(_image_parts(r) <= MAX_TAIL_IMAGES for r in requests)
     # What stands in for the others doesn't send the model back to look at them all again.
-    sent = json.dumps(requests[-1])
+    sent = json.dumps(requests[-1].body)
     assert f"your newest {MAX_TAIL_IMAGES} pictures stay in view" in sent and "view it again" not in sent
 
 
