@@ -92,7 +92,7 @@
 
       <!-- Also shown when only older history remains (e.g. every recent item
            was deleted), so the load-more sentinel can still reach it. -->
-      <div v-if="items.length > 0 || hasMore || pendingMessages.length > 0" class="mx-auto w-full" :class="chatColumnClass">
+      <div v-if="items.length > 0 || hasMore || pendingMessages.length > 0" ref="transcriptColumn" class="mx-auto w-full" :class="chatColumnClass">
         <!-- Load more trigger (scroll-based) -->
         <div v-if="hasMore" ref="loadMoreSentinel" class="text-center mb-4 py-2">
           <span class="text-content-tertiary text-sm">Loading older messages...</span>
@@ -6908,6 +6908,7 @@ async function toggleLock(param) {
 let following = true
 let lastScrollTop = 0
 let followedTo = -1 // where scrollToBottom put it: that scroll isn't the reader's
+let openedAt = -Infinity // the last click in it: what grows right after is what it opened
 const belowTranscript = (el) => el.scrollHeight - el.scrollTop - el.clientHeight
 function onTranscriptScroll() {
   const el = messagesContainer.value
@@ -6925,6 +6926,7 @@ function onTranscriptClick() {
   const el = messagesContainer.value
   if (!el || !following) return
   const before = belowTranscript(el)
+  openedAt = performance.now()
   // Measured once it has finished opening (180ms).
   setTimeout(() => {
     if (el === messagesContainer.value && belowTranscript(el) > Math.max(before, 0) + 80) following = false
@@ -6947,18 +6949,27 @@ function scrollToBottom() {
 // The transcript shares its height with the composer, the strips on it and the
 // phone's keyboard. Someone reading the newest message keeps it in view as
 // those come and go.
+// So does someone whose newest message moves down because what is above it
+// grew: pictures that arrive, or the column narrowed by the side panel opening.
 let transcriptHeight = 0
+let columnSize = { width: 0, height: 0 }
+const transcriptColumn = ref(null)
 const transcriptResize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
   const el = messagesContainer.value
   if (!el?.clientHeight) return
-  const before = transcriptHeight
+  const squeezed = transcriptHeight > el.clientHeight
   transcriptHeight = el.clientHeight
-  if (before > el.clientHeight && following) scrollToBottom()
+  const { offsetWidth: width = 0, offsetHeight: height = 0 } = transcriptColumn.value || {}
+  const grown = columnSize.height > 0 && height > columnSize.height && (width !== columnSize.width || performance.now() - openedAt > 300)
+  columnSize = { width, height }
+  if ((squeezed || grown) && following) scrollToBottom()
 })
-watch(messagesContainer, (el) => {
+watch([messagesContainer, transcriptColumn], ([el, column]) => {
   transcriptResize?.disconnect()
   transcriptHeight = 0
+  columnSize = { width: 0, height: 0 }
   if (el) transcriptResize?.observe(el)
+  if (column) transcriptResize?.observe(column)
 }, { flush: 'post' })
 onUnmounted(() => transcriptResize?.disconnect())
 
