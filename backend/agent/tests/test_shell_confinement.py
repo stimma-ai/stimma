@@ -292,6 +292,12 @@ async def test_temp_files_work(install, tmp_path_factory):
     assert "temp" in await _run(install, f"t=$(mktemp {folder}/stimma.XXXXXX) && echo temp > $t && cat $t && rm $t")
 
 
+async def _appears(path):
+    async with asyncio.timeout(10):
+        while not path.exists():
+            await asyncio.sleep(0.05)
+
+
 @pytest.mark.asyncio
 async def test_timeout_and_cancellation_end_the_whole_command(install):
     beat = "(while true; do date +%s%N >> beat; sleep 0.05; done) & wait"
@@ -310,8 +316,7 @@ async def test_timeout_and_cancellation_end_the_whole_command(install):
 
     beats.unlink()
     task = asyncio.create_task(_run(install, beat))
-    while not beats.exists():
-        await asyncio.sleep(0.05)
+    await _appears(beats)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -326,8 +331,7 @@ async def test_programs_left_by_a_finished_shell_are_ended(install, how):
     beats = install.workspace / "beat"
     # The shell exits at once; the loop keeps its output open.
     task = asyncio.create_task(_run(install, "(while true; do echo x >> beat; sleep 0.05; done) &"))
-    while not beats.exists():
-        await asyncio.sleep(0.05)
+    await _appears(beats)
     await asyncio.sleep(0.3)
     if how == "cancel":
         task.cancel()
@@ -336,6 +340,25 @@ async def test_programs_left_by_a_finished_shell_are_ended(install, how):
     else:
         stop_running_commands()
         await asyncio.wait_for(task, 5)
+    await asyncio.sleep(0.2)
+    size = beats.stat().st_size
+    await asyncio.sleep(0.3)
+    assert beats.stat().st_size == size
+
+
+@pytest.mark.asyncio
+async def test_background_program_runs_until_shutdown(install):
+    from agent.v2.tools import bash as bash_tool
+
+    beats = install.workspace / "beat"
+    await _run(install, "(while true; do echo x >> beat; sleep 0.05; done) > /dev/null 2>&1 &")
+    await _appears(beats)
+    # Still there for the next command, which must not drop it from tracking.
+    await _run(install, "true")
+    size = beats.stat().st_size
+    await asyncio.sleep(0.3)
+    assert beats.stat().st_size > size
+    bash_tool.stop_running_commands()
     await asyncio.sleep(0.2)
     size = beats.stat().st_size
     await asyncio.sleep(0.3)

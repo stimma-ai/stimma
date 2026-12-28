@@ -27,17 +27,42 @@ def get_shell_runtime_name() -> str:
 
 
 # Each command has its own process group, so ending the backend's group misses it.
+# Kept after the command returns while a program it left in the background runs.
 _running: set[asyncio.subprocess.Process] = set()
 
 
 def stop_running_commands() -> None:
-    """End every command still running, for when the backend shuts down."""
+    """End everything commands started that still runs, for when the backend shuts down."""
     for proc in list(_running):
         _stop(proc)
 
 
+def _group_left(proc: asyncio.subprocess.Process) -> bool:
+    """Whether programs from this command still run."""
+    if proc.returncode is None:
+        return True
+    if is_windows_host():
+        return False
+    try:
+        # An ID isn't reused while its group exists, so a live process with the
+        # finished shell's ID means the group is gone and this is someone else's.
+        os.kill(proc.pid, 0)
+        return False
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return False
+    try:
+        os.killpg(proc.pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
 def _stop(proc: asyncio.subprocess.Process) -> None:
     """End the shell and the programs it started, even if the shell itself has exited."""
+    if not _group_left(proc):
+        return
     try:
         if is_windows_host():
             proc.kill()
@@ -112,7 +137,7 @@ async def bash(command: str, timeout: int = 120, **kwargs) -> str:
     except Exception as e:
         return f"Error running command: {e}"
     finally:
-        _running.discard(proc)
+        _running.difference_update([p for p in _running if not _group_left(p)])
 
     output = ""
     if stdout:
