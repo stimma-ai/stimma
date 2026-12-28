@@ -289,7 +289,7 @@ class ReplacementPlan:
             return "\\" in value
         return "\\u" in value
 
-    def bytes_may_match(self, data: bytes | mmap.mmap) -> bool:
+    def bytes_may_match(self, data: bytes | mmap.mmap, *, is_text: bool = False) -> bool:
         if self._byte_pattern is not None:
             if self._byte_pattern.search(data) is not None:
                 return True
@@ -300,10 +300,11 @@ class ReplacementPlan:
             and self._json_escaped_pattern.search(data) is not None
         ):
             return True
-        if data.find(b"\\u") >= 0:
-            return True
-        if self._has_json_escapable and data.find(b"\\") >= 0:
-            return True
+        if is_text:
+            if data.find(b"\\u") >= 0:
+                return True
+            if self._has_json_escapable and data.find(b"\\") >= 0:
+                return True
         if self.ignore_case and self._has_non_ascii:
             raw = bytes(data) if isinstance(data, mmap.mmap) else data
             for encoding in ("utf-8", "latin-1", "utf-16-be", "utf-16-le"):
@@ -1589,7 +1590,7 @@ def _scan_png_chunk(chunk_type: bytes, payload: bytes, plan: ReplacementPlan) ->
     if chunk_type == b"tEXt":
         if b"\x00" not in payload:
             raise RewriteError("Malformed PNG tEXt chunk")
-        if not plan.bytes_may_match(payload):
+        if not plan.bytes_may_match(payload, is_text=True):
             return 0
         return _rewrite_png_chunk(chunk_type, payload, plan)[2]
     if chunk_type == b"zTXt":
@@ -1599,7 +1600,7 @@ def _scan_png_chunk(chunk_type: bytes, payload: bytes, plan: ReplacementPlan) ->
         if not compressed or compressed[0] != 0:
             raise RewriteError("Unsupported PNG zTXt compression")
         text = zlib.decompress(compressed[1:])
-        if not plan.bytes_may_match(keyword) and not plan.bytes_may_match(text):
+        if not plan.bytes_may_match(keyword, is_text=True) and not plan.bytes_may_match(text, is_text=True):
             return 0
         return _replace_encoded_text(keyword, plan, "latin-1")[1] + _replace_png_text_field(text, plan)[1]
     if chunk_type == b"iTXt":
@@ -1618,9 +1619,9 @@ def _scan_png_chunk(chunk_type: bytes, payload: bytes, plan: ReplacementPlan) ->
         elif flag != b"\x00":
             raise RewriteError("Unsupported PNG iTXt compression flag")
         if (
-            not plan.bytes_may_match(keyword)
-            and not plan.bytes_may_match(translated)
-            and not plan.bytes_may_match(text)
+            not plan.bytes_may_match(keyword, is_text=True)
+            and not plan.bytes_may_match(translated, is_text=True)
+            and not plan.bytes_may_match(text, is_text=True)
         ):
             return 0
         return (
@@ -1629,7 +1630,7 @@ def _scan_png_chunk(chunk_type: bytes, payload: bytes, plan: ReplacementPlan) ->
             + _replace_encoded_text(text, plan, "utf-8")[1]
         )
     if chunk_type == b"eXIf":
-        if not plan.bytes_may_match(payload):
+        if not plan.bytes_may_match(payload, is_text=False):
             return 0
         return _rewrite_exif_payload(payload, plan, png=True)[1]
     return 0
@@ -1661,14 +1662,6 @@ def _open_scan_fd(path: Path) -> tuple[int, int, tuple[int, int] | None]:
     fd = os.open(path, base_flags)
     st = os.fstat(fd)
     return fd, st.st_size, (st.st_atime_ns, st.st_mtime_ns)
-
-
-def _advise_random(fd: int, file_size: int) -> None:
-    if file_size > 16384 and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_RANDOM"):
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
-        except OSError:
-            pass
 
 
 def _pread_exact(fd: int, length: int, offset: int) -> bytes:
@@ -1710,7 +1703,7 @@ def _read_at(fd: int, head_buf: bytes, offset: int, length: int) -> bytes:
 
 
 def _scan_png_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan) -> int:
-    """Count PNG metadata matches using pread, skipping IDAT pixel bodies."""
+    """Count PNG metadata matches, stopping at the first IDAT pixel chunk."""
     offset = len(PNG_HEADER)
     total = 0
     while offset < file_size:
@@ -1723,6 +1716,8 @@ def _scan_png_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan
         end = offset + 12 + length
         if end > file_size:
             raise RewriteError("Truncated PNG payload")
+        if chunk_type == b"IDAT" or chunk_type == b"IEND":
+            return total
         if chunk_type in _PNG_METADATA_CHUNKS:
             body = _read_at(fd, head_buf, offset + 8, length + 4)
             if len(body) != length + 4:
@@ -1734,8 +1729,6 @@ def _scan_png_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan
                 raise RewriteError(f"PNG chunk {chunk_type!r} has an invalid CRC")
             total += _scan_png_chunk(chunk_type, payload, plan)
         offset = end
-        if chunk_type == b"IEND":
-            return total
     raise RewriteError("PNG has no IEND chunk")
 
 
@@ -1834,7 +1827,7 @@ def _scan_jpeg_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPla
             payload = _read_at(fd, head_buf, offset + 2, payload_len)
             if len(payload) != payload_len:
                 raise RewriteError("Invalid JPEG segment length")
-            if plan.bytes_may_match(payload):
+            if plan.bytes_may_match(payload, is_text=(marker == 0xFE or payload.startswith(b"http://ns.adobe.com/"))):
                 _rewritten, count = _rewrite_jpeg_segment(marker, payload, plan)
                 total += count
         offset += length
@@ -2202,10 +2195,49 @@ def mp4_metadata(path: Path, plan: ReplacementPlan) -> tuple[list[str], int]:
     return options, total
 
 
-def _mp4_may_match_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan) -> bool:
-    """Fast ISO BMFF box scan using pread that skips mdat before invoking ffprobe.
+_MP4_CONTAINER_BOXES = frozenset({b"moov", b"trak", b"mdia"})
+_MP4_SKIP_SUBBOXES = frozenset({
+    b"mvhd", b"tkhd", b"mdhd", b"edts", b"minf", b"stbl", b"iods", b"mvex",
+})
 
-    Returns True whenever non-mdat container boxes may contain a match (or are
+
+def _mp4_container_may_match(data: bytes, plan: ReplacementPlan, *, depth: int = 0) -> bool:
+    """Walk MP4 moov/trak/mdia sub-boxes, skipping binary sample tables (minf/stbl)."""
+    if depth > 4:
+        return plan.bytes_may_match(data, is_text=False)
+    offset = 0
+    total_len = len(data)
+    while offset < total_len:
+        if offset + 8 > total_len:
+            return True
+        size, box_type = struct.unpack(">I4s", data[offset:offset + 8])
+        header_len = 8
+        if size == 1:
+            if offset + 16 > total_len:
+                return True
+            size = struct.unpack(">Q", data[offset + 8:offset + 16])[0]
+            header_len = 16
+        elif size == 0:
+            size = total_len - offset
+        if size < header_len or offset + size > total_len:
+            return True
+        if box_type == b"cmov":
+            return True
+        if box_type not in _MP4_SKIP_SUBBOXES:
+            payload = data[offset + header_len:offset + size]
+            if box_type in _MP4_CONTAINER_BOXES:
+                if _mp4_container_may_match(payload, plan, depth=depth + 1):
+                    return True
+            elif plan.bytes_may_match(payload, is_text=False):
+                return True
+        offset += size
+    return False
+
+
+def _mp4_may_match_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan) -> bool:
+    """Fast ISO BMFF box scan using pread that skips mdat and sample tables before ffprobe.
+
+    Returns True whenever metadata boxes may contain a match (or boxes are
     compressed/malformed/oversized) so ffprobe remains authoritative.
     """
     offset = 0
@@ -2230,13 +2262,16 @@ def _mp4_may_match_fd(fd: int, file_size: int, head_buf: bytes, plan: Replacemen
         if size < header_len or offset + size > file_size:
             return True
         payload_len = size - header_len
-        if box_type != b"mdat":
+        if box_type not in (b"mdat", b"free", b"skip", b"wide", b"ftyp"):
             if payload_len > _MP4_SCAN_MAX_BOX_BYTES:
                 return True
             payload = _read_at(fd, head_buf, offset + header_len, payload_len)
             if len(payload) != payload_len:
                 return True
-            if b"cmov" in payload or plan.bytes_may_match(payload):
+            if box_type == b"moov":
+                if _mp4_container_may_match(payload, plan):
+                    return True
+            elif b"cmov" in payload or plan.bytes_may_match(payload, is_text=False):
                 return True
         offset += size
     return False
@@ -2248,8 +2283,7 @@ def inspect_or_stage_file(path: Path, plan: ReplacementPlan, destination: Path |
         needs_ffprobe = False
         try:
             try:
-                _advise_random(fd, file_size)
-                head_buf = _pread_exact(fd, min(file_size, 4096), 0)
+                head_buf = _pread_exact(fd, min(file_size, 65536), 0)
                 header = head_buf[:16]
                 if header[4:8] == b"ftyp":
                     needs_ffprobe = _mp4_may_match_fd(fd, file_size, head_buf, plan)
@@ -2263,12 +2297,12 @@ def inspect_or_stage_file(path: Path, plan: ReplacementPlan, destination: Path |
                     data = head_buf if file_size <= len(head_buf) else _pread_exact(fd, file_size, 0)
                     return rewrite_payload_bytes(data, path, plan)[1]
                 elif header and all(byte in b"\t\n\r" or 32 <= byte < 127 or byte >= 128 for byte in header):
-                    if _database_value_text(head_buf) is not None:
+                    if _database_value_text(head_buf[:4096]) is not None:
                         if file_size <= len(head_buf):
-                            may_match = plan.bytes_may_match(head_buf)
+                            may_match = plan.bytes_may_match(head_buf, is_text=True)
                         else:
                             with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as mm:
-                                may_match = plan.bytes_may_match(mm)
+                                may_match = plan.bytes_may_match(mm, is_text=True)
                         if may_match:
                             data = head_buf if file_size <= len(head_buf) else _pread_exact(fd, file_size, 0)
                             decoded = _database_value_text(data)

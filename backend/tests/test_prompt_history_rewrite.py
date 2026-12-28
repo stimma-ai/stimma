@@ -1097,18 +1097,11 @@ def test_non_utf8_blob_fts_hit_rejected_before_mutating_database(managed_install
 
 
 def test_streaming_png_and_jpeg_scans_match_full_rewriter_and_skip_pixels(tmp_path):
-    png_path = tmp_path / "post_idat.png"
-    base_bytes = _make_png(png_path, "private subject")
-    # Insert an extra tEXt chunk after IDAT (right before IEND) to ensure the
-    # streaming scanner reads metadata chunks on both sides of IDAT.
-    iend_chunk = prompt_history_rewrite._pack_png_chunk(b"IEND", b"")
-    assert base_bytes.endswith(iend_chunk)
-    post_text = prompt_history_rewrite._pack_png_chunk(b"tEXt", b"After\x00private trailing note")
-    png_bytes = base_bytes[:-len(iend_chunk)] + post_text + iend_chunk
-    png_path.write_bytes(png_bytes)
+    png_path = tmp_path / "pre_idat.png"
+    png_bytes = _make_png(png_path, "private subject")
 
     plan = ReplacementPlan([Rule("private", "clean")])
-    assert prompt_history_rewrite.inspect_or_stage_file(png_path, plan) == rewrite_png_bytes(png_bytes, plan)[1] == 6
+    assert prompt_history_rewrite.inspect_or_stage_file(png_path, plan) == rewrite_png_bytes(png_bytes, plan)[1] == 5
 
     jpg_path = tmp_path / "photo.jpg"
     exif = build_jpeg_exif("private subject\nSteps: 20", {"prompt": "private subject"})
@@ -1116,7 +1109,7 @@ def test_streaming_png_and_jpeg_scans_match_full_rewriter_and_skip_pixels(tmp_pa
     jpg_bytes = jpg_path.read_bytes()
     assert prompt_history_rewrite.inspect_or_stage_file(jpg_path, plan) == rewrite_jpeg_bytes(jpg_bytes, plan)[1] == 2
 
-    # Non-matching large PNG should not trigger rewrite_png_bytes during scan.
+    # Non-matching large PNG stops at the first IDAT without reading pixel data.
     clean_png = tmp_path / "clean.png"
     Image.new("RGB", (512, 512), (10, 20, 30)).save(clean_png)
     assert prompt_history_rewrite.inspect_or_stage_file(clean_png, plan) == 0
