@@ -84,7 +84,8 @@ _KIND_NAMES = {
 #   2  a shot keeps its length when another take is chosen; a sound moves with the shot it starts in and
 #      ends with the video; words change over halfway through a dissolve instead of showing through each other
 #   3  sound that adds up to more than full scale is held just under it instead of clipping; a trimmed shot
-#      that plays its take whole keeps its length on a take of another length
+#      that plays its take whole keeps its length on a take of another length; sound and words written
+#      at a fixed time stay with the shot they start in when a shot is trimmed
 RULES = 3
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
@@ -1068,7 +1069,7 @@ class Production:
         d = {"id": id, "label": label or _words_label(text), "kind": "text", "track": "text", "text": text, "style": style,
              "size": mult, "font_size": font_size, "color": color, "align": align, "position": position,
              "placed": position, "look": look, "font": font, "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)), "over": over_ids,
-             "fade_in": 0.0, "fade_out": 0.0, "_fade": fade, "_sf": sf, "_nf": _bmax(0, ef - sf),
+             "fade_in": 0.0, "fade_out": 0.0, "_fade": fade, "_at": at, "_sf": sf, "_nf": _bmax(0, ef - sf),
              "edited": edited, "base": base, "line": line, "ov": ov}
         self._items["text"].append(d)
         self._decl.append(d)
@@ -1087,7 +1088,7 @@ class Production:
             raise ProgramError(f"'{id}': take '{take.id}' of slot '{slot}' has no sound")
         if take.duration is None or take.duration <= 0:
             raise ProgramError(f"take '{take.id}' of slot '{slot}' has no known length")
-        at = _num(at, f"'{id}' at", minimum=0.0)
+        at = asked = _num(at, f"'{id}' at", minimum=0.0)
         if src is None:
             a, b = 0.0, take.duration
         else:
@@ -1155,7 +1156,7 @@ class Production:
              "gain_db": _r(gain_db, 2), "fade_in": _r(_bmin(fade_in, length)),
              "fade_out": _r(_bmin(fade_out, length)), "envelope": env, "_fades": (fade_in, fade_out),
              "media_duration": take.duration, "edited": edited, "base": base, "line": line, "ov": ov,
-             "_sf": sf, "_nf": nf}
+             "_at": asked, "_sf": sf, "_nf": nf}
         self._items["audio"].append(d)
         self._decl.append(d)
         return Item(d)
@@ -1378,6 +1379,38 @@ class Production:
             self._decl[-1]["_fixed"] = True
         else:
             raise ProgramError(f"it is of an unknown kind ({kind!r})")
+
+    def _keep_with_shots(self, natural):
+        """Sound and words written at a fixed time go along when the shots before them got longer or shorter.
+
+        ``natural`` is the same program before any length was changed by hand. What the program places
+        relative to a shot has moved already.
+        """
+        if natural is None:
+            return
+        was = {m["id"]: (m["_sf"], m["_sf"] + m["_nf"]) for m in natural._items["V1"]}
+        now = {m["id"]: m for m in self._items["V1"]}
+        end = natural._cursor
+        placed = {d["id"]: d for t in ("text", "audio") for d in natural._items[t]}
+        for d in self._items["text"] + self._items["audio"]:
+            n = placed.get(d["id"])
+            if n is None or d.get("over") or d["_at"] != n["_at"]:
+                continue
+            start, length = self._fr(n["_at"]), n["_nf"]
+            if 2 * length >= end:
+                continue  # what runs under much of the video belongs to no one shot
+            home = next((i for i, (a, b) in was.items() if a <= start < b and i in now), None)
+            # Over a dissolve two shots share the time: the later one is what the words are for.
+            home = next((i for i, (a, b) in reversed(was.items()) if a <= start < b and i in now), home)
+            if home is None:
+                continue
+            offset = _bmin(start - was[home][0], _bmax(0, now[home]["_nf"] - self._fr(0.2)))
+            shift = now[home]["_sf"] + offset - start
+            if shift:
+                d["_sf"] = _bmax(0, d["_sf"] + shift)
+                d["start"] = self._sec(d["_sf"])
+                for e in d.get("envelope") or []:
+                    e["t"] = _r(e["t"] + shift / self._F)
 
     def _relayout(self):
         """Lay the main track out in its final order, then move what is tied to its items."""
@@ -1641,4 +1674,30 @@ def build_timeline(fn, slots, edits, fonts=None, rules=None):
     """Run a decorated build function and return the timeline document."""
     p = Production(fn.__production__, slots, edits, fonts, rules)
     fn(p)
+    overrides = (edits or {}).get("overrides") or {}
+    if p._rules >= 3 and any(isinstance(o, dict) and LENGTH_KEYS & set(o) for o in overrides.values()):
+        p._keep_with_shots(_as_written(fn, slots, edits, fonts, rules))
     return p.document()
+
+
+# The hand edits that change how long a shot is.
+LENGTH_KEYS = {"in_delta", "out_delta", "dur_delta", "freeze", "speed"}
+
+
+def _as_written(fn, slots, edits, fonts, rules):
+    """The production before any length was changed by hand, or None when the program can't run that way."""
+    plain = {i: {k: v for k, v in o.items() if k not in LENGTH_KEYS and k != "trim_take"}
+             for i, o in (edits.get("overrides") or {}).items() if isinstance(o, dict)}
+    natural = Production(fn.__production__, slots, {**edits, "overrides": plain}, fonts, rules)
+    builtins = fn.__globals__.get("__builtins__")
+    said = builtins.get("print") if isinstance(builtins, dict) else None
+    try:
+        if said is not None:
+            builtins["print"] = lambda *a, **k: None  # what it prints was printed already
+        fn(natural)
+    except Exception:
+        return None
+    finally:
+        if said is not None:
+            builtins["print"] = said
+    return natural

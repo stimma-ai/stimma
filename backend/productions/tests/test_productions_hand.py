@@ -540,3 +540,26 @@ async def test_music_runs_to_the_end_and_goes_down_under_a_voice():
     gone = await voiced(body, {"overrides": {"music": {"hidden": True}}})
     assert not [i for i in items(gone).values() if i.get("slot") == "m"]
     assert [r["id"] for r in gone["removed"]] == ["music"] and not gone["orphans"]
+
+
+async def test_what_is_written_at_a_fixed_time_stays_with_its_shot():
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        p.shot("b", "b", src=(0, 4))
+        c = p.shot("c", "c", src=(0, 4))
+        print("once")
+        p.text("fixed", "Over b", at=4.5, dur=1)
+        p.audio("line", "m", at=8.5, src=(0, 2))
+        p.audio("tied", "m", at=c.start + 1, src=(0, 1))
+        p.audio("bed", "m", at=0, src=(0, 12))
+    """
+    trim = {"overrides": {"a": {"out_delta": -2.0, "trim_take": "a1"}}}
+    tl = await run(trim, program(body))
+    it = items(tl)
+    assert (it["b"]["start"], it["fixed"]["start"], it["line"]["start"], it["tied"]["start"]) == (2.0, 2.5, 6.5, 7.0)
+    assert (it["bed"]["start"], tl["duration"], tl["log"]) == (0.0, 10.0, ["once"])
+    old = items(await run(trim, program(body), rules=2))
+    assert (old["fixed"]["start"], old["line"]["start"]) == (4.5, 8.5)
+    # A shot cut shorter than where its line started keeps the start of it.
+    short = items(await run({"overrides": {"b": {"out_delta": -3.8, "trim_take": "b1"}}}, program(body)))
+    assert short["fixed"]["start"] < short["b"]["start"] + short["b"]["duration"]
