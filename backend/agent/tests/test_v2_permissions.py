@@ -82,6 +82,9 @@ class _FakeSettings:
         # The full browse-then-download idiom the agent actually emits.
         'mkdir -p images && cd images && curl -sL -o "a.jpg" "https://example.com/a.jpg" '
         '&& curl -sL -o "b.jpg" "https://example.com/b.jpg?h=82f92a78&itok=x_" && ls -la',
+        # Text filters over what was found.
+        "find .stimma/tools -maxdepth 2 -type f | sort | uniq",
+        "which ffmpeg",
     ],
 )
 def test_bash_safe_workspace_commands_are_auto_approved(command):
@@ -145,6 +148,9 @@ def test_bash_safe_workspace_commands_are_auto_approved(command):
         # operator) — never approved into something the allowlist wouldn't.
         'cat ">" /etc/passwd',
         'ls "&&" rm -rf /',
+        # The one option of sort that runs a program.
+        "sort --compress-program=./x.sh a.txt",
+        "sort /etc/passwd",
     ],
 )
 def test_bash_safe_workspace_auto_approval_rejects_risky_commands(command):

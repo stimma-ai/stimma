@@ -34,9 +34,13 @@ PermissionDecision = Literal["allow", "deny", "ask"]
 # workspace-relative path check below is what enforces "inside the box". Plain http(s)
 # downloads via curl/wget are handled separately in _is_safe_download_segment.
 _AUTO_APPROVED_BASH_COMMANDS = {
+    "basename",
     "cat",
     "cd",
     "cp",
+    "cut",
+    "diff",
+    "dirname",
     "egrep",
     "fgrep",
     "file",
@@ -51,9 +55,13 @@ _AUTO_APPROVED_BASH_COMMANDS = {
     "rg",
     "rm",
     "sed",
+    "sort",
     "stat",
     "tail",
+    "tr",
+    "uniq",
     "wc",
+    "which",
 }
 
 # Constructs that enable arbitrary code execution or expansion — never auto-approved.
@@ -329,6 +337,10 @@ def _is_safe_command_segment(tokens: list[str]) -> bool:
         return True
 
     if executable == "find" and any(token in _MUTATING_FIND_ACTIONS for token in tokens[1:]):
+        return False
+
+    # sort's long options include one that runs a program.
+    if executable == "sort" and any(token.startswith("--") for token in tokens[1:]):
         return False
 
     # cd with no argument goes to $HOME, and `cd -` goes to the previous directory —
