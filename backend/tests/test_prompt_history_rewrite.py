@@ -1156,6 +1156,50 @@ def test_mp4_scan_skips_ffprobe_when_non_mdat_boxes_have_no_match(tmp_path, monk
     assert calls == [matching_mp4]
 
 
+def test_png_scan_skips_recompress_exif_and_json_on_non_matching_chunks(tmp_path, monkeypatch):
+    png_path = tmp_path / "realistic.png"
+    info = PngInfo()
+    info.add_text("workflow", json.dumps({"1": {"text": 'line 1\nline 2 "quoted"'}}))
+    info.add_text("Comment", "compressed note with no hit", zip=True)
+    info.add_itxt("stimma", json.dumps({"prompt": 'hello\n"world"'}), zip=True)
+    exif = build_jpeg_exif("hello\nSteps: 20", {"prompt": "hello\nworld"})
+    Image.new("RGB", (4, 4), (1, 2, 3)).save(png_path, pnginfo=info, exif=exif)
+
+    plan = ReplacementPlan([Rule("nomatchterm", "clean")])
+    monkeypatch.setattr(
+        prompt_history_rewrite.zlib,
+        "compress",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not compress during scan")),
+    )
+    monkeypatch.setattr(
+        prompt_history_rewrite.piexif,
+        "load",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not parse EXIF on non-match")),
+    )
+    monkeypatch.setattr(
+        prompt_history_rewrite.json,
+        "loads",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not parse JSON without \\u escape")),
+    )
+
+    assert prompt_history_rewrite.inspect_or_stage_file(png_path, plan) == 0
+
+
+def test_png_scan_still_catches_unicode_escaped_json_in_itxt_and_text(tmp_path):
+    png_path = tmp_path / "escaped.png"
+    info = PngInfo()
+    info.add_text("prompt", '{"text":"\\u0063at"}')
+    info.add_itxt("stimma", '{"text":"Jos\\u00e9"}', zip=True)
+    Image.new("RGB", (2, 2), (5, 6, 7)).save(png_path, pnginfo=info)
+
+    assert prompt_history_rewrite.inspect_or_stage_file(
+        png_path, ReplacementPlan([Rule("cat", "dog")])
+    ) == 1
+    assert prompt_history_rewrite.inspect_or_stage_file(
+        png_path, ReplacementPlan([Rule("José", "clean")])
+    ) == 1
+
+
 def test_real_directory_compat_path_rejected_before_mutating_database(managed_install, tmp_path):
     data, db = managed_install
     source_png = tmp_path / "source.png"

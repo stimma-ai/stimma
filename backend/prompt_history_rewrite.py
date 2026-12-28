@@ -228,6 +228,44 @@ class ReplacementPlan:
         self.ignore_case = ignore_case
         self._ordered = ordered
         self._pattern = re.compile("|".join(f"({re.escape(rule.old)})" for rule in ordered), flags)
+        self._has_json_escapable = any(
+            any(ch in '\\"/\b\f\n\r\t' for ch in rule.old) for rule in ordered
+        )
+        self._has_non_ascii = any(not rule.old.isascii() for rule in ordered)
+        byte_needles: list[bytes] = []
+        seen_needles: set[bytes] = set()
+        escaped_needles: list[bytes] = []
+        seen_escaped: set[bytes] = set()
+        for rule in ordered:
+            utf8 = rule.old.encode("utf-8")
+            candidates = [
+                utf8,
+                rule.old.encode("utf-16-le"),
+                rule.old.encode("utf-16-be"),
+            ]
+            try:
+                candidates.append(rule.old.encode("latin-1"))
+            except UnicodeEncodeError:
+                pass
+            for needle in candidates:
+                if needle not in seen_needles:
+                    seen_needles.add(needle)
+                    byte_needles.append(needle)
+            escaped = json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii")
+            if escaped != utf8 and escaped not in seen_escaped:
+                seen_escaped.add(escaped)
+                escaped_needles.append(escaped)
+        self._byte_needles = tuple(byte_needles)
+        self._byte_pattern = (
+            re.compile(b"|".join(re.escape(n) for n in byte_needles), re.IGNORECASE)
+            if ignore_case
+            else None
+        )
+        self._json_escaped_pattern = (
+            re.compile(b"|".join(re.escape(n) for n in escaped_needles), re.IGNORECASE)
+            if escaped_needles
+            else None
+        )
 
     def replace(self, value: str) -> tuple[str, Counter[str]]:
         counts: Counter[str] = Counter()
@@ -243,6 +281,35 @@ class ReplacementPlan:
 
     def has_match(self, value: str) -> bool:
         return self._pattern.search(value) is not None
+
+    def may_match_text(self, value: str) -> bool:
+        if self._pattern.search(value) is not None:
+            return True
+        if self._has_json_escapable:
+            return "\\" in value
+        return "\\u" in value
+
+    def bytes_may_match(self, data: bytes | mmap.mmap) -> bool:
+        if self._byte_pattern is not None:
+            if self._byte_pattern.search(data) is not None:
+                return True
+        elif any(data.find(needle) >= 0 for needle in self._byte_needles):
+            return True
+        if (
+            self._json_escaped_pattern is not None
+            and self._json_escaped_pattern.search(data) is not None
+        ):
+            return True
+        if data.find(b"\\u") >= 0:
+            return True
+        if self._has_json_escapable and data.find(b"\\") >= 0:
+            return True
+        if self.ignore_case and self._has_non_ascii:
+            raw = bytes(data) if isinstance(data, mmap.mmap) else data
+            for encoding in ("utf-8", "latin-1", "utf-16-be", "utf-16-le"):
+                if self.has_match(raw.decode(encoding, errors="ignore")):
+                    return True
+        return False
 
 
 def _rewrite_json_node(
@@ -316,8 +383,7 @@ def rewrite_structured_text(
     if preserved_strings and text in preserved_strings:
         return text, Counter()
 
-    literal_match = plan.has_match(text)
-    if not literal_match and "\\" not in text:
+    if not plan.may_match_text(text):
         return text, Counter()
 
     if _depth <= 4:
@@ -365,7 +431,7 @@ def structured_text_has_match(
     if preserved_strings and text in preserved_strings:
         return False
     literal_match = plan.has_match(text)
-    if not literal_match and "\\" not in text:
+    if not literal_match and not plan.may_match_text(text):
         return False
     stripped = text.strip()
     if len(stripped) >= 2 and (
@@ -748,7 +814,7 @@ def _rewrite_runtime_args_node(
     value: object, plan: ReplacementPlan, *, allow_text: bool = False, depth: int = 0
 ) -> tuple[object, Counter[str]]:
     if isinstance(value, str):
-        if not plan.has_match(value) and "\\" not in value:
+        if not plan.may_match_text(value):
             return value, Counter()
         if depth <= 4:
             stripped = value.strip()
@@ -817,7 +883,7 @@ def _rewrite_runtime_json(
     key: tuple[str, str], text: str, plan: ReplacementPlan
 ) -> tuple[str, Counter[str]]:
     """Rewrite prompt-bearing values in runtime JSON columns without renaming control keys."""
-    if not plan.has_match(text) and "\\" not in text:
+    if not plan.may_match_text(text):
         return text, Counter()
     stripped = text.strip()
     if not (len(stripped) >= 2 and stripped[0] == "{" and stripped[-1] == "}"):
@@ -933,7 +999,7 @@ def _assert_media_text_search_will_clear(
             continue
         for field in (row[2], row[5], row[6]):
             text = _decoded_text(field)
-            if text is not None and (plan.has_match(text) or "\\" in text):
+            if text is not None and plan.may_match_text(text):
                 candidates[row[0]] = row
                 break
 
@@ -1070,7 +1136,7 @@ def _assert_no_preserved_db_matches(
                     if decoded is None:
                         continue
                     text = decoded[0]
-                    if not plan.has_match(text) and "\\" not in text:
+                    if not plan.may_match_text(text):
                         continue
                     rewritten, _counts = _rewrite_column_text(
                         table_name, column_name, text, plan
@@ -1479,6 +1545,8 @@ def _rewrite_png_chunk(
         new_keyword, count1 = _replace_encoded_text(keyword, plan, "latin-1")
         new_text, count2, promote = _replace_png_text_field(text, plan)
         count = count1 + count2
+        if not count:
+            return chunk_type, payload, 0
         if promote:
             out_type = b"iTXt"
             rewritten = new_keyword + b"\x00\x01\x00\x00\x00" + zlib.compress(new_text)
@@ -1502,16 +1570,69 @@ def _rewrite_png_chunk(
         new_keyword, count1 = _replace_encoded_text(keyword, plan, "latin-1")
         new_translated, count2 = _replace_encoded_text(translated, plan, "utf-8")
         new_text, count3 = _replace_encoded_text(text, plan, "utf-8")
+        count = count1 + count2 + count3
+        if not count:
+            return chunk_type, payload, 0
         if flag == b"\x01":
             new_text = zlib.compress(new_text)
         rewritten = (
             new_keyword + b"\x00" + flag + method + language + b"\x00"
             + new_translated + b"\x00" + new_text
         )
-        count = count1 + count2 + count3
     elif chunk_type == b"eXIf":
         rewritten, count = _rewrite_exif_payload(payload, plan, png=True)
     return out_type, rewritten, count
+
+
+def _scan_png_chunk(chunk_type: bytes, payload: bytes, plan: ReplacementPlan) -> int:
+    """Count matches in a PNG metadata chunk without recompressing or unnecessary parsing."""
+    if chunk_type == b"tEXt":
+        if b"\x00" not in payload:
+            raise RewriteError("Malformed PNG tEXt chunk")
+        if not plan.bytes_may_match(payload):
+            return 0
+        return _rewrite_png_chunk(chunk_type, payload, plan)[2]
+    if chunk_type == b"zTXt":
+        if b"\x00" not in payload:
+            raise RewriteError("Malformed PNG zTXt chunk")
+        keyword, compressed = payload.split(b"\x00", 1)
+        if not compressed or compressed[0] != 0:
+            raise RewriteError("Unsupported PNG zTXt compression")
+        text = zlib.decompress(compressed[1:])
+        if not plan.bytes_may_match(keyword) and not plan.bytes_may_match(text):
+            return 0
+        return _replace_encoded_text(keyword, plan, "latin-1")[1] + _replace_png_text_field(text, plan)[1]
+    if chunk_type == b"iTXt":
+        if b"\x00" not in payload:
+            raise RewriteError("Malformed PNG iTXt chunk")
+        keyword, remainder = payload.split(b"\x00", 1)
+        if len(remainder) < 2:
+            raise RewriteError("Malformed PNG iTXt chunk")
+        flag, _method, remainder = remainder[:1], remainder[1:2], remainder[2:]
+        parts = remainder.split(b"\x00", 2)
+        if len(parts) != 3:
+            raise RewriteError("Malformed PNG iTXt chunk")
+        _language, translated, text = parts
+        if flag == b"\x01":
+            text = zlib.decompress(text)
+        elif flag != b"\x00":
+            raise RewriteError("Unsupported PNG iTXt compression flag")
+        if (
+            not plan.bytes_may_match(keyword)
+            and not plan.bytes_may_match(translated)
+            and not plan.bytes_may_match(text)
+        ):
+            return 0
+        return (
+            _replace_encoded_text(keyword, plan, "latin-1")[1]
+            + _replace_encoded_text(translated, plan, "utf-8")[1]
+            + _replace_encoded_text(text, plan, "utf-8")[1]
+        )
+    if chunk_type == b"eXIf":
+        if not plan.bytes_may_match(payload):
+            return 0
+        return _rewrite_exif_payload(payload, plan, png=True)[1]
+    return 0
 
 
 def rewrite_png_bytes(data: bytes, plan: ReplacementPlan) -> tuple[bytes, int]:
@@ -1527,15 +1648,75 @@ def rewrite_png_bytes(data: bytes, plan: ReplacementPlan) -> tuple[bytes, int]:
     return bytes(output), total
 
 
-def _scan_png_stream(handle, file_size: int, plan: ReplacementPlan) -> int:
-    """Count PNG metadata matches by seeking past pixel (IDAT) chunks."""
+def _open_scan_fd(path: Path) -> tuple[int, int, tuple[int, int] | None]:
+    """Open a file read-only without updating atime when supported."""
+    base_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    noatime = getattr(os, "O_NOATIME", 0)
+    if noatime:
+        try:
+            fd = os.open(path, base_flags | noatime)
+            return fd, os.fstat(fd).st_size, None
+        except PermissionError:
+            pass
+    fd = os.open(path, base_flags)
+    st = os.fstat(fd)
+    return fd, st.st_size, (st.st_atime_ns, st.st_mtime_ns)
+
+
+def _advise_random(fd: int, file_size: int) -> None:
+    if file_size > 16384 and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_RANDOM"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+        except OSError:
+            pass
+
+
+def _pread_exact(fd: int, length: int, offset: int) -> bytes:
+    if length <= 0:
+        return b""
+    if hasattr(os, "pread"):
+        chunk = os.pread(fd, length, offset)
+        if len(chunk) == length or not chunk:
+            return chunk
+        parts = [chunk]
+        read_len = len(chunk)
+        while read_len < length:
+            more = os.pread(fd, length - read_len, offset + read_len)
+            if not more:
+                break
+            parts.append(more)
+            read_len += len(more)
+        return b"".join(parts)
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunk = os.read(fd, length)
+    if len(chunk) == length or not chunk:
+        return chunk
+    parts = [chunk]
+    read_len = len(chunk)
+    while read_len < length:
+        more = os.read(fd, length - read_len)
+        if not more:
+            break
+        parts.append(more)
+        read_len += len(more)
+    return b"".join(parts)
+
+
+def _read_at(fd: int, head_buf: bytes, offset: int, length: int) -> bytes:
+    end = offset + length
+    if end <= len(head_buf):
+        return head_buf[offset:end]
+    return _pread_exact(fd, length, offset)
+
+
+def _scan_png_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan) -> int:
+    """Count PNG metadata matches using pread, skipping IDAT pixel bodies."""
     offset = len(PNG_HEADER)
-    handle.seek(offset)
     total = 0
     while offset < file_size:
         if offset + 12 > file_size:
             raise RewriteError("Truncated PNG chunk")
-        chunk_header = handle.read(8)
+        chunk_header = _read_at(fd, head_buf, offset, 8)
         if len(chunk_header) != 8:
             raise RewriteError("Truncated PNG chunk")
         length, chunk_type = struct.unpack(">I4s", chunk_header)
@@ -1543,7 +1724,7 @@ def _scan_png_stream(handle, file_size: int, plan: ReplacementPlan) -> int:
         if end > file_size:
             raise RewriteError("Truncated PNG payload")
         if chunk_type in _PNG_METADATA_CHUNKS:
-            body = handle.read(length + 4)
+            body = _read_at(fd, head_buf, offset + 8, length + 4)
             if len(body) != length + 4:
                 raise RewriteError("Truncated PNG payload")
             payload = body[:length]
@@ -1551,10 +1732,7 @@ def _scan_png_stream(handle, file_size: int, plan: ReplacementPlan) -> int:
             actual_crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
             if expected_crc != actual_crc:
                 raise RewriteError(f"PNG chunk {chunk_type!r} has an invalid CRC")
-            _out_type, _rewritten, count = _rewrite_png_chunk(chunk_type, payload, plan)
-            total += count
-        else:
-            handle.seek(length + 4, os.SEEK_CUR)
+            total += _scan_png_chunk(chunk_type, payload, plan)
         offset = end
         if chunk_type == b"IEND":
             return total
@@ -1622,18 +1800,17 @@ def rewrite_jpeg_bytes(data: bytes, plan: ReplacementPlan) -> tuple[bytes, int]:
     return bytes(output), total
 
 
-def _scan_jpeg_stream(handle, file_size: int, plan: ReplacementPlan) -> int:
+def _scan_jpeg_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan) -> int:
     """Count JPEG metadata matches, stopping immediately at Start of Scan (0xDA)."""
     offset = len(JPEG_HEADER)
-    handle.seek(offset)
     total = 0
     while offset < file_size:
-        prefix = handle.read(1)
+        prefix = _read_at(fd, head_buf, offset, 1)
         if not prefix or prefix[0] != 0xFF:
             raise RewriteError("Malformed JPEG marker stream")
         offset += 1
         while True:
-            nxt = handle.read(1)
+            nxt = _read_at(fd, head_buf, offset, 1)
             if not nxt:
                 raise RewriteError("Truncated JPEG marker")
             offset += 1
@@ -1646,7 +1823,7 @@ def _scan_jpeg_stream(handle, file_size: int, plan: ReplacementPlan) -> int:
             continue
         if offset + 2 > file_size:
             raise RewriteError("Truncated JPEG segment length")
-        raw_len = handle.read(2)
+        raw_len = _read_at(fd, head_buf, offset, 2)
         if len(raw_len) != 2:
             raise RewriteError("Truncated JPEG segment length")
         length = struct.unpack(">H", raw_len)[0]
@@ -1654,13 +1831,12 @@ def _scan_jpeg_stream(handle, file_size: int, plan: ReplacementPlan) -> int:
             raise RewriteError("Invalid JPEG segment length")
         payload_len = length - 2
         if marker in (0xE1, 0xFE):
-            payload = handle.read(payload_len)
+            payload = _read_at(fd, head_buf, offset + 2, payload_len)
             if len(payload) != payload_len:
                 raise RewriteError("Invalid JPEG segment length")
-            _rewritten, count = _rewrite_jpeg_segment(marker, payload, plan)
-            total += count
-        else:
-            handle.seek(payload_len, os.SEEK_CUR)
+            if plan.bytes_may_match(payload):
+                _rewritten, count = _rewrite_jpeg_segment(marker, payload, plan)
+                total += count
         offset += length
     return total
 
@@ -2026,43 +2202,17 @@ def mp4_metadata(path: Path, plan: ReplacementPlan) -> tuple[list[str], int]:
     return options, total
 
 
-def _bytes_may_match(data: bytes, plan: ReplacementPlan) -> bool:
-    flags = re.IGNORECASE if plan.ignore_case else 0
-    for rule in plan.rules:
-        utf8 = rule.old.encode("utf-8")
-        encoded = {
-            utf8,
-            rule.old.encode("utf-16-le"),
-            rule.old.encode("utf-16-be"),
-        }
-        try:
-            encoded.add(rule.old.encode("latin-1"))
-        except UnicodeEncodeError:
-            pass
-        if any(raw_contains(data, needle, flags) for needle in encoded):
-            return True
-        escaped = json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii")
-        if escaped != utf8 and raw_contains(data, escaped, re.IGNORECASE):
-            return True
-    if plan.ignore_case and any(not rule.old.isascii() for rule in plan.rules):
-        for encoding in ("utf-8", "latin-1", "utf-16-be", "utf-16-le"):
-            if plan.has_match(data.decode(encoding, errors="ignore")):
-                return True
-    return False
-
-
-def _mp4_may_match(handle, file_size: int, plan: ReplacementPlan) -> bool:
-    """Fast ISO BMFF box scan that seeks past mdat before invoking ffprobe.
+def _mp4_may_match_fd(fd: int, file_size: int, head_buf: bytes, plan: ReplacementPlan) -> bool:
+    """Fast ISO BMFF box scan using pread that skips mdat before invoking ffprobe.
 
     Returns True whenever non-mdat container boxes may contain a match (or are
     compressed/malformed/oversized) so ffprobe remains authoritative.
     """
     offset = 0
-    handle.seek(0)
     while offset < file_size:
         if offset + 8 > file_size:
             return True
-        header = handle.read(8)
+        header = _read_at(fd, head_buf, offset, 8)
         if len(header) != 8:
             return True
         size, box_type = struct.unpack(">I4s", header)
@@ -2070,7 +2220,7 @@ def _mp4_may_match(handle, file_size: int, plan: ReplacementPlan) -> bool:
         if size == 1:
             if offset + 16 > file_size:
                 return True
-            ext = handle.read(8)
+            ext = _read_at(fd, head_buf, offset + 8, 8)
             if len(ext) != 8:
                 return True
             size = struct.unpack(">Q", ext)[0]
@@ -2080,15 +2230,13 @@ def _mp4_may_match(handle, file_size: int, plan: ReplacementPlan) -> bool:
         if size < header_len or offset + size > file_size:
             return True
         payload_len = size - header_len
-        if box_type == b"mdat":
-            handle.seek(payload_len, os.SEEK_CUR)
-        else:
+        if box_type != b"mdat":
             if payload_len > _MP4_SCAN_MAX_BOX_BYTES:
                 return True
-            payload = handle.read(payload_len)
+            payload = _read_at(fd, head_buf, offset + header_len, payload_len)
             if len(payload) != payload_len:
                 return True
-            if b"cmov" in payload or _bytes_may_match(payload, plan):
+            if b"cmov" in payload or plan.bytes_may_match(payload):
                 return True
         offset += size
     return False
@@ -2096,37 +2244,44 @@ def _mp4_may_match(handle, file_size: int, plan: ReplacementPlan) -> bool:
 
 def inspect_or_stage_file(path: Path, plan: ReplacementPlan, destination: Path | None = None) -> int:
     if destination is None:
-        times: tuple[int, int] | None = None
+        fd, file_size, times = _open_scan_fd(path)
         needs_ffprobe = False
         try:
-            with path.open("rb") as handle:
-                st = os.fstat(handle.fileno())
-                times = (st.st_atime_ns, st.st_mtime_ns)
-                file_size = st.st_size
-                header = handle.read(16)
+            try:
+                _advise_random(fd, file_size)
+                head_buf = _pread_exact(fd, min(file_size, 4096), 0)
+                header = head_buf[:16]
                 if header[4:8] == b"ftyp":
-                    needs_ffprobe = _mp4_may_match(handle, file_size, plan)
+                    needs_ffprobe = _mp4_may_match_fd(fd, file_size, head_buf, plan)
                     if not needs_ffprobe:
                         return 0
                 elif header.startswith(PNG_HEADER):
-                    return _scan_png_stream(handle, file_size, plan)
+                    return _scan_png_fd(fd, file_size, head_buf, plan)
                 elif header.startswith(JPEG_HEADER):
-                    return _scan_jpeg_stream(handle, file_size, plan)
+                    return _scan_jpeg_fd(fd, file_size, head_buf, plan)
                 elif path.suffix.lower() in TEXT_SUFFIXES:
-                    handle.seek(0)
-                    data = handle.read()
+                    data = head_buf if file_size <= len(head_buf) else _pread_exact(fd, file_size, 0)
                     return rewrite_payload_bytes(data, path, plan)[1]
                 elif header and all(byte in b"\t\n\r" or 32 <= byte < 127 or byte >= 128 for byte in header):
-                    prefix = header + handle.read(4096 - len(header))
-                    if _database_value_text(prefix) is not None and raw_match(path, plan):
-                        handle.seek(0)
-                        decoded = _database_value_text(handle.read())
-                        if decoded is not None:
-                            return sum(rewrite_structured_text(decoded[0], plan)[1].values())
+                    if _database_value_text(head_buf) is not None:
+                        if file_size <= len(head_buf):
+                            may_match = plan.bytes_may_match(head_buf)
+                        else:
+                            with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as mm:
+                                may_match = plan.bytes_may_match(mm)
+                        if may_match:
+                            data = head_buf if file_size <= len(head_buf) else _pread_exact(fd, file_size, 0)
+                            decoded = _database_value_text(data)
+                            if decoded is not None:
+                                return sum(rewrite_structured_text(decoded[0], plan)[1].values())
                     return 0
                 else:
                     return 0
+            finally:
+                os.close(fd)
             if needs_ffprobe:
+                if times is None:
+                    times = _file_times_ns(path)
                 return mp4_metadata(path, plan)[1]
             return 0
         finally:
@@ -2171,6 +2326,11 @@ def inspect_or_stage_file(path: Path, plan: ReplacementPlan, destination: Path |
 
 def scan_managed_payload(path: Path, plan: ReplacementPlan) -> ScanReport:
     report = ScanReport()
+    if path.is_symlink():
+        raise RewriteError(f"Symlink inside managed payload {path.name}")
+    if path.is_file():
+        report.add(str(path), inspect_or_stage_file(path, plan))
+        return report
     for member in payload_members(path):
         report.add(str(path), inspect_or_stage_file(member, plan))
     return report
