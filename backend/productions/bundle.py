@@ -392,6 +392,8 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
         facts = await probe.probe_media(path)
     except Exception as exc:
         raise ValueError(f"Media {media.id} could not be read as a clip, still or sound: {exc}") from exc
+    # How loud it is, so a program can ask for a level instead of working out a gain.
+    sound = await probe.sound_facts(path, facts.get("duration")) if facts.get("has_audio") else None
     clean_marks: dict[str, float] = {}
     if isinstance(marks, dict):
         for name, value in marks.items():
@@ -409,6 +411,7 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
         "fps": facts.get("fps"),
         "has_audio": bool(facts.get("has_audio")),
         "marks": clean_marks,
+        **({"sound": {k: sound[k] for k in ("lufs", "from", "to")}} if sound and sound.get("lufs") is not None else {}),
     }
 
 

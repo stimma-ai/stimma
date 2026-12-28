@@ -410,7 +410,7 @@ export function createProductionEditor(opts: EditorOptions) {
       : planSoundTrim(it as AudioItem, side, dt, doc.fps).edits
     const ov = (it.ov || {}) as Record<string, unknown>
     edit(e => Object.entries(edits).reduce((next, [key, value]) =>
-      (key === 'freeze' && !value && ov.freeze == null ? next : setOverride(next, it.id, key as OverrideKey, value as any)), e))
+      (key === 'freeze' && !value && ov.freeze == null && !(it as VisualItem).freeze ? next : setOverride(next, it.id, key as OverrideKey, value as any)), e))
     // Where the picture under the playhead now is.
     if (onMain) seek(side === 'start' ? it.start : Math.max(it.start, at - 1 / doc.fps))
   }

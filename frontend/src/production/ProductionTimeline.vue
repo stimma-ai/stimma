@@ -554,7 +554,7 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
       let next = e2
       for (const [key, value] of Object.entries(d.plan.edits as Override)) {
         // A hold of nothing where there was none stays unset.
-        if (key === 'freeze' && !value && ov.freeze == null && e2.overrides[id]?.freeze == null) continue
+        if (key === 'freeze' && !value && ov.freeze == null && e2.overrides[id]?.freeze == null && !(it as VisualItem).freeze) continue
         next = setOverride(next, id, key as OverrideKey, value as any)
       }
       return next

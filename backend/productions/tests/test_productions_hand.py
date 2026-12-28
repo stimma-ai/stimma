@@ -481,3 +481,60 @@ async def test_a_trimmed_shot_keeps_its_length_on_a_take_of_another_length():
     new = await run_program(program_source=src, slots=slots, edits=edits)
     old = await run_program(program_source=src, slots=slots, edits=edits, rules=2)
     assert items(new)["x"]["duration"] == 3.0 and items(old)["x"]["duration"] == 2.0
+
+
+# ---- lengths, levels and music without arithmetic ---------------------------------------------
+
+VOICED = {
+    "x": {"kind": "clip", "takes": [{**take("t1", 1, duration=4.0), "sound": {"lufs": -30.0, "from": 0.0, "to": 4.0}}]},
+    "say": {"kind": "audio", "takes": [{**take("v1", 2, duration=5.0, width=None, height=None, fps=None),
+                                        "sound": {"lufs": -22.0, "from": 0.2, "to": 4.4}}]},
+    "m": {"kind": "audio", "takes": [{**take("m1", 3, duration=6.0, width=None, height=None, fps=None),
+                                      "sound": {"lufs": -12.0, "from": 0.0, "to": 6.0}}]},
+}
+
+
+async def voiced(body, edits=None):
+    return await run_program(program_source=program(body), slots=VOICED, edits=edits)
+
+
+async def test_a_shot_lasts_as_long_as_its_voice():
+    it = items(await voiced("""
+        a = p.shot("a", "x", last=p.take("say"), level=-34)
+        p.audio("v", "say", at=a.start, level=-16)
+        p.shot("b", "x", last=2.5)
+        p.shot("c", "x", last=8)
+    """))
+    # Heard to 4.4 s and a little air: 5 s, reached by playing 4 s at 0.8 speed.
+    assert (it["a"]["duration"], round(it["a"]["speed"], 2), it["a"]["freeze"], it["a"]["volume_db"]) == (5.0, 0.8, 0.0, -4.0)
+    assert it["v"]["gain_db"] == 6.0
+    assert (it["b"]["duration"], it["b"]["src_out"], it["b"]["speed"]) == (2.5, 2.5, 1.0)
+    assert (it["c"]["duration"], it["c"]["freeze"]) == (8.0, 3.0)  # slower, then its last frame
+    # Trimmed by hand, the hold goes like any other.
+    held = items(await voiced('p.shot("c", "x", last=8)', {"overrides": {"c": {"freeze": 0, "trim_take": "t1"}}}))
+    assert (held["c"]["duration"], held["c"]["freeze"]) == (5.0, 0.0)
+
+
+async def test_music_runs_to_the_end_and_goes_down_under_a_voice():
+    body = """
+        a = p.shot("a", "x")
+        b = p.shot("b", "x")
+        p.shot("c", "x")
+        p.audio("v", "say", at=b.start, level=-16)
+        p.music("music", "m", label="Bossa")
+    """
+    tl = await voiced(body)
+    sound = [i for i in items(tl).values() if i["slot"] == "m"]
+    assert [(i["id"], round(i["start"], 1), i["label"]) for i in sound] == [
+        ("music", 0.0, "Bossa"), ("music~2", 5.2, "Bossa"), ("music~3", 10.4, "Bossa")]
+    assert round(sound[-1]["start"] + sound[-1]["duration"], 2) == tl["duration"] == 12.0
+    assert sound[0]["gain_db"] == -8.0 and sound[1]["fade_out"] == 0.8
+    assert {(e["t"], e["db"]) for e in sound[0]["envelope"]} == {(3.7, 0.0), (4.0, -10.0), (9.0, -10.0), (9.5, 0.0)}
+    # A shot taken out by hand: the music still ends with the video, and can be turned or taken out itself.
+    short = await voiced(body, {"overrides": {"c": {"hidden": True}, "music": {"gain_db": -3}}})
+    last = [i for i in items(short).values() if i["slot"] == "m"][-1]
+    assert short["duration"] == 8.0 and round(last["start"] + last["duration"], 2) == 8.0
+    assert items(short)["music"]["gain_db"] == -3
+    gone = await voiced(body, {"overrides": {"music": {"hidden": True}}})
+    assert not [i for i in items(gone).values() if i.get("slot") == "m"]
+    assert [r["id"] for r in gone["removed"]] == ["music"] and not gone["orphans"]

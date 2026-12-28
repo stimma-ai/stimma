@@ -94,6 +94,11 @@ END_FADE_MAX = 5.0
 # The other one: the frame's size, [width, height], in place of the program's.
 SHAPE = "@shape"
 MIN_TEXT = 0.2
+# Seconds a shot goes on after the voice it lasts for, the slowest it plays to reach that, and how
+# long one repeat of the music runs into the next.
+VOICE_AIR = 0.6
+SLOWEST = 0.8
+MUSIC_LAP = 0.8
 # Limits of the hand edits that take a number.
 MAX_FREEZE = 10.0
 SPEED_RANGE = (0.25, 4.0)
@@ -246,6 +251,10 @@ class Take:
         self.marks = dict(data.get("marks") or {})
         self.media_id = data.get("media_id")
         self.media_hash = data.get("media_hash")
+        # How loud it is by itself (LUFS) and the part of it where anything is heard; None when unknown or silent.
+        sound = data.get("sound") or {}
+        self.lufs = _maybe_float(sound.get("lufs"))
+        self.heard = (float(sound.get("from") or 0.0), float(sound.get("to") or 0.0)) if self.lufs is not None else None
 
     def mark(self, name):
         if name not in self.marks:
@@ -320,6 +329,7 @@ class Production:
         self._slots_used = {}
         self._warnings = []
         self._end_fade = 0.0
+        self._music = []  # music laid under the finished video, once its length and voices are known
         self._cursor = 0  # where the main track ends, in frames
         self._last_main = None
 
@@ -573,7 +583,44 @@ class Production:
         box = {k: _r(vis[k], 2) for k in ("x", "y", "w", "h")}
         return box, out_crop, {k: _r(pic[k], 2) for k in ("x", "y", "w", "h")}
 
-    def _picture(self, id, slot, line, ov, *, src, dur, hold, crop, box, fit, role):
+    def _gain(self, id, take, level, gain_db):
+        """The gain that brings a take to `level` LUFS, plus `gain_db`."""
+        if level is None:
+            return gain_db
+        level = _num(level, f"'{id}' level", minimum=-70.0, maximum=0.0)
+        if take.lufs is None:
+            return gain_db  # nothing to hear, or never measured
+        # A whisper of room tone is not lifted all the way: that is mostly hiss.
+        return _bmin(_bmax(gain_db + _bmin(level - take.lufs, 18.0), -80.0), 24.0)
+
+    def _lasting(self, id, slot, src, last):
+        """(src, dur, hold after): the part of a clip, its length and the held end that make it `last` seconds.
+
+        A longer clip is cut; a shorter one is slowed a little, then holds its last frame.
+        """
+        if isinstance(last, Take):
+            if last.duration is None:
+                raise ProgramError(f"'{id}': last= takes seconds, a sound or a take of one")
+            want = (last.heard[1] if last.heard else last.duration) + VOICE_AIR
+        elif isinstance(last, Item):
+            want = last.duration + VOICE_AIR
+        else:
+            want = _num(last, f"'{id}' last", minimum=0.05, maximum=3600.0)
+        take = self.take(slot)
+        if take.kind == "still" or take.duration is None:
+            return src, want, 0.0
+        a, b = 0.0, take.duration
+        if src is not None:
+            if not isinstance(src, (tuple, list)) or len(src) != 2:
+                raise ProgramError(f"'{id}': src must be (start, end) in seconds of the take, got {src!r}")
+            a, b = _bmax(0.0, _num(src[0], f"'{id}' src start")), _bmin(take.duration, _num(src[1], f"'{id}' src end"))
+        have = b - a
+        if have >= want:
+            return (a, a + want), None, 0.0
+        dur = _bmin(want, have / SLOWEST)
+        return (a, b), dur, want - dur
+
+    def _picture(self, id, slot, line, ov, *, src, dur, hold, crop, box, fit, role, freeze_for=0.0):
         """Resolve a picture item: what the program asked for, then the hand edits for this id."""
         take = self.take(slot)
         if take.kind == "audio":
@@ -699,7 +746,7 @@ class Production:
                     src_out = src_in + nf / self._F * speed
                 else:
                     speed = (src_out - src_in) / (nf / self._F)
-            freeze = 0
+            freeze = self._fr(freeze_for)
             if trims_ok and "freeze" in ov and "freeze" in applies:
                 fz = _bmin(_bmax(_ov_num(ov, "freeze"), 0.0), MAX_FREEZE)
                 freeze = self._fr(fz)
@@ -833,14 +880,19 @@ class Production:
         return self._last_main
 
     def shot(self, id, slot, *, src=None, dur=None, hold=False, crop=None, box=None, fit="fill",
-             transition=None, volume_db=0.0, mute=False, label=None):
+             transition=None, volume_db=0.0, mute=False, label=None, last=None, level=None):
         """The next item on the main track. It starts where the previous one ends."""
         line = _caller_line()
         ov = self._claim(id, line)
+        rest = 0.0
+        if last is not None:
+            if dur is not None or hold:
+                raise ProgramError(f"'{id}': give either last= or dur=, and no hold=")
+            src, dur, rest = self._lasting(id, slot, src, last)
         d = self._picture(id, slot, line, ov, src=src, dur=dur, hold=hold, crop=crop, box=box, fit=fit,
-                          role="shot")
+                          role="shot", freeze_for=rest)
         self._check_keys(id, ov, d["_role"])
-        self._sound(d, ov, volume_db, mute, d["_role"])
+        self._sound(d, ov, self._gain(id, self.take(slot), level, volume_db), mute, d["_role"])
         return self._place_main(d, transition, ov, label)
 
     def card(self, id, *, dur, color="#000000", transition=None, label=None):
@@ -1015,7 +1067,7 @@ class Production:
         self._decl.append(d)
         return Item(d)
 
-    def audio(self, id, slot, *, at, src=None, gain_db=0.0, fade_in=0.0, fade_out=0.0, envelope=(), label=None):
+    def audio(self, id, slot, *, at, src=None, gain_db=0.0, fade_in=0.0, fade_out=0.0, envelope=(), label=None, level=None):
         """A stretch of sound placed at `at` on the timeline.
 
         `envelope` is a list of (time on the timeline, change in dB) points, linear between them.
@@ -1036,7 +1088,7 @@ class Production:
                 raise ProgramError(f"'{id}': src must be (start, end) in seconds of the take, got {src!r}")
             a = _bmax(0.0, _num(src[0], f"'{id}' src start"))
             b = _bmin(take.duration, _num(src[1], f"'{id}' src end"))
-        gain_db = _num(gain_db, f"'{id}' gain_db", minimum=-120.0, maximum=24.0)
+        gain_db = self._gain(id, take, level, _num(gain_db, f"'{id}' gain_db", minimum=-120.0, maximum=24.0))
         fade_in = _num(fade_in, f"'{id}' fade_in", minimum=0.0)
         fade_out = _num(fade_out, f"'{id}' fade_out", minimum=0.0)
         env = []
@@ -1100,6 +1152,67 @@ class Production:
         self._items["audio"].append(d)
         self._decl.append(d)
         return Item(d)
+
+    def music(self, id, slot, *, level=-20.0, under=-30.0, quiet_over=(), at=0.0, fade_in=0.5, fade_out=1.5, label=None):
+        """Music from `at` to the end of the video: repeated when it is too short, and lower under voices.
+
+        `level` and `under` are LUFS, alone and under a voice; `quiet_over` are shots in which somebody speaks.
+        """
+        line = _caller_line()
+        ov = self._claim(id, line)
+        take = self.take(slot)
+        if take.kind == "still" or (take.kind == "clip" and not take.has_audio) or not take.duration:
+            raise ProgramError(f"'{id}': take '{take.id}' of slot '{slot}' has no sound")
+        shots = _items_of(quiet_over, f"'{id}' quiet_over") if quiet_over else []
+        self._music.append({
+            "id": id, "slot": slot, "line": line, "label": label or _id_label(id), "hidden": ov.get("hidden") is True,
+            "level": _num(level, f"'{id}' level", minimum=-70.0, maximum=0.0),
+            "under": _num(under, f"'{id}' under", minimum=-70.0, maximum=0.0),
+            "over": [i.id for i in shots], "at": _num(at, f"'{id}' at", minimum=0.0),
+            "fade_in": _num(fade_in, f"'{id}' fade_in", minimum=0.0),
+            "fade_out": _num(fade_out, f"'{id}' fade_out", minimum=0.0),
+        })
+
+    def _lay_music(self, frames):
+        """Put the music under the finished video."""
+        end = frames / self._F
+        for m in self._music:
+            if m["hidden"] or m["at"] >= end:
+                continue
+            take = self.take(m["slot"])
+            a, b = take.heard or (0.0, take.duration)
+            spoken = [(i["start"], i["start"] + i["duration"]) for i in self._items["audio"] if i["duration"] >= 0.6]
+            spoken += [(i["start"], i["start"] + i["duration"]) for i in self._items["V1"] if i["id"] in m["over"]]
+            quiet = []
+            for s, e in sorted(spoken):
+                if quiet and s - quiet[-1][1] < 1.2:  # no pumping between lines
+                    quiet[-1][1] = _bmax(quiet[-1][1], e)
+                else:
+                    quiet.append([s, e])
+            down = _bmin(0.0, m["under"] - m["level"])
+            env = []
+            for s, e in quiet if down else []:
+                env += [(s - 0.3, 0.0), (s, down), (e, down), (e + 0.5, 0.0)]
+            step = _bmax(1.0, (b - a) - MUSIC_LAP)
+            t, n = m["at"], 1
+            pieces = []
+            while t < end - 0.05 and n <= 60:
+                pieces.append((t, _bmin(b - a, end - t)))
+                if t + (b - a) >= end - 0.05:
+                    break
+                t, n = t + step, n + 1
+            for n, (t, length) in enumerate(pieces):
+                first, last = n == 0, n == len(pieces) - 1
+                name = m["id"] if first else f"{m['id']}~{n + 1}"
+                if first:
+                    del self._ids[name]
+                self.audio(name, m["slot"], at=t, src=(a, a + length), level=m["level"], envelope=[p for p in env if p[0] >= 0],
+                           fade_in=m["fade_in"] if first else MUSIC_LAP, fade_out=m["fade_out"] if last else MUSIC_LAP,
+                           label=m["label"])
+                self._ids[name] = self._items["audio"][-1]["line"] = m["line"]
+                d = self._items["audio"][-1]
+                if d["ov"].get("hidden") is True:
+                    self._items["audio"].pop()
 
     def fade_out(self, seconds=1.0):
         """Fade the picture and the sound out at the end of the video."""
@@ -1410,6 +1523,8 @@ class Production:
                     **({"media_id": m["media_id"]} if m.get("media_id") is not None else {})}
                    for t in ("V1", "V2", "text", "audio") for m in self._items[t]
                    if (m["_hidden"] if t == "V1" else m["ov"].get("hidden") is True)]
+        removed += [{"id": m["id"], "label": m["label"], "kind": "audio", "line": m["line"],
+                     "media_id": self.take(m["slot"]).media_id} for m in self._music if m["hidden"]]
         seq, _ = self._relayout()
         hand = [m["id"] for m in seq] != natural
         self._ending()
@@ -1418,6 +1533,7 @@ class Production:
         ends = [i["_sf"] + i["_nf"] for t in ("V1", "V2", "text") for i in self._items[t]]
         frames = _bmax([self._cursor] + ends)
         duration = self._sec(frames)
+        self._lay_music(frames)
         for a in self._items["audio"]:
             if a["_sf"] + a["_nf"] > frames and self._rules >= 2 and a["_sf"] < frames:
                 self._cut(a, frames - a["_sf"])
@@ -1444,7 +1560,8 @@ class Production:
                 chosen = want if any(t.get("id") == want for t in takes) else takes[0].get("id")
             slots[name] = {"kind": s.get("kind") or "clip", "chosen": chosen, "used": name in self._slots_used,
                            "takes": [{k: t.get(k) for k in ("id", "media_id", "media_hash", "label", "duration",
-                                                            "width", "height", "fps", "has_audio", "marks")}
+                                                            "width", "height", "fps", "has_audio", "marks", "sound")
+                                if k != "sound" or t.get(k)}
                                      for t in takes]}
         for name in self._take_edits:
             if name not in self._slots:

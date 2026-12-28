@@ -290,7 +290,7 @@ function setLength(want: number) {
     const to = many.value ? Math.min(want, clipRoom(i)) : want
     let next = e
     for (const [key, value] of Object.entries(lengthEdit(i, to, fps.value))) {
-      if (key === 'freeze' && !value && ov.freeze == null) continue
+      if (key === 'freeze' && !value && ov.freeze == null && !(i as VisualItem).freeze) continue
       next = setOverride(next, i.id, key as OverrideKey, value as any)
     }
     return next

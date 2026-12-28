@@ -162,7 +162,7 @@ Knobs (the person can turn these; the value is their setting, else the default)
 
 Facts about the clips
   p.take(slot) -> the slot's chosen take: .id, .kind ("clip", "still" or
-      "audio"), .duration (None for a still), .width, .height, .fps,
+      "audio"), .duration (None for a still), .lufs, .heard (from, to), .width, .height, .fps,
       .has_audio, .marks (name -> seconds) and .mark(name)
   p.now   where the main track currently ends
   p.last  the last item on the main track
@@ -171,10 +171,16 @@ Facts about the clips
       area ({"x", "y", "w", "h"})
 
 The main track (one item after another)
-  p.shot(id, slot, *, src=None, dur=None, hold=False, crop=None, box=None,
-         fit="fill", transition=None, volume_db=0.0, mute=False, label=None)
+  p.shot(id, slot, *, src=None, last=None, dur=None, hold=False, crop=None,
+         box=None, fit="fill", transition=None, level=None, volume_db=0.0,
+         mute=False, label=None)
       src=(a, b) is the part of the take to use (default: all of it).
-      dur retimes that part to this length (default: its own length).
+      last= is how long the shot stays, in seconds or as p.take(voice slot): as
+      long as that voice. A longer clip is cut, a shorter one plays a little
+      slower and then holds its last frame. Use it whenever a shot has to fit
+      something; there is no need to compare lengths yourself.
+      level= is how loud its own sound should be (see Sound).
+      dur retimes that part to exactly this length (default: its own length).
       hold=True shows the frame at src[0] for dur. A still needs dur.
       crop is a rect in fractions of the source frame (default FULL). box is
       the area for the picture in output pixels (default: the whole frame).
@@ -209,20 +215,10 @@ Above the main track
       LiberationSerif-Bold, LiberationMono-Bold, Bangers-Regular (comic),
       PatrickHand-Regular (handwritten), Jua-Regular (round). Pick what suits
       the video, and keep all captions of one video alike and off the faces.
+      Long words wrap by themselves and the sizes suit the frame: leave size and
+      position out until frames show a reason.
       Text over items fades in and out with their dissolves and dips;
       fade=seconds sets its fade in and out instead.
-
-Levels
-  check and save say how loud each part is (LUFS, louder is nearer 0) and when
-  a voice is heard. Aim for a voice at about -16, music under a voice at about
-  -30 and on its own at about -20, and a clip's own sound at about -24, lower
-  under a voice. Set volume_db and gain_db by the difference; one pass is
-  enough. Keep a voice inside its shot, and its caption up while it is heard.
-  A line labeled with its words also says how fast they go. People speak two or
-  three words a second; at more than four the voice has skipped some, so make
-  that line again. A voice with long pauses is made tighter with
-  short = await stimma.video.tighten(line), a new sound to use in its place.
-  "cut off" means the item ends before the voice does.
 
 The end
   p.fade_out(seconds=1.0)
@@ -230,14 +226,28 @@ The end
       feels cut off: end on this, a card, or a shot that settles.
 
 Sound
-  p.audio(id, slot, *, at, src=None, gain_db=0.0, fade_in=0.0, fade_out=0.0,
-          envelope=(), label=None)
-      a stretch of sound starting at at. envelope is a list of
-      (time on the timeline, change in dB) points, linear between them, e.g.
-      to duck music under a voice. For a spoken line put at= at its shot's
-      start, so the line goes with the shot, and make label= the words spoken:
-      it is how the person tells the lines apart. Clips keep their own sound; set volume_db or
-      mute=True on a shot to change it.
+  level= is how loud something should sound, in LUFS (nearer 0 is louder); the
+  gain is worked out from the recording. A voice: -16. A clip's own sound: -24,
+  about -34 while a narrator talks over it, -16 when somebody speaks in it.
+  p.audio(id, slot, *, at, level=None, src=None, gain_db=0.0, fade_in=0.0,
+          fade_out=0.0, envelope=(), label=None)
+      a stretch of sound starting at at: a spoken line, an effect. For a spoken
+      line put at= at its shot's start, so the line goes with the shot, and make
+      label= the words spoken: it is how the person tells the lines apart.
+  p.music(id, slot, *, level=-20, under=-30, quiet_over=(), at=0.0,
+          fade_in=0.5, fade_out=1.5, label=None)
+      music from at to the end of the video, whatever its length: repeated when
+      the recording is too short, faded out at the end, and brought down to
+      under while a p.audio line is heard. quiet_over= are shots in which
+      somebody speaks. One call does all of it.
+
+What check says about sound
+  check and save say how loud each part comes out and when a voice is heard. A
+  line labeled with its words also says how fast they go. People speak two or
+  three words a second; at more than four the voice has skipped some, so make
+  that line again. A voice with long pauses is made tighter with
+  short = await stimma.video.tighten(line), a new sound to use in its place.
+  "cut off" means the item ends before the voice does.
 
 Errors (an unknown slot, a repeated id, a shot with less than a frame of
 media, any Python error) stop the run; check and save report the message and
@@ -265,8 +275,7 @@ options), write the program, check it, save it, show it.
                  transition=("dip", 0.5, "#000000"))
 
       if music_on:
-          p.audio("music", "music", at=0, src=(0, p.now), gain_db=-8,
-                  fade_in=0.5, fade_out=1.5)
+          p.music("music", "music")
 
   # run_code
   slots = {
@@ -283,17 +292,21 @@ options), write the program, check it, save it, show it.
 With a narrator, make the voice lines together with the clips, and let each shot
 last as long as its line:
 
-  def said(p, id, slot, line, words):
-      v = p.take(line)
-      s = p.shot(id, slot, src=(0, min(p.take(slot).duration, v.duration + 0.6)))
-      p.audio("say-" + id, line, at=s.start + 0.2, label=words)
-      p.text("cap-" + id, words, over=s)
-      return s
+  @production(width=640, height=384, fps=24)
+  def build(p):
+      def step(id, words, caption):          # slots "pour" and "say-pour"
+          s = p.shot(id, id, last=p.take("say-" + id), level=-34)
+          p.audio("say-" + id, "say-" + id, at=s.start + 0.2, level=-16, label=words)
+          p.text("cap-" + id, caption, over=s, look="box")
+      step("pour", "First, pour the water in slowly.", "1. Pour slowly")
+      step("wait", "Then wait for one minute.", "2. Wait a minute")
+      p.card("end-card", dur=2.5, color="#0B0D11", transition=("dip", 0.4))
+      p.text("end", "That's it", over=p.last, style="title")
+      p.music("music", "music")
+      p.fade_out(0.8)
 
-A line longer than its clip needs a longer clip, or a second shot to run on over
-(p.text and p.layer take a list of shots). Lines of one narrator come from one
-voice: make the first line, then clone that voice for the rest when a tool can,
-or keep the same voice and seed.
+Lines of one narrator come from one voice: make the first line, then clone that
+voice for the rest when a tool can, or keep the same voice and seed.
 
 Later, "make the lantern shot longer" (the video is asset 42): change dur= on
 "lantern" in video.py, then
