@@ -83,7 +83,7 @@
           <div v-if="!only" :class="HEAD">Timing</div>
           <ClipWindow v-if="!many && isClip && (it as VisualItem).media_duration" :item="it as VisualItem" class="pb-1.5" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="minLength" :max="maxLength" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end') || hasChange('length')" @update="setLength" @reset="undo('start', 'end', 'length')" />
-          <InspectorRow v-if="isClip" label="Speed" ratio :value="speed" :min="0.25" :max="4" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('speed')" @update="setSpeed" @reset="undoSpeed" />
+          <InspectorRow v-if="isClip" label="Speed" ratio :value="speed" :min="0.25" :max="4" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('speed')" @update="setSpeed" @reset="undo('speed')" />
           <div v-if="frozenFor > 0" class="text-xs text-content-tertiary">Last frame held for <span class="font-mono tabular-nums">{{ formatSeconds(frozenFor) }}</span></div>
         </div>
 
@@ -157,7 +157,7 @@ import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import type { Edits, Framing, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, growRoom, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
+  MIN_LENGTH, askedTransition, clipRoom, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
@@ -252,7 +252,7 @@ const minLength = computed(() => round2(Math.min(it.value?.duration || MIN_LENGT
 const maxLength = computed(() => {
   const i = it.value
   if (!i) return 60
-  return round2(Math.min(i.duration + Math.min(trimLimits(i, 'end', fps.value)[1], growRoom(state.timeline, i.id)), Math.max(600, i.duration)))
+  return round2(Math.min(i.duration + trimLimits(i, 'end', fps.value)[1], Math.max(600, i.duration)))
 })
 const frozenFor = computed(() => (it.value?.kind === 'clip' ? Number(it.value.freeze) || 0 : 0))
 const speed = computed(() => round2((it.value as VisualItem | null)?.speed || 1))
@@ -312,7 +312,7 @@ function setLength(want: number) {
     // Several at once are cut to a length, never held past their end to reach it.
     const to = many.value ? Math.min(want, clipRoom(i)) : want
     let next = e
-    for (const [key, value] of Object.entries(lengthEdit(i, to, fps.value, growRoom(state.timeline, i.id)))) {
+    for (const [key, value] of Object.entries(lengthEdit(i, to, fps.value))) {
       if (key === 'freeze' && !value && ov.freeze == null && !(i as VisualItem).freeze) continue
       next = setOverride(next, i.id, key as OverrideKey, value as any)
     }
@@ -330,17 +330,7 @@ function setTextLength(want: number) {
 }
 
 function setSpeed(v: number) {
-  editAll((e, i) => Object.entries(speedEdit(state.timeline, i as VisualItem, round2(v))).reduce(
-    (next, [key, value]) => setOverride(next, i.id, key as OverrideKey, value as any), e), { group: 'speed', fits: FITS.speed })
-}
-/** Back to the program's speed; where cuts are at set times they stay. */
-function undoSpeed() {
-  editAll((e, i) => {
-    const made = i.base as { src_in?: number; src_out?: number; duration?: number } | null
-    const speed = made?.duration && made.src_out != null ? (made.src_out - (made.src_in || 0)) / made.duration : 1
-    const { speed: _, ...trim } = speedEdit(state.timeline, i as VisualItem, speed)
-    return undoOverride(Object.entries(trim).reduce((next, [key, value]) => setOverride(next, i.id, key as OverrideKey, value as any), e), i.id, ['speed'])
-  }, { fits: FITS.speed })
+  setKey('speed', round2(v))
 }
 
 function setFrame(change: Framing) {

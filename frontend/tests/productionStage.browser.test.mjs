@@ -283,6 +283,7 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
       const n = calls.revisions.length + 1
       versions[100 + n - 1] = mergeEdits(versions[rev[1]], body.edits)
       stored = null
+      await calls.rendering
       return route.fulfill({ json: { asset_id: 1, revision_id: n, media_id: 100 + n - 1, revision_number: n } })
     }
     if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source: '@production(width=320, height=180, fps=24)\ndef build(p):\n    ...\n' } })
@@ -1182,4 +1183,23 @@ test('Done saves what was changed, and the file is always what is on screen', { 
   await expect.poll(() => calls.revisions.length).toBe(2)
   await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'watch')
   await expect(page.getByTestId('production-save')).toHaveCount(0)
+})
+
+test('what is changed while a version is saved is in the file too', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  let rendered
+  calls.rendering = new Promise(resolve => { rendered = resolve })
+  await page.locator('[data-item="stalls"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await expect.poll(() => calls.revisions.length).toBe(1)
+  await page.locator('[data-item="lantern"]').click()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('[data-item="lantern"]')).toHaveCount(0)
+  const file = page.waitForRequest(r => /\/media\/102\/file/.test(r.url()))
+  rendered()
+  await file
+  assert.equal(calls.revisions.length, 2)
+  assert.equal(calls.revisions[1].edits.overrides.lantern.hidden, true)
 })

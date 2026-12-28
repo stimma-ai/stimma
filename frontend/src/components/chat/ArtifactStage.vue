@@ -359,7 +359,7 @@ const emit = defineEmits<{
   'controls-saved': [result: Record<string, unknown>]
   'refer-item': [reference: Record<string, unknown>]
 }>()
-const { production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null)
+const { savedMedia: savedVideo, production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null)
 
 const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem, getImageTierUrl } = useMediaApi()
 // The viewed version carries the program's props in its sidecars.
@@ -697,7 +697,7 @@ function contextMenuTarget() {
     assetIds: props.asset?.id ? [props.asset.id] : [],
     projectId: chatProjectId.value,
     // A video with hand edits not saved yet leaves as the version they become.
-    settle: production.value ? () => productionRef.value?.savedMedia() ?? Promise.resolve(mediaId) : undefined,
+    settle: production.value && productionRef.value ? savedVideo : undefined,
   }
 }
 
@@ -757,7 +757,7 @@ async function downloadRevision() {
   // A video's file is what is on screen, hand edits and all.
   let format = rev.file_format
   if (production.value && productionRef.value) {
-    const id = await productionRef.value.savedMedia()
+    const id = await savedVideo()
     if (id == null) return
     if (id !== mediaId) format = 'mp4'
     mediaId = id
@@ -772,7 +772,7 @@ async function downloadRevision() {
     return
   }
   // Under the name it has now, not the one its file was first given.
-  downloadUrl(getMediaFileUrl(mediaId), !props.asset?.title && rev.filename ? rev.filename : `${base}.${format}`)
+  downloadUrl(getMediaFileUrl(mediaId), !props.asset?.title && rev.filename && format === rev.file_format ? rev.filename : `${base}.${format}`)
 }
 const downloadingPackage = ref(false)
 

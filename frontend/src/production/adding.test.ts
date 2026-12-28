@@ -274,6 +274,7 @@ test('a cut moves by itself', () => {
   const whole = planRoll(a, { ...b, src_in: 0, src_out: 3 }, -0.5, 24)
   assert.deepEqual([whole.moved, whole.out.duration, whole.into!.duration, whole.into!.edits.out_delta], [-0.5, 1.5, 3.5, 0.5])
   assert.equal(planRoll(a, { ...b, until: true }, 0.5, 24).into, null)
+  assert.equal(planRoll({ ...a, media_duration: 9 }, { ...b, duration: 2, until: true }, 5, 24).moved, 1.5)
   // No further than the clip goes.
   assert.equal(planRoll(a, { ...b, src_in: 0, src_out: 5, duration: 5 }, -0.5, 24).moved, 0)
 })

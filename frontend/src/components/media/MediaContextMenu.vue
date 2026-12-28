@@ -2849,8 +2849,9 @@ async function handleDownload() {
     if (!it) return
     if (it.id !== ids[0]) items = items.map(item => ({ ...item, id: it.id, file_format: 'mp4' }))
     ids = [it.id]
+  } else {
+    contextMenu.hide()
   }
-  contextMenu.hide()
 
   if (ids.length > 0) {
     trackTelemetry('export_used')

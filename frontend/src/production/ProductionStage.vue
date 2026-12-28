@@ -477,7 +477,8 @@ function save(asNew = false): Promise<SavedVersion | null> {
 /** What was changed is kept as a version, and the video plays. */
 async function done() {
   if (editor.dirty.value && !await save()) return
-  setEditing(false)
+  // Something was changed while it was saved: not done yet.
+  if (!editor.dirty.value) setEditing(false)
 }
 /** Everything on screen as a file: null when it could not be saved. */
 async function savedMedia(): Promise<number | null> {
@@ -604,5 +605,5 @@ onBeforeUnmount(() => {
   window.removeEventListener('keyup', onKeyup, true)
 })
 
-defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia })
+defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, dirty: () => editor.dirty.value })
 </script>
