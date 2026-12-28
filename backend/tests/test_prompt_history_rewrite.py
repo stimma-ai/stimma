@@ -633,3 +633,482 @@ def test_pixel_bytes_do_not_count_as_prompt_metadata(tmp_path):
     assert not prompt_history_rewrite.scan_managed_payload(
         path, ReplacementPlan([Rule("cat", "dog")])
     ).occurrences
+
+
+def test_head_schema_structural_columns_and_unique_indexes(managed_install):
+    _data, db = managed_install
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn:
+        classified = {
+            (table, column): is_structural
+            for table, column, is_structural in prompt_history_rewrite._iter_classified_columns(conn)
+        }
+        for col_spec in (
+            ("asset_migration_state", "report_digest"),
+            ("delete_operation_items", "sidecar_objects"),
+            ("media_elements", "carrier"),
+        ):
+            assert classified[col_spec] is True
+
+        # Every UNIQUE index in head must cover only structural columns or
+        # the explicitly merged normalized vocabularies.
+        allowed_unique = {("tags", "tag_text"), ("markers", "name")}
+        for (table,) in conn.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ):
+            for idx in conn.execute(f'PRAGMA index_list("{table}")'):
+                if not idx[2]:
+                    continue
+                cols = [r[2] for r in conn.execute(f'PRAGMA index_info("{idx[1]}")') if r[2] is not None]
+                for col in cols:
+                    assert classified.get((table, col), True) or (table, col) in allowed_unique, (
+                        f"UNIQUE column {table}.{col} is not protected as structural"
+                    )
+
+        # Populate runtime + scoped chat rows whose structural fields contain
+        # the search term alongside prompt text, and verify only prompt text rewrites.
+        with conn:
+            chat_id = conn.execute(
+                "INSERT INTO chats(name, scope_kind, scope_key, scope_state, created_at, updated_at) "
+                "VALUES ('token chat', 'token_scope', 'token_key', ?, ?, ?) RETURNING id",
+                (json.dumps({"fresh": True, "seed": "token seed"}), timestamp, timestamp),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO runtime_jobs(chat_id, generation, tool_use_id, tool_name, args_hash, "
+                "intent_id, state, decision, args_json, receipt, started_at) "
+                "VALUES (?, 1, 'tu-token', 'token_tool', 'h', 'int-token', 'done', 'token_dec', ?, ?, ?)",
+                (
+                    chat_id,
+                    json.dumps({"prompt": "token prompt"}),
+                    json.dumps({"content": [{"type": "text", "text": "token receipt"}], "is_error": False, "delivered": True}),
+                    timestamp,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO runtime_jobs(chat_id, generation, tool_use_id, tool_name, args_hash, "
+                "intent_id, state, decision, args_json, receipt, started_at) "
+                "VALUES (?, 2, 'tu-pending', 'call_tool', 'h2', 'int-pending', 'admitted', 'none', ?, NULL, ?)",
+                (
+                    chat_id,
+                    json.dumps({"tool_id": "provider:token_tool", "prompt": "token pending"}),
+                    timestamp,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO runtime_jobs(chat_id, generation, tool_use_id, tool_name, args_hash, "
+                "intent_id, state, decision, args_json, receipt, started_at) "
+                "VALUES (?, 3, 'tu-delegate', 'delegate', 'h3', 'int-delegate', 'done', 'none', ?, NULL, ?)",
+                (
+                    chat_id,
+                    json.dumps({
+                        "continuation": {
+                            "tool_name": "read_file",
+                            "file_path": "/tmp/token/doc.txt",
+                            "delegate_state": {"prompt": "continuation token"},
+                        }
+                    }),
+                    timestamp,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO runtime_intents(chat_id, intent_id, state, created_at) "
+                "VALUES (?, 'ri-token', 'token_state', ?)",
+                (chat_id, timestamp),
+            )
+            conn.execute(
+                "INSERT INTO runtime_pauses(chat_id, kind, tool_use_id, tool_name, args_json, args_hash, state, answer, created_at) "
+                "VALUES (?, 'token_kind', 'tu-token', 'token_tool', ?, 'h', 'resolved', 'token answer', ?)",
+                (chat_id, json.dumps({"question": "token question"}), timestamp),
+            )
+            conn.execute(
+                "INSERT INTO runtime_pauses(chat_id, kind, tool_use_id, tool_name, args_json, args_hash, state, answer, created_at) "
+                "VALUES (?, 'permission', 'tu-open', 'call_tool', ?, 'h2', 'open', NULL, ?)",
+                (chat_id, json.dumps({"tool_id": "provider:token_tool", "path": "/tmp/token/file"}), timestamp),
+            )
+            conn.execute(
+                "INSERT INTO runtime_inputs(chat_id, kind, input_uid, payload, state, created_at) "
+                "VALUES (?, 'token_kind', 'uid-token', ?, 'token_state', ?)",
+                (
+                    chat_id,
+                    json.dumps({
+                        "message_text": "token followup",
+                        "workspace_files": ["/tmp/token/file.png"],
+                    }),
+                    timestamp,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO runtime_sessions(chat_id, driver, model, vendor_session_id, transcript_files, "
+                "binding, transcript_revision, last_anchor, fork_source, state, created_at, updated_at) "
+                "VALUES (?, 'token_driver', 'token_model', 'vs-token', ?, 'token_binding', 'token_rev', "
+                "'token_anchor', ?, 'token_state', ?, ?)",
+                (
+                    chat_id,
+                    json.dumps(["/tmp/token/session.jsonl"]),
+                    json.dumps({"source_workspace": "/tmp/token/ws"}),
+                    timestamp,
+                    timestamp,
+                ),
+            )
+
+    rewrite_database(
+        db,
+        ReplacementPlan([
+            Rule("token", "clean"),
+            Rule("fresh", "recent"),
+            Rule("message_text", "note_text"),
+            Rule("continuation", "followup_step"),
+            Rule("delegate_state", "other_state"),
+        ]),
+        vacuum=False,
+    )
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT name, scope_kind, scope_state FROM chats WHERE id=?", (chat_id,)).fetchone() == (
+            "clean chat",
+            "token_scope",
+            '{"fresh":true,"seed":"clean seed"}',
+        )
+        assert conn.execute(
+            "SELECT tool_name, state, decision, args_json, receipt FROM runtime_jobs WHERE chat_id=? ORDER BY generation",
+            (chat_id,),
+        ).fetchall() == [
+            (
+                "token_tool",
+                "done",
+                "token_dec",
+                '{"prompt":"clean prompt"}',
+                '{"content":[{"type":"text","text":"clean receipt"}],"is_error":false,"delivered":true}',
+            ),
+            (
+                "call_tool",
+                "admitted",
+                "none",
+                json.dumps({"tool_id": "provider:token_tool", "prompt": "token pending"}),
+                None,
+            ),
+            (
+                "delegate",
+                "done",
+                "none",
+                '{"continuation":{"tool_name":"read_file","file_path":"/tmp/token/doc.txt","delegate_state":{"prompt":"followup_step clean"}}}',
+                None,
+            ),
+        ]
+        assert conn.execute("SELECT state FROM runtime_intents WHERE chat_id=?", (chat_id,)).fetchone() == (
+            "token_state",
+        )
+        assert conn.execute(
+            "SELECT kind, tool_name, state, args_json, answer FROM runtime_pauses WHERE chat_id=? ORDER BY id",
+            (chat_id,),
+        ).fetchall() == [
+            (
+                "token_kind",
+                "token_tool",
+                "resolved",
+                '{"question":"clean question"}',
+                "clean answer",
+            ),
+            (
+                "permission",
+                "call_tool",
+                "open",
+                json.dumps({"tool_id": "provider:token_tool", "path": "/tmp/token/file"}),
+                None,
+            ),
+        ]
+        assert conn.execute(
+            "SELECT kind, input_uid, state, payload FROM runtime_inputs WHERE chat_id=?", (chat_id,)
+        ).fetchone() == (
+            "token_kind",
+            "uid-token",
+            "token_state",
+            '{"message_text":"clean followup","workspace_files":["/tmp/token/file.png"]}',
+        )
+        assert conn.execute(
+            "SELECT driver, model, transcript_files, binding, transcript_revision, last_anchor, fork_source, state "
+            "FROM runtime_sessions WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone() == (
+            "token_driver",
+            "token_model",
+            json.dumps(["/tmp/token/session.jsonl"]),
+            "token_binding",
+            "token_rev",
+            "token_anchor",
+            json.dumps({"source_workspace": "/tmp/token/ws"}),
+            "token_state",
+        )
+
+
+def test_matched_media_sidecar_fails_before_mutating_database(managed_install, tmp_path):
+    data, db = managed_install
+    png = tmp_path / "base.png"
+    Image.new("RGB", (2, 2), "green").save(png)
+    _obj, _compat, media_id = add_library_item(db, png.read_bytes(), "png", "secretprompt")
+
+    sidecar_bytes = json.dumps({"source": "print('secretprompt')"}).encode("utf-8")
+    sidecar_hash = hashlib.sha256(sidecar_bytes).hexdigest()
+    sidecar_key = prompt_history_rewrite.object_key(sidecar_hash)
+    sidecar_path = db.parent / "objects" / sidecar_key
+    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar_path.write_bytes(sidecar_bytes)
+
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        sidecar_storage_id = conn.execute(
+            "INSERT INTO storage_objects(kind, object_key, expected_hash, file_size, state, created_at) "
+            "VALUES ('managed', ?, ?, ?, 'available', ?) RETURNING id",
+            (sidecar_key, sidecar_hash, len(sidecar_bytes), timestamp),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO media_sidecars(media_id, storage_object_id, identity_key, format, format_version, "
+            "descriptor_json, info_json, created_at) VALUES (?, ?, ?, 'scalable_image.source', 1, '{}', '{}', ?)",
+            (media_id, sidecar_storage_id, sidecar_hash, timestamp),
+        )
+
+    plan = ReplacementPlan([Rule("secretprompt", "cleanprompt")])
+    with pytest.raises(RewriteError, match="opaque companion"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT extracted_prompt FROM media_items WHERE id=?", (media_id,)
+        ).fetchone() == ("secretprompt",)
+    assert sidecar_path.read_bytes() == sidecar_bytes
+
+
+def test_dedup_target_invalid_compat_path_fails_before_mutating_database(managed_install, tmp_path):
+    data, db = managed_install
+    source_png = tmp_path / "source.png"
+    source_bytes = _make_png(source_png, "secretphrase")
+    plan = ReplacementPlan([Rule("secretphrase", "cleanphrase")])
+    rewritten_bytes, _ = rewrite_png_bytes(source_bytes, plan)
+
+    _src_obj, _src_compat, src_media_id = add_library_item(db, source_bytes, "png", "secretphrase")
+    _dst_obj, _dst_compat, dst_media_id = add_library_item(db, rewritten_bytes, "png", "already clean")
+    outside = tmp_path / "outside.png"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE media_items SET file_path=? WHERE id=?", (str(outside), dst_media_id))
+
+    with pytest.raises(RewriteError, match="compatibility path outside its library"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT extracted_prompt FROM media_items WHERE id=?", (src_media_id,)
+        ).fetchone() == ("secretphrase",)
+
+
+def test_compat_path_beneath_regular_file_rejected_before_mutating_database(managed_install, tmp_path):
+    data, db = managed_install
+    source_png = tmp_path / "source.png"
+    source_bytes = _make_png(source_png, "secretphrase")
+    plan = ReplacementPlan([Rule("secretphrase", "cleanphrase")])
+    rewritten_bytes, _ = rewrite_png_bytes(source_bytes, plan)
+
+    _src_obj, _src_compat, src_media_id = add_library_item(db, source_bytes, "png", "secretphrase")
+    _dst_obj, dst_compat, dst_media_id = add_library_item(db, rewritten_bytes, "png", "already clean")
+    blocker = db.parent / "objects" / "media" / "blocker_file"
+    blocker.write_bytes(b"not a dir")
+    dst_compat.unlink()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE media_items SET file_path=? WHERE id=?",
+            (str(blocker / "image.png"), dst_media_id),
+        )
+
+    with pytest.raises(RewriteError, match="beneath a non-directory"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT extracted_prompt FROM media_items WHERE id=?", (src_media_id,)
+        ).fetchone() == ("secretphrase",)
+
+
+def test_preserved_runtime_field_match_rejected_before_mutating_database(managed_install):
+    data, db = managed_install
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        chat_id = conn.execute(
+            "INSERT INTO chats(name, created_at, updated_at) VALUES ('secretphrase chat', ?, ?) RETURNING id",
+            (timestamp, timestamp),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO runtime_inputs(chat_id, kind, input_uid, payload, state, created_at) "
+            "VALUES (?, 'steer', 'uid-1', ?, 'queued', ?)",
+            (
+                chat_id,
+                json.dumps({
+                    "message_text": "secretphrase prompt",
+                    "workspace_files": ["/tmp/secretphrase/a.png"],
+                }),
+                timestamp,
+            ),
+        )
+
+    plan = ReplacementPlan([Rule("secretphrase", "cleanphrase")])
+    with pytest.raises(RewriteError, match="preserved value"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT name FROM chats WHERE id=?", (chat_id,)).fetchone() == (
+            "secretphrase chat",
+        )
+
+
+def test_numeric_json_seed_in_resolved_pause_rejected_before_mutating_database(managed_install):
+    data, db = managed_install
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        chat_id = conn.execute(
+            "INSERT INTO chats(name, created_at, updated_at) VALUES ('873615204 chat', ?, ?) RETURNING id",
+            (timestamp, timestamp),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO runtime_pauses(chat_id, kind, tool_use_id, tool_name, args_json, args_hash, state, created_at) "
+            "VALUES (?, 'permission', 'tu-1', 'call_tool', ?, 'h', 'resolved', ?)",
+            (chat_id, json.dumps({"seed": 873615204}), timestamp),
+        )
+
+    plan = ReplacementPlan([Rule("873615204", "111111111")])
+    with pytest.raises(RewriteError, match="preserved value"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT name FROM chats WHERE id=?", (chat_id,)).fetchone() == (
+            "873615204 chat",
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "args", "term", "replacement"),
+    [
+        ("read_file", {"file_path": "/tmp/secretdir/notes.txt"}, "secretdir", "cleandir"),
+        ("show", {"role": "intermediate", "paths": ["drafts/secretdir/notes.png"]}, "secretdir", "cleandir"),
+        ("skill", {"action": "invoke", "name": "secretdir/variations"}, "secretdir", "cleandir"),
+        ("library", {"sort_by": "secretdir_desc"}, "secretdir", "cleandir"),
+        ("bash", {"command": "cat drafts/secretdir/notes.txt"}, "secretdir", "cleandir"),
+    ],
+)
+def test_protected_runtime_arg_rejected_before_mutating_database(
+    managed_install, tool_name, args, term, replacement
+):
+    data, db = managed_install
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        chat_id = conn.execute(
+            "INSERT INTO chats(name, created_at, updated_at) VALUES (?, ?, ?) RETURNING id",
+            (f"{term} chat", timestamp, timestamp),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO runtime_jobs(chat_id, generation, tool_use_id, tool_name, args_hash, "
+            "intent_id, state, decision, args_json, started_at) "
+            "VALUES (?, 1, 'tu-1', ?, 'h', 'int-1', 'done', 'none', ?, ?)",
+            (chat_id, tool_name, json.dumps(args), timestamp),
+        )
+
+    plan = ReplacementPlan([Rule(term, replacement)])
+    with pytest.raises(RewriteError, match="preserved value"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT name FROM chats WHERE id=?", (chat_id,)).fetchone() == (
+            f"{term} chat",
+        )
+        assert conn.execute(
+            "SELECT args_json FROM runtime_jobs WHERE tool_name=?", (tool_name,)
+        ).fetchone() == (json.dumps(args),)
+
+
+def test_case_sensitive_fts_residual_rejected_before_mutating_database(managed_install, tmp_path):
+    data, db = managed_install
+    png = tmp_path / "clementine.png"
+    Image.new("RGB", (2, 2), "orange").save(png)
+    add_library_item(db, png.read_bytes(), "png", "clementine studio")
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        chat_id = conn.execute(
+            "INSERT INTO chats(name, created_at, updated_at) VALUES ('Clementine chat', ?, ?) RETURNING id",
+            (timestamp, timestamp),
+        ).fetchone()[0]
+
+    plan = ReplacementPlan([Rule("Clementine", "Marigold")])
+    with pytest.raises(RewriteError, match="media_text_search would still return"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT name FROM chats WHERE id=?", (chat_id,)).fetchone() == (
+            "Clementine chat",
+        )
+
+
+def test_blob_prompt_fts_hit_rejected_before_mutating_database(managed_install, tmp_path):
+    data, db = managed_install
+    png = tmp_path / "blob.png"
+    Image.new("RGB", (2, 2), "orange").save(png)
+    _obj, _compat, media_id = add_library_item(db, png.read_bytes(), "png", "neutral")
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE media_items SET extracted_prompt = CAST(? AS BLOB) WHERE id=?",
+            (b"ClemXntine studio", media_id),
+        )
+        chat_id = conn.execute(
+            "INSERT INTO chats(name, created_at, updated_at) VALUES ('ClemXntine chat', ?, ?) RETURNING id",
+            (timestamp, timestamp),
+        ).fetchone()[0]
+
+    plan = ReplacementPlan([Rule("ClemXntine", "clementine"), Rule("Clementine", "Marigold")])
+    with pytest.raises(RewriteError, match="media_text_search would still return"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT name FROM chats WHERE id=?", (chat_id,)).fetchone() == (
+            "ClemXntine chat",
+        )
+
+
+def test_non_utf8_blob_fts_hit_rejected_before_mutating_database(managed_install, tmp_path):
+    data, db = managed_install
+    png = tmp_path / "rawblob.png"
+    Image.new("RGB", (2, 2), "orange").save(png)
+    _obj, _compat, media_id = add_library_item(db, png.read_bytes(), "png", "neutral")
+    timestamp = "2026-01-01 00:00:00"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE media_items SET extracted_prompt = ? WHERE id=?",
+            (b"clementine\xff studio", media_id),
+        )
+        chat_id = conn.execute(
+            "INSERT INTO chats(name, created_at, updated_at) VALUES ('Clementine chat', ?, ?) RETURNING id",
+            (timestamp, timestamp),
+        ).fetchone()[0]
+
+    plan = ReplacementPlan([Rule("Clementine", "Marigold")])
+    with pytest.raises(RewriteError, match="media_text_search would still return"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT name FROM chats WHERE id=?", (chat_id,)).fetchone() == (
+            "Clementine chat",
+        )
+
+
+def test_real_directory_compat_path_rejected_before_mutating_database(managed_install, tmp_path):
+    data, db = managed_install
+    source_png = tmp_path / "source.png"
+    source_bytes = _make_png(source_png, "secretphrase")
+    _src_obj, src_compat, src_media_id = add_library_item(db, source_bytes, "png", "secretphrase")
+    src_compat.unlink()
+    src_compat.mkdir()
+
+    plan = ReplacementPlan([Rule("secretphrase", "cleanphrase")])
+    with pytest.raises(RewriteError, match="directory compatibility path"):
+        run_rewrite(data, plan, apply=True, console=_quiet_console())
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT extracted_prompt FROM media_items WHERE id=?", (src_media_id,)
+        ).fetchone() == ("secretphrase",)

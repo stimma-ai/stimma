@@ -29,7 +29,7 @@ import sys
 import tempfile
 import zlib
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,13 +66,14 @@ STRUCTURAL_COLUMN_NAMES = {
     "state_locator", "storage_object_key", "thumbnail_paths", "version_num",
 }
 STRUCTURAL_COLUMN_SUFFIXES = (
-    "_hash", "_id", "_ids", "_key", "_locator", "_path", "_slug",
+    "_hash", "_id", "_ids", "_key", "_locator", "_path", "_slug", "_uid",
 )
 STRUCTURAL_TABLE_COLUMNS = {
     ("agent_timers", "end_reason"),
     ("asset_markers", "source"),
     ("asset_migration_map", "status"),
     ("asset_migration_state", "phase"),
+    ("asset_migration_state", "report_digest"),
     ("asset_snapshots", "owner_kind"),
     ("asset_snapshots", "role"),
     ("assets", "asset_type"),
@@ -80,11 +81,12 @@ STRUCTURAL_TABLE_COLUMNS = {
     ("assets", "state"),
     ("cached_provider_tools", "task_type"),
     ("cached_provider_tools", "task_types"),
-    ("cached_provider_tools", "task_types"),
     ("chat_items", "item_type"),
     ("chat_items", "show_role"),
+    ("chats", "scope_kind"),
     ("contact_sheet_reviews", "author_kind"),
     ("contact_sheet_reviews", "kind"),
+    ("delete_operation_items", "sidecar_objects"),
     ("delete_operation_items", "state"),
     ("delete_operation_items", "storage_kind"),
     ("delete_operations", "current_phase"),
@@ -103,6 +105,7 @@ STRUCTURAL_TABLE_COLUMNS = {
     ("mcp_operations", "operation"),
     ("mcp_operations", "state"),
     ("media_actions", "action"),
+    ("media_elements", "carrier"),
     ("media_items", "clip_status"),
     ("media_items", "face_detection_status"),
     ("media_items", "metadata_status"),
@@ -114,8 +117,24 @@ STRUCTURAL_TABLE_COLUMNS = {
     ("media_sidecars", "format"),
     ("pinned_tools", "task_type"),
     ("pinned_tools", "task_types"),
-    ("pinned_tools", "task_types"),
     ("postprocessing_chain_runs", "status"),
+    ("runtime_inputs", "kind"),
+    ("runtime_inputs", "state"),
+    ("runtime_intents", "state"),
+    ("runtime_jobs", "decision"),
+    ("runtime_jobs", "state"),
+    ("runtime_jobs", "tool_name"),
+    ("runtime_pauses", "kind"),
+    ("runtime_pauses", "state"),
+    ("runtime_pauses", "tool_name"),
+    ("runtime_sessions", "binding"),
+    ("runtime_sessions", "driver"),
+    ("runtime_sessions", "fork_source"),
+    ("runtime_sessions", "last_anchor"),
+    ("runtime_sessions", "model"),
+    ("runtime_sessions", "state"),
+    ("runtime_sessions", "transcript_files"),
+    ("runtime_sessions", "transcript_revision"),
     ("storage_objects", "kind"),
     ("storage_objects", "state"),
     ("task_defaults", "scope"),
@@ -123,6 +142,36 @@ STRUCTURAL_TABLE_COLUMNS = {
     ("tools", "task_type"),
     ("user_tools", "task_types"),
     ("working_documents", "editor_type"),
+}
+RUNTIME_JSON_TEXT_KEYS = {
+    ("chats", "scope_state"): ("seed",),
+    ("runtime_inputs", "payload"): ("message_text", "text"),
+}
+RUNTIME_ARGS_COLUMNS = frozenset({
+    ("runtime_jobs", "args_json"),
+    ("runtime_pauses", "args_json"),
+})
+RUNTIME_JSON_COLUMNS = frozenset({
+    *RUNTIME_JSON_TEXT_KEYS,
+    ("runtime_jobs", "receipt"),
+    *RUNTIME_ARGS_COLUMNS,
+})
+_RUNTIME_ARGS_TEXT_KEYS = frozenset({
+    "caption", "col_headers", "content", "context", "description", "label",
+    "message", "message_text", "negative_prompt", "note", "original_prompt",
+    "prompt", "prompt_query", "query", "question", "question_plan",
+    "revision_note", "row_headers", "task", "tasks", "text", "title",
+})
+_RUNTIME_ARGS_CONTAINER_KEYS = frozenset({
+    "continuation", "delegate_state", "fn_arguments", "input", "items",
+    "options", "parameters", "params", "questions",
+})
+COLUMN_ROW_FILTERS = {
+    (
+        "runtime_jobs",
+        "args_json",
+    ): "state IN ('done', 'failed', 'cancelled', 'interrupted', 'outcome_unknown', 'refused')",
+    ("runtime_pauses", "args_json"): "state = 'resolved'",
 }
 NON_TEXT_COLUMN_TYPE_TOKENS = (
     "DATE", "TIME", "INT", "REAL", "FLOA", "DOUB", "NUM", "DEC", "BOOL",
@@ -693,6 +742,361 @@ def _rewrite_normalized_vocabularies(
     return report
 
 
+def _rewrite_runtime_args_node(
+    value: object, plan: ReplacementPlan, *, allow_text: bool = False, depth: int = 0
+) -> tuple[object, Counter[str]]:
+    if isinstance(value, str):
+        if not plan.has_match(value) and "\\" not in value:
+            return value, Counter()
+        if depth <= 4:
+            stripped = value.strip()
+            if len(stripped) >= 2 and (
+                (stripped[0] == "{" and stripped[-1] == "}")
+                or (stripped[0] == "[" and stripped[-1] == "]")
+            ):
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    rewritten_node, counts = _rewrite_runtime_args_node(
+                        parsed, plan, allow_text=False, depth=depth + 1
+                    )
+                    if counts:
+                        start = len(value) - len(value.lstrip())
+                        end = len(value.rstrip())
+                        serialized = json.dumps(
+                            rewritten_node, ensure_ascii=False, separators=(",", ":")
+                        )
+                        return f"{value[:start]}{serialized}{value[end:]}", counts
+                    return value, Counter()
+        if allow_text:
+            return plan.replace(value)
+        return value, Counter()
+    if isinstance(value, list):
+        total: Counter[str] = Counter()
+        changed = False
+        items: list[object] = []
+        for item in value:
+            new_item, counts = _rewrite_runtime_args_node(
+                item, plan, allow_text=allow_text, depth=depth
+            )
+            if counts:
+                total.update(counts)
+                changed = True
+            items.append(new_item)
+        return (items, total) if changed else (value, total)
+    if isinstance(value, dict):
+        total = Counter()
+        changed = False
+        out: dict[object, object] = {}
+        for k, item in value.items():
+            lowered = k.lower() if isinstance(k, str) else ""
+            if lowered in _RUNTIME_ARGS_TEXT_KEYS:
+                new_item, counts = _rewrite_runtime_args_node(
+                    item, plan, allow_text=True, depth=depth
+                )
+            elif lowered in _RUNTIME_ARGS_CONTAINER_KEYS:
+                new_item, counts = _rewrite_runtime_args_node(
+                    item, plan, allow_text=False, depth=depth
+                )
+            else:
+                out[k] = item
+                continue
+            if counts:
+                total.update(counts)
+                changed = True
+            out[k] = new_item
+        return (out, total) if changed else (value, total)
+    return value, Counter()
+
+
+def _rewrite_runtime_json(
+    key: tuple[str, str], text: str, plan: ReplacementPlan
+) -> tuple[str, Counter[str]]:
+    """Rewrite prompt-bearing values in runtime JSON columns without renaming control keys."""
+    if not plan.has_match(text) and "\\" not in text:
+        return text, Counter()
+    stripped = text.strip()
+    if not (len(stripped) >= 2 and stripped[0] == "{" and stripped[-1] == "}"):
+        return (text, Counter())
+    try:
+        parsed = json.loads(stripped)
+    except (ValueError, RecursionError):
+        return (text, Counter())
+    if not isinstance(parsed, dict):
+        return (text, Counter())
+
+    total: Counter[str] = Counter()
+    changed = False
+    if key in RUNTIME_ARGS_COLUMNS:
+        parsed, total = _rewrite_runtime_args_node(parsed, plan, depth=1)
+        changed = bool(total)
+    elif key == ("runtime_jobs", "receipt"):
+        content = parsed.get("content")
+        if isinstance(content, list):
+            new_content = []
+            for block in content:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                ):
+                    new_text, counts = rewrite_structured_text(block["text"], plan)
+                    if counts:
+                        total.update(counts)
+                        changed = True
+                        block = {**block, "text": new_text}
+                new_content.append(block)
+            if changed:
+                parsed = {**parsed, "content": new_content}
+    else:
+        for field_name in RUNTIME_JSON_TEXT_KEYS[key]:
+            value = parsed.get(field_name)
+            if isinstance(value, str):
+                new_value, counts = rewrite_structured_text(value, plan)
+                if counts:
+                    total.update(counts)
+                    changed = True
+                    parsed = {**parsed, field_name: new_value}
+
+    if not changed:
+        return text, Counter()
+    start = len(text) - len(text.lstrip())
+    end = len(text.rstrip())
+    serialized = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    return f"{text[:start]}{serialized}{text[end:]}", total
+
+
+def _rewrite_column_text(
+    table_name: str, column_name: str, text: str, plan: ReplacementPlan
+) -> tuple[str, Counter[str]]:
+    key = (table_name.lower(), column_name.lower())
+    if key in RUNTIME_JSON_COLUMNS:
+        return _rewrite_runtime_json(key, text, plan)
+    return rewrite_structured_text(text, plan)
+
+
+def _column_text_has_match(
+    table_name: str, column_name: str, text: str, plan: ReplacementPlan
+) -> bool:
+    key = (table_name.lower(), column_name.lower())
+    if key in RUNTIME_JSON_COLUMNS:
+        return bool(_rewrite_runtime_json(key, text, plan)[1])
+    return structured_text_has_match(text, plan)
+
+
+def _assert_media_text_search_will_clear(
+    connection: sqlite3.Connection, database: Path, plan: ReplacementPlan
+) -> None:
+    """Verify media_text_search (case/accent-insensitive FTS5) will clear after rewrite."""
+    from sqlalchemy import select
+    from sqlalchemy.dialects import sqlite
+    from database import Asset, AssetRevision, MediaItem
+    from utils.query_builder import asset_text_predicate
+
+    candidates: dict[int, tuple[int, int, object, int, str | None, object, object]] = {}
+    for rule in plan.rules:
+        if not any(character.isalnum() for character in rule.old):
+            continue
+        query = (
+            select(
+                Asset.id,
+                Asset.current_revision_id,
+                Asset.title,
+                MediaItem.id,
+                MediaItem.file_format,
+                MediaItem.extracted_prompt,
+                MediaItem.generation_metadata,
+            )
+            .join(AssetRevision, AssetRevision.id == Asset.current_revision_id)
+            .join(MediaItem, MediaItem.id == AssetRevision.primary_media_id)
+            .where(Asset.deleted_at.is_(None), asset_text_predicate(rule.old, asset_join=True))
+            .compile(dialect=sqlite.dialect(), compile_kwargs={"render_postcompile": True})
+        )
+        for row in connection.execute(str(query), tuple(query.params[key] for key in query.positiontup)):
+            candidates[row[0]] = row
+
+    def _decoded_text(raw: object) -> str | None:
+        decoded = _database_value_text(raw)
+        return decoded[0] if decoded is not None else None
+
+    for row in connection.execute(
+        "SELECT a.id, a.current_revision_id, a.title, m.id, m.file_format, "
+        "m.extracted_prompt, m.generation_metadata "
+        "FROM assets a JOIN asset_revisions r ON r.id = a.current_revision_id "
+        "JOIN media_items m ON m.id = r.primary_media_id WHERE a.deleted_at IS NULL"
+    ):
+        if row[0] in candidates:
+            continue
+        for field in (row[2], row[5], row[6]):
+            text = _decoded_text(field)
+            if text is not None and (plan.has_match(text) or "\\" in text):
+                candidates[row[0]] = row
+                break
+
+    if not candidates:
+        return
+
+    with closing(sqlite3.connect(":memory:")) as mem:
+        mem.executescript(
+            """
+            CREATE TABLE assets (
+                id INTEGER PRIMARY KEY, current_revision_id INTEGER, title TEXT, deleted_at DATETIME
+            );
+            CREATE TABLE asset_revisions (id INTEGER PRIMARY KEY, primary_media_id INTEGER);
+            CREATE TABLE media_items (id INTEGER PRIMARY KEY, file_format TEXT);
+            CREATE VIRTUAL TABLE media_text_search USING fts5(
+                prompt, title, content='', contentless_delete=1,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            """
+        )
+        for asset_id, rev_id, title, media_id, file_format, extracted_prompt, generation_metadata in candidates.values():
+            title_text = _decoded_text(title)
+            extracted_text = _decoded_text(extracted_prompt)
+            metadata_text = _decoded_text(generation_metadata)
+            new_title = (
+                _rewrite_column_text("assets", "title", title_text, plan)[0]
+                if title_text is not None
+                else title
+            )
+            new_extracted = (
+                _rewrite_column_text("media_items", "extracted_prompt", extracted_text, plan)[0]
+                if extracted_text is not None
+                else extracted_prompt
+            )
+            new_metadata = (
+                _rewrite_column_text("media_items", "generation_metadata", metadata_text, plan)[0]
+                if metadata_text is not None
+                else generation_metadata
+            )
+            mem.execute(
+                "INSERT INTO assets(id, current_revision_id, title, deleted_at) VALUES (?, ?, ?, NULL)",
+                (asset_id, rev_id, new_title),
+            )
+            mem.execute(
+                "INSERT INTO asset_revisions(id, primary_media_id) VALUES (?, ?)",
+                (rev_id, media_id),
+            )
+            mem.execute(
+                "INSERT INTO media_items(id, file_format) VALUES (?, ?)",
+                (media_id, file_format),
+            )
+            # Match mts02's SQLite trigger expression verbatim (including duplicate-key behavior).
+            mem.execute(
+                "INSERT INTO media_text_search(rowid, prompt, title) VALUES (?, "
+                "coalesce(?, '') || ' ' || "
+                "coalesce(CASE WHEN json_valid(?) AND json_type(?, '$.prompt') = 'text' "
+                "THEN json_extract(?, '$.prompt') END, '') || ' ' || "
+                "coalesce(CASE WHEN json_valid(?) AND json_type(?, '$.prompt_metadata.original_prompt') = 'text' "
+                "THEN json_extract(?, '$.prompt_metadata.original_prompt') END, ''), ?)",
+                (
+                    media_id,
+                    new_extracted,
+                    new_metadata,
+                    new_metadata,
+                    new_metadata,
+                    new_metadata,
+                    new_metadata,
+                    new_metadata,
+                    new_title or "",
+                ),
+            )
+        for rule in plan.rules:
+            if library_search_hit(mem, rule.old):
+                hint = " (try --ignore-case)" if not plan.ignore_case else ""
+                raise RewriteError(
+                    f"{database.name}: media_text_search would still return a target search hit after rewrite{hint}"
+                )
+
+
+def _assert_no_preserved_db_matches(
+    databases: Sequence[Path], plan: ReplacementPlan
+) -> None:
+    """Reject plans that match preserved structural/runtime DB values before mutating anything."""
+    def _has_residual(text: str) -> bool:
+        return plan.has_match(text) or structured_text_has_match(text, plan)
+
+    for database in databases:
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            for (sql,) in connection.execute(
+                "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL"
+            ):
+                if plan.has_match(sql):
+                    raise RewriteError(
+                        f"{database.name}: search term matches SQLite schema definition"
+                    )
+            for table_name, column_name, is_structural in _iter_classified_columns(connection):
+                quoted_table = _quote(table_name)
+                quoted_column = _quote(column_name)
+                key = (table_name.lower(), column_name.lower())
+                if is_structural:
+                    for (value,) in connection.execute(
+                        f"SELECT {quoted_column} FROM {quoted_table} "
+                        f"WHERE typeof({quoted_column}) IN ('text', 'blob')"
+                    ):
+                        decoded = _database_value_text(value)
+                        if decoded is not None and _has_residual(decoded[0]):
+                            raise RewriteError(
+                                f"{database.name}: search term matches preserved structural value "
+                                f"in {table_name}.{column_name}"
+                            )
+                    continue
+
+                row_filter = _column_row_filter(connection, table_name, column_name)
+                if row_filter:
+                    predicate = COLUMN_ROW_FILTERS[key]
+                    for (value,) in connection.execute(
+                        f"SELECT {quoted_column} FROM {quoted_table} "
+                        f"WHERE typeof({quoted_column}) IN ('text', 'blob') "
+                        f"AND ({predicate}) IS NOT 1"
+                    ):
+                        decoded = _database_value_text(value)
+                        if decoded is not None and _has_residual(decoded[0]):
+                            raise RewriteError(
+                                f"{database.name}: search term matches pending runtime state "
+                                f"in {table_name}.{column_name}"
+                            )
+
+                for (value,) in connection.execute(
+                    f"SELECT {quoted_column} FROM {quoted_table} "
+                    f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter}"
+                ):
+                    decoded = _database_value_text(value)
+                    if decoded is None:
+                        continue
+                    text = decoded[0]
+                    if not plan.has_match(text) and "\\" not in text:
+                        continue
+                    rewritten, _counts = _rewrite_column_text(
+                        table_name, column_name, text, plan
+                    )
+                    if _has_residual(rewritten):
+                        raise RewriteError(
+                            f"{database.name}: search term matches preserved value "
+                            f"in {table_name}.{column_name}"
+                        )
+            if "media_text_search" in fts_tables(connection):
+                _assert_media_text_search_will_clear(connection, database, plan)
+
+
+def _column_row_filter(
+    connection: sqlite3.Connection, table_name: str, column_name: str
+) -> str:
+    predicate = COLUMN_ROW_FILTERS.get((table_name.lower(), column_name.lower()))
+    if not predicate:
+        return ""
+    columns = {
+        row[1].lower()
+        for row in connection.execute(f"PRAGMA table_info({_quote(table_name)})")
+    }
+    if "state" not in columns:
+        return ""
+    return f" AND ({predicate})"
+
+
 def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
     report = ScanReport()
     uri = f"{path.as_uri()}?mode=ro"
@@ -702,9 +1106,10 @@ def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("PRAGMA query_only = ON")
         for table_name, column_name in _database_text_columns(connection):
+            row_filter = _column_row_filter(connection, table_name, column_name)
             sql = (
                 f"SELECT {_quote(column_name)} FROM {_quote(table_name)} "
-                f"WHERE typeof({_quote(column_name)}) IN ('text', 'blob')"
+                f"WHERE typeof({_quote(column_name)}) IN ('text', 'blob'){row_filter}"
             )
             occurrences = 0
             values = 0
@@ -712,7 +1117,7 @@ def scan_database(path: Path, plan: ReplacementPlan) -> ScanReport:
                 decoded = _database_value_text(value)
                 if decoded is None:
                     continue
-                count = sum(rewrite_structured_text(decoded[0], plan)[1].values())
+                count = sum(_rewrite_column_text(table_name, column_name, decoded[0], plan)[1].values())
                 if count:
                     occurrences += count
                     values += 1
@@ -731,19 +1136,22 @@ def rewrite_database(
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         connection.execute("BEGIN EXCLUSIVE")
 
-        def replace_value(value: object) -> object:
+        def replace_value(table_name: str, column_name: str, value: object) -> object:
             decoded = _database_value_text(value)
             if decoded is None:
                 return value
-            rewritten = rewrite_structured_text(decoded[0], plan)[0]
+            rewritten = _rewrite_column_text(table_name, column_name, decoded[0], plan)[0]
             return rewritten.encode("utf-8") if decoded[1] else rewritten
 
-        def has_match(value: object) -> int:
+        def has_match(table_name: str, column_name: str, value: object) -> int:
             decoded = _database_value_text(value)
-            return int(decoded is not None and structured_text_has_match(decoded[0], plan))
+            return int(
+                decoded is not None
+                and _column_text_has_match(table_name, column_name, decoded[0], plan)
+            )
 
-        connection.create_function("stimma_rewrite", 1, replace_value)
-        connection.create_function("stimma_has_rewrite", 1, has_match)
+        connection.create_function("stimma_rewrite", 3, replace_value)
+        connection.create_function("stimma_has_rewrite", 3, has_match)
         _merge_report(
             report,
             _rewrite_normalized_vocabularies(
@@ -755,21 +1163,28 @@ def rewrite_database(
         for table_name, column_name in _database_text_columns(connection):
             quoted_table = _quote(table_name)
             quoted_column = _quote(column_name)
+            row_filter = _column_row_filter(connection, table_name, column_name)
             values = list(connection.execute(
                 f"SELECT {quoted_column} FROM {quoted_table} "
-                f"WHERE typeof({quoted_column}) IN ('text', 'blob') "
-                f"AND stimma_has_rewrite({quoted_column})"
+                f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter} "
+                f"AND stimma_has_rewrite(?, ?, {quoted_column})",
+                (table_name, column_name),
             ))
             if not values:
                 continue
             occurrences = sum(
-                sum(rewrite_structured_text(_database_value_text(value)[0], plan)[1].values())
+                sum(
+                    _rewrite_column_text(
+                        table_name, column_name, _database_value_text(value)[0], plan
+                    )[1].values()
+                )
                 for (value,) in values
             )
             connection.execute(
-                f"UPDATE {quoted_table} SET {quoted_column} = stimma_rewrite({quoted_column}) "
-                f"WHERE typeof({quoted_column}) IN ('text', 'blob') "
-                f"AND stimma_has_rewrite({quoted_column})"
+                f"UPDATE {quoted_table} SET {quoted_column} = stimma_rewrite(?, ?, {quoted_column}) "
+                f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter} "
+                f"AND stimma_has_rewrite(?, ?, {quoted_column})",
+                (table_name, column_name, table_name, column_name),
             )
             report.add(f"{path.name}:{table_name}.{column_name}", occurrences, len(values))
 
@@ -845,16 +1260,17 @@ def scan_database_connection(connection: sqlite3.Connection, plan: ReplacementPl
     for table_name, column_name in _database_text_columns(connection):
         quoted_table = _quote(table_name)
         quoted_column = _quote(column_name)
+        row_filter = _column_row_filter(connection, table_name, column_name)
         occurrences = 0
         values = 0
         for (value,) in connection.execute(
             f"SELECT {quoted_column} FROM {quoted_table} "
-            f"WHERE typeof({quoted_column}) IN ('text', 'blob')"
+            f"WHERE typeof({quoted_column}) IN ('text', 'blob'){row_filter}"
         ):
             decoded = _database_value_text(value)
             if decoded is None:
                 continue
-            count = sum(rewrite_structured_text(decoded[0], plan)[1].values())
+            count = sum(_rewrite_column_text(table_name, column_name, decoded[0], plan)[1].values())
             if count:
                 occurrences += count
                 values += 1
@@ -1572,8 +1988,15 @@ def compat_paths(connection: sqlite3.Connection, database: Path, storage_id: int
             path = data_dir.joinpath(*path.parts[1:])
         elif not path.is_absolute():
             path = database.parent / path
-        if not path.is_relative_to(root) or path.parent.resolve() != path.parent:
+        if path == root or not path.is_relative_to(root) or path.parent.resolve() != path.parent:
             raise RewriteError("Managed media has a compatibility path outside its library")
+        if path.is_dir() and not path.is_symlink():
+            raise RewriteError("Managed media has a directory compatibility path that cannot be relinked safely")
+        for ancestor in (path.parent, *path.parent.parents):
+            if (ancestor.exists() or ancestor.is_symlink()) and not ancestor.is_dir():
+                raise RewriteError("Managed media has a compatibility path beneath a non-directory")
+            if ancestor == root:
+                break
         paths.add(path)
     return sorted(paths)
 
@@ -1713,24 +2136,32 @@ def rekey_managed_object(
     recover_managed_update(obj.database, data_dir)
 
 
-def rewrite_managed_object(obj: ManagedObject, data_dir: Path, plan: ReplacementPlan) -> None:
+def _stage_managed_object(
+    obj: ManagedObject, stage_root: Path, plan: ReplacementPlan
+) -> tuple[Path, str]:
     if _payload_hash(obj.path) != Path(obj.key).name:
         raise RewriteError(f"Managed source hash mismatch: {obj.path.name}")
-    with tempfile.TemporaryDirectory(prefix=".prompt-rewrite-", dir=obj.path.parent) as directory:
-        staged = Path(directory) / "staged"
-        if obj.path.is_dir():
-            staged.mkdir()
-            for member in obj.path.rglob("*"):
-                if member.is_dir():
-                    (staged / member.relative_to(obj.path)).mkdir(parents=True, exist_ok=True)
-        for member in payload_members(obj.path):
-            output = staged / member.relative_to(obj.path) if obj.path.is_dir() else staged
-            count = inspect_or_stage_file(member, plan, output)
-            if not count:
-                shutil.copy2(member, output)
-        if scan_managed_payload(staged, plan).occurrences:
-            raise RewriteError(f"Remaining metadata match in staged object: {obj.path.name}")
-        rekey_managed_object(obj, staged, data_dir)
+    staged = stage_root / f"{obj.storage_id}-{obj.path.name}"
+    if obj.path.is_dir():
+        staged.mkdir()
+        for member in obj.path.rglob("*"):
+            if member.is_dir():
+                (staged / member.relative_to(obj.path)).mkdir(parents=True, exist_ok=True)
+    for member in payload_members(obj.path):
+        output = staged / member.relative_to(obj.path) if obj.path.is_dir() else staged
+        count = inspect_or_stage_file(member, plan, output)
+        if not count:
+            shutil.copy2(member, output)
+    if scan_managed_payload(staged, plan).occurrences:
+        raise RewriteError(f"Remaining metadata match in staged object: {obj.path.name}")
+    digest = _payload_hash(staged)
+    new_key = object_key(digest)
+    destination = managed_path(obj.database, new_key)
+    if destination == obj.path:
+        raise RewriteError("Managed rewrite produced the original hash")
+    if destination.exists() and _payload_hash(destination) != digest:
+        raise RewriteError(f"Managed destination hash mismatch: {digest}")
+    return staged, new_key
 
 
 def require_stopped(data_dir: Path, sandbox_dir: Path | None, sandbox_port: int | None) -> None:
@@ -1792,6 +2223,52 @@ def require_stopped(data_dir: Path, sandbox_dir: Path | None, sandbox_port: int 
             raise RewriteError("Stop Stimma before applying the rewrite (Electron is running)")
 
 
+def _prepare_managed_objects(
+    matches: Sequence[ManagedObject],
+    data_dir: Path,
+    plan: ReplacementPlan,
+    stack: ExitStack,
+) -> list[tuple[ManagedObject, Path]]:
+    """Stage matched objects and validate both source and destination before mutating DBs."""
+    by_db: dict[Path, list[ManagedObject]] = defaultdict(list)
+    for obj in matches:
+        by_db[obj.database].append(obj)
+    prepared: list[tuple[ManagedObject, Path]] = []
+    for database, db_objects in by_db.items():
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as connection:
+            tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table'"
+                )
+            }
+            has_sidecars = "media_sidecars" in tables
+            for obj in db_objects:
+                if has_sidecars and connection.execute(
+                    "SELECT 1 FROM media_sidecars WHERE storage_object_id=? LIMIT 1",
+                    (obj.storage_id,),
+                ).fetchone():
+                    raise RewriteError(
+                        f"Matched object is used as an opaque companion; it cannot be rewritten safely: {obj.path.name}"
+                    )
+                compat_paths(connection, database, obj.storage_id, data_dir)
+            stage_root = Path(
+                stack.enter_context(
+                    tempfile.TemporaryDirectory(
+                        prefix=".prompt-rewrite-", dir=database.parent / "objects"
+                    )
+                )
+            )
+            for obj in db_objects:
+                staged, new_key = _stage_managed_object(obj, stage_root, plan)
+                target = connection.execute(
+                    "SELECT id FROM storage_objects WHERE object_key=?", (new_key,)
+                ).fetchone()
+                if target:
+                    compat_paths(connection, database, target[0], data_dir)
+                prepared.append((obj, staged))
+    return prepared
+
+
 def run_rewrite(
     data_dir: Path,
     plan: ReplacementPlan,
@@ -1837,18 +2314,24 @@ def run_rewrite(
 
     matching_paths = {Path(item.location) for item in summary.file_report.locations}
     matches = [obj for obj in objects if obj.path in matching_paths]
-    if backup_dir is not None:
-        backup_databases(databases, data_dir=data_dir, backup_dir=backup_dir)
-        backup_files(matching_paths, data_dir=data_dir, backup_dir=backup_dir)
-    advance = _new_progress(console)
-    with advance:
-        task = advance.add_task("Rewriting SQLite and matching objects", total=len(databases) + len(matches))
-        for database in databases:
-            rewrite_database(database, plan, vacuum=False)
-            advance.advance(task)
-        for obj in matches:
-            rewrite_managed_object(obj, data_dir, plan)
-            advance.advance(task)
+    _assert_no_preserved_db_matches(databases, plan)
+    with ExitStack() as stack:
+        prepared = _prepare_managed_objects(matches, data_dir, plan, stack)
+        if backup_dir is not None:
+            backup_databases(databases, data_dir=data_dir, backup_dir=backup_dir)
+            backup_files(matching_paths, data_dir=data_dir, backup_dir=backup_dir)
+        advance = _new_progress(console)
+        with advance:
+            task = advance.add_task(
+                "Rewriting SQLite and matching objects",
+                total=len(databases) + len(prepared),
+            )
+            for database in databases:
+                rewrite_database(database, plan, vacuum=False)
+                advance.advance(task)
+            for obj, staged in prepared:
+                rekey_managed_object(obj, staged, data_dir)
+                advance.advance(task)
     if cache_dir is not None:
         for name in ("generation-transfers", "provider-assets", "drag_snapshots"):
             remove_payload(cache_dir / name)
