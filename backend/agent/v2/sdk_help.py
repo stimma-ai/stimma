@@ -42,8 +42,11 @@ same few prompts again.
           for _ in range(n):
               group.create_task(worker())
 
-The loop needs no timer to keep going. Set one to come back yourself, look at the
-results and steer the next round:
+When the user gave an end time, make it the loop's condition, so nothing new starts after
+it: end = time.time() + 6 * 3600, then while time.time() < end: in place of while True:.
+
+The loop needs no timer to keep going. Set one to come back yourself and look at the
+results; to steer, cancel the task and start a new version (see Changing course):
   await stimma.timers.set(minutes, note, repeat=True)     # note: the goal and the end time
   await stimma.timers.list() / await stimma.timers.cancel(id)
 Without repeat it fires once, which suits checking back on something later.

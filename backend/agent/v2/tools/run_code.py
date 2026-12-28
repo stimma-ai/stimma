@@ -17,8 +17,9 @@ from ..tools_registry import tool, ToolParameter
         "Import generation tools by the real name you read in .stimma/tools/<category>/: `from stimma.tools.<category> import <name>`. "
         "Independent calls run in parallel with `results = await asyncio.gather(*[<name>(prompt=p) for p in prompts])`; "
         "the runtime manages concurrency. "
-        "If the user asked to see something first, such as a script, send it with ask_user and wait for their answer before generating. "
-        "Generate and show in the same call with `stimma.show(results, role='final')`; the user then sees them, so the show tool isn't needed. "
+        "If the user asked to see something first, such as a script, send it with ask_user and wait for their answer before generating, unless they said not to wait. "
+        "Generate and present in the same call: `stimma.show(result, role='final')` for one result, a contact sheet (`stimma.contact_sheets`) for several. "
+        "The user then sees them, so the show tool isn't needed. "
         + ALLOWED_MODULES_PROMPT_DESCRIPTION
         + " Invoked skills may provide additional importable modules — check the skills inventory."
     ),

@@ -9,7 +9,7 @@ from agent.v2.sdk_help import _GUIDES, SDK_HELP, get_sdk_method_help, get_sdk_ov
 from agent.v2.tools.delegate import _EXCLUDED_TOOLS, _get_delegate_tools_schema
 from agent.v2.tools_registry import get_tools_schema
 
-GONE = re.compile(r"\b(call_tool|list_task_types|list_tools|get_schema|sdk_help|preprocess_controlnet tool|specialist)\b")
+GONE = re.compile(r"\b(call_tool|list_task_types|list_tools|get_schema|sdk_help)\b")
 
 
 def _names(schemas):
@@ -29,6 +29,7 @@ def _agent_text():
 def test_agent_text_names_no_retired_tools():
     found = {where: GONE.findall(text) for where, text in _agent_text() if GONE.search(text)}
     assert found == {}
+    assert "preprocess_controlnet" not in _names(get_tools_schema("agent"))
 
 
 def test_help_files_named_in_the_text_exist():

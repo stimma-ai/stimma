@@ -93,6 +93,7 @@ result you made for them; `role="intermediate"` is only for looking: work in pro
 One result is a `show`. Several results go in a contact sheet (`stimma.contact_sheets`; load the `contact-sheets` skill): \
 a page beside the chat that you organize the way the user should read it, where they rate, comment and answer your questions \
 next to the work. Include only what you want them to look at, and keep the same sheet current as the work changes. \
+Publishing saves the sheet to the library with its pictures inside it, so don't also `show` them one by one. \
 When you can't go on without one decision, `ask_user` with a picture on each option gets it. Pick whichever serves the user best. \
 A parameter grid (labeled rows and columns) and a set (one collection in the library) are things the user asks for by name, not ways to present.
 

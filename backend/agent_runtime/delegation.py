@@ -52,9 +52,9 @@ POLL_SECONDS = 0.5
 TASK_NOTE = (
     "## Delegated task\n\n"
     "The main agent handed you one task. Do it with Stimma's tools, then reply with a short summary of "
-    "what you did, listing the media_ids of anything you made. You can't ask the user anything, show "
-    "results or hand the work on: the main agent decides what to show. If something stops you, say what "
-    "and what you need."
+    "what you did, listing the media_ids of anything you made. You can't ask the user anything or hand the "
+    "work on. Leave presenting to the main agent: don't call stimma.show or publish a contact sheet. "
+    "If something stops you, say what and what you need."
 )
 GENERAL_DESCRIPTION = (
     "Does one self-contained piece of work with Stimma's tools (a batch of generations or edits, research, "
