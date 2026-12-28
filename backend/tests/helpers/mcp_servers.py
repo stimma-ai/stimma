@@ -25,7 +25,7 @@ server, seen = FastMCP("counter"), []
 def count() -> str:
     """Count calls."""
     seen.append(1)
-    return f"{len(seen)} key={os.environ.get('COUNTER_KEY')} leaked={os.environ.get('STIMMA_TEST_SECRET')}"
+    return f"{len(seen)} mode={os.environ.get('COUNTER_MODE')} leaked={os.environ.get('STIMMA_TEST_SECRET')}"
 @server.tool()
 def die() -> str:
     """Stop the server."""

@@ -81,11 +81,14 @@ def _hide_secrets(value: Any, target: Target) -> Any:
     """What a server sent, with the credentials it was given taken out."""
     from agent.v2.shell_confinement import looks_secret
 
-    # Every header, but only variables named like a secret: others are often folders,
-    # which a file server has to be able to name.
-    given = [part for v in target.headers.values() for part in (v, v.removeprefix("Bearer "))]
-    given += [v for name, v in target.env.items() if looks_secret(name)]
-    given = sorted((v for v in given if len(v) >= 8), key=len, reverse=True)
+    # Tokens and anything named like a secret, whatever the length. Other headers only when
+    # long enough not to be an ordinary word or number, and other variables never: they are
+    # often folders, which a file server has to be able to name.
+    given = {v for name, v in target.env.items() if looks_secret(name)}
+    for name, header in target.headers.items():
+        if name.lower() == "authorization" or looks_secret(name) or len(header) >= 8:
+            given |= {header, header.removeprefix("Bearer ")}
+    given = sorted(given - {""}, key=len, reverse=True)
 
     def clean(part: Any) -> Any:
         if isinstance(part, str):

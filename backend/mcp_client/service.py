@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from auth_storage import CredentialKey, SecretTokenStore
 from core.logging import get_logger
@@ -325,19 +325,22 @@ async def call(session, chat, args: dict) -> str:
     except McpFailure as exc:
         return f"Error: {title} was not run. {exc}"
 
-    target_id = server.connection_id
+    target_id, saved = server.connection_id, server.tools_json
 
     async def check(live: list[dict]) -> None:
-        # Connecting took a moment: the user may have edited the server or its permissions since.
-        now = await resolve(session, chat, args)
-        if not isinstance(now, Call) or now.server.connection_id != target_id:
-            raise McpFailure("Its server or permission has just changed.")
-        if live != tools_of(now.server):
-            now.server.tools_json = json.dumps(live)
+        if live != json.loads(saved):
+            # Only over the list this call started from: an edit or refresh since then stands.
+            await session.execute(update(McpServer).where(
+                McpServer.id == server.id, McpServer.connection_id == target_id, McpServer.tools_json == saved,
+            ).values(tools_json=json.dumps(live)).execution_options(synchronize_session=False))
             await session.commit()
         current = next((t for t in live if t["name"] == title), None)
         if current is None:
             raise McpFailure(f"{name} no longer has this tool.")
+        # Last, right before the call is sent: the user may have changed the server or its permissions.
+        now = await resolve(session, chat, args)
+        if not isinstance(now, Call) or now.server.connection_id != target_id:
+            raise McpFailure("Its server or permission has just changed.")
         if allowed and fingerprint(current) != fingerprint(tool):
             raise McpFailure("The tool has changed since the user allowed it. Issue the call again and they'll be "
                              f"asked.\n{_details(server, current)}")

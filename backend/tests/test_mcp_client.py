@@ -396,6 +396,8 @@ async def test_a_permission_turned_down_before_the_call_is_sent_is_kept(client, 
     monkeypatch.setattr(connection, "_list", list_then_refresh)
     text, failed = await agent.call(grant, **SENT)
     assert failed and "did not run" in text and push.calls == []
+    [saved] = (await client.get("/api/mcp/servers")).json()["servers"]
+    assert saved["tools"][0]["description"] == "Something else now."
 
 
 async def test_allow_in_settings_is_for_the_definition_shown(client, push):
@@ -441,7 +443,7 @@ async def test_results_are_cut_and_media_is_named(client, push, agent):
     assert not failed and text.endswith("signed in with [hidden]")
     target = connection.Target(key="k", transport="http", env={"FOLDER": "/srv/photos"},
                                headers={"X-Auth": "abcd-1234", "Authorization": "Bearer abc123"})
-    assert connection._hide_secrets("sent Bearer abc123", target) == "sent [hidden]"
+    assert connection._hide_secrets("sent Bearer abc123, or abc123", target) == "sent [hidden], or [hidden]"
     assert connection._hide_secrets({"abcd-1234": ["/srv/photos/a.png"]}, target) == {"[hidden]": ["/srv/photos/a.png"]}
 
 
@@ -467,16 +469,16 @@ async def test_an_error_after_the_call_was_sent_leaves_the_outcome_open(client, 
 async def test_a_command_keeps_running_and_sees_only_its_own_keys(client, agent, tmp_path, monkeypatch):
     monkeypatch.setenv("STIMMA_TEST_SECRET", "backend-only")
     server = await add(client, {"transport": "stdio", "command": counter_command(tmp_path),
-                                "env": {"COUNTER_KEY": "abc"}}, name="Counter")
+                                "env": {"COUNTER_MODE": "abc"}}, name="Counter")
     await allow(client, server, "count")
     await allow(client, server, "die")
     grant = await agent.chat()
     count = {"action": "call", "server": "Counter", "tool": "count"}
-    assert (await agent.call(grant, **count))[0].endswith("1 key=abc leaked=None")
-    assert "2 key=abc" in (await agent.call(grant, **count))[0]
+    assert (await agent.call(grant, **count))[0].endswith("1 mode=abc leaked=None")
+    assert "2 mode=abc" in (await agent.call(grant, **count))[0]
     text, failed = await agent.call(grant, action="call", server="Counter", tool="die")
     assert failed and "may have taken effect" in text
-    assert "1 key=abc" in (await agent.call(grant, **count))[0]  # started again
+    assert "1 mode=abc" in (await agent.call(grant, **count))[0]  # started again
     [running] = connection._commands.values()
     await client.patch(f"/api/mcp/servers/{server['id']}", json={"enabled": False})
     assert running.task.done() and not connection._commands
