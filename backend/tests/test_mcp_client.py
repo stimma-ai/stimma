@@ -524,6 +524,7 @@ async def test_calls_at_the_same_time_share_one_command(client, tmp_path):
         pass
 
     results = await asyncio.gather(*(connection.call_tool(target, "count", {}, check) for _ in range(4)))
+    await connection.close_all()  # on this test's own loop; the fixtures run on the module's
     assert sorted(r["content"][0]["text"][0] for r in results) == ["1", "2", "3", "4"]
 
 
