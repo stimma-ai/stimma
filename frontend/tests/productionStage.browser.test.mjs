@@ -1136,3 +1136,17 @@ test('words have a look, and the video a shape', { timeout: 60000, skip: !hasFfm
   await page.locator('[data-size="180"]').click()
   await expect.poll(() => lastEdits(calls).params?.['@shape']).toBeUndefined()
 })
+
+test('parts are copied, looped and given their own sound', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false, width: 760 })
+  await page.locator('[data-item="stalls"]').click()
+  await page.keyboard.press('Control+c')
+  await page.locator('[data-item="lantern"]').click()
+  await page.keyboard.press('Control+v')
+  await expect.poll(() => Object.values(lastEdits(calls)?.added || {}).map(a => [a.slot, a.after])).toEqual([['stalls', 'lantern']])
+  await page.locator('[data-item="stalls"]').click({ button: 'right' })
+  await page.getByText('Loop this part').click()
+  await expect(page.getByTestId('production-loop-range')).toBeVisible()
+  await page.getByRole('button', { name: 'Loop', exact: true }).click()
+  await expect(page.getByTestId('production-loop-range')).toHaveCount(0)
+})

@@ -48,6 +48,8 @@ export interface Override {
   duck?: number | null
   /** Sound and text placed in time: seconds later (or earlier). */
   shift?: number | null
+  /** A sound added by hand: the shot it goes along with, and how far into it it starts. */
+  on?: { shot: string; offset: number } | null
 }
 
 /** Something the person added: a shot or card behind another, words over a shot, a sound at a time. */

@@ -37,7 +37,7 @@
       </IconButton>
     </div>
     <div class="flex items-center justify-end">
-      <IconButton title="Loop" aria-label="Loop" toggle :active="state.loop" :class="state.loop ? '!text-live' : ''" @click="editor.setLoop(!state.loop)">
+      <IconButton title="Loop" aria-label="Loop" toggle :active="looping" :class="looping ? '!text-live' : ''" @click="editor.setLoop(!looping)">
         <ArrowPathRoundedSquareIcon class="h-icon-nav w-icon-nav" />
       </IconButton>
       <IconButton :title="state.muted ? 'Unmute' : 'Mute'" :aria-label="state.muted ? 'Unmute' : 'Mute'" :class="state.muted ? '' : '!text-live'" @click="editor.setMuted(!state.muted)">
@@ -79,5 +79,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => observer?.disconnect())
+/** All of it, or the parts picked for it. */
+const looping = computed(() => state.loop || !!editor.loopRange.value)
 const duration = computed(() => state.timeline?.duration || 0)
 </script>

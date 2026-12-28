@@ -3,7 +3,7 @@
 // shots of one. Each is a hand edit like the others: plain data over the
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride } from './edits.ts'
-import { MIN_LENGTH, frameFloor, itemLabel, rowsOf } from './timeline.ts'
+import { MIN_LENGTH, frameFloor, isBed, itemLabel, rowsOf } from './timeline.ts'
 import type { AddedItem, AudioItem, CardItem, Edits, Override, Rect, TextItem, Timeline, TimelineItem, VisualItem } from './types'
 
 /** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
@@ -216,13 +216,13 @@ export function withoutPauses(doc: Timeline, item: VisualItem, ranges: ReadonlyA
 }
 
 /** The shot again, right behind itself. */
-export function duplicate(doc: Timeline, item: VisualItem | CardItem): { id: string; change: Change } {
+export function duplicate(doc: Timeline, item: VisualItem | CardItem, after: string | null = item.id): { id: string; change: Change } {
   const id = newId(item.id.replace(/-[a-z0-9]{5}$/, ''))
   const clip = item.kind === 'clip'
   const freeze = clip ? Number((item as VisualItem).freeze) || 0 : 0
   const { spec, ov } = sameShot(doc, item, clip ? item.src_in : 0, clip ? item.src_out : 0, item.duration - freeze)
   if (freeze) { ov.freeze = freeze; ov.trim_take = (item as VisualItem).take }
-  return { id, change: e => withItem(e, id, { ...spec, after: item.id }, ov) }
+  return { id, change: e => withItem(e, id, { ...spec, after }, ov) }
 }
 
 /** Clips and pictures, in their order, behind `after` (null: at the start). */
@@ -294,10 +294,10 @@ export function addWords(doc: Timeline, over: string, style: 'title' | 'caption'
 }
 
 /** The same words again: over the next shot, else over the same one. */
-export function duplicateText(doc: Timeline, item: TextItem): { id: string; change: Change } | null {
+export function duplicateText(doc: Timeline, item: TextItem, shot?: string): { id: string; change: Change } | null {
   const main = rowsOf(doc).main
   const here = main.findIndex(m => m.start + m.duration > item.start + 1e-6)
-  const over = main[here + 1] || main[here]
+  const over = shot ? { id: shot } : main[here + 1] || main[here]
   if (!over) return null
   const style = item.style === 'title' || item.style === 'label' ? item.style : 'caption'
   const id = newId(style)
@@ -360,21 +360,106 @@ export function repeatToEnd(doc: Timeline, item: AudioItem): Change {
 }
 
 /** The same stretch of sound again, right behind itself; at the start when nothing is left behind it. */
-export function duplicateSound(doc: Timeline, item: AudioItem): { id: string; change: Change } {
+export function duplicateSound(doc: Timeline, item: AudioItem, place?: number): { id: string; change: Change } {
   const id = newId('sound')
   const end = item.start + item.duration
-  const at = end < doc.duration - 0.1 ? end : 0
+  const at = place ?? (end < doc.duration - 0.1 ? end : 0)
   const spec: AddedItem = { kind: 'audio', slot: item.slot, at: r6(at), src: [r6(item.src_in), r6(item.src_out)], label: itemLabel(item) }
   if (item.gain_db) spec.gain_db = item.gain_db
   if (item.fade_in) spec.fade_in = item.fade_in
   if (item.fade_out) spec.fade_out = item.fade_out
   const duck = duckOf(item)
-  return { id, change: e => withItem(e, id, spec, duck ? { duck } : {}) }
+  const on = isBed(item) ? null : shotFor(doc, at)
+  return { id, change: e => withItem(e, id, spec, { ...(duck ? { duck } : {}), ...(on ? { on } : {}) }) }
 }
 
 export function addSound(mediaId: number, at: number): { id: string; change: Change } {
   const id = newId('sound')
-  return { id, change: e => setAdded(setAdded(e, 'added', id, { kind: 'audio', slot: id, at: r6(at), label: 'Sound' }), 'clips', id, [mediaId]) }
+  return { id, change: e => setAdded(setAdded(e, 'added', id, { kind: 'audio', slot: id, at: r6(at) }), 'clips', id, [mediaId]) }
+}
+
+/** The shot a line or an effect at `t` goes along with; of two in a dissolve, the one coming in. */
+export function shotFor(doc: Timeline | null | undefined, t: number): { shot: string; offset: number } | null {
+  const main = rowsOf(doc).main
+  const home = main.filter(m => m.start <= t + 1e-6).pop() || main[0]
+  return home ? { shot: home.id, offset: r6(t - home.start) } : null
+}
+
+/** The sounds over the later piece of a shot that was split at `at` go along with that piece. */
+export function soundsBehind(doc: Timeline, item: TimelineItem, piece: string, at: number): Change {
+  const moved = rowsOf(doc).audio.filter(a => a.ov?.on?.shot === item.id && a.start >= at - 1e-6)
+  return e => moved.reduce((next, a) => setOverride(next, a.id, 'on', { shot: piece, offset: r6(a.ov!.on!.offset - (at - item.start)) }), e)
+}
+
+/** Sounds the change moved by hand go along with the shot they are over now. */
+export function rehomed(doc: Timeline | null | undefined, before: Edits, after: Edits): Edits {
+  const rows = rowsOf(doc)
+  let next = after
+  for (const a of rows.audio) {
+    const on = a.ov?.on
+    const shift = after.overrides[a.id]?.shift
+    if (!on || shift === before.overrides[a.id]?.shift) continue
+    const was = rows.main.find(m => m.id === on.shot)
+    const now = shotFor(doc, Math.max(0, a.start + (Number(shift) || 0) - (Number(a.ov?.shift) || 0)))
+    if (!was || !now) continue
+    const start = rows.main.find(m => m.id === now.shot)!.start
+    next = setOverride(next, a.id, 'on', { shot: now.shot, offset: r6(on.offset + was.start - start) })
+  }
+  return next
+}
+
+/** A shot's own sound as a sound by itself, so that it can run on under the next shot, or come in before its picture. */
+export function separateSound(item: VisualItem): { id: string; change: Change } | null {
+  if (!canSeparate(item)) return null
+  const id = newId('sound')
+  const spec: AddedItem = { kind: 'audio', slot: item.slot, at: r6(item.start), src: [r6(item.src_in), r6(item.src_out)], label: `${itemLabel(item)} (sound)` }
+  if (item.volume_db) spec.gain_db = item.volume_db
+  return { id, change: e => withItem(setOverride(e, item.id, 'mute', true), id, spec, { on: { shot: item.id, offset: 0 } }) }
+}
+export const canSeparate = (item: TimelineItem | null | undefined): item is VisualItem =>
+  item?.kind === 'clip' && !!item.has_audio && !item.mute && !item.hold && Math.abs((item.speed || 1) - 1) < 1e-3
+
+/** The words of spoken lines shown while they are said. */
+export function captionLines(doc: Timeline, lines: readonly AudioItem[]): { ids: string[]; change: Change } {
+  const main = rowsOf(doc).main
+  const made = lines.flatMap(line => {
+    const at = shotFor(doc, line.start)
+    const n = main.findIndex(m => m.id === at?.shot)
+    if (n < 0) return []
+    const shot = main[n]
+    const half = (m: VisualItem | CardItem | undefined) => (m && (m.transition?.kind === 'dissolve' || m.transition?.kind === 'wipe') ? m.transition.duration / 2 : 0)
+    const words = addWords(doc, shot.id, 'caption', itemLabel(line))
+    const from = shot.start + (n ? half(shot) : 0)
+    const to = shot.start + shot.duration - half(main[n + 1])
+    return [{ id: words.id, change: (e: Edits) => setOverride(setOverride(words.change(e), words.id, 'in_delta', r6(line.start - from)), words.id, 'out_delta', r6(line.start + line.duration - to)) }]
+  })
+  return { ids: made.map(m => m.id), change: e => made.reduce((next, m) => m.change(next), e) }
+}
+
+/**
+ * Copied parts put in at the playhead: shots behind `after`, one after the other;
+ * words over the shot they were over when that was copied too, else over the one at `t`;
+ * sounds from `t` on, as far apart as they were.
+ */
+export function paste(doc: Timeline, items: readonly TimelineItem[], after: string | null, t: number): { ids: string[]; change: Change } {
+  const main = rowsOf(doc).main
+  const ids: string[] = []
+  const changes: Change[] = []
+  const twins = new Map<string, string>()
+  const add = (made: { id: string; change: Change } | null) => { if (made) { ids.push(made.id); changes.push(made.change) } return made }
+  let behind = after
+  for (const it of items) {
+    if (it.kind !== 'clip' && it.kind !== 'still' && it.kind !== 'card') continue
+    const made = add(duplicate(doc, it as VisualItem | CardItem, behind))!
+    twins.set(it.id, made.id)
+    behind = made.id
+  }
+  const over = shotFor(doc, t)?.shot ?? main[0]?.id
+  for (const it of items) if (it.kind === 'text') add(duplicateText(doc, it, twins.get(it.over?.[0] || '') || over))
+  const sounds = items.filter((it): it is AudioItem => it.kind === 'audio')
+  const first = Math.min(...sounds.map(s => s.start))
+  for (const it of sounds) add(duplicateSound(doc, it, t + it.start - first))
+  return { ids, change: e => changes.reduce((next, change) => change(next), e) }
 }
 
 /** A sound replaced by a new recording of `length` seconds, played whole from where the old one began. */

@@ -417,6 +417,18 @@ async def faces_center(session: AsyncSession | None, media_id: int) -> list[floa
     return [round(min(1.0, max(0.0, sum(f[i] * f[2] for f in near) / total)), 4) for i in (0, 1)]
 
 
+def spoken_words(media: MediaItem) -> str | None:
+    """What a voice made from words says; None for any other media."""
+    try:
+        made = json.loads(media.generation_metadata or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(made, dict) or made.get("task_type") != "text-to-speech" or not isinstance(made.get("prompt"), str):
+        return None
+    # Directions to the voice stand in brackets; they are not said.
+    return " ".join(re.sub(r"\[[^\]]*\]", " ", made["prompt"]).split())[:300] or None
+
+
 async def take_record(media: MediaItem, *, take_id: str, label: str | None, marks: Any,
                       session: AsyncSession | None = None) -> dict[str, Any]:
     """A stored take for ``media``, probing its file for length, size, rate and sound."""
@@ -447,6 +459,7 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
         "fps": facts.get("fps"),
         "has_audio": bool(facts.get("has_audio")),
         "marks": clean_marks,
+        **({"said": said} if (said := spoken_words(media)) else {}),
         **({"focus": focus} if focus else {}),
         **({"sound": {k: sound[k] for k in ("lufs", "from", "to")}} if sound and sound.get("lufs") is not None else {}),
     }

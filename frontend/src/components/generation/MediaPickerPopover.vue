@@ -154,6 +154,9 @@
                 <span v-else-if="usedIds.includes(tile.mediaId)" class="pointer-events-none absolute right-1 top-1 rounded bg-black/70 px-1.5 text-[10px] font-semibold leading-5 text-white">In the video</span>
                 <span v-if="tile.seconds" class="pointer-events-none absolute bottom-1 left-1 rounded bg-black/60 px-1 font-mono text-[10px] leading-4 tabular-nums text-white">{{ tile.seconds.toFixed(1) }} s</span>
               </template>
+              <!-- A wave looks like any other: what is said in it, or what it was made from, tells them apart. -->
+              <span v-if="tile.kind === 'audio' && tile.prompt" class="pointer-events-none absolute inset-x-0 bottom-0 bg-black/70 px-1 py-0.5 text-left text-[10px] leading-3 text-white"><span class="line-clamp-2">{{ tile.prompt }}</span></span>
+              <span v-if="tile.kind === 'audio' && tile.seconds && !multiple" class="pointer-events-none absolute right-1 top-1 rounded bg-black/60 px-1 font-mono text-[10px] leading-4 tabular-nums text-white">{{ tile.seconds.toFixed(1) }} s</span>
               <div
                 v-if="tile.kind === 'video' && !(multiple && tile.seconds)"
                 class="absolute bottom-1 left-1 w-4 h-4 bg-black/60 rounded flex items-center justify-center pointer-events-none"
@@ -443,6 +446,14 @@ function slotOf(mediaId: number): number | null {
   return index < 0 ? null : index
 }
 
+/** The words a sound was made from; lists that aren't the library's carry them only inside. */
+function madeFrom(item: any): string | undefined {
+  try {
+    const made = typeof item.generation_metadata === 'string' ? JSON.parse(item.generation_metadata) : item.generation_metadata
+    return typeof made?.prompt === 'string' && made.prompt ? made.prompt : undefined
+  } catch { return undefined }
+}
+
 function toTile(item: any): Tile {
   return {
     mediaId: mediaIdOf(item)!,
@@ -450,7 +461,7 @@ function toTile(item: any): Tile {
     fileFormat: item.file_format,
     kind: getMediaType(item) as RecentInputKind,
     markers: item.markers ?? [],
-    prompt: item.extracted_prompt ?? undefined,
+    prompt: item.extracted_prompt || (getMediaType(item) === 'audio' ? madeFrom(item) : undefined),
     seconds: Number(item.duration) || undefined,
   }
 }

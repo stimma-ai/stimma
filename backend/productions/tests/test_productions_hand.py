@@ -666,3 +666,29 @@ async def test_split_music_keeps_its_cut_and_can_be_kept_from_going_down():
     assert whole["envelope"]
     off = items(await voiced(body, {"overrides": {"music": {"duck": 0}}}))["music"]
     assert off["envelope"] == [] and "duck" in off["edited"]
+
+
+async def test_a_line_added_by_hand_goes_where_its_shot_goes():
+    body = """
+        p.shot("a", "a", src=(0, 4))
+        p.shot("b", "b", src=(0, 4))
+        p.shot("c", "c", src=(0, 4))
+    """
+    edits = {"added": {"line": {"kind": "audio", "slot": "m", "at": 5.0, "src": [0, 2]},
+                       "bed": {"kind": "audio", "slot": "m", "at": 1.0, "src": [0, 10], "label": "Bed"}},
+             "overrides": {"line": {"on": {"shot": "b", "offset": 1.0}}}}
+
+    async def starts(**more):
+        tl = items(await run({**edits, **more}, program(body)))
+        return tl["line"]["start"], tl["bed"]["start"]
+
+    def over(**ov):
+        return {"overrides": {"line": {"on": {"shot": "b", "offset": 1.0}}, **ov}}
+
+    assert await starts() == (5.0, 1.0)
+    assert await starts(**over(a={"out_delta": -2.0, "trim_take": "a1"})) == (3.0, 1.0)
+    assert await starts(order=["b", "a", "c"]) == (1.0, 1.0)
+    assert await starts(overrides={"line": {"on": {"shot": "b", "offset": 1.0}, "shift": 0.5}}, order=["b", "a", "c"]) == (1.5, 1.0)
+    # Its shot taken out, the line is still heard, where that shot was.
+    assert await starts(**over(b={"hidden": True})) == (5.0, 1.0)
+    assert items(await run(edits, program(body)))["line"]["label"] == "Music"

@@ -34,6 +34,8 @@
           data-testid="production-ruler"
           @pointerdown="onRulerDown"
         >
+          <!-- What plays again and again, when that is not all of it. -->
+          <i v-if="editor.loopRange.value" class="absolute inset-y-0 rounded-sm border-x border-live bg-live/20" :style="{ left: x(editor.loopRange.value[0]) + 'px', width: (editor.loopRange.value[1] - editor.loopRange.value[0]) * pps + 'px' }" data-testid="production-loop-range" />
           <i v-for="s in minorTicks" :key="'m' + s" class="absolute bottom-0 h-1 w-px bg-edge-strong/50" :style="{ left: x(s) + 'px' }" />
           <span
             v-for="tick in ticks"
@@ -201,21 +203,21 @@
                 <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />
               </span>
             </button>
-            <!-- The ends of the selected sound or words. -->
+            <!-- The ends of a sound or words: shown on the selected one, there to be pulled on the others too. -->
             <template v-if="lane.kind !== 'overlay'">
               <template v-for="it in lane.items" :key="'ends-' + it.id">
                 <span
-                  v-for="side in (isSelected(it) && !state.picked.length ? SIDES : [])"
+                  v-for="side in (state.picked.length ? [] : isSelected(it) || (canSlide(it) && it.duration * pps > 40) ? SIDES : [])"
                   :key="side"
-                  class="absolute inset-y-0 flex cursor-ew-resize touch-none items-center justify-center bg-selection coarse:hidden"
-                  :class="side === 'end' ? 'rounded-r-md' : 'rounded-l-md'"
-                  :style="{ left: (side === 'end' ? x(place(it).start + place(it).duration) - HANDLE : x(place(it).start)) + 'px', width: HANDLE + 'px', zIndex: 110 }"
+                  class="absolute inset-y-0 flex cursor-ew-resize touch-none items-center justify-center coarse:hidden"
+                  :class="[side === 'end' ? 'rounded-r-md' : 'rounded-l-md', isSelected(it) ? 'bg-selection' : 'hover:bg-selection/60']"
+                  :style="{ left: (side === 'end' ? x(place(it).start + place(it).duration) - HANDLE : x(place(it).start)) + 'px', width: HANDLE + 'px', zIndex: isSelected(it) ? 110 : 2 }"
                   :title="side === 'end' ? `End of ${label(it)}` : `Start of ${label(it)}`"
                   :data-edge="side"
                   :data-edge-of="it.id"
                   @pointerdown="onSlideDown($event, it, side)"
-                  @click.stop
-                ><b class="h-3 w-0.5 rounded-full bg-accent-on" /></span>
+                  @click.stop="onBodyClick(it, $event)"
+                ><b v-if="isSelected(it)" class="h-3 w-0.5 rounded-full bg-accent-on" /></span>
               </template>
             </template>
           </template>

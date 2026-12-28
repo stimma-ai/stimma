@@ -71,7 +71,7 @@ export function packRows<T extends { start: number; duration: number }>(items: r
 }
 
 /** A spoken line, labeled with its words. */
-export const isSpoken = (a: AudioItem) => !isBed(a) && itemLabel(a).trim().split(/\s+/).length >= 3
+export const isSpoken = (a: AudioItem) => !isBed(a) && !/ \(sound\)$/.test(itemLabel(a)) && itemLabel(a).trim().split(/\s+/).length >= 3
 
 /** Music or a bed of sound, rather than a line or an effect. */
 export const isBed = (a: AudioItem) => (a.media_duration || a.duration) >= 12

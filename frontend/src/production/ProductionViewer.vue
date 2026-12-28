@@ -83,6 +83,7 @@ onMounted(() => {
   p.muted = editor.state.muted
   p.volume = editor.state.volume
   p.loop = editor.state.loop
+  p.range = editor.loopRange.value
   editor.player.value = p
   if (editor.state.timeline) {
     p.setTimeline(editor.state.timeline)

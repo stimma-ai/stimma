@@ -57,7 +57,7 @@ DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
-                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck")
+                 "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
                   "trim_take", "freeze", "speed", "hidden"},
@@ -70,7 +70,7 @@ _APPLIES = {
     "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
                 "color", "font"},
-    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck"},
+    "audio": {"in_delta", "out_delta", "gain_db", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck", "on"},
 }
 _KIND_NAMES = {
     "shot_clip": "a shot of a clip", "shot_hold": "a held frame", "shot_still": "a shot of a still",
@@ -256,6 +256,8 @@ class Take:
         self.marks = dict(data.get("marks") or {})
         self.media_id = data.get("media_id")
         self.media_hash = data.get("media_hash")
+        # The words of a voice that was made from words; None for anything else.
+        self.said = data.get("said") if isinstance(data.get("said"), str) else None
         # The middle of the faces in it, as fractions of the picture; None when there are none.
         focus = data.get("focus")
         self.focus = (float(focus[0]), float(focus[1])) if isinstance(focus, (list, tuple)) and len(focus) == 2 else None
@@ -1426,9 +1428,13 @@ class Production:
         elif kind == "audio":
             at = _ov_num(a, "at")
             src = a.get("src")
+            label = a.get("label")
+            if not label:
+                take = self.take(a.get("slot"))
+                label = take.said or ("Music" if (take.duration or 0) >= 12 else "Sound")
             self.audio(id, a.get("slot"), at=_bmax(0.0, at), src=tuple(src) if isinstance(src, (list, tuple)) else None,
                        gain_db=_ov_num(a, "gain_db"), fade_in=_ov_num(a, "fade_in"), fade_out=_ov_num(a, "fade_out"),
-                       label=a.get("label"))
+                       label=label)
             self._decl[-1]["_fixed"] = True
             if isinstance(a.get("piece_of"), str) and a.get("anchor") is not None:
                 self._decl[-1]["_piece"] = (a["piece_of"], _ov_num(a, "anchor"))
@@ -1545,7 +1551,7 @@ class Production:
                         for e in d.get("envelope") or []:
                             e["t"] = _r(e["t"] + shift / self._F)
                 elif d.get("_fixed"):
-                    pass  # added by hand at a time of its own
+                    self._go_along(d, seq, by_id)
                 elif (d["track"] == "audio" and cursor > old_end and d["_sf"] + d["_nf"] >= old_end - 1
                       and d["_sf"] < old_end and self._after):
                     # Sound that ran to the end still does, as far as it lasts.
@@ -1561,6 +1567,24 @@ class Production:
             self._items[track] = [d for d in self._items[track] if d["id"] not in gone]
         self._items["V1"] = shown
         return seq, changed
+
+    def _go_along(self, d, seq, by_id):
+        """A line or an effect added by hand goes where the shot it was put over goes; music stays at its time."""
+        on = d["ov"].get("on")
+        if d["kind"] != "audio" or not isinstance(on, dict):
+            return
+        home = by_id.get(on.get("shot"))
+        if home is None or home["track"] != "V1":
+            return
+        offset = _ov_num(on, "offset")
+        if home["_hidden"]:
+            # Its shot was taken out and it was not: it is heard where that shot would be now.
+            after = [m for m in seq[seq.index(home) + 1:] if not m["_hidden"]]
+            start = after[0]["_sf"] if after else self._cursor
+        else:
+            start = home["_sf"]
+        d["_sf"] = _bmax(0, d["_sf"] + start + self._fr(offset) - self._fr(d["_at"]))
+        d["start"] = self._sec(d["_sf"])
 
     def _pieces(self):
         """The later piece of a split sound goes along when the shots move the sound it was cut from."""

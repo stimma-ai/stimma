@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, editsSince, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, itemEnd, moveTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
+import { allItems, frameFloor, holdsTime, isBed, itemEnd, moveTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -43,6 +43,8 @@ export function createProductionEditor(opts: EditorOptions) {
     typing: null as string | null,
     playing: false,
     loop: false,
+    /** The parts that play again and again; empty for none. */
+    loopParts: [] as string[],
     muted: false,
     volume: 1,
   })
@@ -263,7 +265,7 @@ export function createProductionEditor(opts: EditorOptions) {
    */
   function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null; replay?: string | null } = {}) {
     const before = state.draft
-    const wanted = change(before)
+    const wanted = adding.rehomed(state.timeline, before, change(before))
     if (sameEdits(before, wanted)) return
     // Put back to how it was, it is no change: nothing is left to save.
     const { base } = record(session.history, before, wanted, { valueOf })
@@ -387,7 +389,7 @@ export function createProductionEditor(opts: EditorOptions) {
     const at = splitAt.value
     const { id, change } = adding.split(doc, it, at)
     arriving = { id, focus: null }
-    edit(change)
+    edit(e => adding.soundsBehind(doc, it, id, at)(change(e)))
     state.t = at
   }
 
@@ -406,6 +408,38 @@ export function createProductionEditor(opts: EditorOptions) {
       : it.kind === 'audio' ? adding.duplicateSound(doc, it)
       : rowsOf(doc).main.some(m => m.id === id) ? adding.duplicate(doc, it as VisualItem | CardItem) : null
     if (made) editAndSelect(made.change, made.id)
+  }
+
+  /** Copy what is selected; false when there is nothing to copy. */
+  function copy(): boolean {
+    const main = rowsOf(state.timeline).main
+    const list = selectedItems.value.filter(i => i.track !== 'V2')
+    if (!list.length) return false
+    session.copied = [...list].sort((a, b) => (main.findIndex(m => m.id === a.id) - main.findIndex(m => m.id === b.id)) || a.start - b.start)
+    return true
+  }
+
+  /** Put what was copied in at the playhead. */
+  function paste(): boolean {
+    const doc = state.timeline
+    if (!doc || !session.copied.length) return false
+    const made = adding.paste(doc, session.copied, shotAtPlayhead()?.id ?? null, frameFloor(state.t, doc.fps))
+    if (made.ids.length) editAndSelect(made.change, made.ids[0])
+    return true
+  }
+
+  /** The shot's own sound as a sound by itself, selected. */
+  function separateSound(id: string) {
+    const it = allItems(state.timeline).find(i => i.id === id)
+    const made = it?.kind === 'clip' ? adding.separateSound(it) : null
+    if (made) editAndSelect(made.change, made.id)
+  }
+
+  /** Show the words of spoken lines while they are said. */
+  function captionLines(lines: AudioItem[]) {
+    if (!state.timeline) return
+    const made = adding.captionLines(state.timeline, lines)
+    if (made.ids.length) editAndSelect(made.change, made.ids[0])
   }
 
   /** Which ends of the selected part could come to the playhead: it has to stand well inside. */
@@ -502,6 +536,9 @@ export function createProductionEditor(opts: EditorOptions) {
    */
   async function settleSound(it: AudioItem) {
     const group = `add:${it.id}`
+    // A line or an effect belongs to what is seen with it; music doesn't.
+    const on = isBed(it) ? null : adding.shotFor(state.timeline, it.start)
+    if (on) edit(e => setOverride(e, it.id, 'on', on), { group })
     if ((it.media_duration || 0) > it.src_out + 0.5) edit(e => setOverride(e, it.id, 'fade_out', Math.min(1.5, it.duration / 3)), { group })
     const level = await api.fetchLoudness([it.media_id]).then(l => l[it.media_id]).catch(() => null)
     const now = allItems(state.timeline).find(i => i.id === it.id)
@@ -660,7 +697,21 @@ export function createProductionEditor(opts: EditorOptions) {
     player.value?.pause()
   }
 
+  /** Play these parts again and again, from their start; none to go on as before. */
+  function loopParts(ids: string[]) {
+    state.loopParts = ids
+    if (!player.value) return
+    player.value.range = loopRange.value
+    if (loopRange.value) { seek(loopRange.value[0]); play() }
+  }
+  const loopRange = computed<[number, number] | null>(() => {
+    const parts = items.value.filter(i => state.loopParts.includes(i.id))
+    return parts.length ? [Math.min(...parts.map(p => p.start)), Math.max(...parts.map(itemEnd))] : null
+  })
+  watch(loopRange, range => { if (player.value) player.value.range = range })
+
   function setLoop(value: boolean) {
+    state.loopParts = []
     state.loop = value
     if (player.value) player.value.loop = value
   }
@@ -678,7 +729,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, addClips, addWords, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

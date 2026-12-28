@@ -75,6 +75,8 @@ export class Player {
   private textShift = new Map<string, [number, number]>()
   playing = false
   loop = false
+  /** The stretch that plays again and again, in seconds; null for none. */
+  range: [number, number] | null = null
 
   constructor(stage: HTMLElement, sources: PlayerSources, handlers: { onTime?: (t: number) => void; onState?: (playing: boolean) => void } = {}) {
     this.stage = stage
@@ -471,7 +473,10 @@ export class Player {
     const doc = this.doc
     if (!doc) return
     let t = this.time
-    if (this.playing && t >= doc.duration) {
+    if (this.playing && this.range && (t >= Math.min(this.range[1], doc.duration) - 1e-3 || t < this.range[0] - 0.1)) {
+      this.seek(this.range[0])
+      t = this.range[0]
+    } else if (this.playing && t >= doc.duration) {
       if (this.loop && doc.duration > 0) {
         this.seek(0)
         t = 0

@@ -130,10 +130,10 @@ import { panelChoice, rememberPanel } from './panelChoice'
 import { sessionFor, sessionKey, videoEditorOnScreen } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans } from './edits'
-import { cutsInside } from './adding'
+import { canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
-import type { PanelGroup } from './types'
-import { allItems, manyLabel, referenceFor, rowsOf } from './timeline'
+import type { AudioItem, PanelGroup, TimelineItem } from './types'
+import { allItems, isSpoken, manyLabel, referenceFor, rowsOf } from './timeline'
 
 const props = defineProps<{
   mediaId: number
@@ -335,6 +335,15 @@ function refer() {
 // ---- a part's menu: the way to do by tap what a drag or a key does ----------------------
 
 const menu = ref<{ x: number; y: number; id: string } | null>(null)
+/** Shows what is said, for lines whose words are known. */
+function captions(list: TimelineItem[]) {
+  const lines = list.filter((i): i is AudioItem => i.kind === 'audio' && isSpoken(i))
+  return lines.length ? [{ id: 'captions', label: lines.length > 1 ? `Caption these ${lines.length} lines` : 'Caption this line', action: () => editor.captionLines(lines) }] : []
+}
+function loop(ids: string[]) {
+  const on = ids.length === state.loopParts.length && ids.every(i => state.loopParts.includes(i))
+  return { id: 'loop', label: on ? 'Stop looping' : ids.length > 1 ? 'Loop these' : 'Loop this part', action: () => editor.loopParts(on ? [] : ids) }
+}
 const menuActions = computed(() => {
   const id = menu.value?.id
   const it = allItems(state.timeline).find(i => i.id === id)
@@ -343,6 +352,9 @@ const menuActions = computed(() => {
   if (several.length > 1 && several.some(i => i.id === id)) {
     return [
       { id: 'refer', label: 'Refer in chat', action: () => several.forEach(i => emit('refer', referenceFor(i, props.title))) },
+      { id: 'copy', label: 'Copy', shortcut: 'Ctrl C', action: () => editor.copy() },
+      loop(several.map(i => i.id)),
+      ...captions(several),
       { id: 'divider' },
       { id: 'remove', label: `Remove ${manyLabel(several)}`, shortcut: 'Del', danger: true, action: () => editor.removeSelected() },
     ]
@@ -360,11 +372,14 @@ const menuActions = computed(() => {
     { id: 'trim-start', label: 'Trim start to the playhead', shortcut: 'Q', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('start') },
     { id: 'trim-end', label: 'Trim end to the playhead', shortcut: 'W', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('end') },
   ]
+  const copied = { id: 'copy', label: 'Copy', shortcut: 'Ctrl C', action: () => { editor.select(id); editor.copy() } }
   const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => editor.duplicate(id) }
+  const looped = loop([id])
+  const apart = canSeparate(it) ? [{ id: 'separate', label: 'Separate its sound', action: () => editor.separateSound(id) }] : []
   const tighten = it.kind === 'audio' || (it.kind === 'clip' && it.has_audio && !it.hold && !it.mute)
     ? [{ id: 'tighten', label: 'Take out the pauses', action: () => takeOutPauses(id) }] : []
   const cut = { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() }
-  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [twin]), ...swap, { id: 'divider' }, remove]
+  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [copied, twin, looped]), ...captions([it]), ...swap, { id: 'divider' }, remove]
   return [
     refer,
     ...retake,
@@ -373,7 +388,10 @@ const menuActions = computed(() => {
     ...trims,
     ...tighten,
     ...(it.kind === 'clip' && !it.hold ? [{ id: 'cuts', label: 'Split at its cuts', action: () => splitAtItsCuts(id) }] : []),
+    ...apart,
+    copied,
     twin,
+    looped,
     ...swap,
     { id: 'after', label: 'Add clips after this…', action: () => pickClips('image', ids => editor.addClips(ids, id)) },
     { id: 'divider' },
@@ -398,6 +416,7 @@ function pickClips(accept: 'image' | 'video' | 'audio', done: (mediaIds: number[
   pickerRef.value?.open(accept, addedFrom && document.contains(addedFrom) ? addedFrom : rootRef.value, done)
 }
 const addActions = computed(() => [
+  ...(session.copied.length ? [{ id: 'paste', label: 'Paste', shortcut: 'Ctrl V', action: () => editor.paste() }] : []),
   { id: 'clips', label: 'Clips and pictures…', action: () => pickClips('image', ids => editor.addClips(ids)) },
   { id: 'title', label: 'Title', action: () => editor.addWords('title') },
   { id: 'caption', label: 'Caption', action: () => editor.addWords('caption') },
@@ -500,6 +519,10 @@ function onKeydown(e: KeyboardEvent) {
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
     else if (key === 'a') { take(); editor.pickAll() }
     else if (key === 'd' && state.selected) { take(); editor.duplicate(state.selected) }
+    else if (key === 's') { take(); if (editor.dirty.value && !state.saving) void save() }
+    // Words marked on the page are what is copied then.
+    else if ((key === 'c' || key === 'x') && !getSelection()?.toString()) { if (editor.copy()) { take(); if (key === 'x') editor.removeSelected() } }
+    else if (key === 'v') { if (editor.paste()) take() }
     return
   }
   if (!doc) return
@@ -514,6 +537,11 @@ function onKeydown(e: KeyboardEvent) {
       take(); spaceTaken = true; editor.togglePlayback(); break
     case 'ArrowLeft': take(); if (e.shiftKey) editor.stepSeconds(-1); else editor.stepFrames(-1); break
     case 'ArrowRight': take(); if (e.shiftKey) editor.stepSeconds(1); else editor.stepFrames(1); break
+    case ',': take(); editor.stepFrames(-1); break
+    case '.': take(); editor.stepFrames(1); break
+    case '=':
+    case '+': take(); stripRef.value?.zoomBy(1.4); break
+    case '-': take(); stripRef.value?.zoomBy(1 / 1.4); break
     case 'ArrowUp': take(); editor.jumpCut(-1); break
     case 'ArrowDown': take(); editor.jumpCut(1); break
     case 'Home': take(); editor.goTo(0); break
@@ -526,7 +554,9 @@ function onKeydown(e: KeyboardEvent) {
       if (!state.selected) return
       take(); editor.removeSelected(); break
     }
+    case '[':
     case 'q': if (session.editing) { take(); editor.trimToPlayhead('start') } break
+    case ']':
     case 'w': if (session.editing) { take(); editor.trimToPlayhead('end') } break
     case 's': if (session.editing) { take(); editor.split() } break
   }
