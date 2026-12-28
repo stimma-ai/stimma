@@ -173,7 +173,7 @@
               </template>
 
               <template v-else-if="activeSection === 'mcp'">
-                <McpSection :key="currentProfileId" :has-multiple-profiles="(settings?.profiles?.length || 0) > 1" />
+                <McpSection :key="currentProfileId" />
               </template>
 
               <!-- Agent Section -->

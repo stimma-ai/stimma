@@ -1,6 +1,6 @@
 # MCP servers the agent can use
 
-Stimma is also an MCP client. In **Settings → MCP → Let Stimma use other tools**, a person connects MCP servers for one profile, and that profile's agent can call their tools. For Stimma's own MCP server, which other agents connect to, see [MCP_SERVER.md](MCP_SERVER.md).
+Stimma is also an MCP client. In **Settings → MCP → Tools Stimma can use**, a person connects MCP servers for one profile, and that profile's agent can call their tools. For Stimma's own MCP server, which other agents connect to, see [MCP_SERVER.md](MCP_SERVER.md).
 
 ## Connecting
 

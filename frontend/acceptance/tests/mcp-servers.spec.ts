@@ -39,7 +39,7 @@ test('An MCP server is added, its tools are set, and it is removed', async ({ pa
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('button', { name: 'MCP Experimental', exact: true }).click();
     const block = page.getByTestId('mcp-servers');
-    await expect(block.getByRole('heading', { name: 'Let Stimma use other tools' })).toBeVisible();
+    await expect(block.getByRole('heading', { name: 'Tools Stimma can use' })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath('mcp-servers-empty.png') });
 
     await block.getByTestId('mcp-server-add').click();
@@ -78,7 +78,7 @@ test('An MCP server is added, its tools are set, and it is removed', async ({ pa
     await expect(details).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('mcp-servers-list.png') });
 
-    await row.click();
+    await row.getByRole('button').click();
     await page.getByRole('button', { name: 'Remove server', exact: true }).click();
     await page.getByRole('button', { name: 'Remove', exact: true }).click();
     await expect(block.getByTestId('mcp-server-row')).toHaveCount(0);
