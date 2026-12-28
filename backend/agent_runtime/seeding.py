@@ -81,6 +81,10 @@ def _line(item, calls: dict[str, str]) -> Optional[str]:
     if item.item_type == "user_message":
         if meta.get("stop_event"):
             return "[The user stopped the turn here.]"
+        if meta.get("agent_notice"):
+            return item.message_text or ""
+        if meta.get("agent_from"):
+            return f"Agent in chat {meta['agent_from']}: {item.message_text or ''}".rstrip()
         return f"User: {item.message_text or ''}".rstrip()
     if item.item_type == "assistant_message":
         if not (item.message_text or "").strip():
@@ -100,7 +104,8 @@ def _line(item, calls: dict[str, str]) -> Optional[str]:
         return f"[Asked the user: {_clip(prompt, CALL_CHARS)}]"
     if item.item_type == "hitl_response":
         if "answer" in meta:
-            return f"[The user answered: {_clip(str(meta.get('answer') or ''), CALL_CHARS)}]"
+            who = "The requesting agent" if meta.get("agent_from") else "The user"
+            return f"[{who} answered: {_clip(str(meta.get('answer') or ''), CALL_CHARS)}]"
         if "approved" in meta:
             return f"[The user {'approved' if meta.get('approved') else 'declined'} the request.]"
     return None

@@ -526,6 +526,8 @@ def _item_to_message(item: ChatItem) -> Dict[str, Any] | None:
                 metadata = json.loads(item.item_metadata) if isinstance(item.item_metadata, str) else item.item_metadata
             except (json.JSONDecodeError, TypeError):
                 pass
+        if metadata and metadata.get("agent_from"):
+            text = f"[Message from the agent in chat {metadata['agent_from']}]\n{text}"
         if metadata and metadata.get("workspace_files"):
             files = available_workspace_files(metadata)
             file_list = ", ".join(_workspace_file_note(f) for f in files)

@@ -478,3 +478,79 @@ test('a failed steer and a paused follow-up whose recall response is lost both c
   await expect(textarea).toHaveValue('Paused follow-up')
   assert.deepEqual(errors, [])
 })
+
+test('agent mentions, live assignments, separate composers and phone navigation', async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.addInitScript(installFakeWebSocket)
+  const agent = { task_id: 41, child_chat_id: 2, requester_id: 1, name: 'Color study', model: 'lab:opus', status: 'working' }
+  let agents = []
+  const sent = []
+  await page.route('**/*', route => {
+    const req = route.request()
+    const path = new URL(req.url()).pathname
+    const id = Number(path.split('/')[3])
+    const reply = json => route.fulfill({ json })
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' })
+    if (/^\/api\/chats\/\d+$/.test(path)) return reply({ id, name: id === 1 ? 'Cover design' : agent.name, model_slug: id === 1 ? 'test' : agent.model })
+    if (path === '/api/chats/1/agents/41/stop' && req.method() === 'POST') {
+      agents = [{ ...agent, status: 'cancelled', finished_at: '2026-12-02T11:30:00' }]
+      return reply(agents[0])
+    }
+    if (path.endsWith('/agents')) return reply(id === 1 ? { agents } : { parent: { id: 1, name: 'Cover design' }, agents: [] })
+    if (path.endsWith('/items')) {
+      if (req.method() === 'POST') {
+        sent.push([id, req.postDataJSON().message_text])
+        return reply({ id: 73, chat_id: id, ...req.postDataJSON() })
+      }
+      const message = id === 1
+        ? { message_text: 'hidden report data', item_metadata: { agent_notice: { chat_id: 2, name: agent.name, status: 'completed' } } }
+        : { message_text: 'Find a palette', item_metadata: { agent_from: 1 } }
+      return reply({ items: [{ id: 10 + id, chat_id: id, item_type: 'user_message', ...message, created_at: '2026-12-02T11:30:00' }], has_more: false })
+    }
+    if (path === '/api/models/available') return reply({ ...MODELS, models: [...MODELS.models,
+      { slug: 'lab:opus', name: 'Opus', provider_name: 'Lab', available: true, selectable: true, source: 'provider' }] })
+    if (path.includes('skills') || path.includes('markers')) return reply([])
+    return reply({})
+  })
+  await page.goto('http://chat-queue.test/')
+  await page.addScriptTag({ content: bundle })
+  await expect.poll(() => page.evaluate(() => window.chatQueueView?.modelsFetched.value)).toBe(true)
+  await page.evaluate(() => window.queueTest.useWebSocket().connect())
+  const parent = page.locator('textarea.chat-input-textarea').first()
+  await expect(page.locator('[data-agent-notice]')).toContainText('Color study')
+  await expect(page.getByText('hidden report data')).toHaveCount(0)
+  await parent.fill('Ask @opus')
+  await expect(page.getByRole('option', { name: /Opus/ })).toBeVisible()
+  await parent.press('Enter')
+  await expect(parent).toHaveValue('Ask @model:lab:opus ')
+  assert.deepEqual(sent, [])
+  agents = [agent]
+  await page.evaluate(() => window.__emitWsEvent('chat_agents_changed', { chat_id: 2, parent_chat_id: 1, requester_id: 1 }))
+  const bar = page.locator('[data-chat-agents]')
+  await bar.getByRole('button', { name: /1 agent/ }).click()
+  await bar.locator('[data-agent-id="2"]').click()
+  const panel = page.getByRole('complementary', { name: 'Agent chat' })
+  await expect(panel.getByText('Find a palette')).toBeVisible()
+  await expect(panel.getByText('From Cover design')).toBeVisible()
+  const child = panel.locator('textarea.chat-input-textarea')
+  await child.press('ArrowUp')
+  await expect(child).toHaveValue('')
+  await child.fill('Try the cooler version')
+  await child.press('Enter')
+  await expect.poll(() => sent).toEqual([[2, 'Try the cooler version']])
+  await expect(parent).toHaveValue('Ask @model:lab:opus ')
+  await panel.getByRole('button', { name: 'Close agent panel' }).click()
+  await bar.getByRole('button', { name: 'Stop Color study' }).click()
+  await expect(bar.locator('[data-agent-id="2"]')).toContainText('Stopped')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.locator('html')).toHaveAttribute('data-viewport', 'compact')
+  await bar.locator('[data-agent-id="2"]').click()
+  await expect(panel).toHaveCount(0)
+  await page.getByRole('button', { name: 'Parent · Cover design' }).click()
+  await expect(parent).toHaveValue('Ask @model:lab:opus ')
+  assert.deepEqual(errors, [])
+})

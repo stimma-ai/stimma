@@ -807,6 +807,7 @@ async def test_a_subagent_does_delegated_work_with_stimmas_tools_only(client, db
     assert "Agent" in main.tool_names() and q("delegate") not in main.tool_names()
     subagent = _subagent_requests(fake)
     assert subagent, "the subagent never asked the model"
+    assert "delegate_task" in main.system_text() and "delegate_task" not in subagent[0].system_text()
     expected = {q(n) for n in chat_tool_names("agent", TASK_HIDDEN)}
     assert set(subagent[0].tool_names()) - {"DeferredToolPlaceholder"} == expected, \
         sorted(set(subagent[0].tool_names()) ^ expected)

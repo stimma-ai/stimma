@@ -16,7 +16,7 @@ import {
 const router = createRouter({
   history: createMemoryHistory(),
   routes: [
-    { path: '/chat/:id', component: ChatView },
+    { path: '/chat/:id', name: 'chat', component: ChatView },
     { path: '/browse', component: { render: () => h('div', 'Browse') } },
   ],
 })

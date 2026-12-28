@@ -69,6 +69,32 @@ def is_pending_permission(request_id: str) -> bool:
     return fut is not None and not fut.done()
 
 
+def pending_card(item: ChatItem) -> bool:
+    """A live request parked inside code, scoped to the card's original chat."""
+    if item.item_type != "hitl_request":
+        return False
+    try:
+        args = json.loads(item.item_metadata or "{}").get("v2_tool_args") or {}
+        request_id = args.get("_inprocess_request_id")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return (isinstance(request_id, str) and request_id.startswith(_request_id(item.chat_id, ""))
+            and is_pending_permission(request_id))
+
+
+def waiting_for_permission(chat_id: int) -> bool:
+    prefix = _request_id(chat_id, "")
+    return any(key.startswith(prefix) and not future.done() for key, future in _PENDING.items())
+
+
+async def _notify_requester(session_maker, chat_id, card_id=None):
+    from agent_runtime import chat_tasks
+    try:
+        await chat_tasks.permission_card(session_maker, chat_id, card_id)
+    except Exception:
+        log.exception("Could not update the requesting chat", chat=chat_id)
+
+
 def close_chat_requests(chat_id: int, *, delegated_only: bool = False) -> int:
     """Nothing may answer this chat's cards waited on in place anymore: their waits end. Returns how many.
 
@@ -144,6 +170,7 @@ async def _create_permission_card(
         await session.commit()
         item_dict = item.to_dict()
     await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": item_dict})
+    await _notify_requester(session_maker, chat_id, item_dict["id"])
 
 
 def _provider_grant_meta(provider_id: str | None) -> dict:
@@ -334,6 +361,8 @@ async def ensure_tool_permission(
             # Nothing waits on the card anymore (its code was stopped): show it
             # as resolved, so Allow can't answer a call that is gone.
             await _close_permission_card(session_maker, chat_id, request_id)
+        if raised_card:
+            await _notify_requester(session_maker, chat_id)
 
     approved = bool(result.get("approved"))
     run_cache[tool_id] = approved
@@ -390,6 +419,7 @@ async def await_call_approval(
             await session.commit()
             item_dict = item.to_dict()
         await ws_manager.broadcast("chat_item_created", {"chat_id": chat_id, "item": item_dict})
+        await _notify_requester(session_maker, chat_id, item_dict["id"])
         deadline = asyncio.get_running_loop().time() + limit
         async with lend_working_directory():
             while not fut.done():
@@ -408,3 +438,4 @@ async def await_call_approval(
         _PENDING.pop(request_id, None)
         if fut.cancelled():
             await asyncio.shield(_close_permission_card(session_maker, chat_id, request_id))
+        await _notify_requester(session_maker, chat_id)

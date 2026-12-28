@@ -508,7 +508,7 @@ async def _watch(run: BackgroundRun, on_finished) -> None:
 
 
 # Metadata keys of messages Stimma writes to the agent in the user's place.
-NOTICE_KEYS = ("background_task", "timer", "runtime_job")
+NOTICE_KEYS = ("background_task", "timer", "runtime_job", "agent_notice")
 
 
 def is_notice(metadata: dict[str, Any]) -> bool:

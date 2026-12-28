@@ -92,6 +92,7 @@ class ChatResponse(PydanticBaseModel):
     updated_at: str
     deleted_at: Optional[str]
     original_chatitem_id: Optional[int]
+    parent_chat_id: Optional[int] = None
     project_id: Optional[int]
     flow_id: Optional[int] = None
     throttle: Optional[str]
@@ -697,8 +698,8 @@ async def list_chats(
     """
     project_filter = parse_project_filter(project_id)
     # Build query
-    # Scoped chats (the tool screen's assistant) are never listed.
-    query = select(Chat).where(Chat.scope_kind.is_(None))
+    # Delegated chats live under their parent. Screen-owned chats are never listed.
+    query = select(Chat).where(Chat.scope_kind.is_(None), Chat.parent_chat_id.is_(None))
     if not include_deleted:
         query = query.where(Chat.deleted_at.is_(None))
     if flow_id is None:
@@ -710,7 +711,7 @@ async def list_chats(
     query = query.order_by(desc(Chat.updated_at))
 
     # Get total count
-    count_query = select(func.count()).select_from(Chat).where(Chat.scope_kind.is_(None))
+    count_query = select(func.count()).select_from(Chat).where(Chat.scope_kind.is_(None), Chat.parent_chat_id.is_(None))
     if not include_deleted:
         count_query = count_query.where(Chat.deleted_at.is_(None))
     if flow_id is None:
@@ -847,8 +848,8 @@ async def list_chat_previews(
     """List chats with message counts and recent generated media for the landing page."""
     project_filter = parse_project_filter(project_id)
     # Get paginated chats
-    query = select(Chat).where(Chat.deleted_at.is_(None), Chat.scope_kind.is_(None))
-    count_query = select(func.count()).select_from(Chat).where(Chat.deleted_at.is_(None), Chat.scope_kind.is_(None))
+    query = select(Chat).where(Chat.deleted_at.is_(None), Chat.scope_kind.is_(None), Chat.parent_chat_id.is_(None))
+    count_query = select(func.count()).select_from(Chat).where(Chat.deleted_at.is_(None), Chat.scope_kind.is_(None), Chat.parent_chat_id.is_(None))
     if flow_id is None:
         query = query.where(Chat.flow_id.is_(None))
         count_query = count_query.where(Chat.flow_id.is_(None))
@@ -899,6 +900,31 @@ async def get_chat(
         raise HTTPException(status_code=404, detail="Chat not found")
 
     return ChatResponse(**chat.to_dict())
+
+
+@router.get("/{chat_id}/agents")
+async def chat_agents(chat_id: int, session: AsyncSession = Depends(get_db_session)):
+    """The parent link and live child conversations, including the latest assignment in each."""
+    from agent_runtime import chat_tasks
+
+    chat = await _get_live_chat_or_404(session, chat_id, allow_scoped=False)
+    parent = await session.get(Chat, chat.parent_chat_id) if chat.parent_chat_id else None
+    return {
+        "parent": {"id": parent.id, "name": parent.name} if chat_tasks.managed(parent) else None,
+        "agents": await chat_tasks.activity(session, chat.id),
+    }
+
+
+@router.post("/{chat_id}/agents/{task_id}/stop")
+async def stop_assignment(chat_id: int, task_id: int, session: AsyncSession = Depends(get_db_session)):
+    """Cancel only this assignment, even if the panel is showing a previous round."""
+    from agent_runtime import chat_tasks
+
+    await _get_live_chat_or_404(session, chat_id, allow_scoped=False)
+    try:
+        return await chat_tasks.cancel(task_id, chat_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 class ChatModelInUse(PydanticBaseModel):
@@ -1092,6 +1118,8 @@ async def _commit_with_workspace_moves(session: AsyncSession, moves) -> None:
         for chat_id, from_project_id, to_project_id in moves:
             if from_project_id == to_project_id:
                 continue
+            from agent_runtime import chat_tasks
+            await chat_tasks.detach_for_move(session, chat_id)
             move_chat_workspace(chat_id, from_project_id, to_project_id)
             moved.append((chat_id, from_project_id, to_project_id))
         await session.commit()
@@ -1496,6 +1524,9 @@ async def branch_chat(
             tool_error=old_item.tool_error,
             media_id=old_item.media_id,
             media_ids=old_item.media_ids,
+            asset_id=old_item.asset_id,
+            asset_ids=old_item.asset_ids,
+            show_role=old_item.show_role,
             grid_layout=old_item.grid_layout,
             parent_item_id=id_map.get(old_item.parent_item_id),
             item_metadata=old_item.item_metadata,
@@ -1547,6 +1578,9 @@ async def clear_chat(
 
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
+
+    from agent_runtime import chat_tasks
+    await chat_tasks.stop_before_clear(session, chat_id)
 
     # Purge any ephemeral agent-vision snapshots tied to cleared items
     from agent.v2.vision_payload import purge_ephemeral_vision_path
@@ -2585,6 +2619,9 @@ async def create_chat_item(
             await session.flush()
             await runtime_chats.attach_media(session, chat, item, request.selected_media_ids)
             runtime_chats.enqueue_user(session, chat, item, artifact_context=request.artifact_context)
+            if chat.parent_chat_id:
+                from agent_runtime import chat_tasks
+                await chat_tasks.begin(session, chat, item)
 
     # Update chat's updated_at timestamp
     chat.updated_at = datetime.utcnow()
@@ -2636,7 +2673,7 @@ async def create_chat_item(
         # Auto-name on first 3 user messages (run in background, don't block)
         log.info(f"Chat {chat_id}: user_msg_count={user_msg_count}, message_text={bool(request.message_text)}")
         has_naming_context = bool((request.message_text or "").strip()) or bool(request.selected_media_ids)
-        if user_msg_count <= 3 and has_naming_context:
+        if not chat.parent_chat_id and user_msg_count <= 3 and has_naming_context:
             log.info(f"Chat {chat_id}: Triggering auto-name for message #{user_msg_count}")
             from core.profile_context import get_current_profile
             # Collect all user message texts for context
@@ -2741,10 +2778,11 @@ async def delete_chat_item(
             )
         )
 
-    from agent_runtime import admission
-    await admission.close_deleted(session, item.chat_id, [item])
+    from agent_runtime import admission, chat_tasks
+    removed = await admission.close_deleted(session, item.chat_id, [item])
     await session.delete(item)
     await session.commit()
+    await chat_tasks.removed_pause(session, item.chat_id, removed, items=[item])
 
     return {"success": True}
 
@@ -2832,8 +2870,8 @@ async def delete_items_from_here(
         if isinstance(pending, dict) and pending.get("tool_call_id") in deleted_call_ids:
             del settings[key]
             settings_changed = True
-    from agent_runtime import admission
-    await admission.close_deleted(session, chat_id, doomed)
+    from agent_runtime import admission, chat_tasks
+    removed = await admission.close_deleted(session, chat_id, doomed)
 
     if settings_changed:
         chat.generation_settings = json.dumps(settings)
@@ -2844,6 +2882,7 @@ async def delete_items_from_here(
     dropped_steers = await runtime_inputs.drop_from(session, chat_id, item_id, earliest_created_at)
 
     await session.commit()
+    await chat_tasks.removed_pause(session, chat_id, removed, items=doomed)
     queue_items = await runtime_inputs.queue_snapshot(session, chat_id)
     queue_version = runtime_inputs.bump_queue_version(chat_id)
 
@@ -3234,7 +3273,11 @@ async def apply_human_response(
                     "chat_id": chat_id,
                     "item": resp_item.to_dict(),
                 })
-                # Both decisions resume the parked call. When it belongs to a turn,
+                if not approved and chat.parent_chat_id:
+                    from agent_runtime import chat_tasks
+                    if await chat_tasks.removed_pause(session, chat_id, None, "Permission declined.", items=[hitl_item]):
+                        return {"success": True}
+                # Other decisions resume the parked call. When it belongs to a turn,
                 # restore the running controls before releasing it, so a fast
                 # completion cannot be followed by a stale agent_started event that
                 # leaves the UI running forever. A call parked by background work
@@ -3514,6 +3557,8 @@ async def retry_after_error(
             break
         deleted_ids.append(item.id)
         await session.delete(item)
+    from agent_runtime import chat_tasks, chats as runtime_chats
+    retry_assignment = deleted_ids and chat.parent_chat_id and await chat_tasks.retry(session, chat)
     if deleted_ids:
         await session.commit()
         for item_id in deleted_ids:
@@ -3521,6 +3566,10 @@ async def retry_after_error(
                 "chat_id": chat_id,
                 "item_id": item_id,
             })
+
+    if retry_assignment:
+        runtime_chats.signal(chat.id)
+        return {"success": True}
 
     from core.profile_context import get_current_profile
     asyncio.create_task(

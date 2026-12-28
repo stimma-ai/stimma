@@ -355,6 +355,8 @@ async def _on_background_finished(run, output: str) -> None:
         "text": notification_text(run, output),
         "task": {"id": run.id, "label": run.label, "state": run.state},
     }
+    if not run.wake and run.control.stop_requested:
+        note["task"]["stopped"] = True
     await deliver_background_notification(run.chat_id, note, run.ws_manager or global_ws, wake=run.wake,
                                           kept=run.wake and run.reason == "stop")
 

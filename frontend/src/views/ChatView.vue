@@ -31,9 +31,28 @@
       @copy-raw-messages="copyAllRawMessages"
       @rename="renameChatFromStrip"
       @open-small="openSmall"
+      @copy-reference="copyChatReference"
     />
 
-    <button v-if="!embedded && !docked && chat?.generation_settings?.editing_skill"
+    <div v-if="agentPanel" class="flex shrink-0 items-center gap-2 border-b border-edge-subtle px-3 py-1.5">
+      <ChatBubbleLeftRightIcon class="size-4 shrink-0 text-content-muted" />
+      <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ chat?.name || 'Agent' }}</span>
+      <button type="button" class="grid size-8 place-items-center rounded-md text-content-secondary hover:bg-overlay-subtle coarse:size-11"
+        aria-label="Open full chat" title="Open full chat" @click="expandToFull()">
+        <ArrowsPointingOutIcon class="size-4" />
+      </button>
+      <button type="button" class="grid size-8 place-items-center rounded-md text-content-secondary hover:bg-overlay-subtle coarse:size-11"
+        aria-label="Close agent panel" title="Close agent panel" @click="$emit('close-agent')">
+        <XMarkIcon class="size-4" />
+      </button>
+    </div>
+    <button v-else-if="agentParent && (!docked || dockWin === 'open')" type="button"
+      class="flex min-h-9 items-center gap-2 self-start max-w-full px-page text-xs text-content-secondary hover:text-content coarse:min-h-11"
+      @click="openAgent(agentParent.id)">
+      <ArrowUturnLeftIcon class="size-4 shrink-0" />
+      <span class="truncate">Parent · {{ agentParent.name }}</span>
+    </button>
+    <button v-if="!narrow && chat?.generation_settings?.editing_skill"
       class="mx-page flex w-fit max-w-full items-center gap-2 rounded-md px-2 py-1.5 text-ctl text-accent hover:bg-overlay-subtle"
       @click="router.push({ name: 'skills', query: { skill: chat.generation_settings.editing_skill } })">
       <BookOpenIcon class="size-4" />Back to skill
@@ -42,7 +61,7 @@
     <!-- Content area: artifact stage (standalone only) + chat column.
          Docked as a row, the chat stays mounted (live status, attention, its
          queue) but shows only the dock header. -->
-    <div v-show="!docked || dockWin === 'open'" class="flex flex-1 min-h-0 relative overflow-hidden">
+    <div v-show="!docked || dockWin === 'open'" class="flex flex-1 min-h-0 relative overflow-hidden chat-split">
     <div
       class="flex flex-1 flex-col min-h-0 min-w-0 transition-[flex-grow] duration-[180ms] ease-out"
       :class="artifactStage.resizing.value ? '!transition-none' : ''"
@@ -139,7 +158,7 @@
               </button>
               <!-- Replay (user messages only) -->
               <button
-                v-if="item.item_type === 'user_message' && !isStopEvent(item) && !backgroundNotice(item) && !timerNotice(item)"
+                v-if="item.item_type === 'user_message' && !isStopEvent(item) && !backgroundNotice(item) && !timerNotice(item) && !agentNotice(item) && !agentFrom(item)"
                 @click="replayFromHere(item)"
                 class="p-1 rounded debug-btn debug-btn-emerald"
                 title="Delete from here and resend this message"
@@ -301,6 +320,13 @@
                 class="my-1 flex items-center gap-2 rounded-md bg-surface-raised px-3 py-2 text-ctl text-content hover:bg-surface-hover"
                 @click="router.push({ name: 'skills', query: { folder } })">
                 <BookOpenIcon class="h-icon-nav w-icon-nav text-accent" />Open skill · {{ skillName(folder) }}
+              </button>
+
+              <button v-for="target in launchedChats(getActivityGroup(item.id))" :key="target.chat_id" type="button"
+                class="my-1 flex max-w-full items-center gap-2 rounded-md bg-surface-raised px-3 py-2 text-ctl text-content hover:bg-surface-hover"
+                @click="openAgent(target.chat_id)">
+                <ChatBubbleLeftRightIcon class="size-4 shrink-0 text-accent" />
+                <span class="truncate">Open chat · {{ target.name || target.chat_id }}</span>
               </button>
 
               <!-- Expanded timeline -->
@@ -507,15 +533,25 @@
             <span class="text-xs text-content-muted">{{ backgroundNotice(item) }}</span>
           </div>
 
+          <div v-else-if="item.item_type === 'user_message' && agentNotice(item)" class="flex justify-center">
+            <button type="button" class="flex min-h-8 min-w-0 items-center gap-1.5 rounded-md px-2 text-xs text-content-muted hover:bg-overlay-subtle hover:text-content coarse:min-h-11"
+              data-agent-notice @click="openAgent(agentNotice(item).chat_id)">
+              <ChatBubbleLeftRightIcon class="size-3.5 shrink-0" />
+              <span class="truncate">{{ agentNotice(item).name }}</span>
+              <span class="shrink-0">· {{ agentNoticeText(agentNotice(item)) }}</span>
+              <ChevronRightIcon class="size-3.5 shrink-0" />
+            </button>
+          </div>
+
           <div v-else-if="item.item_type === 'user_message'" class="flex justify-end">
             <ChatItemWrapper
               :item-id="item.id"
               :sent-at="item.created_at"
               align="right"
-              :class="editingItemId === item.id ? 'max-w-[80%]' : getSheetReview(item) ? 'w-full max-w-[440px]' : 'max-w-[50%]'"
+              :class="editingItemId === item.id || agentFrom(item) ? 'max-w-[80%]' : getSheetReview(item) ? 'w-full max-w-[440px]' : 'max-w-[50%]'"
               :show-actions="editingItemId !== item.id"
-              :show-edit="!!item.message_text"
-              :show-replay="!!item.message_text"
+              :show-edit="!!item.message_text && !agentFrom(item)"
+              :show-replay="!!item.message_text && !agentFrom(item)"
               @edit="startEditing(item)"
               @replay="replayFromHere(item)"
               @branch="branchFromHere(item.id)" @delete-from-here="deleteFromHere(item.id)"
@@ -523,6 +559,12 @@
               @debug="showDebugForItem(item.id)"
             >
               <div class="bg-surface-raised text-content rounded-lg px-4 py-2.5 compact:text-read">
+                <button v-if="agentFrom(item)" type="button"
+                  class="mb-1 flex max-w-full items-center gap-1 truncate text-xs text-content-muted hover:text-content"
+                  @click="openAgent(agentFrom(item))">
+                  <ChatBubbleLeftRightIcon class="size-3.5 shrink-0" />
+                  <span class="truncate">From {{ agentParent?.id === agentFrom(item) ? agentParent.name : 'chat ' + agentFrom(item) }}</span>
+                </button>
                 <!-- Attachments -->
                 <div v-if="getMessageAttachments(item).length > 0" class="flex gap-2 mb-2">
                   <div
@@ -1104,7 +1146,7 @@
             <ChatItemWrapper
               :item-id="item.id"
               :sent-at="item.created_at"
-              :class="docked || isCompact ? 'w-full min-w-0' : ''"
+              :class="docked || agentPanel || isCompact ? 'w-full min-w-0' : ''"
               align="left"
               :show-actions="true"
               @branch="branchFromHere(item.id)" @delete-from-here="deleteFromHere(item.id)"
@@ -1114,7 +1156,7 @@
               <!-- Active: show full interactive UI -->
               <HITLContainer
                 v-if="isActiveHITLRequest(item)"
-                :fit="docked || isCompact"
+                :fit="docked || agentPanel || isCompact"
                 :chat-id="chat?.id ?? chatId"
                 :request-item-id="item.id"
                 :action="parseHITLAction(item)"
@@ -1139,7 +1181,7 @@
                 />
               </div>
               <!-- Completed ask_user: compact question/answer summary -->
-              <div v-else-if="parseHITLAction(item)?.type === 'ask_user'" class="bg-surface/80 rounded-lg p-3 border border-edge-subtle" :class="docked ? 'min-w-0' : 'min-w-[420px]'">
+              <div v-else-if="parseHITLAction(item)?.type === 'ask_user'" class="bg-surface/80 rounded-lg p-3 border border-edge-subtle" :class="docked || agentPanel || isCompact ? 'min-w-0' : 'min-w-[420px]'">
                 <AskUserPrompt
                   :action="parseHITLAction(item)"
                   :completed="true"
@@ -1271,6 +1313,8 @@
       <!-- Strips docked on the composer form one stack: rounded once at the top,
            and one hairline between every strip and above the composer. -->
       <div v-if="composerDocked" class="rounded-t-lg overflow-hidden divide-y divide-edge-subtle">
+        <ChatAgentsBar v-if="agentsDocked" :key="chatId" :agents="agents" :chat-id="chatId"
+          :panel-id="agentPanelId" :stopping="stoppingAgents" @open="openAgent" @stop="stopAgentTask" />
         <ChatActivityStrip
           v-if="activityDocked"
           :timers="agentTimers"
@@ -1291,6 +1335,7 @@
         :draft="composerDraft"
         :attachments="inputAttachments"
         :voice-surface="chat?.flow_id ? 'flow_chat' : 'main_chat'"
+        :agent-mentions="!!agentChatId"
         :placeholder="chat?.flow_id ? 'Type a message, or reference flow items...' : undefined"
         :disabled="sending"
         :agent-unavailable="noUsableChatModels"
@@ -1402,6 +1447,9 @@
         />
       </div>
     </div>
+      <aside v-if="agentPanelId && !narrow" class="agent-panel min-w-0 shrink-0 border-l border-edge-subtle bg-base" aria-label="Agent chat">
+        <ChatView :key="agentPanelId" :chat-id="agentPanelId" agent-panel @close-agent="agentPanelId = null" />
+      </aside>
       <!-- Artifact stage (standalone only): sits to the right of the chat column.
            It slides in/out along the right edge at its final width while the chat
            column is squeezed/released in step (transition on flex-grow, same
@@ -1507,7 +1555,7 @@ import { setCompactTitle, setCompactMenu } from '../composables/useCompactChrome
 import RenameSheet from '../components/compact/RenameSheet.vue'
 import Sheet from '../components/ui/Sheet.vue'
 import ProjectPickerSubmenu from '../components/ProjectPickerSubmenu.vue'
-import { BookOpenIcon } from '@heroicons/vue/24/outline'
+import { BookOpenIcon, ArrowUturnLeftIcon, ArrowsPointingOutIcon, ChatBubbleLeftRightIcon, XMarkIcon } from '@heroicons/vue/24/outline'
 import { useRoute, useRouter } from 'vue-router'
 import ChatMarkdown from '../components/chat/ChatMarkdown.vue'
 import ChatControlStrip from '../components/chat/ChatControlStrip.vue'
@@ -1520,6 +1568,8 @@ import Button from '../components/ui/Button.vue'
 import { manageUsageUrl, openManageUsage, useAIConnections } from '../composables/useAIConnections'
 import { formatResetTime } from '../components/settings/connections/planVendors'
 import PendingUserMessages from '../components/chat/PendingUserMessages.vue'
+import ChatAgentsBar from '../components/chat/ChatAgentsBar.vue'
+import { agentStatus as agentTaskStatus, useChatAgents } from '../composables/useChatAgents'
 import ChatActivityStrip from '../components/chat/ChatActivityStrip.vue'
 import type { BackgroundTask } from '../components/chat/BackgroundTasksBar.vue'
 import type { AgentTimer } from '../components/chat/AgentTimersBar.vue'
@@ -1668,9 +1718,11 @@ const props = defineProps<{
   // settings panel) open the chat full size instead.
   docked?: boolean
   dockWin?: 'row' | 'open'
+  agentPanel?: boolean
 }>()
+defineEmits<{ 'close-agent': [] }>()
 // Layout that has no room for side panels: a flow's sidebar or the dock.
-const narrow = computed(() => !!props.embedded || !!props.docked)
+const narrow = computed(() => !!props.embedded || !!props.docked || !!props.agentPanel)
 
 const route = useRoute()
 const { isCompact, keyboardOpen, dismissKeyboard } = useViewport()
@@ -1687,11 +1739,14 @@ const { compareState, enterCompare, exitCompare, swapImages: swapCompareImages }
 
 const chatId = ref(resolveChatIdSource())
 const chat = ref(null)
+const agentChatId = computed(() => chat.value?.id === chatId.value && !props.embedded
+  && !chat.value?.flow_id && !chat.value?.generation_settings?.mcp_origin ? chatId.value : null)
+const { agents, parent: agentParent, panelId: agentPanelId, stopping: stoppingAgents, stop: stopAgentTask } = useChatAgents(agentChatId)
 const items = ref([])
 // Artifact stage: standalone chats only (see props.embedded guard in template
 // and sendMessage). Instantiated unconditionally — cheap when there's no
 // artifact in the chat — so embedded usage never has to special-case it.
-const artifactStage = useArtifactStage(chatId, items, { publishPin: !props.embedded && !props.docked })
+const artifactStage = useArtifactStage(chatId, items, { publishPin: !narrow.value })
 // Small in the dock there's no stage; the chat's pinned revision (if the full
 // view is on an older one) is what chips show as current and what a
 // follow-up edits.
@@ -1752,7 +1807,7 @@ const mediaCollections = useChatMediaCollections({
   attachments: inputAttachments,
   canAttach: () => !noUsableChatModels.value,
   compare: (leftMediaId, rightMediaId) => enterCompare({ leftMediaId, rightMediaId }),
-  panelAvailable: !props.embedded && !props.docked,
+  panelAvailable: !narrow.value,
   panelItemId: artifactStage.collectionItemId,
   openPanel: artifactStage.openCollection,
   closePanel: artifactStage.closeCollection,
@@ -1882,7 +1937,8 @@ const activityDocked = computed(() =>
   (agentTimers.value.length > 0 || runningBackgroundTasks.value.length > 0)
   && !(isCompact.value && keyboardOpen.value))
 // Any strip docked on top of the composer (it drops its top corners to match).
-const composerDocked = computed(() => activityDocked.value || mediaCollections.selection.selecting.value)
+const agentsDocked = computed(() => agents.value.length > 0 && !(isCompact.value && keyboardOpen.value))
+const composerDocked = computed(() => agentsDocked.value || activityDocked.value || mediaCollections.selection.selecting.value)
 // uploadInput is now managed by ChatInputBox
 
 // WebSocket - use shared singleton composable
@@ -2147,15 +2203,15 @@ function openSheetFromChat(sheetItem) {
 // The artifact stage needs room. Small in the dock, opening an artifact (or a
 // shared file) takes the chat full size, open at that artifact.
 function openArtifact(assetId, revisionId = null) {
-  if (props.docked) return expandToFull({ kind: 'asset', assetId, revisionId })
+  if (props.docked || props.agentPanel) return expandToFull({ kind: 'asset', assetId, revisionId })
   return artifactStage.openOnAsset(assetId, revisionId)
 }
 function selectArtifactChip(artifact) {
-  if (props.docked) return expandToFull({ kind: 'asset', assetId: artifact.asset_id, revisionId: artifact.revision_id })
+  if (props.docked || props.agentPanel) return expandToFull({ kind: 'asset', assetId: artifact.asset_id, revisionId: artifact.revision_id })
   artifactStage.selectFromChip(artifact)
 }
 function previewWorkspaceFile(file) {
-  if (props.docked) return expandToFull({ kind: 'file', file })
+  if (props.docked || props.agentPanel) return expandToFull({ kind: 'file', file })
   artifactStage.openFile(file)
 }
 // Open small: dock this chat, open, and go back to where you were. Its tab in
@@ -2173,7 +2229,7 @@ function expandToFull(intent = null) {
 }
 // Opened full size from the dock at an artifact: show it.
 function applyStageIntent() {
-  if (props.docked || chatId.value == null) return
+  if (props.docked || props.agentPanel || chatId.value == null) return
   const intent = takeStageIntent(chatId.value)
   if (!intent) return
   if (intent.kind === 'file') artifactStage.openFile(intent.file)
@@ -2327,6 +2383,16 @@ const TOOL_DISPLAY_NAMES = {
   skill: null,           // Special: "Skill: <display_name>"
   stimpack: null,        // backward compat for old chats: "Skill: <display_name>"
   delegate: null,        // Special: shows specialist or truncated task
+  agent_capabilities: 'Checking available models',
+  delegate_task: 'Starting agent',
+  task_status: 'Checking agent progress',
+  task_cancel: 'Stopping agent',
+  chat_list: 'Finding chats',
+  chat_read: 'Reading chat',
+  chat_send: 'Sending a message',
+  chat_wait: 'Waiting for a reply',
+  chat_launch: 'Starting chat',
+  chat_transfer: 'Sharing chat context',
   glob: 'Finding files',
   grep: 'Searching files',
   read_file: 'Reading file',
@@ -2418,6 +2484,7 @@ function getToolCallDisplayName(toolCallItem) {
     const displayName = args._display_name || (leaf ? formatToolId(leaf) : null)
     return displayName ? `Skill: ${displayName}` : 'Skill'
   }
+  if (toolCallItem.tool_name === 'delegate_task' && args.title) return `Delegating · ${args.title}`
   if (toolCallItem.tool_name === 'delegate') {
     if (args.specialist) return formatToolId(String(args.specialist))
     const task = String(args.task || '').trim()
@@ -2758,6 +2825,13 @@ function forgetSkillNames() {
 }
 window.addEventListener('stimpacks-changed', forgetSkillNames)
 onUnmounted(() => window.removeEventListener('stimpacks-changed', forgetSkillNames))
+
+function launchedChats(group) {
+  return group.items
+    .filter(item => item.tool_name === 'chat_launch' || (item.tool_name === 'chat_transfer' && item.tool_args?.action === 'fork'))
+    .map(getToolCallResultData)
+    .filter(result => Number.isInteger(result?.chat_id))
+}
 
 function writtenSkills(group) {
   const folders = new Set<string>()
@@ -4026,7 +4100,7 @@ function handleKeyDown(event) {
 function recallTexts(itemsNewestFirst) {
   return itemsNewestFirst
     .filter(item => item.item_type === 'user_message' && !item.parent_item_id && item.message_text
-      && !backgroundNotice(item) && !timerNotice(item))
+      && !backgroundNotice(item) && !timerNotice(item) && !agentNotice(item) && !agentFrom(item))
     .map(item => parseMessageReferences(item.message_text).text || item.message_text)
 }
 
@@ -5216,7 +5290,12 @@ function getMessageRefs(item: any): FlowReference[] {
   return parsedUserMessage(item).refs
 }
 function getMessageBodyText(item: any): string {
-  return parsedUserMessage(item).text
+  const text = parsedUserMessage(item).text
+  if (!text?.includes('@model:')) return text
+  return text.replace(/@model:([^\s]+)/g, (token, slug) => {
+    const model = availableModels.value.find(m => m.slug === slug)
+    return model ? `@${model.name}` : token
+  })
 }
 
 // Check if a media ID is broken/deleted
@@ -5617,7 +5696,7 @@ function handleMediaPermanentDelete(mediaId: number) {
 async function replayFromHere(item) {
   if (item.item_type !== 'user_message' || !item.message_text) return
   // A stop marker or a note to the agent can't be resent as the person's own message.
-  if (isStopEvent(item) || backgroundNotice(item) || timerNotice(item)) return
+  if (isStopEvent(item) || backgroundNotice(item) || timerNotice(item) || agentNotice(item) || agentFrom(item)) return
 
   const parsed = parseMessageReferences(item.message_text)
   const message = parsed.refs.length > 0 ? parsed.text : item.message_text
@@ -6016,6 +6095,36 @@ async function cancelAgentTimer(timerId: string) {
     // A new list, even an unchanged one, re-enables the bar's Cancel buttons.
     agentTimers.value = [...agentTimers.value]
   }
+}
+
+const agentNotice = item => getItemMetadata(item)?.agent_notice
+const agentFrom = item => getItemMetadata(item)?.agent_from
+
+function agentNoticeText(notice) {
+  if (notice.status === 'waiting_for_user') return notice.needs_approval ? 'Requested approval' : 'Asked a question'
+  return agentTaskStatus(notice)
+}
+
+function openAgent(id: number) {
+  if (!id || id === chatId.value) return
+  if (narrow.value || isCompact.value || !agents.value.some(a => a.child_chat_id === id)) {
+    router.push({ name: 'chat', params: { id } })
+    return
+  }
+  artifactStage.close()
+  settingsPanelVisible.value = false
+  agentPanelId.value = id
+}
+useBackOverride(() => !!agentPanelId.value, () => { agentPanelId.value = null })
+watch([artifactStage.stageOpen, settingsPanelVisible, isCompact], ([stage, settings, compact]) => {
+  if (stage || settings || compact) agentPanelId.value = null
+})
+
+async function copyChatReference() {
+  if (!agentChatId.value) return
+  const ref = `@chat:${agentChatId.value}`
+  if (await copyToClipboard(ref)) addToast(`Copied ${ref}`, 'success', 2000)
+  else addToast(`Chat reference is ${ref}`, 'info')
 }
 
 function timerNotice(item) {
@@ -7387,6 +7496,7 @@ function updateCompactHeader() {
   setCompactMenu([
     { label: 'Rename', run: () => { renameOpen.value = true } },
     { label: 'Move to project', run: () => { moveProjectOpen.value = true } },
+    ...(agentChatId.value ? [{ label: 'Copy chat reference', run: copyChatReference }] : []),
     { label: 'Fork chat', run: forkChat },
     { label: 'Make a copy', run: cloneChat },
     { label: 'Settings', run: toggleSettingsPanel },
@@ -7401,6 +7511,11 @@ onActivated(updateCompactHeader)
 </script>
 
 <style scoped>
+.chat-split { container: chat-split / inline-size; }
+.agent-panel { width: clamp(360px, 42%, 640px); }
+@container chat-split (width < 800px) {
+  .agent-panel { position: absolute; inset: 0; width: 100%; z-index: 1; }
+}
 /* Items are flex children of a row; without this a wide code block or long
    token stretches the bubble past the transcript column and clips at its edge. */
 .chat-item-wrapper {

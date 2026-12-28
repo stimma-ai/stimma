@@ -59,7 +59,8 @@ async def record(session, ws_manager, chat, pause, request_item_id: Optional[int
         if answer is None and response.get("selected_media_ids"):
             answer = f"(selected media {response['selected_media_ids']})"
         pause.resolve()
-        result_text = f"The user answered: {answer or ''}"
+        who = "The requesting agent" if response.get("agent_from") else "The user"
+        result_text = f"{who} answered: {answer or ''}"
         call_id = select(func.max(ChatItem.id)).where(
             ChatItem.chat_id == chat.id, ChatItem.item_type == "tool_call",
             ChatItem.tool_call_id == pause.tool_use_id).scalar_subquery()
@@ -72,7 +73,7 @@ async def record(session, ws_manager, chat, pause, request_item_id: Optional[int
         else:
             session.add(ChatItem(chat_id=chat.id, item_type="tool_result", tool_call_id=pause.tool_use_id,
                                  tool_result=result_text))
-        text = f"The user answered your question ({args.get('question', '')!s:.200}): {answer or ''}"
+        text = f"{who} answered your question ({args.get('question', '')!s:.200}): {answer or ''}"
         session.add(inputs.new(chat.id, "answer", f"answer-{pause.id}", {"text": text, "pause_id": pause.id}))
     else:
         approved = bool(response.get("approved"))

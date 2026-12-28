@@ -6,6 +6,21 @@
     @dragleave="onDragLeave"
     @drop.prevent="onDrop"
   >
+    <div v-if="modelChoices.length" class="absolute bottom-full left-0 z-menu mb-1.5 w-full max-w-[400px] rounded-lg border border-edge bg-surface shadow-xl">
+      <div class="px-3 pb-1 pt-2 text-xs text-content-muted">Delegate to a model</div>
+      <div :id="mentionId" role="listbox" aria-label="Agent models" class="max-h-[28vh] overflow-y-auto p-1 custom-scrollbar">
+        <button
+          v-for="(model, index) in modelChoices" :id="`${mentionId}-${index}`" :key="model.slug"
+          type="button" role="option" :aria-selected="index === mentionIndex" tabindex="-1"
+          class="flex w-full min-h-9 items-center gap-2 rounded-md px-2 text-left text-sm coarse:min-h-11"
+          :class="index === mentionIndex ? 'bg-overlay-strong' : 'hover:bg-overlay-subtle'"
+          :title="model.slug" @mousedown.prevent @click="chooseModel(model)"
+        >
+          <span class="min-w-0 flex-1 truncate text-content">{{ model.name }}</span>
+          <span class="max-w-[42%] truncate text-xs text-content-muted">{{ model.provider_name || model.slug }}</span>
+        </button>
+      </div>
+    </div>
     <!-- Drop overlay -->
     <Transition name="fade">
       <div
@@ -64,11 +79,15 @@
         <textarea v-no-autocorrect
           ref="textareaRef"
           :value="inputText"
-          @input="setText($event.target.value)"
+          :aria-controls="modelChoices.length ? mentionId : undefined"
+          :aria-activedescendant="modelChoices.length ? `${mentionId}-${mentionIndex}` : undefined"
+          :aria-autocomplete="agentMentions ? 'list' : undefined"
+          @input="setText($event.target.value); updateMention()"
+          @click="updateMention"
+          @blur="closeMention"
           :placeholder="placeholder"
           :rows="rows"
           class="chat-input-textarea w-full bg-transparent text-content p-0 coarse:py-2.5 focus:outline-none resize-none block overflow-y-auto"
-          @keydown.enter.exact.prevent="uploadingCount === 0 && $emit('submit')"
           @keydown="onTextareaKeydown"
           @keyup="onTextareaKeyup"
         />
@@ -157,6 +176,7 @@ import SendButton from '../ui/SendButton.vue'
 import { useOwnerProject } from '../../composables/useProjectScope'
 import { appendProjectId } from '../../utils/projectScope'
 import { limitUpload } from '../../utils/uploadLimit'
+import { useAgentMentions } from '../../composables/useAgentMentions'
 import { useViewport } from '../../composables/useViewport'
 
 const props = defineProps({
@@ -172,6 +192,7 @@ const props = defineProps({
   rows: { type: Number, default: 1 },
   disabled: { type: Boolean, default: false },
   agentUnavailable: { type: Boolean, default: false },
+  agentMentions: { type: Boolean, default: false },
   attachments: { type: Array, default: () => [] },
   // Telemetry surface for voice input: main_chat | flow_chat
   voiceSurface: { type: String, default: 'main_chat' },
@@ -202,8 +223,20 @@ const inputText = computed(() => props.draft ? props.draft.text : props.modelVal
 const uploadProjectId = useOwnerProject(() => props.projectId)
 let resizeFrame = null
 
+const { listId: mentionId, choices: modelChoices, index: mentionIndex, close: closeMention,
+  update: updateMention, choose: chooseModel, keydown: mentionKeydown } = useAgentMentions(
+  textareaRef, () => props.agentMentions && !props.agentUnavailable, setText)
+watch(() => props.chatId, closeMention)
+watch(inputText, text => { if (!text) closeMention() })
+
 // Space-to-dictate (when empty) + propagate keydown for history nav etc.
 function onTextareaKeydown(event) {
+  if (event.isComposing || mentionKeydown(event)) return
+  if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    event.preventDefault()
+    if (uploadingCount.value === 0) emit('submit')
+  }
+  if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) closeMention()
   voiceBtn.value?.handleInputKeydown(event)
   emit('keydown', event)
 }

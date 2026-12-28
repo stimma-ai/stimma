@@ -54,7 +54,7 @@ from typing import Optional
 
 from core.logging import get_logger
 
-from . import admission, answers, context_block, dispatch, errors, inputs, intents, seeding, sessions
+from . import admission, answers, chat_tasks, context_block, dispatch, errors, inputs, intents, seeding, sessions
 from .drivers import base as ev
 from .drivers.claude import ClaudeSession, SessionLost, ToolsNotConnected
 from .ledger import DETACHABLE, OWN_LOOP, Receipt, ledger
@@ -134,6 +134,7 @@ class TurnState:
     error: Optional[errors.TurnError] = None  # what ended it, when its harness failed or couldn't start
     blocked: Optional[str] = None  # a scoped chat's turn that couldn't start (why)
     item_floor: Optional[int] = None  # a scoped chat's last item when this turn started (its output comes after)
+    delegated: bool = False
     source_item_id: Optional[int] = None  # first user_message ChatItem.id in this turn's input batch
     started: float = field(default_factory=time.monotonic)
 
@@ -281,7 +282,8 @@ class ChatActor:
                 async with _db(self.profile_id).async_session_maker() as session:
                     await inputs.mark(session, [row_id], "queued")
 
-    async def _materialize_user_item(self, session, chat, payload: dict, *, queued_input_id: Optional[str] = None):
+    async def _materialize_user_item(self, session, chat, payload: dict, *, queued_input_id: Optional[str] = None,
+                                     requester_id: Optional[int] = None):
         """Create a persisted user_message ChatItem with attachments, media_actions, and selected media."""
         from database import ChatItem
         from media_actions import note_for_next_message
@@ -306,6 +308,7 @@ class ChatActor:
         session.add(item)
         await session.flush()
         await attach_media(session, chat, item, selected_media_ids)
+        await chat_tasks.begin(session, chat, item, requester_id=requester_id or metadata.get("agent_from"))
         chat.updated_at = created_at
         return item
 
@@ -314,6 +317,8 @@ class ChatActor:
         from sqlalchemy import and_, select
         from database import ChatItem
 
+        if chat.parent_chat_id or (payload.get("item_metadata") or {}).get("agent_from"):
+            return None  # A named assignment keeps its title through revisions.
         message_text = payload.get("message_text") or ""
         selected_media_ids = payload.get("selected_media_ids") or None
         has_naming_context = bool(message_text.strip()) or bool(selected_media_ids)
@@ -343,7 +348,8 @@ class ChatActor:
         from routes.chats import auto_name_chat
         asyncio.create_task(auto_name_chat(**info))
 
-    async def enqueue(self, payload: dict, *, mode: str = "queue", input_uid: Optional[str] = None) -> dict:
+    async def enqueue(self, payload: dict, *, mode: str = "queue", input_uid: Optional[str] = None,
+                      requester_id: Optional[int] = None) -> dict:
         """Persist a follow-up in SQLite (mode='queue') or steer/send immediately (mode='steer')."""
         from core.profile_context import ProfileScope
         from database import Chat
@@ -377,6 +383,8 @@ class ChatActor:
                         chat = await session.get(Chat, self.chat_id)
                         if chat is None or chat.deleted_at is not None:
                             raise QueueItemNotFound("Chat not found")
+                        if requester_id and await admission.open_pause(session, chat.id):
+                            raise QueueItemConflict("This chat is waiting for an answer")
                         if (turn is not None and not turn.stopped) or self._restarting:
                             steer_payload = dict(payload)
                             selected_media_ids = steer_payload.get("selected_media_ids") or None
@@ -404,7 +412,8 @@ class ChatActor:
                             status = "steered"
                         else:
                             # Turn already ended (or idle): materialize and start immediately.
-                            item = await self._materialize_user_item(session, chat, payload, queued_input_id=uid)
+                            item = await self._materialize_user_item(session, chat, payload, queued_input_id=uid,
+                                                                     requester_id=requester_id)
                             user_payload = ({"artifact_context": payload["artifact_context"]}
                                             if payload.get("artifact_context") else {})
                             row = inputs.new(self.chat_id, "user", uid, user_payload, source_item_id=item.id)
@@ -465,6 +474,8 @@ class ChatActor:
                     chat = await session.get(Chat, self.chat_id)
                     if chat is None or chat.deleted_at is not None:
                         raise QueueItemNotFound("Chat not found")
+                    if requester_id and await admission.open_pause(session, chat.id):
+                        raise QueueItemConflict("This chat is waiting for an answer")
                     current = [r for r in await inputs.pending_queue(session, self.chat_id)
                                if inputs.is_queued_followup(r)]
                     next_pos = max((inputs.sort_key(r)[0] for r in current), default=0) + 1 if current else None
@@ -718,6 +729,7 @@ class ChatActor:
         input_uid: Optional[str] = None,
         payload: Optional[dict] = None,
         keep_generating: bool = False,
+        requester_id: Optional[int] = None,
     ) -> dict:
         """Stop the active turn cleanly (preserving stop/fence semantics) and start the next turn with this message.
 
@@ -748,6 +760,10 @@ class ChatActor:
                                     raise QueueItemConflict("Queued message has already been picked up")
                             self._reserved_uid = input_uid
                             reserved = True
+                        if requester_id:
+                            async with _db(self.profile_id).async_session_maker() as session:
+                                if await admission.open_pause(session, self.chat_id):
+                                    raise QueueItemConflict("This chat is waiting for an answer")
                         stop_seq_before = self._stop_seq
                         # Hold the restart barrier until the replacement input commits so no competing
                         # send/promotion can open a turn and clear the stop fence during unwind.
@@ -818,7 +834,7 @@ class ChatActor:
                                 row.state = "queued"
                             else:
                                 msg_payload = dict(payload or {})
-                                item = await self._materialize_user_item(session, chat, msg_payload)
+                                item = await self._materialize_user_item(session, chat, msg_payload, requester_id=requester_id)
                                 user_payload = ({"artifact_context": msg_payload["artifact_context"]}
                                                 if msg_payload.get("artifact_context") else {})
                                 session.add(inputs.new(
@@ -923,6 +939,8 @@ class ChatActor:
                 unstarted = await ledger.cancel_unstarted(session, self.chat_id)
                 not_run = await answers.mark_not_run(session, self.chat_id, unstarted)
                 await inputs.hold(session, self.chat_id, exclude_followups=exclude_followups)
+                if mark_stopped:
+                    await inputs.drop_agent_inputs(session, self.chat_id)
                 await session.commit()
                 for item in not_run:
                     await session.refresh(item)
@@ -930,11 +948,14 @@ class ChatActor:
             await ledger.cancel_chat(self.key, keep_generating=bool(keep_generating))
         return turn, was_running, not_run, fenced, queue_items
 
-    async def stop(self, *, keep_generating: bool, stop_marker: bool = True) -> bool:
+    async def stop(self, *, keep_generating: bool, stop_marker: bool = True,
+                   assignment_id: Optional[int] = None, cancel_reason: Optional[str] = None) -> bool:
         from core.profile_context import ProfileScope
 
         with ProfileScope(self.profile_id):
             async with self._queue_lock:
+                if assignment_id is not None and not await chat_tasks.claim_cancel(self.chat_id, assignment_id, cancel_reason):
+                    return False  # A late cancel must never interrupt a subsequent assignment.
                 self._stop_seq += 1
                 turn, was_running, not_run, fenced, queue_items = await self._stop_locked(
                     keep_generating=keep_generating,
@@ -942,6 +963,8 @@ class ChatActor:
                     mark_stopped=True,
                 )
                 queue_version = inputs.bump_queue_version(self.chat_id, self.profile_id)
+                children = await chat_tasks.stop_snapshot(
+                    self.chat_id, claimed=assignment_id is not None, keep_generating=keep_generating)
             for item in not_run:
                 await _ws().broadcast("chat_item_updated", {"chat_id": self.chat_id, "item": item.to_dict()})
             await _ws().broadcast("chat_queue_updated", {
@@ -970,6 +993,7 @@ class ChatActor:
                         chat.updated_at = datetime.utcnow()
                     await session.commit()
                     await _ws().broadcast("chat_item_created", {"chat_id": self.chat_id, "item": marker.to_dict()})
+            await chat_tasks.cancel_children(self.chat_id, children, keep_generating=keep_generating)
             await _ws().broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "cancelled"})
         return was_running
 
@@ -1118,6 +1142,11 @@ class ChatActor:
                     self.turn = None
                     self.turn_done.set()
                 self._after_outcome(turn)
+                if turn is not None and turn.delegated:
+                    try:
+                        await chat_tasks.turn_over(self, turn)
+                    except Exception:
+                        log.exception("couldn't report child chat result", chat=self.chat_id)
                 if self.scope_kind is not None and turn is not None:
                     from . import scoped
                     try:
@@ -1318,6 +1347,16 @@ class ChatActor:
                 await inputs.mark(session, [r.id for r in batch], "dropped")
                 await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "completed"})
                 return
+            if chat.parent_chat_id:
+                turn.delegated = True
+                if not await chat_tasks.started(session, chat, route):
+                    await inputs.mark(session, [r.id for r in batch], "dropped")
+                    error = errors.TurnError("model_unavailable", "The requested agent model is unavailable. "
+                                             "Choose another model in the child chat.")
+                    turn.error = error
+                    await errors.write(session, ws, self.chat_id, error, source_item_id=turn.source_item_id)
+                    await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "error", "error": error.message})
+                    return
             owner_seed = None
             if chat.scope_kind is not None:
                 from sqlalchemy import func, select
@@ -1478,19 +1517,19 @@ class ChatActor:
         scope = tool_scope(chat)  # a flow chat gets the flow tools; a scoped chat its kind's
         kind = scoped.kind_of(chat)
         # Claude Code's own subagents take the place of delegate (a scoped chat has neither).
-        hidden = CLAUDE_CHAT_HIDDEN if kind is None else frozenset()
+        hidden = (CLAUDE_CHAT_HIDDEN if kind is None else frozenset()) | chat_tasks.hidden(chat)
         token, grant = grants.issue_chat(profile_id=self.profile_id, chat_id=self.chat_id, workspace_dir=workspace,
                                          tool_scope=scope, generation=self.generation, model_slug=route.model_slug,
                                          hidden=hidden)
         from core.listener import port
-        from .prompts import system_prompt
+        from .prompts import base_prompt, chat_instructions
 
-        prompt = await system_prompt(session, chat)
+        prompt = await base_prompt(session, chat)
         tool_names = chat_tool_names(scope, hidden, profile_id=self.profile_id, chat_id=self.chat_id)
         needs_mcp = kind is None or bool(tool_names)
         spec = ev.SessionSpec(
             program=str(located.path), declared_env=declared, cwd=workspace,
-            system_prompt=prompt,
+            system_prompt=prompt + chat_instructions(chat),
             mcp_url=f"http://127.0.0.1:{port()}/agent-mcp/" if needs_mcp else "",
             mcp_token=token if needs_mcp else "",
             tool_names=tool_names, model=route.model_id, effort=route.effort,
@@ -1939,9 +1978,7 @@ class ChatActor:
         created = []
         for pause in open_rows:
             pause.resolve()
-            request = (await session.execute(select(ChatItem.id).where(
-                ChatItem.chat_id == self.chat_id, ChatItem.item_type == "hitl_request")
-                .order_by(ChatItem.id.desc()).limit(1))).scalar_one_or_none()
+            request = await admission.pause_card_id(session, self.chat_id, pause.tool_use_id)
             meta = ({"answer": "", "interrupted": True} if pause.kind == "ask_user"
                     else {"approved": approved, "scope": "once"})
             if request is not None:
@@ -2188,6 +2225,7 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
                     await settle_lost_jobs(session, profile_id)
                     await intents.reconcile(session)
                 await inputs.requeue_all_sent(session)
+                await chat_tasks.settle_at_startup(session)
                 pending += [(profile_id, chat_id) for chat_id in await inputs.chats_with_queued(session)]
     return pending
 

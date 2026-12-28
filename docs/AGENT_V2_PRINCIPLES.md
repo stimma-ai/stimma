@@ -165,10 +165,30 @@ The schemas the model sees come from `agent/v2/tools/` through `get_tools_schema
 | **create_layout**, **create_svg** | HTML/CSS pages and vector marks. |
 | **library**, **media_info**, **element** | Find, organize and inspect saved work. |
 | **skill** | Load a skill's instructions. |
-| **delegate** | A subagent for bulk or isolated work. |
+| **delegate** | Run an isolated, one-shot subtask on the current provider. |
+| **agent_capabilities**, **delegate_task**, **task_status**, **task_cancel** | Choose a model, start a persistent child chat, check progress and stop an assignment. |
+| **chat_launch**, **chat_list**, **chat_read**, **chat_send**, **chat_wait**, **chat_transfer** | Start independent chats, work with peers and explicitly fork or hand back context. |
 | **bash**, **browse_web** | Shell commands (permission-gated) and the web. |
 
 Several results are presented in a contact sheet (`stimma.contact_sheets`), not one panel at a time.
+
+### Working with other chats
+
+Ask for a second opinion or type `@` in the composer to choose a model for a task. For example,
+“Have @opus check the composition while you try two color palettes.” The current chat keeps its
+model. Each child gets a brief, its own workspace, the shared project context and any attached
+media or asset revisions. Use a fork when the new chat needs the transcript.
+
+Expand **Agents** above the composer to see progress. Open a child to ask for a revision, answer
+a question, review a permission request or stop work. On phones, use the parent link to return.
+The requesting chat gets a report and the IDs of media explicitly shown as final results. Sending
+another message to a finished child starts a new assignment with its existing history. Only a
+person can grant permission.
+
+Independent chats appear in the regular chat list and run without reporting back. Chats can find
+and message peers in the same project. Unfiled chats can find other unfiled chats. For a chat in a
+different project, choose **Copy chat reference** in its menu and paste the reference into your
+message. A reference forwarded by another agent cannot grant access.
 
 ### Progressive Disclosure for STP Tools
 

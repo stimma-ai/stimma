@@ -176,7 +176,8 @@ async def _call(grant: ChatGrant, tool_use_id: str, name: str, args: dict,
     if not isinstance(args, dict):
         return Receipt.text(f"Error: The arguments for {name} must be a JSON object, so the call was not run.",
                             is_error=True)
-    if name in grant.hidden:
+    from .chat_tasks import TOOLS as CHAT_TOOLS
+    if name in grant.hidden or (name in CHAT_TOOLS and _subagent_call(tool_use_id)):
         return Receipt.text(f"Error: {name} isn't available here, so the call was not run.", is_error=True)
     from . import hosts
     from .mcp.grants import grants

@@ -542,6 +542,15 @@ class Rig:
         if cli and not FAKE_ENDPOINTS:
             (bin_dir / "claude").unlink(missing_ok=True)
             (bin_dir / "claude").symlink_to(cli)
+            if not self.is_live:
+                # The desktop looks in its managed slot. Point the throwaway
+                # profile at the same test program without copying the binary.
+                slot = self.data / "programs" / "claude-code"
+                program = slot / "versions" / "0.0.0-test" / "claude"
+                program.parent.mkdir(parents=True, exist_ok=True)
+                program.unlink(missing_ok=True)
+                program.symlink_to(cli)
+                (slot / "current").write_text("0.0.0-test\n")
         (bin_dir / "agy").unlink(missing_ok=True)
         real_agy = shutil.which("agy") if self.live is not None and self.live.harness == "acp" else None
         if self.live is not None and self.live.harness == "acp" and not real_agy:

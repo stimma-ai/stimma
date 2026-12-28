@@ -34,6 +34,7 @@ from typing import Any, Callable, Optional
 
 from core.logging import get_logger
 
+from .chat_tasks import TOOLS as CHAT_TOOLS
 from .drivers.base import Subagent
 from .routing import HARNESS_KINDS, Route
 
@@ -42,7 +43,7 @@ log = get_logger(__name__)
 # What a Claude plan chat isn't offered: Claude Code's own subagents take its place.
 CLAUDE_CHAT_HIDDEN = frozenset({"delegate"})
 # What a delegated task can't use: it can't delegate again, ask the user or show results.
-TASK_HIDDEN = frozenset({"delegate", "ask_user", "show"})
+TASK_HIDDEN = frozenset({"delegate", "ask_user", "show"}) | CHAT_TOOLS
 GENERAL = "stimma-task"
 MAX_TURNS = 30
 # A child session that sends nothing for this long, while none of the chat's calls run, is ended.
@@ -160,7 +161,7 @@ async def _prompt(profile_id: str, chat_id: int, context: Optional[str]):
     from database import Chat
     from database_registry import get_database_registry
 
-    from .prompts import system_prompt
+    from .prompts import base_prompt
     from .tool_calls import execution_workspace_dir, tool_scope
 
     with ProfileScope(profile_id):
@@ -169,7 +170,7 @@ async def _prompt(profile_id: str, chat_id: int, context: Optional[str]):
             if chat is None or chat.deleted_at is not None:
                 raise TaskFailed("This chat is no longer available, so the task was not run.")
             workspace = str(execution_workspace_dir(chat))
-            parts = [await system_prompt(session, chat), TASK_NOTE]
+            parts = [await base_prompt(session, chat), TASK_NOTE]
             if context:
                 parts.append(f"## Delegation Context\n\n{context}")
             files = await _get_workspace_context(session, chat_id, workspace)
