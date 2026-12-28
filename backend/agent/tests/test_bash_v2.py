@@ -1,4 +1,4 @@
-from types import SimpleNamespace
+import sys
 
 import pytest
 
@@ -27,6 +27,7 @@ async def test_bash_uses_powershell_on_windows(monkeypatch, tmp_path):
         return _FakeProc(stdout=b"ok")
 
     monkeypatch.setattr("agent.v2.tools.bash.is_windows_host", lambda: True)
+    monkeypatch.setattr("agent.v2.tools.bash.confined_command", lambda argv, *args: argv)
     monkeypatch.setattr("agent.v2.tools.bash.asyncio.create_subprocess_exec", _fake_exec)
 
     result = await bash("Get-ChildItem", workspace_dir=tmp_path)
@@ -39,22 +40,8 @@ async def test_bash_uses_powershell_on_windows(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_bash_uses_bash_when_available_on_non_windows(monkeypatch, tmp_path):
-    calls = []
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows uses PowerShell")
+async def test_bash_uses_bash_syntax_elsewhere(tmp_path):
+    result = await bash('[[ ab == a* ]] && echo "$BASH_VERSION in $PWD"', workspace_dir=tmp_path)
 
-    async def _fake_shell(command, **kwargs):
-        calls.append((command, kwargs))
-        return _FakeProc(stdout=b"ok")
-
-    monkeypatch.setattr("agent.v2.tools.bash.is_windows_host", lambda: False)
-    monkeypatch.setattr("agent.v2.tools.bash.shutil.which", lambda name: "/bin/bash" if name == "bash" else None)
-    monkeypatch.setattr("agent.v2.tools.bash.asyncio.create_subprocess_shell", _fake_shell)
-
-    result = await bash("ls -la", workspace_dir=tmp_path)
-
-    assert result == "ok"
-    assert calls
-    command, kwargs = calls[0]
-    assert command == "ls -la"
-    assert kwargs["cwd"] == str(tmp_path)
-    assert kwargs["executable"] == "/bin/bash"
+    assert " in " in result and result.strip().endswith(tmp_path.name)

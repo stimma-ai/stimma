@@ -1500,6 +1500,8 @@ async def lifespan(app: FastAPI):
 
     # === SHUTDOWN ===
     log.info("shutdown begin")
+    from agent.v2.tools.bash import stop_running_commands
+    stop_running_commands()
     try:
         from agent_runtime.actor import actors as runtime_actors
         await asyncio.wait_for(runtime_actors.shutdown(), 15)

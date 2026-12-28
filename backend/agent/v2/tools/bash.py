@@ -1,9 +1,17 @@
 """Run shell commands in the session workspace."""
 
 import asyncio
+import os
 import platform
 import shutil
+import signal
 
+from ..shell_confinement import (
+    ConfinementUnavailable,
+    confined_command,
+    private_note,
+    program_environment,
+)
 from ..tools_registry import tool, ToolParameter
 
 MAX_OUTPUT = 10_000
@@ -16,6 +24,52 @@ def is_windows_host() -> bool:
 
 def get_shell_runtime_name() -> str:
     return "PowerShell" if is_windows_host() else "bash"
+
+
+# Each command has its own process group, so ending the backend's group misses it.
+# Kept after the command returns while a program it left in the background runs.
+_running: set[asyncio.subprocess.Process] = set()
+
+
+def stop_running_commands() -> None:
+    """End everything commands started that still runs, for when the backend shuts down."""
+    for proc in list(_running):
+        _stop(proc)
+
+
+def _group_left(proc: asyncio.subprocess.Process) -> bool:
+    """Whether programs from this command still run."""
+    if proc.returncode is None:
+        return True
+    if is_windows_host():
+        return False
+    try:
+        # An ID isn't reused while its group exists, so a live process with the
+        # finished shell's ID means the group is gone and this is someone else's.
+        os.kill(proc.pid, 0)
+        return False
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return False
+    try:
+        os.killpg(proc.pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _stop(proc: asyncio.subprocess.Process) -> None:
+    """End the shell and the programs it started, even if the shell itself has exited."""
+    if not _group_left(proc):
+        return
+    try:
+        if is_windows_host():
+            proc.kill()
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass  # nothing left to end
 
 
 @tool(
@@ -50,38 +104,40 @@ async def bash(command: str, timeout: int = 120, **kwargs) -> str:
 
     timeout = min(max(timeout, 1), MAX_TIMEOUT)
 
+    if is_windows_host():
+        argv = ["powershell", "-NoProfile", "-Command", command]
+    else:
+        argv = [shutil.which("bash") or "/bin/sh", "-c", command]
+
     proc = None
     try:
-        if is_windows_host():
-            proc = await asyncio.create_subprocess_exec(
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(workspace_dir),
-            )
-        else:
-            shell_executable = shutil.which("bash")
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(workspace_dir),
-                executable=shell_executable or None,
-            )
+        argv = await asyncio.to_thread(
+            confined_command, argv, workspace_dir, kwargs.get("project_workspace_dir"))
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(workspace_dir),
+            env=program_environment(),
+            start_new_session=not is_windows_host(),
+        )
+        _running.add(proc)
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         if proc:
-            proc.kill()
+            _stop(proc)
         return f"Error: command timed out after {timeout}s"
     except asyncio.CancelledError:
-        if proc and proc.returncode is None:
-            proc.kill()
+        if proc:
+            _stop(proc)
         raise
+    except ConfinementUnavailable as e:
+        return f"Error: {e}"
     except Exception as e:
         return f"Error running command: {e}"
+    finally:
+        _running.difference_update([p for p in _running if not _group_left(p)])
 
     output = ""
     if stdout:
@@ -94,5 +150,10 @@ async def bash(command: str, timeout: int = 120, **kwargs) -> str:
 
     if len(output) > MAX_OUTPUT:
         output = f"... (truncated, showing last {MAX_OUTPUT} chars)\n" + output[-MAX_OUTPUT:]
+
+    if stderr:
+        note = private_note(command, stderr.decode(errors="replace"))
+        if note:
+            output += ("" if output.endswith("\n") else "\n") + note
 
     return output
