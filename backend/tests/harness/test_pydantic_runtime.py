@@ -329,7 +329,7 @@ async def test_history_and_this_turn_together_stay_within_the_image_cap(client, 
     # (vLLM --limit-mm-per-prompt) rejects the whole request if the sum passes its limit.
     names = [f"pic{n}.png" for n in range(MAX_TAIL_IMAGES + 3)]
     _pictures(local_chat, names)
-    first, rest = names[:MAX_TAIL_IMAGES], names[MAX_TAIL_IMAGES:]
+    first, rest = names[:4], names[4:]
     fake.script(Reply(tool_calls=[ToolCall("view_image", {"path": n}) for n in first]), Reply(text="Seen."))
     await send(client, local_chat, "look at the first pictures")
     await turn_ends(events, local_chat)
@@ -341,6 +341,9 @@ async def test_history_and_this_turn_together_stay_within_the_image_cap(client, 
     requests = fake.main_requests()[before:]
     assert _image_parts(requests[-1]) == MAX_TAIL_IMAGES, [_image_parts(r) for r in requests]
     assert all(_image_parts(r) <= MAX_TAIL_IMAGES for r in requests)
+    # What stands in for the others doesn't send the model back to look at them all again.
+    sent = json.dumps(requests[-1])
+    assert f"your newest {MAX_TAIL_IMAGES} pictures stay in view" in sent and "view it again" not in sent
 
 
 async def test_a_server_image_limit_is_learned_and_the_request_sent_again(client, db_session, local_chat, events,
