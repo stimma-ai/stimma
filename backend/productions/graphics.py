@@ -1308,19 +1308,40 @@ def _shape_key(el: dict) -> str:
     return json.dumps([el["source"], el.get("props") or {}], sort_keys=True)
 
 
-def program_frames(el: dict, times: list[float], bw: int) -> list:
+def program_frames_each(el: dict, times: list[float], bw: int, done, first: int = 0) -> None:
     """Frames of an agent's doodla program at `times`, `bw` pixels wide, drawn in the sandbox Prints use: one
-    process for all of them. PIL RGBA images, in the order of `times`. A batch one process cannot return
-    or finish in time is drawn again in halves, down to single frames, under the same limits."""
+    process for all of them. ``done(i, image or exception)`` is called for each, as soon as its process is
+    back. A batch one process cannot return or finish in time is drawn again in halves, down to single
+    frames, under the same limits; only a frame that fails on its own fails."""
     from scalable_image_worker import ScalableImageWorkerError
 
     try:
-        return _program_frames(el, times, bw)
+        images = _program_frames(el, times, bw)
     except ScalableImageWorkerError as exc:
         if len(times) < 2 or exc.error_type not in _SPLIT:
-            raise
-    half = len(times) // 2
-    return program_frames(el, times[:half], bw) + program_frames(el, times[half:], bw)
+            for i in range(len(times)):
+                done(first + i, exc)
+            return
+        half = len(times) // 2
+        program_frames_each(el, times[:half], bw, done, first)
+        program_frames_each(el, times[half:], bw, done, first + half)
+        return
+    for i, im in enumerate(images):
+        done(first + i, im)
+
+
+def program_frames(el: dict, times: list[float], bw: int) -> list:
+    """``program_frames_each`` as a list of PIL RGBA images in the order of `times`; raises if any failed."""
+    out: list = [None] * len(times)
+
+    def done(i, res):
+        out[i] = res
+
+    program_frames_each(el, times, bw, done)
+    for res in out:
+        if isinstance(res, Exception):
+            raise res
+    return out
 
 
 def _program_frames(el: dict, times: list[float], bw: int) -> list:
@@ -1360,19 +1381,31 @@ def program_batch_limit(el: dict, scale: float, W: int, H: int) -> int:
     return max(1, PROGRAM_BATCH_BYTES // (bw * h * 4 * 2))
 
 
-def draw_program_frames(jobs: list[tuple[dict, dict, float, Path]], W: int, H: int) -> None:
+def draw_program_frames(jobs: list[tuple[dict, dict, float, Path]], W: int, H: int, published=None) -> None:
     """Draw several frames of one drawing (same program, props, rect and scale; different t): the program
-    runs once for all of them, then each frame is finished as ``draw_element`` finishes one."""
+    runs once for all of them, then each frame is finished as ``draw_element`` finishes one, as soon as its
+    process is back. ``published(i, error or None)`` says when frame i is written, or why it is not."""
     el, scale = jobs[0][0]["element"], jobs[0][2]
     bw, _ = _program_size(el, scale, W, H)
     times = [float((spec.get("anim") or {}).get("t", 0.0)) for spec, _, _, _ in jobs]
-    ahead = dict(zip((_program_key(el, t, bw) for t in times), program_frames(el, times, bw)))
-    _ahead.frames = ahead
-    try:
-        for spec, lay, sc, path in jobs:
+    report = published or (lambda i, err: None)
+
+    def done(i, res):
+        if isinstance(res, Exception):
+            report(i, res)
+            return
+        spec, lay, sc, path = jobs[i]
+        _ahead.frames = {_program_key(el, times[i], bw): res}
+        try:
             draw_element(spec, lay, sc, path, W, H)
-    finally:
-        _ahead.frames = None
+        except Exception as exc:
+            report(i, exc)
+            return
+        finally:
+            _ahead.frames = None
+        report(i, None)
+
+    program_frames_each(el, times, bw, done)
 
 
 def _program_frame(el: dict, anim: dict, rect: dict, scale: float, W: int, H: int):

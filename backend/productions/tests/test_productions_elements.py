@@ -190,13 +190,13 @@ async def test_frames_of_a_drawing_are_drawn_many_to_a_process(tmp_path, monkeyp
     from productions import graphics
 
     calls = []
-    real = graphics.program_frames
+    real = graphics._program_frames
 
     def counted(el, times, bw):
         calls.append(list(times))
         return real(el, times, bw)
 
-    monkeypatch.setattr(graphics, "program_frames", counted)
+    monkeypatch.setattr(graphics, "_program_frames", counted)
     r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
     frames.use_renderer(r)
     try:
@@ -317,6 +317,79 @@ async def test_a_drawings_frames_go_together_from_the_playhead(tmp_path):
     r.focus(token, 1.0, exact=True)
     alone = take()
     assert [round(j.spans[0][0], 3) for j in alone] == [1.0]
+
+
+async def test_a_frame_that_fails_alone_fails_alone_and_the_rest_show_as_they_come(tmp_path, monkeypatch):
+    """A batch split down to a frame that cannot be drawn: every other frame is written as soon as its own
+    process is back, and only that frame is reported as failed."""
+    from productions import graphics
+    from scalable_image_worker import ScalableImageTimeoutError
+
+    src = (f'a = p.card("a", dur=2)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=4, over=a)')
+    tl = await run(src)
+    jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    ts = [j.spec["anim"]["t"] for j in jobs]
+    assert ts == [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75]
+    events = []
+
+    def fake(el, times, bw):
+        events.append(("draw", list(times)))
+        if len(times) > 1 or times == [0.5]:
+            raise ScalableImageTimeoutError("too slow", error_type="TimeoutError")
+        return [Image.new("RGBA", (bw, bw // 2), (0, 255, 0, 255))]
+
+    monkeypatch.setattr(graphics, "_program_frames", fake)
+    paths = [tmp_path / f"{n}.png" for n in range(len(jobs))]
+
+    def published(i, err):
+        events.append(("published", ts[i], None if err is None else err.error_type, paths[i].is_file()))
+
+    await asyncio.to_thread(graphics.draw_program_frames, [(j.spec, j.lay, j.scale, p) for j, p in zip(jobs, paths)],
+                            640, 360, published)
+    done = [e for e in events if e[0] == "published"]
+    assert sorted(e[1] for e in done) == ts
+    assert [e[1] for e in done if e[2]] == [0.5]  # only the frame that failed alone
+    assert all(e[3] for e in done if not e[2])
+    # The first frame was out before the second half was even started.
+    first = events.index(("published", 0.0, None, True))
+    assert first < events.index(("draw", ts[4:]))
+
+
+async def test_a_second_scrub_sends_the_first_ones_frame_back_to_its_batch(tmp_path):
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    r._start = lambda: None
+    src = (f'a = p.card("a", dur=2)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
+    tl = await run(src)
+    jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    token = r.register(jobs)
+    r.focus(token, 0.0)
+    with r._lock:
+        job = r._next()
+        r._running.add(job.key)
+        r._companions(job, False)  # one batch takes them all
+    at = {round(j.spans[0][0], 3): j.key for j in jobs}
+    r.focus(token, 1.0, exact=True)
+    r.focus(token, 1.5, exact=True)
+    with r._lock:
+        picked = r._next()
+    assert picked.key == at[1.5]
+    assert at[1.0] not in r._prio and at[1.0] in r._claimed  # back with its batch, which still draws it
+
+
+def test_a_frame_one_attempt_drew_is_not_reported_failed(tmp_path):
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    job = frames.Job("0" * 32, {"kind": "text"}, {"rect": {}}, 1.0, False, [(0.0, 1.0)])
+    r._jobs[job.key] = job
+    r._published(job, "TimeoutError: too slow", 0.0)  # the batch failed on it
+    assert job.key in r._failed
+    r.store.path(job.key).parent.mkdir(parents=True, exist_ok=True)
+    r.store.path(job.key).write_bytes(b"png")
+    r._published(job, None, 0.0)  # drawn alone for a scrub
+    assert job.key not in r._failed
+    r._published(job, "TimeoutError: too slow", 0.0)  # or the batch fails after it was drawn
+    assert job.key not in r._failed
 
 
 async def test_captions_go_with_their_voice_when_shots_move():

@@ -431,6 +431,9 @@ class Renderer:
                 continue
             if k in self._running and not (k in self._claimed and exact is not None
                                            and any(a <= exact < b for a, b in job.spans)):
+                # A frame an earlier scrub took from its batch, not drawn yet: back to the batch it was in.
+                if k in self._claimed:
+                    self._prio.pop(k, None)
                 continue
             pr = self._priority(job, t, exact)
             if self._prio.get(k) != pr:
@@ -569,32 +572,49 @@ class Renderer:
                 batch = [job] + (self._companions(job, self._picked[0] in (-2, -1)) if job.batch else [])
             t0 = time.perf_counter()
             error = None
+            if len(batch) > 1:
+                W, H = job.spec["frame"]
+                told: set[int] = set()
+
+                def published(i, err, batch=batch, told=told, t0=t0):
+                    told.add(i)
+                    self._published(batch[i], err and f"{type(err).__name__}: {err}", t0)
+
+                try:
+                    graphics.draw_program_frames([(j.spec, j.lay, j.scale, self.store.path(j.key)) for j in batch],
+                                                 W, H, published)
+                except Exception as exc:  # whatever was not told yet failed with it
+                    for i in range(len(batch)):
+                        if i not in told:
+                            published(i, exc)
+                continue
             try:
-                if len(batch) > 1:
-                    W, H = job.spec["frame"]
-                    graphics.draw_program_frames([(j.spec, j.lay, j.scale, self.store.path(j.key)) for j in batch], W, H)
-                elif job.spec.get("kind") == "graphic":
+                if job.spec.get("kind") == "graphic":
                     W, H = job.spec["frame"]
                     graphics.draw_element(job.spec, job.lay, job.scale, self.store.path(job.key), W, H)
                 else:
                     graphics.draw(_graphics_spec(job.spec), job.lay, job.scale, self.store.path(job.key))
             except Exception as exc:  # a frame that cannot be drawn is reported, never retried in a loop
                 error = f"{type(exc).__name__}: {exc}"
-            ms = (time.perf_counter() - t0) * 1000 / len(batch)
-            with self._lock:
-                for j in batch:
-                    self._running.discard(j.key)
-                    self._claimed.discard(j.key)
-                    if error and not self.store.has(j.key):
-                        self._failed[j.key] = error
-                    else:
-                        self._finish(j.key)
-                        self.timings.append((j.key, j.scale, ms))
+            self._published(job, error, t0)
+
+    def _published(self, job: Job, error: str | None, t0: float) -> None:
+        """One frame is drawn (or failed): the editor may show it at once. It fails only when no attempt at it
+        drew it (a scrub may have drawn alone a frame its batch then failed on, or the other way round)."""
+        ms = (time.perf_counter() - t0) * 1000
+        with self._lock:
+            self._running.discard(job.key)
+            self._claimed.discard(job.key)
+            if error and not self.store.has(job.key):
+                self._failed[job.key] = error
+            else:
+                self._failed.pop(job.key, None)
+                self._finish(job.key)
+                self.timings.append((job.key, job.scale, ms))
                 del self.timings[:-400]
-                self._lock.notify_all()
-            if not error:
-                for _ in batch:
-                    self.store.wrote()
+            self._lock.notify_all()
+        if not error:
+            self.store.wrote()
 
 
 _renderer: Renderer | None = None
