@@ -621,33 +621,13 @@ def _corners(rect: dict, tr: dict, o: tuple[float, float]) -> list[tuple[float, 
     return out
 
 
-def composite(src: Path, rect: dict, out_rect: dict, tr: dict, o: tuple[float, float], path: Path) -> None:
-    """A frame moved the way the player moves it (CSS: translate, rotate, scale about `o`), into `out_rect`."""
-    from PIL import Image
+def composite(src: Path, rect: dict, out_rect: dict, tr: dict, o: tuple[float, float], path: Path,
+              loaded: dict | None = None) -> None:
+    """A frame moved the way the player moves it (CSS: translate, rotate, scale about `o`), into `out_rect`.
 
-    im = Image.open(src).convert("RGBA")
-    if im.size != (rect["w"], rect["h"]):
-        im = im.resize((rect["w"], rect["h"]), Image.BICUBIC)
-    pm = im.convert("RGBa")
-    th = math.radians(tr["rotation"])
-    sc = max(1e-6, tr["scale"])
-    c, s = math.cos(th) / sc, math.sin(th) / sc
-    # Output pixel (u, v) of out_rect -> frame point q -> source point p = o + M^-1 (q - o - T) -> rect pixel.
-    ox, oy = o
-    qx0, qy0 = out_rect["x"] - ox - tr["dx"], out_rect["y"] - oy - tr["dy"]
-    a, b = c, s
-    d, e = -s, c
-    cx = c * qx0 + s * qy0 + ox - rect["x"]
-    cy = -s * qx0 + c * qy0 + oy - rect["y"]
-    moved = pm.transform((out_rect["w"], out_rect["h"]), Image.AFFINE, (a, b, cx, d, e, cy), resample=Image.BICUBIC)
-    moved = moved.convert("RGBA")
-    if tr["opacity"] < 1.0:
-        alpha = moved.getchannel("A").point(lambda v: int(round(v * tr["opacity"])))
-        moved.putalpha(alpha)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.png")
-    moved.save(tmp, format="PNG", compress_level=1)
-    os.replace(tmp, path)
+    `loaded` keeps source frames read already, so a still element that moves is read once per export.
+    """
+    graphics.moved_frame(src, rect, out_rect, tr, o, path, loaded)
 
 
 def _frame_at(fr: dict, dt: float) -> int:
@@ -705,6 +685,7 @@ def sequence(item: dict, width: int, height: int, fps: float, out_dir: Path) -> 
         out_rect = dict(rect)
     files = []
     blank = None
+    loaded: dict = {}
     for k in range(n):
         key = fr["full"][_frame_at(fr, k / fps)]
         if trs[k] is None:
@@ -730,7 +711,7 @@ def sequence(item: dict, width: int, height: int, fps: float, out_dir: Path) -> 
         ck = _digest({"v": graphics.ENGINE_VERSION, "src": key, "tr": tr_r, "rect": rect, "out": out_rect, "o": [round(o[0], 3), round(o[1], 3)]})
         cp = store.path(ck)
         if not cp.is_file():
-            composite(store.path(key), rect, out_rect, tr_r, o, cp)
+            composite(store.path(key), rect, out_rect, tr_r, o, cp, loaded)
         files.append(cp)
     # A numbered run of pictures, one per frame, read at the video's rate: exactly one picture per frame.
     folder = Path(out_dir) / "seq" / item["id"].replace("/", "_")

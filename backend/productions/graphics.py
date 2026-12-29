@@ -29,7 +29,7 @@ from pathlib import Path
 from productions import elements, looks
 
 # Part of every frame's key: a change here that moves a pixel must bump it.
-ENGINE_VERSION = 1
+ENGINE_VERSION = 2
 FONTS_DIR = Path(__file__).resolve().parent.parent / "render_fonts"
 MARGIN_X = 0.06       # of the frame width, on each side
 CAPTION_BOTTOM = 0.08  # caption block's bottom edge above the frame bottom, of the frame height
@@ -538,6 +538,32 @@ def _place(c, layer) -> None:
     # An effect that reaches past a layer's edge grows it: it goes back where its origin now is.
     e = layer.extent
     c.image(layer, e[0], e[1])
+
+
+def moved_frame(src: Path, rect: dict, out_rect: dict, tr: dict, o: tuple[float, float], path: Path,
+                loaded: dict | None = None) -> None:
+    """A drawn frame moved as the player's CSS moves it (translate, then rotate and scale about `o`), drawn into
+    `out_rect` (output pixels) with the browser's resampling, and written to `path`."""
+    dd = _dd()
+    key = str(src)
+    img = loaded.get(key) if loaded is not None else None
+    if img is None:
+        img = dd.load_image(key)
+        if loaded is not None:
+            loaded[key] = img
+    c = dd.Canvas(out_rect["w"], out_rect["h"])
+    c.translate(o[0] + tr["dx"] - out_rect["x"], o[1] + tr["dy"] - out_rect["y"])
+    c.rotate(math.radians(tr["rotation"]))
+    c.scale(max(1e-6, tr["scale"]))
+    if tr["opacity"] < 1.0:
+        c.opacity(max(0.0, tr["opacity"]))
+    # linear=False: resampled as a browser resamples, so the file moves the frame as the player does.
+    c.image(img, rect["x"] - o[0], rect["y"] - o[1], rect["w"], rect["h"], linear=False)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.png")
+    c.save(str(tmp))
+    os.replace(tmp, path)
 
 
 def _hex_alpha(hex_color: str, alpha: float) -> str:
