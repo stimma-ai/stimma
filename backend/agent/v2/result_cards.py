@@ -238,6 +238,9 @@ class ResultCard:
             "mode": "stream" if self.stream else "batch",
             "rows": [s.row(ended=self.ended) for s in self._visible()],
         }
+        if self.kind:
+            # So the chat knows how to lay the results out before the first one lands.
+            data["kind"] = self.kind
         if not self.stream:
             data["total"] = len(self._visible())
         return data

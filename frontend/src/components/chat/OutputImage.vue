@@ -72,6 +72,14 @@
           :media-id="row.output.media_id"
           @unavailable="stackUnavailable = true"
         />
+        <!-- Audio plays where it stands; the corners stay free for the tile's own controls. -->
+        <CompactAudioPlayer
+          v-else-if="outputMediaType === 'audio' && !isTrashed && !row.output.deleted"
+          :src="getMediaFileUrl(row.output.media_id)"
+          :media-id="row.output.media_id"
+          :duration="currentMediaState?.duration"
+          centered
+        />
         <!-- The opened picture loads like the slideshow's: the 1024 thumbnail,
              then the screen tier, both by hash so the media cache keeps them,
              and instantly when the collection warmed it ahead of time. -->
@@ -265,6 +273,7 @@ import { useMediaContextMenu } from '../../composables/useMediaContextMenu'
 
 import { MediaImage, TileChip } from '../media'
 import SetStackPreview from './SetStackPreview.vue'
+import CompactAudioPlayer from '../viewers/CompactAudioPlayer.vue'
 import { workspaceMediaUrl } from '../../utils/workspaceMediaUrl'
 import { useMarkers } from '../../composables/useMarkers'
 import { useMediaState } from '../../composables/useMediaState'

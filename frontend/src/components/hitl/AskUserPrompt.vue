@@ -14,7 +14,13 @@
           class="text-sm"
         >
           <div v-if="entry.label" class="text-content-muted text-xs mb-0.5">{{ entry.label }}</div>
-          <div class="flex items-center gap-2" :class="entry.mediaId ? 'mt-2' : ''">
+          <!-- The chosen clip stays playable. -->
+          <template v-if="isAudioMedia(entry.mediaId) || isVideoMedia(entry.mediaId)">
+            <div class="text-content">{{ entry.value }}</div>
+            <VideoClip v-if="isVideoMedia(entry.mediaId)" class="mt-2" :media-id="entry.mediaId!" :name="entry.value" @open="emit('view-image', entry.mediaId!)" />
+            <AudioClip v-else class="mt-2 w-[480px] max-w-full" :media-id="entry.mediaId!" :name="entry.value" @open="emit('view-image', entry.mediaId!)" />
+          </template>
+          <div v-else class="flex items-center gap-2" :class="entry.mediaId ? 'mt-2' : ''">
             <button
               v-if="entry.mediaId"
               type="button"
@@ -178,6 +184,9 @@
 import { useViewport } from '../../composables/useViewport'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { MediaImage } from '../media'
+import AudioClip from '../viewers/AudioClip.vue'
+import VideoClip from '../viewers/VideoClip.vue'
+import { usePlayableMedia } from '../../composables/usePlayableMedia'
 import AskOptionTiles from './AskOptionTiles.vue'
 
 const { allowsAutofocus } = useViewport()
@@ -237,10 +246,16 @@ const resolvedAnswerEntries = computed(() => {
   const lines = answer.split('\n').filter(Boolean)
   const questions = props.action.ask_questions || []
 
+  // One question answered by one of its own options, whatever its label contains.
+  const picked = questions.length ? undefined : mediaIdForAnswer(props.action.ask_options, answer)
+  if (picked) return [{ label: props.action.prompt, value: answer, mediaId: picked }]
+
   // Grouped answers: "question: answer" per line
   if (questions.length > 0 || lines.some((l) => l.includes(':'))) {
     return lines.map((line, i) => {
-      const colonIndex = line.indexOf(':')
+      // The question itself may hold a colon; its answer starts after all of it.
+      const asked = questions[i]?.question
+      const colonIndex = asked && line.startsWith(`${asked}:`) ? asked.length : line.indexOf(':')
       if (colonIndex > 0 && colonIndex < line.length - 1) {
         const label = questions[i]
           ? (questions[i].title?.trim() || deriveTitle(questions[i].question))
@@ -255,6 +270,7 @@ const resolvedAnswerEntries = computed(() => {
   // Single answer: use action.prompt as the question
   return [{ label: props.action.prompt, value: answer, mediaId: mediaIdForAnswer(props.action.ask_options, answer) }]
 })
+const { isAudioMedia, isVideoMedia } = usePlayableMedia(() => resolvedAnswerEntries.value.map(entry => entry.mediaId))
 const activeQuestion = computed(() => groupedQuestions.value[activeTabIndex.value] || { question: '', options: [] })
 const currentAnswer = computed(() => groupedAnswer(activeQuestion.value.question))
 

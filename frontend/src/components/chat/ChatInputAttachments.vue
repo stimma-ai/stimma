@@ -4,13 +4,15 @@
       v-for="(attachment, index) in attachments"
       :key="attachment.id || index"
       class="relative overflow-hidden group flex-shrink-0"
-      :class="attachment.workspace_ref ? 'flex items-center gap-2 min-h-11 max-w-64 pl-2 pr-10 rounded-md bg-surface-raised' : 'w-16 h-16 bg-matte rounded-media'"
+      :class="attachment.workspace_ref ? 'flex items-center gap-2 min-h-11 max-w-64 pl-2 pr-10 rounded-md bg-surface-raised' : isAudioMedia(attachment.media_id) ? 'flex h-16 w-72 max-w-full items-center rounded-md bg-surface-raised pl-2 pr-9 coarse:pr-12' : 'w-16 h-16 bg-matte rounded-media'"
     >
       <!-- Library media (has media_id) - draggable with context menu -->
       <template v-if="attachment.workspace_ref">
         <span class="text-xs truncate text-content">{{ attachment.filename }}</span>
       </template>
       <ElementAttachmentTile v-else-if="attachment.element" :attachment="attachment" />
+      <!-- A line, not a tile: play and remove each need their own room. -->
+      <AudioClip v-else-if="isAudioMedia(attachment.media_id)" class="flex-1" :media-id="attachment.media_id" />
       <MediaImage
         v-else-if="attachment.media_id"
         :media-id="attachment.media_id"
@@ -48,6 +50,8 @@ import Spinner from '../ui/Spinner.vue'
 import ElementAttachmentTile from '../elements/ElementAttachmentTile.vue'
 import { XMarkIcon } from '@heroicons/vue/24/outline'
 import { MediaImage, AppImage } from '../media'
+import AudioClip from '../viewers/AudioClip.vue'
+import { usePlayableMedia } from '../../composables/usePlayableMedia'
 import { getApiBase } from '../../apiConfig'
 import { getCurrentProfileId } from '../../composables/useProfile'
 import { getCachedPin } from '../../composables/usePinLock'
@@ -62,6 +66,8 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['remove'])
+
+const { isAudioMedia } = usePlayableMedia(() => props.attachments.map(attachment => attachment.media_id))
 
 function getAttachmentUrl(attachment) {
   // If it's an uploaded file with a path

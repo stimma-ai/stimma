@@ -566,41 +566,45 @@
                   <span class="truncate">From {{ agentParent?.id === agentFrom(item) ? agentParent.name : 'chat ' + agentFrom(item) }}</span>
                 </button>
                 <!-- Attachments -->
-                <div v-if="getMessageAttachments(item).length > 0" class="flex gap-2 mb-2">
-                  <div
+                <div v-if="getMessageAttachments(item).length > 0" class="flex flex-wrap gap-2 mb-2">
+                  <AudioOr
                     v-for="(attachment, idx) in getMessageAttachments(item)"
                     :key="idx"
-                    class="w-16 h-16 rounded overflow-hidden flex-shrink-0"
+                    :media-id="attachment.deleted ? null : attachment.media_id"
+                    @open="openSlideshow(attachment.media_id)"
+                    class="w-80"
                   >
-                    <!-- Deleted asset placeholder (deleted flag from API or broken during session) -->
-                    <div
-                      v-if="attachment.deleted || (attachment.media_id && isMediaBroken(attachment.media_id))"
-                      class="w-full h-full bg-surface flex items-center justify-center"
-                      title="Asset deleted"
-                    >
-                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-6 h-6 text-content-muted">
-                        <path fill-rule="evenodd" d="M8.75 1A2.75 2.75 0 006 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 10.23 1.482l.149-.022.841 10.518A2.75 2.75 0 007.596 19h4.807a2.75 2.75 0 002.742-2.53l.841-10.52.149.023a.75.75 0 00.23-1.482A41.03 41.03 0 0014 4.193V3.75A2.75 2.75 0 0011.25 1h-2.5zM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4zM8.58 7.72a.75.75 0 00-1.5.06l.3 7.5a.75.75 0 101.5-.06l-.3-7.5zm4.34.06a.75.75 0 10-1.5-.06l-.3 7.5a.75.75 0 101.5.06l.3-7.5z" clip-rule="evenodd" />
-                      </svg>
+                    <div class="w-16 h-16 rounded overflow-hidden flex-shrink-0">
+                      <!-- Deleted asset placeholder (deleted flag from API or broken during session) -->
+                      <div
+                        v-if="attachment.deleted || (attachment.media_id && isMediaBroken(attachment.media_id))"
+                        class="w-full h-full bg-surface flex items-center justify-center"
+                        title="Asset deleted"
+                      >
+                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-6 h-6 text-content-muted">
+                          <path fill-rule="evenodd" d="M8.75 1A2.75 2.75 0 006 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 10.23 1.482l.149-.022.841 10.518A2.75 2.75 0 007.596 19h4.807a2.75 2.75 0 002.742-2.53l.841-10.52.149.023a.75.75 0 00.23-1.482A41.03 41.03 0 0014 4.193V3.75A2.75 2.75 0 0011.25 1h-2.5zM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4zM8.58 7.72a.75.75 0 00-1.5.06l.3 7.5a.75.75 0 101.5-.06l-.3-7.5zm4.34.06a.75.75 0 10-1.5-.06l-.3 7.5a.75.75 0 101.5.06l.3-7.5z" clip-rule="evenodd" />
+                        </svg>
+                      </div>
+                      <!-- Library media (has media_id) — click opens generation/image details -->
+                      <span v-else-if="attachment.workspace_ref" class="text-xs font-mono p-2 break-all">{{ attachment.filename }}</span>
+                      <ElementAttachmentTile v-else-if="attachment.element" :attachment="attachment" />
+                      <MediaImage
+                        v-else-if="attachment.media_id"
+                        :mediaId="attachment.media_id"
+                        :thumbnail="true"
+                        :thumbnailSize="128"
+                        containerClass="w-full h-full cursor-pointer"
+                        @click="openMediaDetails(attachment.media_id)"
+                        @error="handleMediaLoadError(attachment.media_id)"
+                      />
+                      <!-- Reference file (path only) -->
+                      <AppImage
+                        v-else
+                        :src="getAttachmentThumbnail(attachment)"
+                        containerClass="w-full h-full"
+                      />
                     </div>
-                    <!-- Library media (has media_id) — click opens generation/image details -->
-                    <span v-else-if="attachment.workspace_ref" class="text-xs font-mono p-2 break-all">{{ attachment.filename }}</span>
-                    <ElementAttachmentTile v-else-if="attachment.element" :attachment="attachment" />
-                    <MediaImage
-                      v-else-if="attachment.media_id"
-                      :mediaId="attachment.media_id"
-                      :thumbnail="true"
-                      :thumbnailSize="128"
-                      containerClass="w-full h-full cursor-pointer"
-                      @click="openMediaDetails(attachment.media_id)"
-                      @error="handleMediaLoadError(attachment.media_id)"
-                    />
-                    <!-- Reference file (path only) -->
-                    <AppImage
-                      v-else
-                      :src="getAttachmentThumbnail(attachment)"
-                      containerClass="w-full h-full"
-                    />
-                  </div>
+                  </AudioOr>
                 </div>
                 <!-- Flow reference chips (parsed from the message header so
                      the raw markdown transport never shows up in the bubble) -->
@@ -684,15 +688,16 @@
                 >
                   <template v-for="(seg, segIdx) in parseMarkdownSegments(getDisplayText(item))" :key="segIdx">
                     <ChatMarkdown v-if="seg.type === 'html'" :html="seg.content" />
-                    <MediaImage
-                      v-else-if="seg.type === 'media'"
-                      :media-id="seg.mediaId"
-                      :thumbnail="true"
-                      :thumbnail-size="512"
-                      container-class="w-[320px] h-[200px] rounded-lg overflow-hidden cursor-pointer my-2"
-                      img-class="w-full h-full object-cover"
-                      @click="openSlideshow(seg.mediaId, item.id, `message:${seg.mediaIndex}`)"
-                    />
+                    <AudioOr v-else-if="seg.type === 'media'" :media-id="seg.mediaId" class="not-prose my-2 w-[480px]" @open="openSlideshow(seg.mediaId, item.id, `message:${seg.mediaIndex}`)">
+                      <MediaImage
+                        :media-id="seg.mediaId"
+                        :thumbnail="true"
+                        :thumbnail-size="512"
+                        container-class="w-[320px] h-[200px] rounded-lg overflow-hidden cursor-pointer my-2"
+                        img-class="w-full h-full object-cover"
+                        @click="openSlideshow(seg.mediaId, item.id, `message:${seg.mediaIndex}`)"
+                      />
+                    </AudioOr>
                   </template>
                 </div>
                 <!-- Dev mode: per-item token usage -->
@@ -1626,6 +1631,7 @@ import MediaDisplay from '../components/chat/MediaDisplay.vue'
 import MediaSelectionBar from '../components/chat/MediaSelectionBar.vue'
 import { CHAT_MEDIA_COLLECTIONS, useChatMediaCollections } from '../composables/useChatMediaCollections'
 import FileChips from '../components/chat/FileChips.vue'
+import AudioOr from '../components/chat/AudioOr.vue'
 import ElementChatChip from '../components/elements/ElementChatChip.vue'
 import ElementAttachmentTile from '../components/elements/ElementAttachmentTile.vue'
 import { fileUrl, type WorkspaceFile } from '../utils/fileRefs'

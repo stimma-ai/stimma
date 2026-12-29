@@ -15,6 +15,8 @@ from ..tools_registry import tool, ToolParameter
         "or `path` for a workspace image. Use the candidate itself, or preview the actual artwork with "
         "each proposed color, background or treatment, so the user can judge what changes. "
         "The options render as picture tiles; they replace a separate `show` of the candidates. "
+        "For decisions about sound or motion (a voice, music, a video take), attach each option's audio or video clip the same way: "
+        "the user can play every clip inside the question before choosing. "
         "If you need more than one clarification, strongly prefer a single grouped questionnaire via `questions` instead of multiple sequential ask_user calls. "
         "Only ask questions one-by-one when later questions truly depend on the earlier answer."
     ),
@@ -41,8 +43,8 @@ from ..tools_registry import tool, ToolParameter
                 "properties": {
                     "label": {"type": "string", "description": "Short option name (1-5 words)"},
                     "description": {"type": "string", "description": "Brief explanation of this option"},
-                    "media_id": {"type": "integer", "description": "Optional library media id to show as this option's picture"},
-                    "path": {"type": "string", "description": "Optional workspace file path to show as this option's picture (saved to the library for you)"},
+                    "media_id": {"type": "integer", "description": "Optional library media id of this option's picture, audio or video"},
+                    "path": {"type": "string", "description": "Optional workspace file path of this option's picture, audio or video (saved to the library for you)"},
                 },
                 "required": ["label", "description"],
             },
@@ -87,8 +89,8 @@ from ..tools_registry import tool, ToolParameter
                             "properties": {
                                 "label": {"type": "string", "description": "Short option name (1-5 words)"},
                                 "description": {"type": "string", "description": "Brief explanation of this option"},
-                                "media_id": {"type": "integer", "description": "Optional library media id to show as this option's picture"},
-                    "path": {"type": "string", "description": "Optional workspace file path to show as this option's picture (saved to the library for you)"},
+                                "media_id": {"type": "integer", "description": "Optional library media id of this option's picture, audio or video"},
+                    "path": {"type": "string", "description": "Optional workspace file path of this option's picture, audio or video (saved to the library for you)"},
                             },
                             "required": ["label", "description"],
                         },

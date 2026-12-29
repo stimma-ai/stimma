@@ -208,6 +208,17 @@ export function teardownMediaElement(el: HTMLMediaElement) {
 function onRegisteredPlay(e: Event) {
   const el = e.target as HTMLMediaElement
   if (!mobileAutoplayAllowed.value) { el.pause(); return }
+  // The event arrives late: another player has already taken over from this one.
+  if (el.paused) return
+  pauseOthers(el)
+}
+
+/**
+ * Stop whatever else is audible. The registry does this on every `play` event;
+ * a player the user just started calls it at once, because two events still in
+ * flight would each pause the other's element and leave neither playing.
+ */
+export function pauseOthers(el: HTMLMediaElement) {
   for (const other of [...registeredElements]) {
     if (other === el) continue
     // Anything registered but no longer in the document is a ghost — stop it

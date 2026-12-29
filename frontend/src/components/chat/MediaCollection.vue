@@ -191,6 +191,11 @@ const activeIsVideo = computed(() => {
   const format = mediaState.value[activeMediaId.value]?.file_format || activeRow.value?.output?.file_format
   return !!format && getMediaType({ file_format: format }) === 'video'
 })
+// A click on audio plays it, so its menu carries the way to the full view.
+const openFromMenu = computed(() => {
+  const format = mediaState.value[activeMediaId.value]?.file_format || activeRow.value?.output?.file_format
+  return format && getMediaType({ file_format: format }) === 'audio' ? openFullView : undefined
+})
 const heroRef = ref(null)
 const canAdd = computed(() => activePickable.value && collections.canAttach.value)
 const hasToolbar = computed(() => !!activeMediaId.value || !!heroLabel.value || !!activeRow.value?.output?.job_id)
@@ -287,7 +292,7 @@ function openHeroMenu(event) {
   event.stopPropagation()
   if (!activeMediaId.value) return
   const rect = event.currentTarget.getBoundingClientRect()
-  contextMenu.showAt({ x: rect.right, y: rect.bottom + 4, ...collections.menuTarget(props.itemId, activeMediaId.value) })
+  contextMenu.showAt({ x: rect.right, y: rect.bottom + 4, ...collections.menuTarget(props.itemId, activeMediaId.value), onOpen: openFromMenu.value })
 }
 const unregisterRows = collections.registerRows(props.itemId, () => props.rows)
 onBeforeUnmount(unregisterRows)
@@ -411,6 +416,7 @@ function onHeroContextCapture(event) {
   contextMenu.show({
     event,
     ...collections.menuTarget(props.itemId, activeMediaId.value),
+    onOpen: openFromMenu.value,
     onSelect: activePickable.value && !activeSelected.value ? () => togglePickActive() : undefined,
   })
 }

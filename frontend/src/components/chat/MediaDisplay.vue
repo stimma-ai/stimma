@@ -1,7 +1,22 @@
 <template>
+  <!-- Audio is listened to in place, running or done -->
+  <AudioCollection
+    v-if="isAudioList"
+    :rows="rows"
+    :item-id="chatItemId"
+    :title="displayData.title || ''"
+    :show-role="showRole"
+    :failed-count="failedCount"
+    :newest="displayData.mode === 'stream' && displayData.status === 'in_progress'"
+    @view-image="(mediaId, index) => $emit('view-image', mediaId, `row:${index}:output`)"
+    @retry="retryRow"
+    @cancel="cancelRow"
+    @retry-all="retryAllFailed"
+    @show-job-info="(jobId) => $emit('show-job-info', jobId)"
+  />
   <!-- An open-ended run while it goes: a stream of its newest results -->
   <StreamCard
-    v-if="isStreaming"
+    v-else-if="isStreaming"
     :title="displayData.title || ''"
     :rows="rows"
     @view-image="(mediaId, index) => $emit('view-image', mediaId, `row:${index}:output`)"
@@ -75,11 +90,14 @@
 <script setup>
 import { reportActionError } from '../../composables/useToasts'
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import AudioCollection from './AudioCollection.vue'
 import MediaCollection from './MediaCollection.vue'
 import StreamCard from './StreamCard.vue'
 import MediaDisplayRow from './MediaDisplayRow.vue'
 import Button from '../ui/Button.vue'
 import { getCurrentProfileId } from '../../composables/useProfile'
+import { useMediaState } from '../../composables/useMediaState'
+import { getMediaType } from '../../utils/mediaTypes'
 
 const props = defineProps({
   displayData: {
@@ -151,6 +169,17 @@ const shouldUseCompactLayout = computed(() =>
 const isCollection = computed(() =>
   allOutputOnly.value && !isLibraryMode.value && props.chatItemId != null
 )
+const { mediaState } = useMediaState()
+// Every result is audio, or the run says it is making audio and none is in yet.
+const isAudioList = computed(() => {
+  if (!isCollection.value) return false
+  const made = rows.value.filter(r => r.output?.media_id)
+  if (!made.length) return props.displayData.kind === 'audio'
+  return made.every(({ output }) => {
+    const format = output.file_format || mediaState.value[output.media_id]?.file_format
+    return !!format && getMediaType({ file_format: format }) === 'audio'
+  })
+})
 // A run's result card (backend result_cards.py) that is open-ended and still
 // going streams; once it ends, or the user asks to see it all, it's the collection.
 const streamExpanded = ref(false)

@@ -155,6 +155,16 @@
         </div>
 
         <button
+          v-if="contextMenu.state.value.onOpen"
+          @click="handleOpen"
+          class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
+          data-testid="menu-open"
+        >
+          <ArrowsPointingOutIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
+          <span>Open full view</span>
+        </button>
+
+        <button
           v-if="isCoarsePointer && contextMenu.state.value.onSelect"
           @click="handleSelect"
           class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
@@ -1080,7 +1090,7 @@ import TagPickerPopover from '../TagPickerPopover.vue'
 import ProjectPickerSubmenu from '../ProjectPickerSubmenu.vue'
 import ExportModal from '../ExportModal.vue'
 import NativeShareDialog from '../NativeShareDialog.vue'
-import { ChevronDownIcon, ArchiveBoxIcon, CheckCircleIcon, ArrowDownOnSquareStackIcon, ArrowDownTrayIcon, ArrowPathRoundedSquareIcon, ArrowUpTrayIcon, ArrowUturnLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronRightIcon, DocumentDuplicateIcon, FilmIcon, FaceSmileIcon, LinkIcon, MagnifyingGlassIcon, PaperAirplaneIcon, PencilIcon, PhotoIcon, PlusIcon, PrinterIcon, ShareIcon, Square3Stack3DIcon, Squares2X2Icon, TagIcon, TrashIcon, ViewColumnsIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
+import { ChevronDownIcon, ArchiveBoxIcon, ArrowsPointingOutIcon, CheckCircleIcon, ArrowDownOnSquareStackIcon, ArrowDownTrayIcon, ArrowPathRoundedSquareIcon, ArrowUpTrayIcon, ArrowUturnLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronRightIcon, DocumentDuplicateIcon, FilmIcon, FaceSmileIcon, LinkIcon, MagnifyingGlassIcon, PaperAirplaneIcon, PencilIcon, PhotoIcon, PlusIcon, PrinterIcon, ShareIcon, Square3Stack3DIcon, Squares2X2Icon, TagIcon, TrashIcon, ViewColumnsIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
 import { useShareDialog } from '../../composables/useShareDialog'
 import { desktop } from '../../desktop'
 import { supportsNativeShare } from '../../utils/nativeShare'
@@ -2414,13 +2424,19 @@ async function handleToggleMarker(marker: Marker) {
   }
 }
 
-// Tags handler — opens the tag picker as a submenu; the parent menu stays up
+function handleOpen() {
+  const open = contextMenu.state.value.onOpen
+  contextMenu.hide()
+  open?.()
+}
+
 function handleSelect() {
   const select = contextMenu.state.value.onSelect
   contextMenu.hide()
   select?.()
 }
 
+// Tags handler — opens the tag picker as a submenu; the parent menu stays up
 function handleEditTags(event: MouseEvent) {
   tagPickerAnchor.value = event.currentTarget as HTMLElement
   showTagEditor.value = true
