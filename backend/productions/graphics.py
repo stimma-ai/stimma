@@ -112,7 +112,7 @@ def _words(spec: dict) -> str:
     return text.upper() if spec["style"].get("caps") else text
 
 
-def _lines(text: str, style: dict, size: float, max_width: float, align: str) -> list[dict]:
+def _lines(text: str, style: dict, size: float, max_width: float, align: str, features: str = "") -> list[dict]:
     """doodla's line breaks for the block, as alike in length as they can be."""
     dd = _dd()
     font = _font(style["font"], style["weight"], style["italic"])
@@ -120,7 +120,7 @@ def _lines(text: str, style: dict, size: float, max_width: float, align: str) ->
 
     def at(width):
         return dd.text_layout(text, 0, 0, width=width, align=align, valign="top", leading=leading, font=font,
-                              font_size=size, tracking=style["tracking"], glyphs=False)
+                              font_size=size, tracking=style["tracking"], glyphs=False, features=features)
 
     best = at(max_width)
     n = len(best["lines"])
@@ -175,7 +175,8 @@ def layout(spec: dict, width: int, height: int) -> dict:
     text = _words(spec)
     margin = MARGIN_X * width
     max_width = max(size, style["wrap"] * width)
-    lines, raw = _lines(text, style, size, max_width, align)
+    features = spec.get("features") or ""
+    lines, raw = _lines(text, style, size, max_width, align, features)
     spans = _emphasis_spans(text, style.get("emphasis") or [])
     tracking = style["tracking"]
     ascent, descent = float(raw["ascent"]), float(raw["descent"])
@@ -241,7 +242,7 @@ def layout(spec: dict, width: int, height: int) -> dict:
     y1 = math.ceil(min(float(height), top + block_h + pad[1] + reach))
     rect = {"x": x0, "y": y0, "w": max(1, x1 - x0), "h": max(1, y1 - y0)}
     return {"lines": out_lines, "words": words, "rect": rect, "size": size, "ascent": ascent,
-            "descent": descent, "leading": leading}
+            "descent": descent, "leading": leading, "features": features}
 
 
 def _box_pad(style: dict, size: float) -> tuple[float, float]:
@@ -370,7 +371,7 @@ def _draw_letters(g, lay: dict, style: dict, *, fill=True, stroke=True, emphasis
             g.stroke_join("round")
         else:
             g.no_stroke()
-        g.text(text, x, baseline, tracking=tracking, stroke_behind=bool(st and st["behind"]))
+        g.text(text, x, baseline, tracking=tracking, stroke_behind=bool(st and st["behind"]), features=lay.get("features") or "")
         g.pop()
 
 
@@ -705,8 +706,9 @@ def _worded_layout(spec: dict, W: int, H: int):
     if t == "counter":
         text = anim["counted"] if "counted" in anim else counter_text(el, float(anim.get("progress", 1.0)))
         final = counter_text(el, 1.0)
+        # Figures all one width, so the number does not shake as it counts.
         spec_t = {"text": text, "style": style, "font_size": size, "align": "center", "kind": "title",
-                  "position": el["at"]}
+                  "position": el["at"], "features": "tnum"}
         lay = layout(spec_t, W, H)
         widest = layout(dict(spec_t, text=final), W, H)
         main = dict(widest["words"])
