@@ -48,9 +48,8 @@ MAX_PLANS = 64
 MAX_JOBS = 20000
 MAX_LAYOUTS = 512
 # Frames of one agent drawing (p.drawing) drawn by one sandboxed process: many, as the process costs more
-# to start than a frame does to draw; few for a frame asked for by a scrub, which is waited on.
+# to start than a frame does to draw. A frame a scrub asks for is drawn alone, so nothing waits on others.
 PROGRAM_BATCH = 24
-PROGRAM_BATCH_EXACT = 4
 
 
 def low_scale(width: int, height: int) -> float | None:
@@ -373,6 +372,9 @@ class Renderer:
         self._lock = threading.Condition()
         self._threads: list[threading.Thread] = []
         self._picked: tuple = (0, 0.0)  # the priority of the job _next returned last (read under the lock)
+        # Frames taken along with another frame of their drawing, not drawn yet: a scrub may still take one
+        # to draw alone, at once (the batch writes the same pixels again later).
+        self._claimed: set[str] = set()
         self.timings: list[tuple[str, float, float]] = []  # (key, scale, ms), the last few hundred
 
     # -- what is wanted
@@ -422,10 +424,13 @@ class Renderer:
 
     def _prioritize(self, plan: Plan, t: float, exact: float | None) -> None:
         for k in plan.keys:
-            if k in plan.done_set or k in self._running or k in self._failed:
+            if k in plan.done_set or k in self._failed:
                 continue
             job = self._jobs.get(k)
             if job is None:
+                continue
+            if k in self._running and not (k in self._claimed and exact is not None
+                                           and any(a <= exact < b for a, b in job.spans)):
                 continue
             pr = self._priority(job, t, exact)
             if self._prio.get(k) != pr:
@@ -501,8 +506,9 @@ class Renderer:
     def _next(self) -> Job | None:
         while self._heap:
             pr, _, k = heapq.heappop(self._heap)
-            if self._prio.get(k) != pr or k in self._running:
+            if self._prio.get(k) != pr or (k in self._running and k not in self._claimed):
                 continue
+            self._claimed.discard(k)
             del self._prio[k]
             if self.store.has(k):
                 self._finish(k)
@@ -525,10 +531,11 @@ class Renderer:
                 near.append((d if d >= 0 else -4 * d, k, j))
         near.sort(key=lambda x: (x[0], x[1]))
         # Shared out among the threads, so all of them draw while there are frames for all of them.
+        if exact:
+            return []
         W, H = job.spec["frame"]
-        share = max(PROGRAM_BATCH_EXACT, math.ceil((len(near) + 1) / self.workers))
-        limit = min(PROGRAM_BATCH_EXACT if exact else min(PROGRAM_BATCH, share),
-                    graphics.program_batch_limit(job.spec["element"], job.scale, W, H)) - 1
+        share = math.ceil((len(near) + 1) / self.workers)
+        limit = min(PROGRAM_BATCH, share, graphics.program_batch_limit(job.spec["element"], job.scale, W, H)) - 1
         if limit <= 0:
             return []
         out = []
@@ -537,6 +544,7 @@ class Renderer:
                 continue
             del self._prio[k]
             self._running.add(k)
+            self._claimed.add(k)
             out.append(j)
         return out
 
@@ -576,7 +584,8 @@ class Renderer:
             with self._lock:
                 for j in batch:
                     self._running.discard(j.key)
-                    if error:
+                    self._claimed.discard(j.key)
+                    if error and not self.store.has(j.key):
                         self._failed[j.key] = error
                     else:
                         self._finish(j.key)

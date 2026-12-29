@@ -292,26 +292,31 @@ def test_a_batch_too_big_or_too_slow_is_drawn_again_in_halves(monkeypatch):
 
 
 async def test_a_drawings_frames_go_together_from_the_playhead(tmp_path):
-    """The frame a scrub asks for comes first, with a few after it; the rest go in long runs."""
+    """Frames from the playhead on go in long runs; the frame a scrub asks for is drawn alone, at once, even
+    when a run already took it."""
     r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
     r._start = lambda: None  # nothing draws: the test takes the jobs itself
     src = (f'a = p.card("a", dur=2)\n'
            f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
     tl = await run(src)
     jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    n = len({j.key for j in jobs})
+
+    def take():
+        with r._lock:
+            job = r._next()
+            r._running.add(job.key)
+            return [job, *r._companions(job, r._picked[0] in (-2, -1))]
+
     token = r.register(jobs)
-    r.focus(token, 1.0, exact=True)
-    with r._lock:
-        job = r._next()
-        r._running.add(job.key)
-        batch = [job, *r._companions(job, r._picked[0] in (-2, -1))]
-    assert [round(j.spans[0][0], 3) for j in batch] == [1.0, 1.083, 1.167, 1.25]
     r.focus(token, 0.0)
-    with r._lock:
-        job = r._next()
-        batch = [job, *r._companions(job, r._picked[0] in (-2, -1))]
-    assert batch[0].spans[0][0] == 0.0 and len(batch) == min(24, len({j.key for j in jobs}) - 4)  # the rest, in one run
-    assert all(j.batch == job.batch for j in batch)
+    run_ = take()
+    assert [round(j.spans[0][0], 3) for j in run_[:3]] == [0.0, 0.083, 0.167] and len(run_) == n
+    assert all(j.batch == run_[0].batch for j in run_)
+    # A scrub to a frame that run took: it is drawn on its own, first.
+    r.focus(token, 1.0, exact=True)
+    alone = take()
+    assert [round(j.spans[0][0], 3) for j in alone] == [1.0]
 
 
 async def test_captions_go_with_their_voice_when_shots_move():
