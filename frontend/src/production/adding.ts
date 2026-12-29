@@ -3,6 +3,7 @@
 // shots of one. Each is a hand edit like the others: plain data over the
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride, undoOverride } from './edits.ts'
+import { motionForCopy } from './dopeSheet.ts'
 import { MIN_LENGTH, allItems, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
 import type { AddedItem, AudioItem, CardItem, Edits, Override, Place, Rect, SoundPlace, TextItem, TextStyle, Timeline, TimelineItem, VisualItem } from './types'
 
@@ -385,6 +386,8 @@ export function duplicateText(doc: Timeline, item: TextItem, shot?: string): { i
   const style = item.style === 'title' || item.style === 'label' ? item.style : 'caption'
   const id = newId(style)
   const ov = lookOf(item, textBase(doc, style), UNSET)
+  const motion = motionForCopy(item)
+  if (motion) ov.motion = motion
   return { id, change: e => withItem(e, id, { kind: 'text', style, over: over.id, text: item.text }, ov) }
 }
 

@@ -48,9 +48,9 @@
         :data-key="m.key"
         :data-at="m.at.toFixed(4)"
         :data-past="m.past || undefined"
-        @pointerdown.stop="onKeyDown($event, m)"
+        @pointerdown.stop="onKeyDown($event, m, row)"
         @dblclick.stop
-        @contextmenu.prevent.stop="openMenu($event, m)"
+        @contextmenu.prevent.stop="openMenu($event, nearest($event.clientX, m, row))"
       >
         <i
           class="block rotate-45 rounded-[1px] border transition-colors duration-150 group-focus-visible:ring-2 group-focus-visible:ring-accent/60"
@@ -89,13 +89,13 @@
 // box; dragged along time they catch on the playhead, other keys, the beats
 // and frames (Alt lets them go anywhere). Each change is one undo step,
 // written as hand edits like the Motion panel's.
-import { computed, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
 import ActionMenu from '../components/ActionMenu.vue'
 import type { TimelineItem } from './types'
 import { formatClock, itemLabel } from './timeline'
 import { useEditor } from './useProductionEditor'
 import {
-  ADDABLE, EASES, PROP_LABELS, addedKey, easedKeys, joined, keyedProps, keysOf, moments, moveRange, movedKeys, parseRef, refName, snapDt, stackOf,
+  ADDABLE, EASES, PROP_LABELS, addedKey, easedKeys, joined, keyedProps, keysOf, moments, moveRange, movedKeys, parseRef, reach, refName, snapDt, stackOf,
   type Animated, type KeyChange, type SheetKey,
 } from './dopeSheet'
 
@@ -117,12 +117,18 @@ const editor = useEditor()
 const state = editor.state
 const fps = computed(() => state.timeline?.fps || 24)
 
-/** The items shown: the selected words and graphics, a few at most, with the keys the draft gives them. */
+/** The items shown: the selected words and graphics, with the keys the draft gives them. */
 const items = computed(() => editor.sheetItems.value)
+
+/** By its words, where it has any: a template's parts are all called the same. */
+function rowName(it: TimelineItem): string {
+  const words = it.kind === 'text' ? it.text : it.kind === 'graphic' && it.element.type === 'lower_third' ? it.element.name : ''
+  return String(words || '').trim().split('\n')[0] || itemLabel(it)
+}
 
 interface Row { key: string; kind: 'item' | 'prop'; item: TimelineItem & Animated; prop?: string; label: string }
 const rows = computed<Row[]>(() => items.value.flatMap(it => [
-  { key: `${it.id}`, kind: 'item' as const, item: it, label: itemLabel(it) },
+  { key: `${it.id}`, kind: 'item' as const, item: it, label: rowName(it) },
   ...keyedProps(it).map(p => ({ key: `${it.id}:${p}`, kind: 'prop' as const, item: it, prop: p, label: PROP_LABELS[p] || p })),
 ]))
 defineExpose({ rows, addMenu, addAtPlayhead, ROW, scrollBy: (dy: number) => { if (rootRef.value) rootRef.value.scrollTop += dy } })
@@ -139,12 +145,18 @@ const pickNames = (names: Iterable<string>) => editor.pickKeys([...names].map(n 
 
 // ---- marks ------------------------------------------------------------------------
 
-interface Mark { key: string; at: number; left: number; names: string[]; picked: 'all' | 'some' | 'none'; title: string; item: TimelineItem & Animated; past: boolean }
+interface Mark { key: string; at: number; /** Where its key really is, when that is outside the item. */ real: number; left: number; names: string[]; picked: 'all' | 'some' | 'none'; title: string; item: TimelineItem & Animated; past: boolean }
 
-/** How far the picked keys are being dragged. */
+/** How far the picked keys are being dragged, and where the one taken hold of is drawn. */
 const dragDt = ref(0)
 const dragging = ref(false)
-const shownAt = (k: SheetKey) => k.at + (dragging.value && picked.value.has(k.name) ? dragDt.value : 0)
+const grabbed = ref({ from: 0, at: 0 })
+function shownAt(k: SheetKey) {
+  if (!dragging.value || !picked.value.has(k.name) || !dragDt.value) return k.at
+  const it = items.value.find(i => i.id === k.id)
+  return it ? Math.min(it.start + it.duration, Math.max(it.start, k.real + dragDt.value)) : k.at
+}
+const beyond = (past: boolean, k: { real: number; at: number }) => (past ? (k.real > k.at ? ' (after the end)' : ' (before the start)') : '')
 
 function pickedOf(names: string[]): Mark['picked'] {
   const n = names.filter(x => picked.value.has(x)).length
@@ -156,15 +168,17 @@ function marksOf(row: Row): Mark[] {
   if (row.kind === 'prop') {
     return keysOf(it, row.prop).map(k => {
       const at = shownAt(k)
-      const title = `${row.label} at ${formatClock(k.past && at === k.at ? k.real : at, true)}: ${shown(k.prop, k.value)}${k.past ? ' (after the end)' : ''}`
-      return { key: k.name, at, left: props.x(at), names: [k.name], picked: pickedOf([k.name]), title, item: it, past: k.past }
+      const title = `${row.label} at ${formatClock(k.past && at === k.at ? k.real : at, true)}: ${shown(k.prop, k.value)}${beyond(k.past, k)}`
+      return { key: k.name, at, real: k.real, left: props.x(at), names: [k.name], picked: pickedOf([k.name]), title, item: it, past: k.past }
     })
   }
   return moments(it).map(m => {
     const names = m.keys.map(k => k.name)
     const at = m.keys.every(k => picked.value.has(k.name)) ? shownAt(m.keys[0]) : m.at
     const past = m.keys.some(k => k.past)
-    return { key: `${it.id}@${m.at}`, at, left: props.x(at), names, picked: pickedOf(names), title: `${m.keys.map(k => PROP_LABELS[k.prop] || k.prop).join(', ')} at ${formatClock(at, true)}${past ? ' (after the end)' : ''}`, item: it, past }
+    // Of several beyond an edge, the one nearest to it leads: the others follow as far behind as they are.
+    const lead = m.keys.reduce((a, b) => (Math.abs(b.real - b.at) < Math.abs(a.real - a.at) ? b : a))
+    return { key: `${it.id}@${m.at}`, at, real: lead.real, left: props.x(at), names, picked: pickedOf(names), title: `${m.keys.map(k => PROP_LABELS[k.prop] || k.prop).join(', ')} at ${formatClock(at, true)}${beyond(past, m.keys.find(k => k.past) || lead)}`, item: it, past }
   })
 }
 
@@ -212,8 +226,17 @@ function scroller() {
   return rootRef.value?.closest('[data-testid="production-strip"]') as HTMLElement | null
 }
 
-function onKeyDown(e: PointerEvent, m: Mark) {
+/** The key a press is for: where keys are close, the one whose diamond is nearest in the row, not the one drawn last. */
+function nearest(clientX: number, pressed: Mark, row: Row): Mark {
+  const x = clientX - (rootRef.value?.getBoundingClientRect().left || 0)
+  const off = (m: Mark) => Math.abs(m.left - x)
+  // In one place, the one picked is on top.
+  return marksOf(row).reduce((a, b) => (off(b) < off(a) - 0.5 || (Math.abs(off(b) - off(a)) <= 0.5 && b.picked === 'all' && a.picked !== 'all') ? b : a), pressed)
+}
+
+function onKeyDown(e: PointerEvent, pressed: Mark, row: Row) {
   if (e.button !== 0) return
+  const m = nearest(e.clientX, pressed, row)
   e.preventDefault()
   const el = scroller()
   if (!el) return
@@ -256,17 +279,23 @@ function onKeyDown(e: PointerEvent, m: Mark) {
     if (!dragging.value && Math.abs(dx) < slack) return
     if (hold) clearTimeout(hold)
     if (held) return
-    if (!dragging.value) { dragging.value = true; editor.player.value?.pause() }
+    if (!dragging.value) {
+      dragging.value = true
+      editor.player.value?.pause()
+      editor.keyDrag.cancel = cancel
+    }
     // Near either end of the strip, it scrolls along.
     const r = el.getBoundingClientRect()
     if (ev.clientX > r.right - 24) el.scrollLeft += 8
     else if (ev.clientX < r.left + 24) el.scrollLeft -= 8
     const raw = (ev.clientX + el.scrollLeft - x0) / props.pps
     const dt = snapDt(m.at, raw, { stops: [state.t, ...others, ...props.beats], pps: props.pps, snapPx: props.snapPx, fps: fps.value, free: ev.altKey })
-    dragDt.value = Math.min(hi, Math.max(lo, dt))
+    dragDt.value = Math.min(hi, Math.max(lo, reach(m, dt)))
+    grabbed.value = { from: m.at, at: dragDt.value ? Math.min(m.item.start + m.item.duration, Math.max(m.item.start, m.real + dragDt.value)) : m.at }
   }
   const done = (cancelled = false) => {
     if (hold) clearTimeout(hold)
+    editor.keyDrag.cancel = null
     target.removeEventListener('pointermove', move)
     target.removeEventListener('pointerup', up)
     target.removeEventListener('pointercancel', cancel)
@@ -276,7 +305,7 @@ function onKeyDown(e: PointerEvent, m: Mark) {
     dragDt.value = 0
     if (cancelled || held) return
     if (was) {
-      if (Math.abs(dt) > 1e-6) editor.editKeys(movedKeys(all, refs, dt))
+      if (Math.abs(dt) > 1e-6) editor.editKeys(movedKeys(all, refs, dt, fps.value))
       return
     }
     // A plain click picks just this one and takes the playhead to it; again, the next one drawn in the same place.
@@ -293,14 +322,14 @@ function onKeyDown(e: PointerEvent, m: Mark) {
   target.addEventListener('pointercancel', cancel)
 }
 
+onBeforeUnmount(() => { editor.keyDrag.cancel = null })
+
 /** Readout of the drag: where the grabbed keys are now. */
 const readout = computed(() => {
   if (!dragging.value) return null
-  const first = items.value.flatMap(it => keysOf(it)).filter(k => picked.value.has(k.name)).sort((a, b) => a.at - b.at)[0]
-  if (!first) return null
-  const at = first.at + dragDt.value
-  const sign = dragDt.value > 0 ? '+' : dragDt.value < 0 ? '−' : ''
-  return { left: props.x(at) + 12, text: `${formatClock(at, true)} (${sign}${Math.abs(dragDt.value).toFixed(2)} s)` }
+  const { from, at } = grabbed.value
+  const sign = at > from ? '+' : at < from ? '−' : ''
+  return { left: props.x(at) + 12, text: `${formatClock(at, true)} (${sign}${Math.abs(at - from).toFixed(2)} s)` }
 })
 
 // A box over empty space picks the keys inside it; a click there lets go of them and moves the playhead.
@@ -389,7 +418,7 @@ function inBox(ta: number, tb: number, ya: number, yb: number): string[] {
 function addAt(it: TimelineItem & Animated, propsToKey: string[], t: number) {
   const rel = Math.max(0, Math.min(it.duration, t - it.start))
   // The new keys come picked.
-  editor.editKeys(propsToKey.reduce((acc, p) => joined(acc, addedKey(it, p, rel)), { lists: {}, picks: [] } as KeyChange))
+  editor.editKeys(propsToKey.reduce((acc, p) => joined(acc, addedKey(it, p, rel, fps.value)), { lists: {}, picks: [] } as KeyChange))
 }
 
 function onRowDouble(e: MouseEvent, row: Row) {

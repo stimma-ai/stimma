@@ -104,12 +104,14 @@
       <div :class="HEAD"><span>Words that stand out</span></div>
       <div v-for="(e, n) in style.emphasis" :key="n" class="space-y-1 rounded-md bg-overlay-subtle p-1.5">
         <div class="flex items-center gap-1.5">
-          <input
+          <TypedField
             class="h-7 min-w-0 flex-1 rounded-md bg-field px-2 text-xs text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+            :of="`${item.id}:${n}`"
             :value="e.words"
             aria-label="Words that stand out"
-            @change="setEmphasis(n, { words: ($event.target as HTMLInputElement).value })"
-          >
+            @update="$event.trim() && setEmphasis(n, { words: $event }, true)"
+            @done="$event.trim() || removeEmphasis(n)"
+          />
           <IconButton size="sm" label="Stop setting these apart" @click="removeEmphasis(n)"><TrashIcon class="h-icon-inline w-icon-inline" /></IconButton>
         </div>
         <div class="flex flex-wrap items-center gap-1">
@@ -137,6 +139,7 @@ import ResetButton from './ResetButton.vue'
 import InspectorRow from './InspectorRow.vue'
 import PaintPicker from './PaintPicker.vue'
 import TextPart from './TextPart.vue'
+import TypedField from './TypedField.vue'
 import type { Override, Paint, TextEmphasis, TextItem, TextStyle } from './types'
 import { itemChanges } from './timeline'
 import { setOverride, undoOverride } from './edits'
@@ -194,23 +197,21 @@ const formatTimes = (v: number) => `${v.toFixed(2).replace(/\.?0+$/, '')}×`
 const firstWord = computed(() => (props.item.text || '').split(/\s+/).find(w => w.length > 2) || '')
 
 function ids() { return editor.selectedItems.value.filter(i => (i.kind === 'text' || i.kind === 'graphic') && !!(i as any).look_style === !!props.item.look_style).map(i => i.id) }
-function one(id: string) { return editor.selectedItems.value.find(i => i.id === id) as TextItem | undefined }
 
 /** A look picked by hand starts over from it: the settings changed by hand go. */
 function setLook(id: string) {
   const all = ids()
-  editor.edit(e => all.reduce((next, i) => setOverride(setOverride(setOverride(setOverride(next, i, 'style', undefined), i, 'color', undefined), i, 'font', undefined), i, 'look', id), e),
+  editor.edit(e => all.reduce((next, i) => setOverride(setOverride(setOverride(setOverride(next, i, 'style', null), i, 'color', null), i, 'font', null), i, 'look', id), e),
     { group: `${all.join()}:look`, reveal: all.length > 1 ? null : props.item.id })
 }
 
 /** Change some settings of every selected text, over what was changed by hand before. */
-function setStyle(change: Partial<TextStyle>, group?: string) {
+function setStyle(change: Partial<TextStyle>, group?: string, typing = false) {
   const all = ids()
   editor.edit(e => all.reduce((next, id) => {
-    const it = one(id)
-    const before = ((it?.ov as Override | undefined)?.style || {}) as Partial<TextStyle>
+    const before = (editor.handNow(next, id, 'style') || {}) as Partial<TextStyle>
     return setOverride(next, id, 'style', mergeStyle(before, change))
-  }, e), { group: group || `${all.join()}:style:${Object.keys(change).join()}`, reveal: all.length > 1 ? null : props.item.id })
+  }, e), { group: group || `${all.join()}:style:${Object.keys(change).join()}`, reveal: all.length > 1 ? null : props.item.id, typing })
 }
 
 function setFill(p: Paint) {
@@ -230,19 +231,21 @@ function setPart(name: PartName, change: Record<string, unknown>) {
   setStyle({ [name]: change } as any, `${ids().join()}:${name}:${Object.keys(change).join()}`)
 }
 
-function setEmphasis(n: number, change: Partial<TextEmphasis>) {
-  const list = style.value.emphasis.map(e => ({ ...e }))
+/** The words set apart, with what the draft says of them. */
+const emphasisNow = () => (editor.handNow(editor.state.draft, props.item.id, 'style') as Partial<TextStyle> | null)?.emphasis || style.value.emphasis
+function setEmphasis(n: number, change: Partial<TextEmphasis>, typing = false) {
+  const list = emphasisNow().map(e => ({ ...e }))
   const next = { ...list[n], ...change }
   for (const k of Object.keys(change) as (keyof TextEmphasis)[]) if (change[k] === undefined) delete next[k]
   if (!next.words?.trim()) list.splice(n, 1)
   else list[n] = next
-  setStyle({ emphasis: list })
+  setStyle({ emphasis: list }, undefined, typing)
 }
 function addEmphasis() {
-  setStyle({ emphasis: [...style.value.emphasis, { words: firstWord.value, fill: '#FFD84D' }] })
+  setStyle({ emphasis: [...emphasisNow(), { words: firstWord.value, fill: '#FFD84D' }] })
 }
 function removeEmphasis(n: number) {
-  setStyle({ emphasis: style.value.emphasis.filter((_, i) => i !== n) })
+  setStyle({ emphasis: emphasisNow().filter((_, i) => i !== n) })
 }
 
 function reset() {

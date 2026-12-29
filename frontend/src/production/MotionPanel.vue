@@ -61,7 +61,7 @@
       </div>
       <div v-for="(k, n) in keys" :key="n" class="flex items-center gap-1.5 rounded-md" :class="pickedHere.has(n) ? 'bg-selection/15 ring-1 ring-selection/60' : ''" :data-key="n" :data-picked="pickedHere.has(n) || undefined">
         <span class="w-14 flex-none rounded-md bg-field px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-content-secondary [&>span]:block">
-          <ScrubValue :model-value="k[0]" :min="-30" :max="30" :step="1 / 24" :format="formatKeyTime" label="When" @update:model-value="setKey(n, { t: $event })" />
+          <ScrubValue :model-value="k[0]" :min="-30" :max="30" :step="1 / 24" :format="formatKeyTime" label="When" @update:model-value="setKey(n, { t: $event })" @commit="settleKey(n)" />
         </span>
         <span class="min-w-0 flex-1 rounded-md bg-field px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-content [&>span]:block">
           <ScrubValue :model-value="shownValue(k[1])" :min="meta.min" :max="meta.max" :step="meta.step" :format="meta.format" label="Value" @update:model-value="setKey(n, { v: storedValue($event) })" />
@@ -72,7 +72,7 @@
           aria-label="How it gets there"
           @change="setKey(n, { e: ($event.target as HTMLSelectElement).value })"
         ><option v-for="e in EASES" :key="e.id" :value="e.id">{{ e.label }}</option></select>
-        <IconButton size="sm" label="Take out this keyframe" @click="removeKey(n)"><TrashIcon class="h-icon-inline w-icon-inline" /></IconButton>
+        <IconButton size="sm" title="Take out this keyframe" aria-label="Take out this keyframe" @click="removeKey(n)"><TrashIcon class="h-icon-inline w-icon-inline" /></IconButton>
       </div>
       <InspectorRow v-if="prop === 'reveal'" label="Comes out by">
         <SegmentedControl :model-value="motion?.by || 'letters'" :options="BYS" aria-label="Comes out by" @update:model-value="setBy($event as string)" />
@@ -95,13 +95,13 @@ import Button from '../components/ui/Button.vue'
 import IconButton from '../components/ui/IconButton.vue'
 import ResetButton from './ResetButton.vue'
 import InspectorRow from './InspectorRow.vue'
-import type { Motion, Override, TextItem } from './types'
+import type { Motion, TextItem } from './types'
 import { beatTimes, isBed, itemChanges, formatSeconds, rowsOf } from './timeline'
 import { fetchBeats } from './api'
 import { setOverride, undoOverride } from './edits'
 import { useEditor } from './useProductionEditor'
-import { DEFAULTS, valueAt, type Key } from './motion'
-import { EASES, parseRef, refName, storable } from './dopeSheet'
+import type { Key } from './motion'
+import { EASES, REVEALS, addedKey, changedKey, listsForPreset, movedKeys, parseRef, refName, type KeyChange, type Preset } from './dopeSheet'
 
 const props = defineProps<{ item: TextItem }>()
 const editor = useEditor()
@@ -133,7 +133,8 @@ const PROPS = [
 type PropId = typeof PROPS[number]['id']
 
 // With the keys the draft gives it, as the dope sheet has them.
-const motion = computed<Motion | null>(() => editor.animated.value.find(i => i.id === props.item.id)?.motion || null)
+const live = computed(() => editor.animated.value.find(i => i.id === props.item.id) || null)
+const motion = computed<Motion | null>(() => live.value?.motion || null)
 const enter = computed(() => motion.value?.enter || null)
 const exit = computed(() => motion.value?.exit || null)
 const enterKind = computed(() => enter.value?.kind || 'none')
@@ -156,58 +157,66 @@ const shownValue = (v: number | string) => Number(v) * meta.value.scale
 const storedValue = (v: number) => Math.round((v / meta.value.scale) * 1e4) / 1e4
 const formatKeyTime = (v: number) => (v < 0 ? `end ${formatSeconds(-v)}` : formatSeconds(v))
 const round2 = (v: number) => Math.round(v * 100) / 100
+const fps = computed(() => editor.state.timeline?.fps || 24)
 const rel = computed(() => editor.state.t - props.item.start)
 const inside = computed(() => rel.value >= -1e-6 && rel.value <= props.item.duration + 1e-6)
 
 function ids() { return editor.selectedItems.value.filter(i => i.kind === 'text' || i.kind === 'graphic').map(i => i.id) }
 
-/** Write the hand's motion of every selected text: `change` over what was already changed by hand. */
+/** Write the hand's motion of every selected text: `change` over what is changed by hand by now. */
 function write(change: (was: Record<string, any>, it: TextItem) => Record<string, any>, group: string) {
   const all = ids()
   editor.edit(e => all.reduce((next, id) => {
-    const it = editor.selectedItems.value.find(i => i.id === id) as TextItem
-    // What is in the draft is newest: the video may not be back from the last change yet.
-    const draft = next.overrides[id]?.motion
-    const was = ((draft !== undefined ? draft : (it?.ov as Override | undefined)?.motion) || {}) as Record<string, any>
+    const it = editor.animated.value.find(i => i.id === id) as unknown as TextItem
+    const was = (editor.handNow(next, id, 'motion') || {}) as Record<string, any>
     return setOverride(next, id, 'motion', change(JSON.parse(JSON.stringify(was)), it) as any)
   }, e), { group: `${all.join()}:motion:${group}`, reveal: all.length > 1 ? null : props.item.id })
 }
 
 function setPreset(side: 'enter' | 'exit', kind: string, extra: Record<string, unknown> = {}) {
-  write(was => {
+  write((was, it) => {
     const same = (p: any) => (p?.kind === kind ? p : {})
-    was[side] = kind === 'none' ? null : { ...same(side === 'enter' ? enter.value : exit.value), ...same(was[side]), ...extra, kind }
+    const before = (was[side] !== undefined ? was[side] : it.motion?.[side]) as Preset | null | undefined
+    const after = kind === 'none' ? null : { ...same(it.motion?.[side]), ...same(was[side]), ...extra, kind } as Preset
+    // What was chosen last is what is seen: keys of the hand at that end make room for it.
+    const lists = listsForPreset(it, was.keys || {}, (it.motion?.own || {}) as Record<string, Key[]>, side, before, after, it.look_style?.tracking || 0)
+    if (Object.keys(lists).length) was.keys = { ...(was.keys || {}), ...lists }
+    if (after && REVEALS.includes(kind)) was.by = kind
+    was[side] = after
     return was
   }, side)
 }
 
-function setKeys(list: Key[]) {
-  write(was => {
-    was.keys = { ...(was.keys || {}), [prop.value]: list.map(k => [k[0], k[1], k[2]]) }
-    return was
-  }, `keys:${prop.value}`)
+/** Keys belong to the part in the panel alone, whatever else is selected; those picked stay picked. */
+function changeKeys(change: KeyChange, group: string) {
+  const mine = (r: { id: string; prop: string }) => r.id === props.item.id && r.prop === prop.value
+  const list = change.lists[props.item.id]?.[prop.value]
+  const picks = list && list.length === keys.value.length
+    ? editor.pickedKeys.value.map(ref => (mine(ref) ? { ref, key: list[ref.i] } : { ref }))
+    : change.picks
+  editor.editKeys({ lists: change.lists, picks: picks as KeyChange['picks'] }, { group: `${props.item.id}:motion:${group}`, reveal: props.item.id })
 }
 
 function setKey(n: number, change: { t?: number; v?: number; e?: string }) {
-  const list = keys.value.map(k => [...k] as Key)
-  const k = list[n]
-  if (change.t != null) k[0] = Math.round(change.t * 1e4) / 1e4
-  if (change.v != null) k[1] = change.v
-  if (change.e != null) k[2] = change.e
-  setKeys(list)
+  if (live.value) changeKeys(changedKey(live.value, prop.value, n, change), `keys:${prop.value}:${n}`)
+}
+
+/** A key let go of at the time of another takes its place. */
+function settleKey(n: number) {
+  if (!live.value) return
+  const change = movedKeys([live.value], [{ id: props.item.id, prop: prop.value, i: n }], 0, fps.value)
+  if (change.lists[props.item.id]?.[prop.value]?.length !== keys.value.length) changeKeys(change, `keys:${prop.value}:${n}`)
 }
 
 function removeKey(n: number) {
-  setKeys(keys.value.filter((_, i) => i !== n))
+  const mine = (r: { id: string; prop: string }) => r.id === props.item.id && r.prop === prop.value
+  const picks = editor.pickedKeys.value.filter(r => !mine(r) || r.i !== n).map(r => ({ ref: mine(r) && r.i > n ? { ...r, i: r.i - 1 } : r }))
+  editor.editKeys({ lists: { [props.item.id]: { [prop.value]: keys.value.filter((_, i) => i !== n) } }, picks: picks as KeyChange['picks'] }, { reveal: props.item.id })
 }
 
-/** A keyframe at the playhead, at the value the property has there now. */
+/** A keyframe at the playhead, at the value the property has there now; the one that is there already is picked. */
 function addKey() {
-  const t = Math.round(Math.max(0, Math.min(props.item.duration, rel.value)) * 1e4) / 1e4
-  const base = prop.value === 'tracking' ? (props.item.look_style?.tracking ?? 0) : DEFAULTS[prop.value] ?? 0
-  const now = valueAt(keys.value, t, props.item.duration, base)
-  const list = [...keys.value.map(k => [...k] as Key), [t, storable(prop.value, now), 'smooth'] as Key].sort((a, b) => a[0] - b[0])
-  setKeys(list)
+  if (live.value) editor.editKeys(addedKey(live.value, prop.value, rel.value, fps.value), { reveal: props.item.id })
 }
 
 // The music's beats: words that kick a little on each, while they are shown.
@@ -215,7 +224,7 @@ const hasMusic = computed(() => rowsOf(editor.state.timeline).audio.some(a => is
 const kicks = computed(() => ((motion.value?.keys?.scale || []) as Key[]).length >= 4 && ((motion.value?.keys?.scale || []) as Key[]).every(k => k[2] === 'snappy' || k[2] === 'smooth'))
 async function onTheBeats() {
   if (kicks.value) {
-    write(was => ({ ...was, keys: { ...(was.keys || {}), scale: [] } }), 'beats')
+    editor.editKeys({ lists: { [props.item.id]: { scale: [] } }, picks: [] })
     return
   }
   const doc = editor.state.timeline
@@ -229,7 +238,7 @@ async function onTheBeats() {
     const rel = Math.round((t - it.start) * 1e4) / 1e4
     keys.push([rel, 1.08, 'snappy'], [Math.round((rel + 0.25) * 1e4) / 1e4, 1, 'smooth'])
   }
-  if (keys.length) write(was => ({ ...was, keys: { ...(was.keys || {}), scale: keys.slice(0, 400) } }), 'beats')
+  if (keys.length) editor.editKeys({ lists: { [props.item.id]: { scale: keys.slice(0, 400) } }, picks: [] })
 }
 
 function setBy(by: string) {

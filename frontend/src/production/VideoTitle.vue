@@ -29,6 +29,7 @@ import { reportActionError } from '../composables/useToasts'
 import { renameVideo } from './api'
 
 const props = defineProps<{ assetId: number; title?: string | null }>()
+defineExpose({ /** As it is typed, before it is stored. */ name: () => (editing.value ? name.value.trim() : shown.value) })
 const editing = ref(false)
 const name = ref('')
 const shown = ref(props.title || '')

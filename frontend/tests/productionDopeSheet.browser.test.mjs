@@ -1,16 +1,16 @@
 // The dope sheet in the real video editor: keys dragged along time, picked in
 // a box and moved together, deleted, added at the playhead, eased, undone,
 // kept across a reload, and the picture at the moved time following the new
-// keys. The real backend lays out and draws the title; a fake server hands the
-// editor that timeline with the hand's keyframes written over it, as the
-// program does (a property's keys from the hand replace the program's). With
+// keys. The real program lays out every edit and the real engine draws it, in a
+// backend process that stays up for the whole file; only the routes are fakes. With
 // PRODUCTION_SHOTS_DIR set it keeps screenshots of the sheet.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { execFileSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { chromium, expect } from '@playwright/test'
@@ -28,28 +28,58 @@ def build(p):
     b = p.card("day", dur=3, color="#2E4A3A", transition=("dissolve", 0.4))
     p.text("name", "Maya Okafor", over=b, look="lower_third", enter={"kind": "slide", "from": "left"})
 `
+// Many parts at once, and a template's words.
+const MANY = `@production(width=640, height=360, fps=24, background="#101014")
+def build(p):
+    a = p.card("night", dur=4, color="#1B1430")
+    p.text("title", "Night market", over=a, style="title", size=90, enter="pop", exit="fade",
+           motion={"rotation": [(0, -8), (1.5, 0, "overshoot")]})
+    p.lower_third("who", "Maya Okafor", "Head of Design", over=a, enter={"kind": "slide", "from": "left"})
+    p.icon("star", "check", box=(0.7, 0.2, 0.15, 0.25), over=a, enter="pop")
+    p.arrow("arrow", (0.32, 0.5), (0.63, 0.32), over=a, enter="fade")
+    p.shape("square", "rounded", box=(0.13, 0.17, 0.12, 0.21), fill="#FF9977", over=a, enter="slide")
+    b = p.card("open", dur=3, color="#2E4A3A")
+    p.template("t", "title", over=b, title="Fresh every night", subtitle="Main Street")
+`
 const python = `
-import asyncio, json, os
+import asyncio, json, sys
 from productions.runner import run_program
-from productions import frames
+from productions import bundle, frames
 
 async def main():
-    tl = await run_program(program_source=os.environ['PROGRAM'], slots={}, edits=None)
-    frames.use_renderer(frames.Renderer(frames.Store(frames.cache_dir()), workers=2))
-    r = frames.renderer()
-    r.wait(list(dict.fromkeys(j.key for j in frames.plan_timeline(tl))), 120)
-    print(json.dumps({"timeline": tl, "frames": str(r.store.root)}))
+    r = frames.Renderer(frames.Store(frames.cache_dir()), workers=2)
+    frames.use_renderer(r)
+    for line in sys.stdin:
+        req = json.loads(line)
+        tl = await run_program(program_source=req['program'], slots={}, edits=bundle.merged_edits(None, req['edits']))
+        keys = list(dict.fromkeys(j.key for j in frames.plan_timeline(tl)))
+        r.wait(keys, 120)
+        print(json.dumps({"timeline": tl, "keys": keys, "frames": str(r.store.root)}), flush=True)
 
 asyncio.run(main())
 `
-let fixture
-try {
-  const [cmd, args] = process.platform === 'win32' ? ['uv', []] : ['nice', ['-n', '15', 'uv']]
-  fixture = JSON.parse(execFileSync(cmd, [...args, 'run', '--no-sync', 'python', '-c', python], {
-    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM }, encoding: 'utf8', timeout: 180_000,
-  }))
-} catch (error) { rmSync(scratch, { recursive: true, force: true }); throw error }
-test.after(() => rmSync(scratch, { recursive: true, force: true }))
+const [cmd, args] = process.platform === 'win32' ? ['uv', []] : ['nice', ['-n', '15', 'uv']]
+const server = spawn(cmd, [...args, 'run', '--no-sync', 'python', '-c', python], { cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch }, stdio: ['pipe', 'pipe', 'inherit'] })
+const answers = createInterface({ input: server.stdout })[Symbol.asyncIterator]()
+let turn = Promise.resolve()
+/** The program run with a draft over it, its frames drawn. */
+function run(source, edits) {
+  const asked = turn.then(async () => {
+    server.stdin.write(`${JSON.stringify({ program: source, edits })}\n`)
+    const { value, done } = await answers.next()
+    if (done) throw new Error('the backend process ended')
+    return JSON.parse(value)
+  })
+  turn = asked.catch(() => {})
+  return asked
+}
+test.after(async () => {
+  const gone = new Promise(resolve => server.once('exit', resolve))
+  server.stdin.end()
+  await gone
+  rmSync(scratch, { recursive: true, force: true })
+})
+const fixture = await run(PROGRAM, null)
 
 const base = config({})
 const built = await build({ ...base, configFile: false, logLevel: 'error',
@@ -60,24 +90,13 @@ const built = await build({ ...base, configFile: false, logLevel: 'error',
 const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
 
 const program = fixture.timeline
-const allKeys = program.tracks.find(t => t.id === 'text').items.flatMap(it => [...(it.frames.low || []), ...it.frames.full])
+const allKeys = [...fixture.keys]
 const framePath = key => join(fixture.frames, key.slice(0, 2), `${key}.png`)
 
-/** The program's timeline with the hand's edits over it, as the server builds it: a property's hand keys replace its keys. */
-function timelineFor(edits) {
-  const doc = JSON.parse(JSON.stringify(program))
-  for (const it of doc.tracks.flatMap(t => t.items)) {
-    const ov = edits?.overrides?.[it.id]
-    if (!ov) continue
-    it.ov = ov
-    const keys = ov.motion?.keys || {}
-    if (Object.keys(keys).length) it.motion = it.motion || { keys: {} }
-    for (const [prop, list] of Object.entries(keys)) {
-      if (list.length) it.motion.keys[prop] = list
-      else delete it.motion.keys[prop]
-    }
-  }
-  return doc
+async function timelineFor(source, edits) {
+  const { timeline, keys } = await run(source, edits)
+  for (const key of keys) if (!allKeys.includes(key)) allKeys.push(key)
+  return timeline
 }
 
 // The player's easing (frontend/src/production/motion.ts), for the opacity the picture should have.
@@ -110,7 +129,7 @@ async function open(page, width, height) {
   await expect(page.locator('[data-item="title"]')).toBeVisible()
 }
 
-async function boot(t, { width = 1180, height = 760, touch = false, edits = null } = {}) {
+async function boot(t, { width = 1180, height = 760, touch = false, edits = null, source = PROGRAM } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const context = await browser.newContext({ viewport: { width: width + 40, height: height + 40 }, colorScheme: 'dark', hasTouch: touch })
@@ -131,7 +150,7 @@ async function boot(t, { width = 1180, height = 760, touch = false, edits = null
       const edits = request.postDataJSON().edits
       calls.timeline.push(edits)
       if (calls.delay) await new Promise(resolve => setTimeout(resolve, calls.delay))
-      return route.fulfill({ json: { ok: true, timeline: timelineFor(edits) } })
+      return route.fulfill({ json: { ok: true, timeline: await timelineFor(source, edits) } })
     }
     if (path === '/api/productions/frames/status') {
       const body = request.postDataJSON()
@@ -144,7 +163,7 @@ async function boot(t, { width = 1180, height = 760, touch = false, edits = null
       if (method === 'PUT') { saved.edits = request.postDataJSON().edits; calls.puts.push(saved.edits) }
       return route.fulfill({ json: method === 'GET' ? { edits: saved.edits || { overrides: {}, takes: {}, params: {} } } : {} })
     }
-    if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source: PROGRAM } })
+    if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source } })
     if (/^\/api\/productions\/media\/\d+\/frames$/.test(path)) return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>' })
     if (path.endsWith('/markers')) return route.fulfill({ json: [] })
     return route.fulfill({ json: {} })
@@ -275,7 +294,7 @@ test('keys on the dope sheet: drag, box, delete, add, ease, undo, reload, and th
   const r0 = await centerOf(page, KEY('rotation', 0))
   await page.mouse.dblclick(r0.x + pps * 0.75, rot.y + rot.height / 2)
   await expect.poll(() => lastKeys(calls, 'rotation')?.length).toBe(3)
-  const added = lastKeys(calls, 'rotation')[2]
+  const added = lastKeys(calls, 'rotation')[1]
   // On a frame, at the value the turn has there (on its way in, overshooting).
   assert.ok(Math.abs(added[0] * 24 - Math.round(added[0] * 24)) < 1e-3 && Math.abs(added[0] - 0.75) < 1.5 / 24, JSON.stringify(added))
   assert.ok(Math.abs(added[1] - valueAt(title.motion.keys.rotation, added[0], title.duration)) < 1e-3, JSON.stringify(added))
@@ -388,20 +407,20 @@ test('held Delete, long-press, picks that follow their keys, and the panel on th
   await expect.poll(() => JSON.stringify(lastKeys(calls, 'scale')?.[1])).toBe(JSON.stringify([1, 1, 'snappy']))
   calls.delay = 0
 
-  // A key added in the Motion panel sorts its list; the picked key is still the one Delete takes.
+  // A key taken out in the Motion panel moves the ones after it up its list; the picked key is still the one Delete takes.
   await page.locator(KEY('opacity', 2)).click()
   if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
   const motion = page.getByTestId('production-motion')
   await expect(motion.locator('[data-prop="opacity"]')).toHaveAttribute('aria-pressed', 'true')
-  const picked = lastKeys(calls, 'opacity')?.[2] ?? title0().motion.keys.opacity[2]
-  await goToFrame(page, 4)
-  await motion.getByTestId('production-add-key').click()
-  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(4)
+  const [first, second] = lastKeys(calls, 'opacity')
+  await motion.locator('[data-key="0"]').getByRole('button', { name: 'Take out this keyframe' }).click()
+  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(2)
+  assert.ok(!lastKeys(calls, 'opacity').some(k => JSON.stringify(k) === JSON.stringify(first)))
+  await expect(motion.locator('[data-key="1"]')).toHaveAttribute('data-picked', 'true')
   await page.mouse.move(10, 10)
   await sheet.hover()
   await page.keyboard.press('Delete')
-  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(3)
-  assert.ok(!lastKeys(calls, 'opacity').some(k => JSON.stringify(k) === JSON.stringify(picked)), JSON.stringify(lastKeys(calls, 'opacity')))
+  await expect.poll(() => lastKeys(calls, 'opacity')).toEqual([second])
 
   // The panel opens on the picked key's property.
   await page.locator(KEY('rotation', 1)).click()
@@ -593,4 +612,233 @@ test('a box takes only the rows in view', { timeout: 120000 }, async t => {
   for (const p of unseen) assert.equal(lastKeys(calls, p).length, 2)
 })
 
-const title0 = () => program.tracks.find(tr => tr.id === 'text').items.find(i => i.id === 'title')
+const itemOf = (doc, id) => doc.tracks.flatMap(t => t.items).find(i => i.id === id)
+/** What the program makes of the last draft the editor sent: how an item moves. */
+const motionOf = async (calls, id, source = PROGRAM) => itemOf((await run(source, calls.timeline.at(-1))).timeline, id).motion
+const HAND = (motion, id = 'title') => ({ overrides: { [id]: { motion } }, takes: {}, params: {} })
+async function openMotion(page) {
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  await settled(page, '[data-key^="title|"] >> nth=0')
+  return page.getByTestId('production-motion')
+}
+/** Type a number into a value of the Motion panel. */
+async function typeValue(page, row, label, text) {
+  await row.getByTitle('Drag to adjust · click to edit').nth(label === 'When' ? 0 : 1).click()
+  await page.keyboard.press('Control+a')
+  await page.keyboard.type(text)
+  await page.keyboard.press('Enter')
+}
+
+test('a key changed in the panel changes only its item, and stays picked', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t, { source: MANY })
+  await openSheet(page)
+  const sheet = page.getByTestId('production-dope-sheet')
+  await page.locator('[data-item="who"]').click({ modifiers: ['Control'] })
+  const motion = await openMotion(page)
+  await sheet.locator(KEY('opacity', 1, 'who')).click()
+  const row = motion.locator('[data-picked="true"]')
+  await typeValue(page, row, 'Value', '91')
+  await expect.poll(() => lastKeys(calls, 'opacity', 'who')?.[1][1]).toBe(0.91)
+  await expect(row).toHaveCount(1)
+  await expect(sheet.locator(KEY('opacity', 1, 'who'))).toHaveAttribute('aria-pressed', 'true')
+  // Its time and its ease, then a key more and one less: all the while the other item is as it was.
+  await row.locator('select').selectOption('snappy')
+  await expect.poll(() => lastKeys(calls, 'opacity', 'who')?.[1][2]).toBe('snappy')
+  await expect(row).toHaveCount(1)
+  await typeValue(page, row, 'When', '0.75')
+  await expect.poll(() => lastKeys(calls, 'opacity', 'who')?.[1][0]).toBe(0.75)
+  await expect(row).toHaveCount(1)
+  await goToFrame(page, 48)
+  await motion.getByTestId('production-add-key').click()
+  await expect.poll(() => lastKeys(calls, 'opacity', 'who')?.length).toBe(3)
+  await motion.locator('[data-key="2"]').getByRole('button', { name: 'Take out this keyframe' }).click()
+  await expect.poll(() => lastKeys(calls, 'opacity', 'who')?.length).toBe(2)
+  assert.equal(calls.timeline.at(-1).overrides.title, undefined)
+  // A way in is for all that are selected.
+  await motion.locator('[data-enter="blur"]').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.motion?.enter?.kind).toBe('blur')
+  assert.equal(calls.timeline.at(-1).overrides.who.motion.enter.kind, 'blur')
+})
+
+test('of close keys the nearest is taken hold of, by a finger too', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t, { width: 400, touch: true, edits: HAND({ keys: { opacity: [[0, 0, 'linear'], [0.25, 1, 'out'], [0.5, 0.4, 'smooth']] } }) })
+  await openSheet(page)
+  const at = [await centerOf(page, KEY('opacity', 0)), await centerOf(page, KEY('opacity', 1)), await centerOf(page, KEY('opacity', 2))]
+  t.diagnostic(`${(at[1].x - at[0].x).toFixed(1)} px apart`)
+  assert.ok(at[1].x - at[0].x < 14)
+  for (const i of [0, 1, 2, 1, 0]) {
+    await page.touchscreen.tap(at[i].x, at[i].y)
+    assert.deepEqual(await pickedNames(page), [`title|opacity|${i}`])
+  }
+  await finger(page, at[0], [{ dx: 40 }])
+  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBeLessThan(4)
+  // The first moved; the second is where it was.
+  assert.ok(lastKeys(calls, 'opacity').some(k => k[0] === 0.25 && k[1] === 1), JSON.stringify(lastKeys(calls, 'opacity')))
+  assert.ok(!lastKeys(calls, 'opacity').some(k => k[0] === 0), JSON.stringify(lastKeys(calls, 'opacity')))
+})
+
+test('a finger held on a key opens its menu, and lifting it chooses nothing, on a phone and unfolded', { timeout: 120000 }, async t => {
+  for (const size of [{ width: 400, height: 850 }, { width: 750, height: 750 }]) {
+    const { page, calls } = await boot(t, { ...size, touch: true, source: MANY })
+    await openSheet(page)
+    if (SHOTS && size.width === 750) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'dope-sheet-foldable.png') })
+    for (const id of ['title', 'who']) {
+      await page.locator(`[data-item="${id}"]`).click()
+      const prop = id === 'who' ? 'x' : 'scale'
+      await settled(page, KEY(prop, 1, id))
+      const before = calls.timeline.length
+      await finger(page, await centerOf(page, KEY(prop, 1, id)), [], { holdMs: 730 })
+      await page.waitForTimeout(250)
+      await expect(page.locator('[data-escape-layer]').getByText('Winds up', { exact: true })).toBeVisible()
+      assert.equal(calls.timeline.length, before, `${size.width}: nothing was changed`)
+      await page.keyboard.press('Escape')
+    }
+  }
+})
+
+test('keys past a trimmed end come back in as far apart as they were', { timeout: 120000 }, async t => {
+  const keys = { opacity: [[0, 0, 'linear'], [1.5, 0.93, 'smooth'], [2, 0.87, 'smooth']] }
+  const { page, calls } = await boot(t, { edits: { overrides: { title: { out_delta: -2.7917, motion: { exit: null, keys } } }, takes: {}, params: {} } })
+  await openSheet(page)
+  const sheet = page.getByTestId('production-dope-sheet')
+  const pps = await page.evaluate(() => (document.querySelector('[data-key="title|scale|1"]').getBoundingClientRect().x - document.querySelector('[data-key="title|scale|0"]').getBoundingClientRect().x) / 0.5)
+  const end = sheet.locator('[data-sheet-row="title"] [data-past]')
+  await expect(end).toHaveCount(1)
+  const b = await end.boundingBox()
+  const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+  // While dragged, the first is under the pointer; let go of, that is where it is.
+  await page.mouse.move(at.x, at.y)
+  await page.mouse.down()
+  await page.mouse.move(at.x - pps * 0.2, at.y, { steps: 5 })
+  await page.mouse.move(at.x - pps * 0.45, at.y, { steps: 5 })
+  const shown = Number(await sheet.locator(KEY('opacity', 1)).getAttribute('data-at'))
+  await page.mouse.up()
+  await expect.poll(() => lastKeys(calls, 'opacity')?.[1][0] < 1).toBe(true)
+  const [, one, two] = lastKeys(calls, 'opacity')
+  assert.ok(Math.abs(one[0] - shown) < 1e-3, JSON.stringify({ one, shown }))
+  assert.ok(Math.abs(two[0] - one[0] - 0.5) < 1e-3, JSON.stringify({ one, two }))
+  assert.deepEqual([one[1], two[1]], [0.93, 0.87])
+})
+
+test('a duplicate moves the way the words it was made from do', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t)
+  await openSheet(page)
+  const pps = await page.evaluate(() => (document.querySelector('[data-key="title|scale|1"]').getBoundingClientRect().x - document.querySelector('[data-key="title|scale|0"]').getBoundingClientRect().x) / 0.5)
+  await drag(page, await centerOf(page, KEY('scale', 1)), pps * 0.5)
+  await page.getByRole('button', { name: 'Duplicate' }).click()
+  await expect.poll(() => Object.keys(calls.timeline.at(-1)?.added || {}).length).toBe(1)
+  const id = Object.keys(calls.timeline.at(-1).added)[0]
+  const [mine, copy] = [await motionOf(calls, 'title'), await motionOf(calls, id)]
+  assert.equal(mine.keys.scale[1][0], 1)
+  assert.deepEqual(copy.keys, mine.keys)
+  assert.deepEqual([copy.enter, copy.exit], [mine.enter, mine.exit])
+  // It is a copy: what is changed on it is changed on it alone.
+  await expect(page.locator(`[data-key^="${id}|scale|"]`)).toHaveCount(2)
+  await page.locator(KEY('scale', 0, id)).click()
+  await page.keyboard.press('Delete')
+  await expect.poll(() => lastKeys(calls, 'scale', id)?.length).toBe(1)
+  assert.equal(lastKeys(calls, 'scale').length, 2)
+})
+
+test('one key at one time: at the very end, and added where there is one', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t)
+  await openSheet(page)
+  const motion = await openMotion(page)
+  // The first key dropped on the way out's last, 0.0001 s before the end: it takes its place.
+  const [from, to] = [await centerOf(page, KEY('opacity', 0)), await centerOf(page, KEY('opacity', 3))]
+  await drag(page, from, to.x - from.x + 30)
+  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(3)
+  assert.equal(lastKeys(calls, 'opacity').filter(k => k[0] < -0.4 ? false : k[0] < 0 || k[0] > 3.7).length, 1, JSON.stringify(lastKeys(calls, 'opacity')))
+  await page.keyboard.press('Control+z')
+  // Added in the panel where there is a key: that one is picked.
+  await page.locator(KEY('scale', 1)).click()
+  await motion.locator('[data-prop="scale"]').click()
+  await page.locator('[data-sheet-row="title:rotation"]').click({ position: { x: 300, y: 4 } })
+  await goToFrame(page, 12)
+  assert.deepEqual(await pickedNames(page), [])
+  const before = calls.timeline.length
+  await motion.getByTestId('production-add-key').click()
+  await expect.poll(() => pickedNames(page)).toEqual(['title|scale|1'])
+  await page.waitForTimeout(200)
+  assert.equal(calls.timeline.length, before)
+  await expect(motion.locator('[data-key]')).toHaveCount(2)
+})
+
+test('Escape stops a drag and puts the keys back', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t)
+  await openSheet(page)
+  const before = calls.timeline.length
+  const key = page.locator(KEY('scale', 1))
+  const at = await key.getAttribute('data-at')
+  const from = await centerOf(page, KEY('scale', 1))
+  await page.mouse.move(from.x, from.y)
+  await page.mouse.down()
+  await page.mouse.move(from.x + 90, from.y, { steps: 6 })
+  assert.notEqual(await key.getAttribute('data-at'), at)
+  await page.keyboard.press('Escape')
+  await expect(key).toHaveAttribute('data-at', at)
+  await page.mouse.move(from.x + 140, from.y, { steps: 3 })
+  await page.mouse.up()
+  await page.waitForTimeout(300)
+  await expect(key).toHaveAttribute('data-at', at)
+  assert.equal(calls.timeline.length, before)
+  // The key is still picked; Escape with nothing under way lets go of it.
+  assert.deepEqual(await pickedNames(page), ['title|scale|1'])
+  await page.keyboard.press('Escape')
+  assert.deepEqual(await pickedNames(page), [])
+})
+
+test('a way in or out chosen after a key was moved is what is seen', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t)
+  await openSheet(page)
+  const motion = await openMotion(page)
+  const pps = await page.evaluate(() => (document.querySelector('[data-key="title|scale|1"]').getBoundingClientRect().x - document.querySelector('[data-key="title|scale|0"]').getBoundingClientRect().x) / 0.5)
+  await drag(page, await centerOf(page, KEY('scale', 1)), pps * 0.5)
+  await expect.poll(() => lastKeys(calls, 'scale')?.[1][0]).toBe(1)
+  // A key of the person's own, in the middle.
+  await goToFrame(page, 48)
+  await page.locator('[data-add-key="title:scale"]').click()
+  await expect.poll(() => lastKeys(calls, 'scale')?.length).toBe(3)
+  await typeValue(page, (motion.locator('[data-picked="true"]')), 'Value', '130')
+  await expect.poll(() => lastKeys(calls, 'scale')?.[2][1]).toBe(1.3)
+  // None: nothing grows in, and the person's key stays.
+  await motion.locator('[data-enter="none"]').click()
+  await expect.poll(async () => (await motionOf(calls, 'title')).enter ?? null).toBe(null)
+  assert.deepEqual((await motionOf(calls, 'title')).keys.scale, [[2, 1.3, 'smooth']])
+  // One step back brings the way in and its moved key again.
+  await page.getByTestId('production-undo').click()
+  await expect.poll(async () => (await motionOf(calls, 'title')).enter?.kind).toBe('pop')
+  assert.equal((await motionOf(calls, 'title')).keys.scale[1][0], 1)
+  // The way out, moved and then None: at its last frame the title is all there.
+  await drag(page, await centerOf(page, KEY('opacity', 2)), -pps * 0.4)
+  await expect.poll(() => lastKeys(calls, 'opacity')?.[2][0] < -0.8).toBe(true)
+  await motion.locator('[data-exit="none"]').click()
+  await expect.poll(async () => (await motionOf(calls, 'title')).exit ?? null).toBe(null)
+  const last = (await motionOf(calls, 'title')).keys.opacity
+  assert.deepEqual(last, [[0, 0, 'linear'], [0.5, 1, 'out']])
+  // Another way out writes its own keys there.
+  await motion.locator('[data-exit="pop"]').click()
+  await expect.poll(async () => (await motionOf(calls, 'title')).keys.opacity.length).toBe(4)
+})
+
+test('every selected part is on the sheet, by its words where it has any', { timeout: 120000 }, async t => {
+  const { page } = await boot(t, { source: MANY, height: 900 })
+  await openSheet(page)
+  const all = ['title', 'who', 'star', 'arrow', 'square']
+  for (const id of all.slice(1)) await page.locator(`[data-item="${id}"]`).click({ modifiers: ['Control'] })
+  const names = page.getByTestId('production-dope-labels')
+  await expect(page.locator('[data-sheet-row]:not([data-sheet-row*=":"])')).toHaveCount(5)
+  await expect(names.locator('[data-sheet-label="who"]')).toContainText('Maya Okafor')
+  const last = page.locator('[data-sheet-row="square:opacity"]')
+  await last.scrollIntoViewIfNeeded()
+  await expect(last).toBeVisible()
+  if (SHOTS) {
+    await page.getByTestId('production-dope-sheet').evaluate(el => { el.scrollTop = 0 })
+    await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'dope-sheet-many.png') })
+  }
+  // A template's parts are all called the same: their words tell them apart.
+  await page.locator('[data-item="t-title"]').click()
+  await expect(names.locator('[data-sheet-label="t-title"]')).toContainText('Fresh every night')
+  await page.locator('[data-item="t-subtitle"]').click()
+  await expect(names.locator('[data-sheet-label="t-subtitle"]')).toContainText('Main Street')
+})
