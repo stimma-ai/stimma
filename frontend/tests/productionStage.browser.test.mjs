@@ -303,7 +303,7 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
     if (kept) {
       if (method === 'PUT') { calls.draftPuts.push(request.postDataJSON().edits); stored = request.postDataJSON().edits }
       if (method === 'DELETE') { calls.draftDeletes++; stored = null }
-      return route.fulfill({ json: method === 'GET' ? { edits: stored || { overrides: {}, takes: {}, params: {} } } : {} })
+      return route.fulfill({ json: method === 'GET' ? { edits: stored || { overrides: {}, takes: {}, params: {} } } : { token: method === 'PUT' ? `writing ${calls.draftPuts.length}` : null } })
     }
     const rev = path.match(/^\/api\/productions\/media\/(\d+)\/revision$/)
     if (rev) {
@@ -1806,4 +1806,90 @@ test('a stored draft that could not be read is not written over', { timeout: 600
   await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
   await expect(page.locator('[data-item="lantern"]')).toHaveCount(0)
   await expect(page.getByTestId('production-stage').getByRole('alert')).toHaveCount(0)
+})
+
+test('somebody else\'s version that comes while one is being saved has an editor of its own', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls, versions } = await boot(t)
+  versions[150] = { overrides: { stalls: { hidden: true } }, takes: {}, params: {} }
+  await page.evaluate(() => { window.stage.showAfter.value = 30_000 })
+  let rendered
+  calls.rendering = new Promise(resolve => { rendered = resolve })
+  await page.locator('[data-item="title"]').click()
+  await typeWords(page, 'Mine')
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => calls.revisions.length).toBe(1)
+  // Nobody knew of it: it might be the one being saved, until the answer says it is not.
+  await page.evaluate(() => window.stage.show(9, 150))
+  await expect(page.locator('[data-item="stalls"]')).toBeVisible()
+  rendered()
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await page.locator('[data-item="title"]').click()
+  await expect(page.getByTestId('production-words').first()).toHaveValue('Night market')
+  await typeWords(page, 'Theirs')
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => calls.saves).toEqual([100, 150])
+})
+
+test('a download goes on over its own version when another is opened, and takes nobody\'s draft', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls, versions } = await boot(t)
+  const files = filesAsked(page)
+  versions[150] = { overrides: {}, takes: {}, params: {} }
+  await page.evaluate(() => window.stage.know(2, 150))
+  let rendered
+  calls.rendering = new Promise(resolve => { rendered = resolve })
+  await page.locator('[data-item="title"]').click()
+  await typeWords(page, 'First')
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => calls.revisions.length).toBe(1)
+  await typeWords(page, 'Second')
+  await page.getByRole('button', { name: 'Download', exact: true }).click()
+  await page.evaluate(() => window.stage.pick(150))
+  await expect(page.getByTestId('production-edit')).toHaveText('Saving…')
+  rendered()
+  await expect.poll(() => files.at(-1)).toBe(102)
+  assert.deepEqual([calls.saves, titleIn(versions, 102)], [[100, 101], 'Second'])
+  assert.match(calls.revisions[0].draft, /^writing/)
+  assert.equal(calls.revisions[1].draft, null)
+})
+
+test('what cannot be asked for as it is now is not copied as it was', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { panel: false })
+  const failed = () => page.evaluate(() => window.stage.toasts().filter(m => m.startsWith("Couldn't copy")).length)
+  await page.locator('[data-item="music"]').click()
+  calls.offline = true
+  await dragBy(page, page.locator('[data-edge-of="music"][data-edge="end"]'), -50)
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+d')
+  await expect.poll(failed).toBe(1)
+  // Later as well, as long as the picture is from before.
+  await expect(page.getByTestId('production-stage').getByRole('alert')).toBeVisible()
+  await expect.poll(failed, { timeout: 10000 }).toBe(0)
+  await page.keyboard.press('Control+c')
+  await expect.poll(failed).toBe(1)
+  await page.keyboard.press('Control+v')
+  calls.offline = false
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(page.getByTestId('production-stage').getByRole('alert')).toHaveCount(0)
+  await page.keyboard.press('Control+v')
+  await page.waitForTimeout(400)
+  assert.ok(calls.timeline.every(e => !Object.keys(e.added || {}).length))
+  // Then it is.
+  await page.keyboard.press('Control+d')
+  await expect.poll(() => Object.keys(lastEdits(calls).added || {}).length).toBe(1)
+})
+
+test('an answer for an editor that is gone changes nothing', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t)
+  let answer
+  const asked = new Promise(resolve => { answer = resolve })
+  await page.route('**/loudness*', async route => { await asked; return route.fulfill({ json: { levels: { 11: -10, 12: -10, 13: -10, 14: -10 } } }) })
+  await openTab(page, 'video')
+  await page.getByTestId('production-even-sound').click()
+  await page.evaluate(() => window.stage.remount())
+  await expect(page.locator('[data-item="arrive"]')).toBeVisible()
+  const n = calls.timeline.length
+  answer()
+  await page.waitForTimeout(900)
+  assert.ok(calls.timeline.slice(n).every(e => !Object.keys(e.overrides || {}).length))
+  assert.equal(calls.draftPuts.length, 0)
 })

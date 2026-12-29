@@ -339,3 +339,21 @@ test('a name undone is not in a copy made at once', { timeout: 90000 }, async t 
   await expect.poll(async () => (await added()).length).toBe(2)
   assert.deepEqual((await added()).map(a => a.settings.name), ['Tina', 'Tina'])
 })
+
+test('looking at another version takes nothing off what is changed on this one', { timeout: 90000 }, async t => {
+  const video = await newVideo()
+  const { page, versions, reload } = await open(t, video)
+  // Changed on the first version to just what the second has: over the second it is no change.
+  await pick(page, versions[0][1])
+  await expect(field(page)).toHaveValue('Night market')
+  await type(page, 'Second')
+  await expect.poll(() => titleStored(video.asset)).toEqual({ text: 'Second' })
+  await pick(page, versions[1][1])
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+  await expect(field(page)).toHaveValue('Second')
+  await pick(page, versions[0][1])
+  await expect(page.getByTestId('production-save')).toBeVisible()
+  await expect(field(page)).toHaveValue('Second')
+  await reload()
+  assert.deepEqual(await titleStored(video.asset), { text: 'Second' })
+})

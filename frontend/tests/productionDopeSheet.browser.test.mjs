@@ -1209,6 +1209,17 @@ test('until a copy is there nothing meant for it goes into the original, and pic
   await expect(page.locator('[data-item="star"]')).toHaveAttribute('aria-pressed', 'true')
   await expect(page.locator(`[data-item="${other}"]`)).toHaveAttribute('aria-pressed', 'false')
   assert.equal(await page.getByTestId('production-time').innerText(), time)
+  // All of them picked meanwhile stay picked too.
+  await page.getByRole('button', { name: 'Duplicate' }).click()
+  await page.waitForTimeout(100)
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+a')
+  const picked = () => page.locator('[data-item][aria-pressed="true"]').count()
+  assert.ok(await picked() > 4)
+  await expect.poll(() => added().length).toBe(3)
+  await page.waitForTimeout(900)
+  assert.ok(await picked() > 4)
+  await page.locator('[data-item="star"]').click()
   // And what is picked can be changed at once.
   await expect(page.getByTestId('production-element')).toBeVisible()
   assert.equal(await page.locator('[data-testid="production-panel"] [inert]').count(), 0)
