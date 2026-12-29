@@ -378,6 +378,28 @@ async def test_a_second_scrub_sends_the_first_ones_frame_back_to_its_batch(tmp_p
     assert at[1.0] not in r._prio and at[1.0] in r._claimed  # back with its batch, which still draws it
 
 
+async def test_a_scrubbed_frame_stays_first_while_the_playhead_stays_on_it(tmp_path):
+    """Every thread busy when the scrub comes: the editor's next polls at the same frame keep it first."""
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    r._start = lambda: None
+    src = (f'a = p.card("a", dur=2)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
+    tl = await run(src)
+    jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    token = r.register(jobs)
+    r.focus(token, 0.0)
+    with r._lock:
+        job = r._next()
+        r._running.add(job.key)
+        r._companions(job, False)  # the one thread is busy with a batch of them all
+    at = {round(j.spans[0][0], 3): j.key for j in jobs}
+    r.focus(token, 1.0, exact=True)
+    r.focus(token, 1.0)  # the polls that follow, the playhead still there
+    r.focus(token, 1.04)
+    with r._lock:
+        assert r._next().key == at[1.0]
+
+
 def test_a_frame_one_attempt_drew_is_not_reported_failed(tmp_path):
     r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
     job = frames.Job("0" * 32, {"kind": "text"}, {"rect": {}}, 1.0, False, [(0.0, 1.0)])
@@ -390,6 +412,11 @@ def test_a_frame_one_attempt_drew_is_not_reported_failed(tmp_path):
     assert job.key not in r._failed
     r._published(job, "TimeoutError: too slow", 0.0)  # or the batch fails after it was drawn
     assert job.key not in r._failed
+    # Failed, then drawn by another attempt whose word is not in yet: status says ready, not failed.
+    token = r.register([job])
+    r._failed[job.key] = "TimeoutError: too slow"
+    st = r.status(token)
+    assert st["ready"] == [job.key] and st["failed"] == []
 
 
 async def test_captions_go_with_their_voice_when_shots_move():

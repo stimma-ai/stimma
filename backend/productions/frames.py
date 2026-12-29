@@ -431,8 +431,10 @@ class Renderer:
                 continue
             if k in self._running and not (k in self._claimed and exact is not None
                                            and any(a <= exact < b for a, b in job.spans)):
-                # A frame an earlier scrub took from its batch, not drawn yet: back to the batch it was in.
-                if k in self._claimed:
+                # A frame an earlier scrub took from its batch, not drawn yet, goes back to the batch it was in
+                # once the scrub goes to another frame; while the playhead stays on it, it stays first.
+                here = exact if exact is not None else t
+                if k in self._claimed and not any(a <= here < b for a, b in job.spans):
                     self._prio.pop(k, None)
                 continue
             pr = self._priority(job, t, exact)
@@ -459,6 +461,8 @@ class Renderer:
             for k in plan.keys:
                 if k not in plan.done_set and k not in self._running and self.store.has(k) and k not in self._prio:
                     self._mark_done(plan, k)
+                if k in self._failed and self.store.has(k):
+                    del self._failed[k]  # another attempt drew it
             since = max(0, int(since))
             return {"ready": plan.done[since:], "next": len(plan.done), "total": len(plan.keys),
                     "failed": [k for k in plan.keys if k in self._failed]}
