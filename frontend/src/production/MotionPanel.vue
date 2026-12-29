@@ -78,6 +78,7 @@
         <SegmentedControl :model-value="motion?.by || 'letters'" :options="BYS" aria-label="Comes out by" @update:model-value="setBy($event as string)" />
       </InspectorRow>
       <Button variant="secondary" size="sm" class="w-full" data-testid="production-add-key" :disabled="!inside" @click="addKey">Add a keyframe here</Button>
+      <Button v-if="hasMusic" variant="secondary" size="sm" class="w-full" data-testid="production-beats" @click="onTheBeats">{{ kicks ? 'Stop kicking on the beats' : 'Kick on the beats' }}</Button>
     </div>
   </div>
 </template>
@@ -95,7 +96,8 @@ import IconButton from '../components/ui/IconButton.vue'
 import ResetButton from './ResetButton.vue'
 import InspectorRow from './InspectorRow.vue'
 import type { Motion, Override, TextItem } from './types'
-import { itemChanges, formatSeconds } from './timeline'
+import { beatTimes, isBed, itemChanges, formatSeconds, rowsOf } from './timeline'
+import { fetchBeats } from './api'
 import { setOverride, undoOverride } from './edits'
 import { useEditor } from './useProductionEditor'
 import { DEFAULTS, valueAt, type Key } from './motion'
@@ -198,6 +200,28 @@ function addKey() {
   const now = valueAt(keys.value, t, props.item.duration, base)
   const list = [...keys.value.map(k => [...k] as Key), [t, Math.round(now * 1e4) / 1e4, 'smooth'] as Key].sort((a, b) => a[0] - b[0])
   setKeys(list)
+}
+
+// The music's beats: words that kick a little on each, while they are shown.
+const hasMusic = computed(() => rowsOf(editor.state.timeline).audio.some(a => isBed(a)))
+const kicks = computed(() => ((motion.value?.keys?.scale || []) as Key[]).length >= 4 && ((motion.value?.keys?.scale || []) as Key[]).every(k => k[2] === 'snappy' || k[2] === 'smooth'))
+async function onTheBeats() {
+  if (kicks.value) {
+    write(was => ({ ...was, keys: { ...(was.keys || {}), scale: [] } }), 'beats')
+    return
+  }
+  const doc = editor.state.timeline
+  const music = rowsOf(doc).audio.filter(a => isBed(a))
+  const got: Record<number, number[]> = {}
+  await Promise.all(music.map(async a => { try { got[a.media_id] = await fetchBeats(a.media_id) } catch { /* no beat to kick on */ } }))
+  const it = props.item
+  const times = beatTimes(doc, got).filter(t => t >= it.start && t < it.start + it.duration)
+  const keys: Key[] = []
+  for (const t of times) {
+    const rel = Math.round((t - it.start) * 1e4) / 1e4
+    keys.push([rel, 1.08, 'snappy'], [Math.round((rel + 0.25) * 1e4) / 1e4, 1, 'smooth'])
+  }
+  if (keys.length) write(was => ({ ...was, keys: { ...(was.keys || {}), scale: keys.slice(0, 400) } }), 'beats')
 }
 
 function setBy(by: string) {

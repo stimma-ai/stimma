@@ -153,3 +153,31 @@ p.arrow("ar", (0.5, 0.8), (0.9, 0.3), color="#00FF00", over=a)
     # The arrow drew itself on: shorter early than late.
     early = len(set(it["ar"]["frames"]["full"]))
     assert early > 5
+
+
+DRAWING = '''import doodla as dd
+@dd.program(size=(200, 100))
+def bar(p, color: str = "#FF0000", t: float = 0.0):
+    p.no_stroke()
+    p.fill(color)
+    p.rect(0, 0, 200 * min(1.0, 0.25 + t), 100)
+'''
+
+
+@ffmpeg
+async def test_a_drawing_of_ones_own_is_drawn_at_its_rate(store, tmp_path):
+    src = (f'a = p.card("a", dur=1)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), props={{"color": "#00FF00"}}, moving=True, rate=4, over=a)')
+    tl = await run(src)
+    d = items(tl)["d"]
+    assert d["element"]["props"] == {"color": "#00FF00"} and d["element"]["rate"] == 4
+    frames.plan_timeline(tl)
+    fr = d["frames"]
+    assert len(fr["full"]) == 4 and fr["at"] == [0.0, 0.25, 0.5, 0.75]
+    store.wait(fr["full"], timeout=120)
+    first = np.asarray(Image.open(store.store.path(fr["full"][0])).convert("RGBA"))
+    last = np.asarray(Image.open(store.store.path(fr["full"][-1])).convert("RGBA"))
+    # Green where it drew, and more of it as t goes on; nothing where it drew nothing.
+    assert first[..., 1].max() > 200 and (last[..., 3] > 128).sum() > 2 * (first[..., 3] > 128).sum()
+    with pytest.raises(ProductionProgramError, match="doodla program"):
+        await run('a = p.card("a", dur=1)\np.drawing("d", "print(1)", over=a)')

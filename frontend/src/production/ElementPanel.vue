@@ -91,6 +91,16 @@
       <InspectorRow v-if="el.mode !== 'plain'" label="Its color"><PaintPicker small :paint="el.accent" aria-label="Color of the word being said" @update="set({ accent: $event })" /></InspectorRow>
     </template>
 
+    <template v-else-if="el.type === 'program'">
+      <div class="text-xs text-content-tertiary">Drawn by its own program{{ el.moving ? `, ${el.rate} times a second` : '' }}.</div>
+      <template v-for="(v, k) in el.props" :key="k">
+        <InspectorRow v-if="typeof v === 'number'" :label="String(k)" :slider="false" :value="v" :min="-1e6" :max="1e6" :step="Number.isInteger(v) ? 1 : 0.01" :format="num" @update="setProp(String(k), $event)" />
+        <InspectorRow v-else-if="typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v)" :label="String(k)"><PaintPicker small :paint="v" :aria-label="String(k)" @update="setProp(String(k), $event)" /></InspectorRow>
+        <label v-else-if="typeof v === 'string'" class="block space-y-1"><span class="text-xs text-content-secondary">{{ k }}</span>
+          <input :class="INPUT" :value="v" :aria-label="String(k)" @change="setProp(String(k), ($event.target as HTMLInputElement).value)"></label>
+      </template>
+    </template>
+
     <TextPart v-if="!isWorded(el) && el.type !== 'callout'" title="Glow" :on="!!el.glow" @toggle="set({ glow: $event ? {} : false })">
       <InspectorRow label="Color"><PaintPicker small :paint="el.glow?.color ?? '#FF3FD8'" aria-label="Glow color" @update="set({ glow: { color: $event } })" /></InspectorRow>
       <InspectorRow label="Reach" :value="Math.round((el.glow?.size ?? 0.02) * 1000)" :min="2" :max="150" :step="1" :format="px" @update="set({ glow: { size: $event / 1000 } })" />
@@ -140,6 +150,10 @@ function set(change: Record<string, unknown>) {
     }
     return setOverride(next, id, 'element', before)
   }, e), { group: `${all.join()}:element:${Object.keys(change).join()}`, reveal: all.length > 1 ? null : props.item.id })
+}
+
+function setProp(name: string, value: unknown) {
+  set({ props: { ...(el.value.props || {}), [name]: value } })
 }
 
 function flip() {

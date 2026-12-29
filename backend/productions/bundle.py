@@ -59,7 +59,7 @@ def empty_edits() -> dict[str, Any]:
 # What the person added by hand: ``added`` holds the items (a shot, words, a sound) by id, ``clips``
 # the media put into a slot by hand, by slot. Present only when there is any; None takes one back.
 HAND_ADDED = ("added", "clips")
-ADDED_KINDS = ("shot", "card", "layer", "text", "audio", "graphic")
+ADDED_KINDS = ("shot", "card", "layer", "text", "audio", "graphic", "template")
 
 
 def _valid_added(key: str, value: Any) -> bool:

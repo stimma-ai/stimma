@@ -61,6 +61,8 @@
           <div v-if="shared.length" class="text-xs text-content-tertiary" data-testid="production-shared">Also changes {{ shared.join(', ') }}</div>
         </div>
 
+        <div v-if="partOf" class="text-xs text-content-tertiary" data-testid="production-part-of">Part of the {{ partOf.toLowerCase() }}</div>
+
         <!-- A graphic: its own settings, its words' look when it has words, and how it moves. -->
         <div v-if="shows('text') && it.kind === 'graphic'" class="space-y-1" data-testid="production-graphic">
           <ElementPanel :item="it" />
@@ -205,6 +207,7 @@ import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
 import MotionPanel from './MotionPanel.vue'
 import ElementPanel from './ElementPanel.vue'
+import { TEMPLATE_NAMES } from './elements'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import { tabOf, type PanelTab } from './panelTabs'
@@ -226,6 +229,11 @@ const props = defineProps<{
   /** The words are typed elsewhere. */
   noWords?: boolean
 }>()
+/** The card it is a part of, when it came from a template. */
+const partOf = computed(() => {
+  const t = (editor.selectedItem.value as any)?.template
+  return t?.name ? TEMPLATE_NAMES[t.name] || '' : ''
+})
 const shows = (group: PanelGroup) => (props.only ? props.only === group : !props.tab || tabOf(editor.selectedItem.value, group) === props.tab)
 const emit = defineEmits<{
   refer: [reference: ReturnType<typeof referenceFor> & { ask?: string }]

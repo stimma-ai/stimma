@@ -112,7 +112,7 @@ def _words(spec: dict) -> str:
     return text.upper() if spec["style"].get("caps") else text
 
 
-def _lines(text: str, style: dict, size: float, max_width: float, align: str) -> list[dict]:
+def _lines(text: str, style: dict, size: float, max_width: float, align: str, features: str = "") -> list[dict]:
     """doodla's line breaks for the block, as alike in length as they can be."""
     dd = _dd()
     font = _font(style["font"], style["weight"], style["italic"])
@@ -120,7 +120,7 @@ def _lines(text: str, style: dict, size: float, max_width: float, align: str) ->
 
     def at(width):
         return dd.text_layout(text, 0, 0, width=width, align=align, valign="top", leading=leading, font=font,
-                              font_size=size, tracking=style["tracking"], glyphs=False)
+                              font_size=size, tracking=style["tracking"], glyphs=False, features=features)
 
     best = at(max_width)
     n = len(best["lines"])
@@ -175,7 +175,8 @@ def layout(spec: dict, width: int, height: int) -> dict:
     text = _words(spec)
     margin = MARGIN_X * width
     max_width = max(size, style["wrap"] * width)
-    lines, raw = _lines(text, style, size, max_width, align)
+    features = spec.get("features") or ""
+    lines, raw = _lines(text, style, size, max_width, align, features)
     spans = _emphasis_spans(text, style.get("emphasis") or [])
     tracking = style["tracking"]
     ascent, descent = float(raw["ascent"]), float(raw["descent"])
@@ -241,7 +242,7 @@ def layout(spec: dict, width: int, height: int) -> dict:
     y1 = math.ceil(min(float(height), top + block_h + pad[1] + reach))
     rect = {"x": x0, "y": y0, "w": max(1, x1 - x0), "h": max(1, y1 - y0)}
     return {"lines": out_lines, "words": words, "rect": rect, "size": size, "ascent": ascent,
-            "descent": descent, "leading": leading}
+            "descent": descent, "leading": leading, "features": features}
 
 
 def _box_pad(style: dict, size: float) -> tuple[float, float]:
@@ -370,7 +371,7 @@ def _draw_letters(g, lay: dict, style: dict, *, fill=True, stroke=True, emphasis
             g.stroke_join("round")
         else:
             g.no_stroke()
-        g.text(text, x, baseline, tracking=tracking, stroke_behind=bool(st and st["behind"]))
+        g.text(text, x, baseline, tracking=tracking, stroke_behind=bool(st and st["behind"]), features=lay.get("features") or "")
         g.pop()
 
 
@@ -611,6 +612,13 @@ def element_layout(spec: dict, W: int, H: int) -> dict:
         sh = el["shadow"]
         reach += sh["blur"] * S * 3 + max(abs(sh["x"]), abs(sh["y"])) * S
     texts = None
+    if t == "program":
+        x, y, w, h = el["box"]
+        main = {"x": x * W, "y": y * H, "w": w * W, "h": h * H}
+        x0, y0 = math.floor(max(0.0, main["x"] - reach)), math.floor(max(0.0, main["y"] - reach))
+        x1 = math.ceil(min(float(W), main["x"] + main["w"] + reach))
+        y1 = math.ceil(min(float(H), main["y"] + main["h"] + reach))
+        return {"rect": {"x": x0, "y": y0, "w": max(1, x1 - x0), "h": max(1, y1 - y0)}, "words": main, "texts": None}
     if t == "arrow":
         pts = _arrow_points(el, W, H)
         w = el["width"] * S
@@ -698,8 +706,9 @@ def _worded_layout(spec: dict, W: int, H: int):
     if t == "counter":
         text = anim["counted"] if "counted" in anim else counter_text(el, float(anim.get("progress", 1.0)))
         final = counter_text(el, 1.0)
+        # Figures all one width, so the number does not shake as it counts.
         spec_t = {"text": text, "style": style, "font_size": size, "align": "center", "kind": "title",
-                  "position": el["at"]}
+                  "position": el["at"], "features": "tnum"}
         lay = layout(spec_t, W, H)
         widest = layout(dict(spec_t, text=final), W, H)
         main = dict(widest["words"])
@@ -1056,6 +1065,9 @@ def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int
                 body.pop()
     elif t == "icon":
         _draw_icon(body, el, W, H, drawn)
+    elif t == "program":
+        img = _program_frame(el, anim, rect, scale, W, H)
+        body.image(img, rect["x"], rect["y"], rect["w"], rect["h"])
     elif t == "progress":
         x, y, w, h = (el["box"][0] * W, el["box"][1] * H, el["box"][2] * W, el["box"][3] * H)
         value = float(el["value"]) * progress
@@ -1146,3 +1158,36 @@ def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int
     tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.png")
     c.save(str(tmp))
     os.replace(tmp, path)
+
+
+def _program_frame(el: dict, anim: dict, rect: dict, scale: float, W: int, H: int):
+    """One frame of a doodla program of the program's own, drawn in the sandbox Prints use, as a numpy RGBA array
+    fitted into the element's box within `rect` (at `scale`)."""
+    import asyncio
+    import tempfile
+
+    import numpy as np
+    from PIL import Image
+
+    from scalable_image_worker import DEFAULT_RENDER_TIMEOUT, run_scalable_worker
+
+    x, y, w, h = el["box"]
+    bw, bh = max(2, round(w * W * scale)), max(2, round(h * H * scale))
+    with tempfile.TemporaryDirectory(prefix="video-drawing-") as tmp:
+        out = Path(tmp) / "frame.png"
+        resp = asyncio.run(run_scalable_worker({
+            "mode": "render", "program_source": el["source"], "filename": "drawing.py", "props": el.get("props") or {},
+            "t": float(anim.get("t", 0.0)), "width": bw, "format": "png", "facts": False,
+            "output_path": str(out), "output_root": tmp,
+        }, timeout=DEFAULT_RENDER_TIMEOUT))
+        if not resp.get("ok", True):
+            raise RuntimeError(resp.get("error") or "the drawing failed")
+        im = Image.open(out).convert("RGBA")
+        # Fitted into its box, keeping its shape.
+        k = min(bw / im.width, bh / im.height)
+        fitted = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+    canvas = Image.new("RGBA", (max(1, round(rect["w"] * scale)), max(1, round(rect["h"] * scale))), (0, 0, 0, 0))
+    ox = round((x * W - rect["x"]) * scale + (bw - fitted.width) / 2)
+    oy = round((y * H - rect["y"]) * scale + (bh - fitted.height) / 2)
+    canvas.alpha_composite(fitted, (max(0, ox), max(0, oy)))
+    return canvas

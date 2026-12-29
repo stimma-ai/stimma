@@ -123,8 +123,14 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
             extras.append(f"last frame held {_num(item['freeze'])} s")
         if item.get("transition"):
             extras.append(f"{item['transition']} in")
+        if item.get("graphic"):
+            extras.append(item["graphic"].replace("_", " "))
         if item.get("text"):
             extras.append(repr(item["text"]))
+        if item.get("look"):
+            extras.append(f"look {item['look']}")
+        if item.get("moves"):
+            extras.append("comes in and goes out: " + " / ".join(item["moves"]) if len(item["moves"]) > 1 else f"moves: {item['moves'][0]}")
         if item.get("lines", 1) > 1:
             extras.append(f"{item['lines']} lines")
         if item.get("sound"):
