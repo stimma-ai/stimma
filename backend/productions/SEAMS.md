@@ -19,6 +19,9 @@ ordinary media and every version is an ordinary mp4, so nothing is stranded.
 - `backend/agent/v2/tools/show.py` — `given_title(...)` where an artifact without a title gets one — a video shown without a title has the one it was saved under.
 - `backend/main.py` — `include_router(productions.routes.router)` — serves `/api/productions`.
 - `backend/pyproject.toml` — adds `productions/tests` to `testpaths` — local runs and CI shards collect the feature's tests.
+- `backend/render_fonts/families/` — the font files words in videos are set in (by role: sans, display, serif, condensed, script, mono, rounded). Every doodla render registers `render_fonts` recursively, so prints get them too; `productions/looks.py` lists them. Keep them without the feature: prints use them.
+
+Drawn words (and later shapes and templates) are frames in the app's cache folder (`video-frames/`, see `productions/frames.py`), not in the database; deleting the folder only costs drawing them again.
 
 Not seams, but worth knowing: take pins reuse the print ownership edge (`MediaOwner.root_kind =
 "scalable_image_media"`, `role = "take"`, `root_id` = the rendered mp4's media id), so media

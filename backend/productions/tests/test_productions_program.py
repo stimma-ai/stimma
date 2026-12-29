@@ -262,7 +262,7 @@ async def test_error_line_is_the_call_in_build_not_the_helper():
     ('p.shot("a", "arrive", transition=("spin", 1))', "dissolve"),
     ('p.shot("a", "arrive", crop={"x": 0.5, "y": 0, "w": 0.8, "h": 1})', "inside 0..1"),
     ('p.text("t", "hi")', "over="),
-    ('p.text("t", "hi", at=0, dur=1, font="Nope")', "LiberationSans-Bold"),
+    ('p.text("t", "hi", at=0, dur=1, font="Nope")', "Inter"),
     ('p.card("c", dur=1, color="red")', "#1A2B3C"),
     ('p.take("arrive").mark("nope")', "has no mark"),
     ('p.audio("m", "poster", at=0)', "no sound"),

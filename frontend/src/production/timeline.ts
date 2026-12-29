@@ -708,7 +708,7 @@ const CHANGE_GROUPS: ChangeGroup[] = [
   { name: 'color', label: 'Color', keys: ['adjust'] },
   { name: 'transition', label: 'Transition', keys: ['transition'] },
   { name: 'text', label: 'Words', keys: ['text'] },
-  { name: 'look', label: 'Look', keys: ['look', 'color', 'font'] },
+  { name: 'look', label: 'Look', keys: ['look', 'color', 'font', 'style', 'align'] },
   { name: 'size', label: 'Size', keys: ['size'] },
   { name: 'position', label: 'Place', keys: ['position', 'place'] },
   { name: 'fade', label: 'Fade', keys: ['fade', 'fade_in', 'fade_out'] },

@@ -4,6 +4,7 @@ import textwrap
 
 import pytest
 
+from productions.program import RULES
 from productions.runner import merge_edits, run_program, summarize_timeline
 from productions.sdk import format_summary
 
@@ -392,7 +393,7 @@ async def test_a_video_saved_under_older_rules_keeps_them():
     edits = {"overrides": {"a": {"out_delta": -1.0, "trim_take": "a1"}}, "takes": {"a": "a2"}}
     old, new = await run(edits, rules=1), await run(edits)
     assert (old["rules"], items(old)["a"]["duration"]) == (1, 2.0) and any("set aside" in w for w in old["warnings"])
-    assert (new["rules"], items(new)["a"]["duration"]) == (5, 1.0)
+    assert (new["rules"], items(new)["a"]["duration"]) == (RULES, 1.0)
 
 
 async def test_words_never_show_through_each_other_at_a_dissolve():
@@ -465,10 +466,15 @@ async def test_another_shape_by_hand_fits_what_the_program_placed():
 
 async def test_look_color_and_font_by_hand():
     tl = await run({"overrides": {"tb": {"look": "box", "color": "#ffe14d", "font": "Bangers-Regular"},
-                                  "cap": {"look": "neon", "font": "Nope"}}})
+                                  "cap": {"look": "glitter", "font": "Nope"}}})
     it = items(tl)
-    assert (it["tb"]["look"], it["tb"]["color"].upper(), it["tb"]["font"]) == ("box", "#FFE14D", "Bangers-Regular")
-    assert it["cap"]["look"] == "shadow" and len(tl["warnings"]) == 2
+    # Old names still mean what they meant: "box" is the pill, a font file is its family.
+    assert (it["tb"]["look"], it["tb"]["color"].upper(), it["tb"]["font"]) == ("pill", "#FFE14D", "Bangers")
+    assert it["tb"]["look_style"]["box"] and it["tb"]["draw"] == "doodla"
+    assert it["cap"]["look"] == "plain" and len(tl["warnings"]) == 2
+    # Under the rules a video was saved with, the same edits draw the words as they were drawn then.
+    old = items(await run({"overrides": {"tb": {"look": "box", "color": "#ffe14d", "font": "Bangers-Regular"}}}, rules=5))
+    assert (old["tb"]["look"], old["tb"]["font"], old["tb"].get("draw")) == ("box", "Bangers-Regular", None)
     src = program('a = p.shot("a", "a")\np.text("t", "Hi", over=a, look="outline")')
     assert items(await run(src=src))["t"]["look"] == "outline"
 
@@ -613,7 +619,7 @@ async def test_music_in_stretches_stays_put_when_shots_are_reordered():
 
 async def test_dark_words_have_a_light_glow():
     src = program('a = p.shot("a", "a")\np.text("d", "Hi", over=a, color="#222222")\np.text("w", "Hi", over=a)')
-    it = items(await run(src=src))
+    it = items(await run(src=src, rules=5))
     assert it["d"].get("lit") is True and "lit" not in it["w"]
     assert "lit" not in items(await run(src=src, rules=2))["d"]
 

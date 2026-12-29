@@ -1,0 +1,199 @@
+// Words drawn by the server, frame by frame, in the video editor. The real
+// backend lays out and draws a video's titles (its program, its looks and its
+// frame cache); a fake server hands those frames to the real editor, at first
+// with none ready, so the test sees the editor wait without stalling and then
+// show the very pixels the export uses. With PRODUCTION_SHOTS_DIR set it keeps
+// screenshots of each title in the editor.
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { build } from 'vite'
+import { chromium, expect } from '@playwright/test'
+import config from '../vite.config.js'
+
+const SHOTS = process.env.PRODUCTION_SHOTS_DIR || ''
+const backend = fileURLToPath(new URL('../../backend', import.meta.url))
+const scratch = mkdtempSync(join(tmpdir(), 'production-graphics-'))
+
+// ---- the real backend draws the titles ----------------------------------------------
+
+const PROGRAM = `@production(width=1280, height=720, fps=24, background="#101014")
+def build(p):
+    a = p.card("night", dur=2.5, color="#1B1430")
+    p.text("title", "Night market", over=a, style="title", look="neon", size=110)
+    b = p.card("maya", dur=2.5, color="#2E4A3A", transition=("dissolve", 0.4))
+    p.text("name", "Maya Okafor · Head of Design", over=b, look="lower_third")
+    c = p.card("quiet", dur=2.5, color="#EFE7DA", transition=("dissolve", 0.4))
+    p.text("quote", "The quiet part, said out loud", over=c, style="title", look="editorial", color="#2B2118", size=84,
+           emphasis=[{"words": "quiet part", "fill": "#B5401F", "italic": False, "weight": 700}])
+    d = p.card("move", dur=2.5, color="#141414", transition=("dissolve", 0.4))
+    p.text("kinetic", "Make it move", over=d, style="title", look="bold_condensed", size=150,
+           emphasis=[{"words": "move", "highlight": "#FF4D2E"}])
+    e = p.card("sale", dur=2.5, color="#1F3B73", transition=("dissolve", 0.4))
+    p.text("poster", "Fresh every night", over=e, style="title", look="poster", fill={"gradient": "sunset"}, size=120)
+    f = p.card("cap", dur=2.5, color="#3A3F47", transition=("dissolve", 0.4))
+    p.text("caption", "Every stall has a story", over=f, look="pill")
+`
+const python = `
+import asyncio, json, os, sys
+from pathlib import Path
+from productions.runner import run_program
+from productions import frames, graphics, looks
+
+async def main():
+    tl = await run_program(program_source=os.environ['PROGRAM'], slots={}, edits=None)
+    jobs = frames.plan_timeline(tl)
+    r = frames.renderer()
+    r.wait(list(dict.fromkeys(j.key for j in jobs)), 120)
+    names = frames.cache_dir() / 'names.png'
+    graphics.font_names(names)
+    catalog = {"fonts": looks.font_catalog(), "looks": [{"id": k, "name": looks.LOOK_NAMES[k]} for k in looks.LOOKS],
+               "gradients": looks.GRADIENTS, "weights": {str(k): v for k, v in looks.WEIGHT_NAMES.items()}}
+    print(json.dumps({"timeline": tl, "frames": str(r.store.root), "names": str(names), "catalog": catalog}))
+
+asyncio.run(main())
+`
+let fixture
+try {
+  fixture = JSON.parse(execFileSync('uv', ['run', '--no-sync', 'python', '-c', python], {
+    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM }, encoding: 'utf8', timeout: 180_000,
+  }))
+} catch (error) { rmSync(scratch, { recursive: true, force: true }); throw error }
+test.after(() => rmSync(scratch, { recursive: true, force: true }))
+
+const base = config({})
+const built = await build({ ...base, configFile: false, logLevel: 'error',
+  root: fileURLToPath(new URL('..', import.meta.url)),
+  define: { ...base.define, 'process.env.NODE_ENV': '"production"' },
+  build: { write: false, minify: false, lib: { entry: fileURLToPath(new URL('./fixtures/productionStage.ts', import.meta.url)), name: 'ProductionGraphicsTest', formats: ['iife'] } },
+})
+const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
+
+const timeline = fixture.timeline
+const textItems = timeline.tracks.find(t => t.id === 'text').items
+const allKeys = textItems.flatMap(it => [...(it.frames.low || []), ...it.frames.full])
+const framePath = key => join(fixture.frames, key.slice(0, 2), `${key}.png`)
+
+async function boot(t, { width = 1180, height = 760, held = true } = {}) {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: width + 40, height: height + 40 }, colorScheme: 'dark' })
+  page.setDefaultTimeout(10000)
+  const calls = { timeline: [], status: [], frames: 0 }
+  // Nothing is drawn until the test lets the frames out.
+  const gate = { open: !held }
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  t.after(() => assert.deepEqual(errors, []))
+  await page.route('**/*', async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const path = url.pathname
+    const method = request.method()
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' })
+    if (path.endsWith('/preferences/experimental_productions')) return route.fulfill({ json: { value: { enabled: true } } })
+    if (/^\/api\/productions\/media\/\d+\/timeline$/.test(path)) {
+      calls.timeline.push(request.postDataJSON().edits)
+      return route.fulfill({ json: { ok: true, timeline } })
+    }
+    if (path === '/api/productions/frames/status') {
+      const body = request.postDataJSON()
+      calls.status.push(body)
+      const ready = gate.open ? allKeys.slice(body.since) : []
+      return route.fulfill({ json: { known: true, ready, next: body.since + ready.length, total: allKeys.length, failed: [] } })
+    }
+    const frame = path.match(/^\/api\/productions\/frame\/([0-9a-f]{32})\.png$/)
+    if (frame) {
+      calls.frames++
+      return route.fulfill({ contentType: 'image/png', body: readFileSync(framePath(frame[1])) })
+    }
+    if (path === '/api/productions/fonts') return route.fulfill({ json: fixture.catalog })
+    if (path === '/api/productions/fonts/names.png') return route.fulfill({ contentType: 'image/png', body: readFileSync(fixture.names) })
+    if (path === '/api/productions/assets/1/draft') return route.fulfill({ json: method === 'GET' ? { edits: { overrides: {}, takes: {}, params: {} } } : {} })
+    if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source: PROGRAM } })
+    if (/^\/api\/productions\/media\/\d+\/frames$/.test(path)) return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>' })
+    if (path.endsWith('/markers')) return route.fulfill({ json: [] })
+    return route.fulfill({ json: {} })
+  })
+  await page.goto('http://production-graphics.test/')
+  for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
+  await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
+  await page.evaluate(({ width, height }) => new Promise(resolve => {
+    const wait = () => (window.stage ? (window.stage.width.value = width, window.stage.height.value = height, resolve()) : setTimeout(wait, 20))
+    wait()
+  }), { width, height })
+  await expect(page.getByTestId('production-stage')).toBeVisible()
+  await page.getByTestId('production-edit').click()
+  await expect(page.locator('[data-item="title"]')).toBeVisible()
+  return { page, calls, gate }
+}
+
+const item = id => textItems.find(it => it.id === id)
+
+/** The drawn element's picture on the stage, and where it sits as fractions of the picture. */
+async function drawnAt(page, id) {
+  return page.evaluate(({ id }) => {
+    const viewer = document.querySelector('[data-testid="production-viewer"]')
+    const imgs = [...viewer.querySelectorAll('img')].filter(img => img.src.includes('/api/productions/frame/'))
+    const stage = viewer.querySelector('[style*="isolation"]') || viewer
+    const sb = stage.getBoundingClientRect()
+    return imgs.map(img => {
+      const b = img.getBoundingClientRect()
+      const key = img.src.match(/frame\/([0-9a-f]{32})/)[1]
+      return { key, opacity: Number(getComputedStyle(img.parentElement).opacity), x: (b.x - sb.x) / sb.width, y: (b.y - sb.y) / sb.height, w: b.width / sb.width, h: b.height / sb.height }
+    }).filter(d => d.opacity > 0)
+  }, { id })
+}
+
+test('drawn words wait without stalling, then show the frames the export uses', { timeout: 120000 }, async t => {
+  const { page, calls, gate } = await boot(t)
+  // Nothing drawn yet: the editor plays on, the item shows how far along its frames are.
+  await expect(page.locator('[data-item="title"] [data-drawing]')).toBeVisible()
+  assert.deepEqual(await drawnAt(page, 'title'), [])
+  await expect.poll(() => calls.status.length).toBeGreaterThan(1)
+  gate.open = true
+  await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 15000 })
+  await expect.poll(async () => (await drawnAt(page, 'title')).length).toBe(1)
+  const shown = (await drawnAt(page, 'title'))[0]
+  const title = item('title')
+  // The full-size frame, where the frame's rect says, the same pixels the export overlays.
+  assert.equal(shown.key, title.frames.full[0])
+  const r = title.frames.rect
+  assert.ok(Math.abs(shown.x - r.x / 1280) < 0.004 && Math.abs(shown.w - r.w / 1280) < 0.004, JSON.stringify({ shown, r }))
+  assert.ok(Math.abs(shown.y - r.y / 720) < 0.006 && Math.abs(shown.h - r.h / 720) < 0.006)
+})
+
+test('each look in the editor, and its settings in the panel', { timeout: 180000 }, async t => {
+  const { page, calls } = await boot(t, { held: false })
+  await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 15000 })
+  for (const it of textItems) {
+    await page.locator(`[data-item="${it.id}"]`).click()
+    await expect.poll(async () => (await drawnAt(page, it.id)).some(d => it.frames.full.includes(d.key))).toBe(true)
+    await page.waitForTimeout(150)
+    if (SHOTS) {
+      mkdirSync(SHOTS, { recursive: true })
+      await page.getByTestId('production-viewer').screenshot({ path: join(SHOTS, `title-${it.id}.png`) })
+    }
+  }
+  // The panel: the look to start from, fonts by kind (each name in its own font), and the parts.
+  await page.locator('[data-item="title"]').click()
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  const look = page.getByTestId('production-look')
+  await expect(look.locator('[data-look="neon"]')).toHaveAttribute('aria-pressed', 'true')
+  await expect(look.locator('[data-font="Inter"]')).toBeVisible()
+  await expect(look.locator('[data-part="Glow"]')).toBeVisible()
+  if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'editor-panel.png') })
+  await look.locator('[data-look="pill"]').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.look).toBe('pill')
+  await look.getByRole('button', { name: 'Display', exact: true }).click()
+  await look.locator('[data-font="Playfair Display"]').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.style?.font).toBe('Playfair Display')
+  await look.locator('[data-part="Outline"] [role="switch"]').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.style?.stroke).toEqual({})
+  await look.getByRole('button', { name: 'Set a word apart' }).click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.style?.emphasis?.[0]?.words).toBe('Night')
+})

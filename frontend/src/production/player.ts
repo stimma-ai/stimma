@@ -10,6 +10,7 @@
 // timeline time falls to its frame, and each clip shows the source frame on
 // screen at its source time, sought in the middle of that frame.
 import type { AudioItem, CardItem, Rect, TextItem, Timeline, TimelineItem, VisualItem } from './types'
+import { frameIndex, pickFrame } from './frameFeed'
 import { adjustFilter, clamp, dbToGain, frameFloor, gainAt, gainPoints, layerRect, movedView, rowsOf, seekTarget, sourceTime, takeFps, transitionOf } from './timeline'
 
 export interface PlayerSources {
@@ -19,6 +20,8 @@ export interface PlayerSources {
   poster(mediaId: number): string
   /** The server's picture of a text item. */
   text(key: string): string
+  /** Drawn frames that are decoded and ready to show; null while a frame is not. */
+  frames?: { image(key: string): HTMLImageElement | null }
 }
 
 interface Layer {
@@ -446,6 +449,37 @@ export class Player {
     if (L.pane && L.pane.style.transform !== css) L.pane.style.transform = css
   }
 
+  /** A drawn element: its rect, showing whichever of its frames is right (or nearest) at t. */
+  private drawnLayer(it: TextItem, t: number): Layer | null {
+    const fr = it.frames
+    if (!fr || !this.doc) return null
+    const key = `drawn|${it.id}|${fr.rect.x},${fr.rect.y},${fr.rect.w},${fr.rect.h}`
+    let L = this.layers.get(key)
+    if (!L) {
+      const el = this.div('position:absolute;opacity:0')
+      const { width: W, height: H } = this.doc
+      Object.assign(el.style, { left: pct(fr.rect.x / W), top: pct(fr.rect.y / H), width: pct(fr.rect.w / W), height: pct(fr.rect.h / H) })
+      const img = document.createElement('img')
+      img.decoding = 'async'
+      img.draggable = false
+      img.alt = ''
+      img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block'
+      el.append(img)
+      this.textRoot.append(el)
+      L = { key, owner: `text|${it.id}`, el, area: null, box: null, pane: null, media: img, poster: null, ready: false, sig: '' }
+      this.layers.set(key, L)
+    }
+    const pick = this.sources.frames ? pickFrame(this.sources.frames, fr, frameIndex(fr, Math.max(0, t - it.start))) : null
+    if (pick && L.sig !== pick.key) {
+      // Decoded already: the swap shows at once.
+      (L.media as HTMLImageElement).src = pick.img.src
+      L.sig = pick.key
+    }
+    // Until one of its frames is ready an element shows nothing, and the item it replaces stays.
+    L.ready = !!L.sig
+    return L
+  }
+
   private textLayer(it: TextItem): Layer | null {
     if (!it.image?.key) return null
     const key = `text|${it.id}|${it.image.key}`
@@ -581,7 +615,7 @@ export class Player {
     for (const it of this.texts) {
       const end = it.start + it.duration
       if (tv < it.start - lead || tv >= end) continue
-      const L = this.textLayer(it)
+      const L = it.frames ? this.drawnLayer(it, tv) : this.textLayer(it)
       if (!L) continue
       want.add(L.key)
       let o = tv >= it.start && !preview ? 1 : 0

@@ -257,24 +257,64 @@ Above the main track
       box is its area; the picture fits inside it (or fills it with
       fit="fill").
   p.text(id, text, *, over=None, at=None, dur=None, style="caption", size=None,
-         color="#FFFFFF", align="center", position=None, font=None, fade=None,
-         look="shadow", label=None)
+         look="plain", font=None, weight=None, italic=None, color=None,
+         fill=None, align=None, position=None, fade=None, label=None, ...)
       words above everything, for as long as over runs, or from at for dur.
       style: "title" (large, centered), "caption" (lower third), "label" (small,
       upper left). position=(x, y) puts the text's center at fractions of the
-      frame. look: "shadow" (plain words with a soft shadow), "box" (words on a
-      solid box, readable over anything) or "outline" (a thick edge, for loud
-      social captions). Fonts: LiberationSans-Bold (the default),
-      LiberationSerif-Bold, LiberationMono-Bold, Bangers-Regular (comic),
-      PatrickHand-Regular (handwritten), Jua-Regular (round). Pick what suits
-      the video, and keep all captions of one video alike and off the faces.
-      Words wrap by themselves and the sizes suit the frame: leave size and
-      position out until frames show a reason. check says how many lines each
-      text takes; never measure letters yourself. For fewer lines use fewer
-      words or a smaller size= (pixels), the same for all of a kind; for one
-      height give them all the same position=.
+      frame. Words wrap by themselves and the sizes suit the frame: leave size
+      and position out until frames show a reason. check says how many lines
+      each text takes; never measure letters yourself. For fewer lines use
+      fewer words or a smaller size= (pixels), the same for all of a kind; for
+      one height give them all the same position=.
       Text over items fades in and out with their dissolves and dips;
       fade=seconds sets its fade in and out instead.
+
+      How the words look. look= is where to start; every setting below changes
+      it, and the person can change any of them afterward:
+        "plain" (a soft shadow), "pill" (a rounded box behind each line),
+        "outline" (a thick edge, for loud social captions), "neon" (white
+        letters with a colored glow, best over dark pictures), "lower_third"
+        (a dark bar, at the left: a name under a speaker), "editorial" (an
+        italic serif, quiet and designed), "bold_condensed" (tall capitals),
+        "poster" (heavy capitals with a long shadow).
+      font= one of these, by kind:
+        sans: Inter (the default), Montserrat, Space Grotesk, Archivo Black,
+          Liberation Sans
+        display: Playfair Display, DM Serif Display, Anton, Bangers
+        serif: Fraunces, EB Garamond, Liberation Serif
+        condensed: Oswald, Bebas Neue
+        script: Great Vibes, Dancing Script, Pacifico, Caveat, Patrick Hand
+        mono: JetBrains Mono, Liberation Mono
+        rounded: Nunito, Fredoka, Jua, Zen Maru Gothic
+      weight= 100 (thin) to 900 (black), 400 regular, 700 bold; a font without
+      that weight uses its nearest. italic=True; caps=True for capitals.
+      tracking= space between letters in thousandths of the letters' size
+      (40 is airy, -20 tight); line_height= 1.2 is normal; wrap= how wide the
+      lines may run, as a fraction of the frame width (0.88).
+      color="#RRGGBB" for the letters; fill= the same or a gradient:
+      {"colors": ["#FF6B6B", "#FECA57"], "direction": "horizontal"} (or
+      "vertical", "diagonal"), or a named one {"gradient": "sunset"}: sunset,
+      ocean, purple, fire, neon_pink, mint, gold, rainbow, cosmic, peach,
+      arctic, lime.
+      These take a dict of their settings, True for their defaults, or False to
+      turn them off. Sizes are fractions of the letters' size, so they keep
+      their proportions; "auto" colors set the words off from the picture:
+        stroke={"paint": "auto", "width": 0.08, "behind": True}
+        shadow={"color": "auto", "opacity": 0.55, "blur": 0.08, "x": 0, "y": 0.04}
+        box={"paint": "auto", "opacity": 0.75, "padding": 0.35, "radius": 0.35,
+             "lines": True}  (radius 1 is fully round; lines=False is one box
+             around all of them; paint takes a gradient too)
+        glow={"color": "#FF3FD8", "size": 0.4, "strength": 1.2}
+        long_shadow={"color": "auto", "length": 0.6, "angle": 45, "fade": 0}
+        knockout=True cuts the letters out of their box.
+      emphasis= words to set apart, each in its own color, weight, font or
+      with a highlight behind it: emphasis=[{"words": "the quiet part",
+      "fill": "#FFD84D", "weight": 900}] or {"words": "now", "highlight":
+      "#FF4D2E"}. A bare string makes those words yellow. One or two words of a
+      title, not whole sentences.
+      Pick what suits the video, and keep all captions of one video alike and
+      off the faces.
 
 The end
   p.fade_out(seconds=1.0)
@@ -379,7 +419,7 @@ last as long as its line:
       def step(id, words, caption):          # slots "pour" and "say-pour"
           s = p.shot(id, id, last=p.take("say-" + id), level=-34)
           p.audio("say-" + id, "say-" + id, at=s.start + 0.2, level=-16, label=words)
-          p.text("cap-" + id, caption, over=s, look="box")
+          p.text("cap-" + id, caption, over=s, look="pill")
       step("pour", "First, pour the water in slowly.", "1. Pour slowly")
       step("wait", "Then wait for one minute.", "2. Wait a minute")
       p.card("end-card", dur=2.5, color="#0B0D11", transition=("dip", 0.4))

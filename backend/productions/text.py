@@ -82,8 +82,8 @@ def ensure_text_images(timeline: dict, cache_dir: Path) -> None:
     width, height = int(timeline["width"]), int(timeline["height"])
     for track in timeline.get("tracks") or []:
         for item in track.get("items") or []:
-            if item.get("kind") != "text":
-                continue
+            if item.get("kind") != "text" or item.get("draw") == "doodla":
+                continue  # words drawn the new way are frames (productions.frames)
             done = item.get("image") or {}
             if done.get("bbox") and done.get("key") and text_image_path(cache_dir, done["key"]).is_file():
                 continue

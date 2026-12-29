@@ -55,11 +55,25 @@ async def test_timeline_merges_draft_over_saved_edits(client, db_session, tmp_pa
     bare = await client.post(f"/api/productions/media/{media_id}/timeline")
     assert _items(bare.json()["timeline"])["intro"]["duration"] == pytest.approx(1.0)
 
-    # Text pictures are rendered by the server and served by key.
-    key = items["title"]["image"]["key"]
-    png = await client.get(f"/api/productions/text/{key}.png")
+    # Words are drawn behind, frame by frame, and served by key once drawn.
+    fr = items["title"]["frames"]
+    token = timeline["frames_token"]
+    import asyncio
+    for _ in range(200):
+        status = (await client.post("/api/productions/frames/status", json={"token": token, "t": 0.0})).json()
+        if status["known"] and status["next"] == status["total"]:
+            break
+        await asyncio.sleep(0.05)
+    assert status["next"] == status["total"] and not status["failed"]
+    assert set(fr["full"]) | set(fr["low"] or []) <= set(status["ready"])
+    png = await client.get(f"/api/productions/frame/{fr['full'][0]}.png")
     assert png.status_code == 200 and png.headers["content-type"] == "image/png"
     assert png.content[:8] == b"\x89PNG\r\n\x1a\n"
+    later = (await client.post("/api/productions/frames/status", json={"token": token, "since": status["next"]})).json()
+    assert later["ready"] == []
+    assert (await client.post("/api/productions/frames/status", json={"token": "nope"})).json() == {"known": False}
+    assert (await client.get(f"/api/productions/frame/{'0' * 32}.png")).status_code == 404
+    assert (await client.get("/api/productions/frame/NOTHEX.png")).status_code == 404
     assert (await client.get("/api/productions/text/../../secret.png")).status_code == 404
     assert (await client.get("/api/productions/text/NOTHEX.png")).status_code == 404
     assert (await client.get(f"/api/productions/text/{'0' * 32}.png")).status_code == 404

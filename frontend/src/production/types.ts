@@ -53,9 +53,13 @@ export interface Override {
   /** Text: its center, as fractions of the frame. */
   position?: [number, number] | null
   /** Text: what sets it off from the picture, its color and its font. */
-  look?: 'shadow' | 'box' | 'outline' | null
+  look?: string | null
   color?: string | null
   font?: string | null
+  /** Text drawn as frames: the settings changed by hand, over its look and its program. */
+  style?: Partial<TextStyle> | null
+  /** Text: which side its lines line up on. */
+  align?: 'left' | 'center' | 'right' | null
   /** Text: seconds of fade in and out. */
   fade?: number | null
   fade_in?: number | null
@@ -198,9 +202,47 @@ export interface TextItem extends ItemBase {
   /** Where its words landed; `placed` is where they were put, null for the style's own place. */
   position?: [number, number] | null
   placed?: [number, number] | null
-  look?: 'shadow' | 'box' | 'outline'
+  look?: string
   color?: string
   font?: string
+  /** Set when the words are drawn as frames (doodla): its style is `look_style`. */
+  draw?: 'doodla'
+  look_style?: TextStyle
+  frames?: DrawnFrames
+}
+
+/** A paint: a color, or a gradient through two to five colors. */
+export type Paint = string | { colors: string[]; direction: 'horizontal' | 'vertical' | 'diagonal' }
+
+export interface TextEmphasis { words: string; fill?: Paint; highlight?: Paint; weight?: number; italic?: boolean; font?: string }
+
+/** Everything about how words are drawn. Sizes in parts are fractions of the letters' size. */
+export interface TextStyle {
+  font: string
+  weight: number
+  italic: boolean
+  caps: boolean
+  tracking: number
+  line_height: number
+  wrap: number
+  fill: Paint
+  stroke: { paint: Paint | 'auto'; width: number; behind: boolean } | null
+  shadow: { color: string; opacity: number; blur: number; x: number; y: number } | null
+  box: { paint: Paint | 'auto'; opacity: number; padding: number; radius: number; lines: boolean } | null
+  glow: { color: string; size: number; strength: number } | null
+  long_shadow: { color: string; length: number; angle: number; fade: number } | null
+  knockout: boolean
+  emphasis: TextEmphasis[]
+}
+
+/** The frames of a drawn element: where they go (output pixels) and a key per frame, full size and small. */
+export interface DrawnFrames {
+  rect: { x: number; y: number; w: number; h: number }
+  full: string[]
+  low: string[] | null
+  /** When each frame starts, in seconds from the item's start. */
+  at: number[]
+  low_scale: number | null
 }
 
 export interface AudioItem extends ItemBase {
@@ -274,6 +316,8 @@ export interface Timeline {
   rules?: number
   /** An ordinary clip, not put together here yet. */
   plain_clip?: boolean
+  /** Names the frames its drawn elements need, to ask how far along they are. */
+  frames_token?: string
 }
 
 export interface RemovedItem { id: string; label?: string | null; kind: string; media_id?: number | null; line?: number | null }

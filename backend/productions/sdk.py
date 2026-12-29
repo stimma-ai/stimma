@@ -240,7 +240,13 @@ def add_lines(summary: dict[str, Any], timeline: dict[str, Any]) -> None:
     items = {i["id"]: i for t in timeline.get("tracks") or [] for i in t.get("items") or [] if i.get("kind") == "text"}
     for row in summary.get("items") or []:
         item = items.get(row.get("id"))
-        if item:
+        if item and item.get("draw") == "doodla":
+            from productions import frames, graphics
+
+            spec = frames.text_spec(item)
+            lay = graphics.layout(frames._graphics_spec(spec), int(timeline["width"]), int(timeline["height"]))
+            row["lines"] = max(1, len(lay["lines"]))
+        elif item:
             box = text.layout_box(item, int(timeline["width"]), int(timeline["height"]))
             size = text._font_size(item, int(timeline["height"]))
             row["lines"] = max(1, round(box["h"] / (size * text.LINE_HEIGHT)))
@@ -395,7 +401,7 @@ def _reserve(sdk, root_fd, stem: str, suffix: str) -> Path:
 
 
 # What a video keeps of another it is made after: how things look and sound, not when they happen.
-LOOK_KEYS = {"look", "color", "font", "size", "position", "fade", "gain_db", "volume_db", "mute", "duck", "adjust", "fade_in",
+LOOK_KEYS = {"look", "style", "color", "font", "size", "position", "fade", "gain_db", "volume_db", "mute", "duck", "adjust", "fade_in",
              "fade_out", "transition"}
 
 PART_TOOLS = (

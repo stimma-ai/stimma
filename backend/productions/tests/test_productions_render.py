@@ -208,7 +208,7 @@ async def test_text_lands_where_and_when_the_timeline_says(media, tmp_path):
         "    p.text('t', 'IIIIIIIIII', at=0.5, dur=1.0, style='title', size=120)\n"
     )
     tl, _, out = await _render(media, tmp_path, body)
-    assert tl["tracks"][0]["items"][0]["image"]["key"]
+    assert tl["tracks"][0]["items"][0]["frames"]["full"]
     frames = _frames(out)
 
     def bright(n):
