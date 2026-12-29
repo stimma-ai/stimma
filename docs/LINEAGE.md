@@ -308,6 +308,21 @@ What a file is recorded as depends on how many things it was made from:
 | Several, one named with `based_on` | `agent_edit` | The base first (`source_image`), the rest as above | The base's history |
 | None | `code` | None | Empty |
 
+## The Lineage Screen
+
+`GET /media/{id}/lineage/tree` returns the graph the lineage screen draws.
+
+- `scope=direct` (what the screen opens on): the item, all its ancestors, and the
+  nearest library results made from it. Siblings and cousins stay out.
+- `scope=all` (the endpoint's default, "Everything related" on screen): the whole
+  connected graph, closest items first up to `max_nodes`.
+
+Older versions and intermediates between two library items come back with their
+full payload (`kind: "revision"` or `"intermediate"`), so they show their picture
+and take the usual menu. Steps with nothing to show (in Trash, expired, file
+missing, one-shot run output) come back as `placeholder: true`. Hidden items that
+lead to nothing in the library are left out.
+
 ## Edge Cases
 
 ### No Lineage

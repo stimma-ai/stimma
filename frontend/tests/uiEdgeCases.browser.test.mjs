@@ -79,7 +79,7 @@ test('the drawer follows its parent when the space around it changes', async t =
 
 test('the lineage screen leaves shortcuts and focused buttons alone', async t => {
   const page = await fixture(t, 'lineage', page =>
-    page.route('**/lineage/tree', route => route.fulfill({ json: { nodes: [{ id: 1, file_hash: 'n1', file_format: 'png' }], edges: [] } })))
+    page.route('**/lineage/tree?*', route => route.fulfill({ json: { nodes: [{ id: 1, media: { id: 1, file_hash: 'n1', file_format: 'png' } }], edges: [] } })))
   await page.waitForTimeout(200)
   const prevented = combo => page.evaluate(([key, ctrl, meta]) => {
     const event = new KeyboardEvent('keydown', { key, ctrlKey: ctrl, metaKey: meta, bubbles: true, cancelable: true })

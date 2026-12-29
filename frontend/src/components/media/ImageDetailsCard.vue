@@ -5,6 +5,7 @@
       <MediaImage
         :media-id="mediaId"
         :file-hash="media.file_hash"
+        :enable-context-menu="false"
         :thumbnail="false"
         :contain="true"
         :has-alpha="media.has_alpha"
@@ -12,24 +13,32 @@
         :pixel-height="media.height"
         preserve-previous-on-src-change
         container-class="w-full h-full"
+        @contextmenu="({ event }) => contextMenu.show({ event, ...menuTarget })"
       />
     </div>
 
     <ProvenanceAppHost @navigate="$emit('navigate', $event)">
       <div class="w-1/3 compact:w-full overflow-y-auto overflow-x-hidden custom-scrollbar p-4 pr-12 compact:pr-4 space-y-5 select-text">
-        <!-- Markers (editable) -->
-        <div v-if="availableMarkers.length > 0" class="flex flex-wrap items-center gap-0.5">
-          <Tooltip v-for="marker in availableMarkers" :key="marker.id" :text="marker.name">
-            <button
-              type="button"
-              :aria-label="marker.name"
-              class="inline-flex items-center justify-center w-7 h-7 rounded-md cursor-pointer border-none bg-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-              :class="hasMarker(mediaId, marker.id) ? '' : 'text-content-tertiary hover:bg-overlay-subtle hover:text-content-secondary'"
-              :style="hasMarker(mediaId, marker.id) ? { color: marker.color } : {}"
-              @click="toggleMarkerFn(mediaId, marker)"
-            >
-              <span v-html="sanitizeSvg(marker.icon_svg)" class="w-5 h-5 flex items-center justify-center icon-container"></span>
-            </button>
+        <!-- Markers (editable) and the item's menu -->
+        <div class="-mt-1 flex items-start gap-2 compact:mt-0">
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
+            <Tooltip v-for="marker in availableMarkers" :key="marker.id" :text="marker.name">
+              <button
+                type="button"
+                :aria-label="marker.name"
+                class="inline-flex items-center justify-center w-7 h-7 rounded-md cursor-pointer border-none bg-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+                :class="hasMarker(mediaId, marker.id) ? '' : 'text-content-tertiary hover:bg-overlay-subtle hover:text-content-secondary'"
+                :style="hasMarker(mediaId, marker.id) ? { color: marker.color } : {}"
+                @click="toggleMarkerFn(mediaId, marker)"
+              >
+                <span v-html="sanitizeSvg(marker.icon_svg)" class="w-5 h-5 flex items-center justify-center icon-container"></span>
+              </button>
+            </Tooltip>
+          </div>
+          <Tooltip text="More actions">
+            <IconButton aria-label="More actions" @click.stop="openMenu">
+              <EllipsisHorizontalIcon class="w-4 h-4" />
+            </IconButton>
           </Tooltip>
         </div>
 
@@ -106,6 +115,8 @@
 import { flowsEnabled } from '../../composables/useExperimentalFlows'
 import { computed, watch, onMounted } from 'vue'
 import { MediaImage } from './index'
+import { EllipsisHorizontalIcon } from '@heroicons/vue/24/outline'
+import IconButton from '../ui/IconButton.vue'
 import Tooltip from '../ui/Tooltip.vue'
 import ProvenanceAppHost from './ProvenanceAppHost.vue'
 import PromptBlock from '../../provenance/PromptBlock.vue'
@@ -113,6 +124,7 @@ import ProvenanceSteps from '../../provenance/ProvenanceSteps.vue'
 import ProvenanceFileFacts from '../../provenance/ProvenanceFileFacts.vue'
 import { viewFromProvenance } from '../../provenance/fromProvenance'
 import { useMarkers } from '../../composables/useMarkers'
+import { useMediaContextMenu } from '../../composables/useMediaContextMenu'
 import { useProvenanceBuilder } from '../../composables/useMediaProvenance'
 import { sanitizeSvg } from '../../utils/sanitizeHtml'
 
@@ -141,6 +153,21 @@ const { build } = useProvenanceBuilder()
 const mediaId = computed(() => props.media.id)
 const provenance = computed(() => build(props.media))
 const provenanceView = computed(() => viewFromProvenance(provenance.value))
+const contextMenu = useMediaContextMenu()
+
+// The menu acts on the Asset; the picture itself gets no asset-id, so an older
+// version keeps its own pixels while the Asset is open in the editor.
+const menuTarget = computed(() => ({
+  mediaId: mediaId.value,
+  assetId: props.media.asset_id ?? undefined,
+  fileHash: props.media.file_hash
+}))
+
+function openMenu(event) {
+  const rect = event.currentTarget.getBoundingClientRect()
+  contextMenu.showAt({ x: rect.left, y: rect.bottom + 4, ...menuTarget.value })
+}
+
 const inspiredParentCount = computed(() => props.parentNodes.filter(p => p.inspired).length)
 
 const relationThumbClass = 'relative rounded-media bg-matte overflow-hidden p-0 border-none cursor-pointer transition-shadow hover:ring-2 hover:ring-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60'

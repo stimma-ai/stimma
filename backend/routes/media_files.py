@@ -3102,23 +3102,32 @@ async def get_media_lineage_tree(
     media_id: int,
     max_depth: int = Query(50, ge=1, le=100, description="Maximum recursion depth"),
     max_nodes: int = Query(400, ge=10, le=1000, description="Maximum nodes before truncation"),
+    scope: str = Query("all", pattern="^(all|direct)$", description="'direct' = the item, its ancestors and what was made directly from it; 'all' = the whole connected graph"),
     session: AsyncSession = Depends(get_db_session)
 ):
     """
     Get the lineage graph around a media item.
 
-    Walks the connected lineage component outward from the focus in rings
-    (parents and children of every discovered node), so siblings and cousins —
-    other results generated from the same sources — are included, matching how
-    iteration sessions are actually explored.
+    `scope=all` walks the connected lineage component outward from the focus in
+    rings (parents and children of every discovered node), so siblings and
+    cousins — other results generated from the same sources — are included.
 
-    Node visibility follows the Asset browser exactly:
-    - Nodes that would appear in All Assets right now render as full nodes.
+    `scope=direct` keeps to the focus's own line: every ancestor, plus the
+    nearest browser-visible results made from it. Descent passes through
+    intermediates and older versions but stops at the first visible result, and
+    never fans out from an ancestor into siblings.
+
+    Which nodes appear follows the Asset browser:
+    - Nodes that would appear in All Assets right now are always kept.
     - Everything else (trashed, expired, old revisions, bare/contextual Media)
       is kept only when it sits on a provenance path leading down to a visible
-      node, rendered as a minimal placeholder. Hidden leaves — rejected drafts,
-      abandoned intermediates — are dropped entirely.
+      node. Hidden leaves — rejected drafts, abandoned intermediates — are
+      dropped entirely.
     - Lineage rows pointing at permanently deleted media are never followed.
+
+    Kept older versions and intermediates carry their full payload, so the graph
+    can show them. Only steps with nothing to show (trashed, expired, missing
+    file, one-shot run output) come back as `placeholder: true`.
 
     A max_nodes budget bounds the graph; the closest nodes to the focus win,
     with browser-visible nodes admitted first within a ring. `truncated: true`
@@ -3149,26 +3158,34 @@ async def get_media_lineage_tree(
                               getattr(ml, 'relationship_type', 'derived') or 'derived',
                               ml.source_order or 0))
 
-    # Ring-by-ring BFS over the connected component (both directions at once).
-    frontier = {media_id}
-    for _ in range(max_depth):
-        if not frontier:
-            break
-        if len(visited) >= max_nodes:
-            truncated = True
-            break
+    async def _walk(parents: bool, children: bool, stop_at_visible: bool = False):
+        """Ring-by-ring BFS from the focus, following the given directions."""
+        nonlocal truncated
+        frontier = {media_id}
+        for _ in range(max_depth):
+            if not frontier:
+                break
+            if len(visited) >= max_nodes:
+                truncated = True
+                break
+            frontier = await _expand_ring(frontier, parents, children)
+            if stop_at_visible:
+                frontier = {mid for mid in frontier if classification[mid] != "asset"}
+
+    async def _expand_ring(frontier: set, parents: bool, children: bool) -> set:
+        nonlocal truncated
         frontier_list = list(frontier)
         parent_rows = (await session.execute(
             select(MediaLineage).where(
                 MediaLineage.media_id.in_(frontier_list),
                 MediaLineage.source_media_id.is_not(None)
             )
-        )).scalars().all()
+        )).scalars().all() if parents else []
         child_rows = (await session.execute(
             select(MediaLineage).where(
                 MediaLineage.source_media_id.in_(frontier_list)
             )
-        )).scalars().all()
+        )).scalars().all() if children else []
 
         candidates = {ml.source_media_id for ml in parent_rows} | {ml.media_id for ml in child_rows}
         candidates -= visited
@@ -3199,7 +3216,14 @@ async def get_media_lineage_tree(
                 _record_edge(ml)
 
         visited.update(admitted)
-        frontier = admitted
+        return admitted
+
+    if scope == "direct":
+        # Ancestors first: they get the budget before descendants do.
+        await _walk(parents=True, children=False)
+        await _walk(parents=False, children=True, stop_at_visible=True)
+    else:
+        await _walk(parents=True, children=True)
 
     # Final sweep: edges between visited nodes that ring expansion may have
     # missed (both endpoints discovered through different neighbors).
@@ -3264,14 +3288,25 @@ async def get_media_lineage_tree(
                     depth_map[cid] = depth_map[nid] + 1
                 queue.append(cid)
 
-    # Full payloads for live nodes and the focus; minimal payloads for placeholders
-    projected_ids = live_ids | ({media_id} & kept)
+    # Full payloads for everything that can be shown; minimal ones for the rest.
+    # One-shot run output is never served, and a missing file has no picture.
+    contextual_ids = {
+        mid for mid in kept - {media_id}
+        if classification.get(mid) in ("intermediate", "revision")
+    }
+    projected_ids = live_ids | ({media_id} & kept) | contextual_ids
     media_items = {}
     if projected_ids:
         media_result = await session.execute(
             select(MediaItem).where(MediaItem.id.in_(list(projected_ids)))
         )
-        media_rows = list(media_result.scalars().all())
+        media_rows = []
+        for item in media_result.scalars().all():
+            if item.id in contextual_ids and (item.file_unavailable or item.ephemeral_run_id is not None):
+                if item.file_unavailable:
+                    classification[item.id] = "unavailable"
+                continue
+            media_rows.append(item)
         media_items = {
             item["media_id"]: item
             for item in await media_compatibility_projections(session, media_rows)
@@ -3318,7 +3353,7 @@ async def get_media_lineage_tree(
     ]
 
     log.debug(
-        f"Lineage tree for {media_id}: {len(nodes)} nodes ({len(kept) - len(live_ids)} placeholders), "
+        f"Lineage tree for {media_id}: {len(nodes)} nodes ({len(placeholder_ids)} placeholders), "
         f"{len(edges)} edges, truncated={truncated}"
     )
 

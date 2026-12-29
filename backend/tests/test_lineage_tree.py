@@ -3,8 +3,8 @@ Tests for the lineage tree API endpoint.
 
 Tests cover:
 - Basic tree structure (nodes and edges)
-- Directional walk: ancestors + descendants only, never siblings/cousins
-- Asset-aware visibility: trashed Assets and bare Media as placeholders or dropped
+- Scopes: the whole connected graph, or only the item's own line
+- Asset-aware visibility: older versions and intermediates shown, trashed Assets as placeholders
 - Truncation budget
 - The flat /lineage endpoint's Asset-aware gates
 """
@@ -246,8 +246,8 @@ class TestLineageTree:
         node_ids = {n["id"] for n in data["nodes"]}
         assert b.id not in node_ids  # expired leaf is dropped
 
-    async def test_old_revision_payload_is_placeholder(self, client: AsyncClient, db_session):
-        """Media that is a non-current revision payload shows as a placeholder, not a card."""
+    async def test_old_revision_payload_is_shown(self, client: AsyncClient, db_session):
+        """An older version on the path carries its payload, marked as a revision."""
         from sqlalchemy import select
         from database import Asset, AssetRevision
 
@@ -281,7 +281,8 @@ class TestLineageTree:
         nodes_by_id = {n["id"]: n for n in data["nodes"]}
         assert set(nodes_by_id) == {v1.id, child.id}
         assert nodes_by_id[v1.id]["kind"] == "revision"
-        assert nodes_by_id[v1.id].get("placeholder") is True
+        assert nodes_by_id[v1.id].get("placeholder") is not True
+        assert nodes_by_id[v1.id]["media"]["file_hash"]
 
     async def test_dangling_lineage_rows_skipped(self, client: AsyncClient, db_session):
         """Lineage rows pointing at permanently deleted media are never followed."""
@@ -366,7 +367,7 @@ class TestLineageTree:
         assert nodes_by_id[a.id].get("placeholder") is True
 
     async def test_bare_media_leaf_dropped_interior_kept(self, client: AsyncClient, db_session):
-        """Bare contextual Media: leaves dropped, interior steps become placeholders.
+        """Bare contextual Media: leaves dropped, interior steps shown.
 
         Chain: A(asset) -> I(bare) -> B(asset), plus A -> J(bare leaf).
         """
@@ -386,8 +387,70 @@ class TestLineageTree:
         nodes_by_id = {n["id"]: n for n in data["nodes"]}
         assert set(nodes_by_id) == {a.id, i.id, b.id}
         assert nodes_by_id[i.id]["kind"] == "intermediate"
-        assert nodes_by_id[i.id].get("placeholder") is True
+        assert nodes_by_id[i.id].get("placeholder") is not True
+        assert nodes_by_id[i.id]["media"]["file_hash"]
         assert j.id not in nodes_by_id
+
+    @pytest.mark.parametrize("fields, kind", [
+        ({"file_unavailable": True}, "unavailable"),
+        ({"ephemeral_run_id": "run-1"}, "intermediate"),
+    ])
+    async def test_unshowable_intermediate_is_placeholder(self, client: AsyncClient, db_session, fields, kind):
+        """A step whose picture can't be served stays a placeholder."""
+        from sqlalchemy import update
+        from database import MediaItem
+
+        step = await _create_item(db_session, materialize_asset=False)
+        result = await _create_item(db_session)
+        await _create_lineage(db_session, result.id, step.id, "image-to-image")
+        async with db_session() as session:
+            await session.execute(update(MediaItem).where(MediaItem.id == step.id).values(**fields))
+            await session.commit()
+
+        data = (await client.get(f"/api/media/{result.id}/lineage/tree")).json()
+        nodes_by_id = {n["id"]: n for n in data["nodes"]}
+        assert nodes_by_id[step.id]["placeholder"] is True
+        assert nodes_by_id[step.id]["kind"] == kind
+
+    async def test_direct_scope_keeps_own_line(self, client: AsyncClient, db_session):
+        """Direct scope: all ancestors plus the first visible results, no siblings.
+
+        root -> parent -> focus -> step(bare) -> child -> grandchild
+        root -> sibling, parent -> twin, focus -> draft(bare leaf)
+        """
+        root, parent, focus, child, grandchild, sibling, twin = [
+            await _create_item(db_session) for _ in range(7)
+        ]
+        step = await _create_item(db_session, materialize_asset=False)
+        draft = await _create_item(db_session, materialize_asset=False)
+        for made, source in [
+            (parent, root), (focus, parent), (step, focus), (child, step),
+            (grandchild, child), (sibling, root), (twin, parent), (draft, focus),
+        ]:
+            await _create_lineage(db_session, made.id, source.id)
+
+        data = (await client.get(f"/api/media/{focus.id}/lineage/tree?scope=direct")).json()
+        assert {n["id"] for n in data["nodes"]} == {root.id, parent.id, focus.id, step.id, child.id}
+        assert {(e["source_id"], e["target_id"]) for e in data["edges"]} == {
+            (root.id, parent.id), (parent.id, focus.id), (focus.id, step.id), (step.id, child.id),
+        }
+
+        everything = (await client.get(f"/api/media/{focus.id}/lineage/tree")).json()
+        assert {sibling.id, twin.id, grandchild.id} <= {n["id"] for n in everything["nodes"]}
+
+    async def test_direct_scope_gives_ancestors_the_budget(self, client: AsyncClient, db_session):
+        """Many results never crowd the ancestors out."""
+        chain = [await _create_item(db_session) for _ in range(6)]
+        for source, made in zip(chain, chain[1:]):
+            await _create_lineage(db_session, made.id, source.id)
+        for _ in range(12):
+            made = await _create_item(db_session)
+            await _create_lineage(db_session, made.id, chain[-1].id)
+
+        data = (await client.get(
+            f"/api/media/{chain[-1].id}/lineage/tree?scope=direct&max_nodes=10")).json()
+        assert data["truncated"] is True
+        assert {item.id for item in chain} <= {n["id"] for n in data["nodes"]}
 
     async def test_trashed_focus_returns_full_node(self, client: AsyncClient, db_session):
         """Opening lineage on a trashed item still shows the focus with full payload."""

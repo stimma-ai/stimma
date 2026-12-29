@@ -1,5 +1,5 @@
 <template>
-  <div class="w-full h-full flex flex-col overflow-hidden select-none bg-slideshow-matt">
+  <div class="relative w-full h-full flex flex-col overflow-hidden select-none bg-slideshow-matt">
     <!-- Tree canvas -->
     <div
       v-if="!loading && !error && nodes.length > 0"
@@ -53,9 +53,10 @@
           }"
           @mousedown.stop
           @click.stop="!node.placeholder && (selectedNodeId = node.id)"
+          @contextmenu="!node.placeholder && openNodeMenu($event, node)"
         >
           <div class="flex flex-col items-center transition-all">
-            <!-- Placeholder node: trashed Asset or contextual intermediate on the provenance path -->
+            <!-- Placeholder node: a step with nothing to show (in Trash, expired, file missing) -->
             <template v-if="node.placeholder">
               <div
                 class="relative rounded-media border border-dashed border-edge flex items-center justify-center"
@@ -86,9 +87,12 @@
                     : 'outline-1 -outline-offset-1 outline-transparent group-hover:outline-edge'"
                 :style="{ width: `${thumbSize}px`, height: `${thumbSize}px` }"
               >
+                <!-- No asset-id: it would swap in the open editor's pixels, and an
+                     older version must show its own. The menu is the node's. -->
                 <MediaImage
                   :media-id="node.id"
                   :file-hash="node.media.file_hash"
+                  :enable-context-menu="false"
                   :thumbnail-size="128"
                   container-class="w-full h-full"
                   img-class="w-full h-full object-cover"
@@ -114,6 +118,7 @@
                 >
                   {{ nodeSubtitle(node) }}
                 </span>
+                <span v-if="node.kind === 'revision'" class="text-[10px] text-content-muted italic leading-tight">Older version</span>
                 <span
                   v-if="node.media.created_date"
                   class="text-[9px] font-mono tabular-nums text-content-muted leading-tight"
@@ -137,12 +142,17 @@
       <span class="text-red-400 text-sm">{{ error }}</span>
     </div>
 
-    <!-- Truncation notice -->
-    <div
-      v-if="!loading && !error && truncated"
-      class="absolute top-4 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-md bg-black/55 backdrop-blur-sm text-white/85 text-xs"
-    >
-      Lineage is very large — showing the closest <span class="font-mono tabular-nums">{{ nodes.length }}</span> items
+    <!-- How much of the lineage to show, and the truncation notice under it -->
+    <div class="pointer-events-none absolute inset-x-0 top-4 z-20 flex flex-col items-center gap-2 px-4">
+      <div class="pointer-events-auto rounded-md border border-edge-subtle bg-surface">
+        <SegmentedControl v-model="scope" :options="scopeOptions" aria-label="Lineage shown" />
+      </div>
+      <div
+        v-if="!loading && !error && truncated"
+        class="rounded-md border border-edge-subtle bg-surface px-3 py-1.5 text-xs text-content-secondary"
+      >
+        Lineage is very large — showing the closest <span class="font-mono tabular-nums">{{ nodes.length }}</span> items
+      </div>
     </div>
 
     <!-- Detail modal -->
@@ -171,6 +181,8 @@
         />
       </div>
     </Modal>
+
+    <MediaContextMenu @refresh="refresh" @permanent-delete="refresh" />
 
     <!-- Minimap -->
     <div
@@ -264,19 +276,23 @@
 
 <script setup>
 import { formatDate as formatDateValue } from '../utils/timeFormat'
-import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onActivated, onDeactivated, onBeforeUnmount, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import axios from 'axios'
 import * as dagre from '@dagrejs/dagre'
-import { MediaImage } from './media'
+import { MediaContextMenu, MediaImage } from './media'
 import Modal from './ui/Modal.vue'
 import ImageDetailsCard from './media/ImageDetailsCard.vue'
 import IconButton from './ui/IconButton.vue'
+import SegmentedControl from './ui/SegmentedControl.vue'
 import Tooltip from './ui/Tooltip.vue'
 import { XMarkIcon } from '@heroicons/vue/24/outline'
 import { parseGenerationMetadata } from '../utils/mediaProvenance'
 import { useMarkers } from '../composables/useMarkers'
+import { useMediaContextMenu } from '../composables/useMediaContextMenu'
 import { useProvidersApi } from '../composables/useProvidersApi'
+import { useWebSocket } from '../composables/useWebSocket'
+import { getMediaType } from '../utils/mediaTypes'
 import { sanitizeSvg } from '../utils/sanitizeHtml'
 import { formatTaskTypeLabel } from '../utils/taskTypeIcons'
 import { toolDisplayName as resolveToolDisplayName } from '../utils/toolDisplay'
@@ -293,6 +309,8 @@ const emit = defineEmits(['close', 'focus-changed'])
 
 const { init: initMarkers, loadMarkersForMedia } = useMarkers()
 const { cachedTools, fetchProvidersAndTools } = useProvidersApi()
+const contextMenu = useMediaContextMenu()
+const { on: onServerEvent } = useWebSocket()
 
 // Resolve a tool_id (full "provider:tool" or bare) to its human display name.
 function toolDisplayName(toolId) {
@@ -317,6 +335,17 @@ const error = ref(null)
 const nodes = ref([])
 const edges = ref([])
 const truncated = ref(false)
+// 'direct': this item, its ancestors and what was made directly from it.
+// 'all': every item connected to it.
+const scope = ref('direct')
+const scopeOptions = computed(() => {
+  const root = nodes.value.find(n => n.id === props.mediaId)
+  const type = root ? getMediaType(root.media) : null
+  return [
+    { value: 'direct', label: type === 'image' || type === 'video' ? `This ${type}` : 'This item' },
+    { value: 'all', label: 'Everything related' },
+  ]
+})
 const selectedNodeId = ref(null)
 const focusedNodeId = ref(props.mediaId)
 // Left/right navigation history stacks (browser back/forward model)
@@ -335,7 +364,6 @@ watch(selectedNodeId, (id) => {
 watch(focusedNodeId, (id) => {
   if (id != null) emit('focus-changed', id)
 })
-let fetchedForMediaId = null
 
 // Refs
 const canvasRef = ref(null)
@@ -359,6 +387,15 @@ const selectedNodeMedia = computed(() => {
   if (!selectedNode.value) return null
   return { ...selectedNode.value.media, id: selectedNode.value.id }
 })
+
+function openNodeMenu(event, node) {
+  contextMenu.show({
+    event,
+    mediaId: node.id,
+    assetId: node.media.asset_id ?? undefined,
+    fileHash: node.media.file_hash
+  })
+}
 
 function openFlow(flowId) {
   router.push({ name: 'flow', params: { id: String(flowId) } })
@@ -650,21 +687,32 @@ function nodeSubtitle(node) {
   return null
 }
 
+let fetchSeq = 0
+let active = true
+let stale = false
+
+async function loadTree() {
+  const { data } = await axios.get(`/api/media/${props.mediaId}/lineage/tree`, { params: { scope: scope.value } })
+  return data
+}
+
 async function fetchTree() {
-  if (fetchedForMediaId === props.mediaId && nodes.value.length > 0) return
+  const seq = ++fetchSeq
+  stale = false
   loading.value = true
   error.value = null
   try {
     await initMarkers()
     // Populate the tools cache so we can show tool display names (not slugs).
     fetchProvidersAndTools().catch(() => {})
-    const { data } = await axios.get(`/api/media/${props.mediaId}/lineage/tree`)
+    const data = await loadTree()
+    if (seq !== fetchSeq) return
     nodes.value = data.nodes
     edges.value = data.edges
     truncated.value = !!data.truncated
-    fetchedForMediaId = props.mediaId
     // Load markers for all full nodes in the tree (placeholders carry no metadata)
     await loadMarkersForMedia(data.nodes.filter(n => !n.placeholder).map(n => n.id))
+    if (seq !== fetchSeq) return
     focusedNodeId.value = props.mediaId
     selectedNodeId.value = null
     navBackStack.length = 0
@@ -673,11 +721,48 @@ async function fetchTree() {
     // Wait for layout to settle before centering
     requestAnimationFrame(() => requestAnimationFrame(() => centerOnFocus()))
   } catch (err) {
+    if (seq !== fetchSeq) return
     error.value = err.response?.status === 404 ? 'Media item not found' : 'Failed to load lineage tree'
   } finally {
-    loading.value = false
+    if (seq === fetchSeq) {
+      loading.value = false
+      if (stale) refresh()
+    }
   }
 }
+
+// Something in the library changed (a menu action here, or anywhere else):
+// reload in place, holding the focused item where it is on screen. A view that
+// is put away waits until it is shown again, and a load under way finishes first.
+async function refresh() {
+  if (!active || loading.value) { stale = true; return }
+  stale = false
+  const seq = ++fetchSeq
+  try {
+    const data = await loadTree()
+    if (seq !== fetchSeq) return
+    const shown = new Set(data.nodes.filter(n => !n.placeholder).map(n => n.id))
+    if (!shown.has(selectedNodeId.value)) selectedNodeId.value = null
+    const anchorId = data.nodes.some(n => n.id === focusedNodeId.value) ? focusedNodeId.value : props.mediaId
+    if (!shown.has(focusedNodeId.value)) focusedNodeId.value = props.mediaId
+    const before = normalizedPositions.value.get(anchorId)
+    nodes.value = data.nodes
+    edges.value = data.edges
+    truncated.value = !!data.truncated
+    const after = normalizedPositions.value.get(anchorId)
+    if (before && after) {
+      panX.value += (before.x - after.x) * zoom.value
+      panY.value += (before.y - after.y) * zoom.value
+    }
+  } catch (err) {
+    if (seq === fetchSeq && err.response?.status === 404) {
+      selectedNodeId.value = null
+      error.value = 'Media item not found'
+    }
+  }
+}
+
+watch(scope, fetchTree)
 
 function formatEdgeLabel(edge) {
   if (!edge) return ''
@@ -809,14 +894,14 @@ function centerOnFocus() {
   const cw = canvasRef.value.clientWidth
   const ch = canvasRef.value.clientHeight
   const comfortZoom = 1.5
+  const readableZoom = 0.8
 
-  // Check if the whole graph fits at a comfortable zoom level
+  // Show the whole graph whenever it stays readable
   const fitZoom = Math.min(cw / canvasWidth.value, ch / normalizedCanvasHeight.value) * 0.9
-  if (fitZoom >= comfortZoom) {
-    // Small graph — center the whole thing at comfortable zoom
-    zoom.value = comfortZoom
-    panX.value = (cw - canvasWidth.value * comfortZoom) / 2
-    panY.value = (ch - normalizedCanvasHeight.value * comfortZoom) / 2
+  if (fitZoom >= readableZoom) {
+    zoom.value = Math.min(fitZoom, comfortZoom)
+    panX.value = (cw - canvasWidth.value * zoom.value) / 2
+    panY.value = (ch - normalizedCanvasHeight.value * zoom.value) / 2
   } else {
     // Large graph — use comfortable zoom and center on focus node
     zoom.value = comfortZoom
@@ -969,6 +1054,7 @@ function navigateDpad(direction) {
 }
 
 function onModalArrowKeydown(e) {
+  if (contextMenu.state.value.visible) return
   const dirMap = { ArrowRight: 'right', ArrowLeft: 'left', ArrowDown: 'down', ArrowUp: 'up' }
   const dir = dirMap[e.key]
   if (dir) {
@@ -992,8 +1078,20 @@ defineExpose({
   loading
 })
 
+const stopServerEvents = ['asset_trashed', 'assets_trashed', 'asset_restored', 'assets_restored', 'asset_deleted']
+  .map(event => onServerEvent(event, refresh))
+
 onMounted(() => fetchTree())
+onActivated(() => {
+  active = true
+  if (stale) refresh()
+})
+onDeactivated(() => {
+  active = false
+  selectedNodeId.value = null
+})
 onBeforeUnmount(() => {
+  stopServerEvents.forEach(stop => stop())
   window.removeEventListener('mousemove', onPanMove)
   window.removeEventListener('mouseup', onPanEnd)
   window.removeEventListener('mousemove', onMinimapMouseMove)

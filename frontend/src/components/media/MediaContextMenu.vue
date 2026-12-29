@@ -902,7 +902,7 @@
 
         <!-- View Lineage (single item only) -->
         <button
-          v-if="!isMultiple && !isElement"
+          v-if="!isMultiple && !isElement && !onOwnLineage"
           @click="handleViewLineage"
           class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
         >
@@ -1541,11 +1541,16 @@ const hasFaceEmbeddings = computed(() => (
   (mediaItem.value?.has_face_embeddings ?? mediaFaces.value.some((face: any) => face.has_embedding))
 ))
 
+// The screen behind the menu already is this item's lineage.
+const onOwnLineage = computed(() => {
+  const route = router.currentRoute.value
+  return route.name === 'lineage' && String(route.params.mediaId) === String(contextMenu.state.value.mediaId)
+})
 const exploreRowCount = computed(() => (
   Number(hasClipEmbedding.value && targetCount.value <= 3)
   + Number(hasFaceEmbeddings.value)
   + Number(targetCount.value === 2 && !isVideo.value)
-  + Number(!isMultiple.value)
+  + Number(!isMultiple.value && !onOwnLineage.value)
 ))
 // Share link, Share file, Print and Export: the occasional commands. On a desktop
 // pointer they stay inline unless the OS share row makes the group long enough.
