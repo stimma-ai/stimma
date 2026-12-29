@@ -74,9 +74,6 @@ async def test_timeline_merges_draft_over_saved_edits(client, db_session, tmp_pa
     assert (await client.post("/api/productions/frames/status", json={"token": "nope"})).json() == {"known": False}
     assert (await client.get(f"/api/productions/frame/{'0' * 32}.png")).status_code == 404
     assert (await client.get("/api/productions/frame/NOTHEX.png")).status_code == 404
-    assert (await client.get("/api/productions/text/../../secret.png")).status_code == 404
-    assert (await client.get("/api/productions/text/NOTHEX.png")).status_code == 404
-    assert (await client.get(f"/api/productions/text/{'0' * 32}.png")).status_code == 404
 
 
 @pytest.mark.asyncio

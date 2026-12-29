@@ -71,19 +71,11 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
-def _fonts() -> list[str]:
-    try:
-        from productions.text import available_fonts
-    except ImportError:  # imported as a top-level module in some tools
-        from text import available_fonts  # type: ignore
-    return available_fonts()
-
-
 async def run_program(*, program_source: str, filename: str = "video.py", slots: dict,
                       edits: dict | None = None, timeout: float = 5.0, rules: int | None = None) -> dict:
     """Run the program and return the timeline document. Text items carry no "image" yet."""
     request = {"program_source": program_source, "filename": filename or "video.py", "slots": slots or {},
-               "edits": edits or {}, "fonts": _fonts(), "rules": rules}
+               "edits": edits or {}, "rules": rules}
     payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
     work_dir = tempfile.mkdtemp(prefix="stimma-production-")
     cpu_limit = max(2, int(math.ceil(timeout)) + 1)
@@ -237,7 +229,7 @@ def summarize_timeline(timeline: dict) -> dict:
                 words = el.get("name") or (" ".join(el.get("words") or [])[:60] if el.get("words") else None)
                 if words:
                     row["text"] = words
-            if it.get("look") and it.get("draw") == "doodla":
+            if it.get("look"):
                 row["look"] = it["look"]
             m = it.get("motion") or {}
             moves = [m[s]["kind"] for s in ("enter", "exit") if m.get(s)]

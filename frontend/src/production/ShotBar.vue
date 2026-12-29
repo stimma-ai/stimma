@@ -62,6 +62,7 @@ import OverflowButton from '../components/ui/OverflowButton.vue'
 import { MediaImage } from '../components/media'
 import { formatDb, formatSeconds, isFixedLength, isLayer, isSpoken, isWholeFrame, itemChanges, itemLabel, lineToSay, manyLabel, rowsOf, transitionOf } from './timeline'
 import { kindOf } from './kind'
+import { LOOKS, styleLook } from './textStyle'
 import WordsField from './WordsField.vue'
 import SpokenField from './SpokenField.vue'
 import { useEditor } from './useProductionEditor'
@@ -93,7 +94,7 @@ const takes = computed(() => slot.value?.takes || [])
 const many = computed(() => (editor.selectedItems.value.length > 1 ? manyLabel(editor.selectedItems.value) : ''))
 const chosen = computed(() => slot.value?.chosen)
 
-const LOOKS: Record<string, string> = { shadow: 'Plain', box: 'Box', outline: 'Outline' }
+const lookName = (look?: string) => LOOKS.find(l => l.id === styleLook(look))?.name ?? 'Plain'
 const KINDS: Record<string, string> = { cut: 'Cut', dissolve: 'Dissolve', wipe: 'Wipe', dip: 'Dip' }
 const values = computed(() => {
   const i = it.value
@@ -104,7 +105,7 @@ const values = computed(() => {
   const out: Array<{ group: PanelGroup; label: string; value: string; changed: boolean }> = []
   if (i.kind === 'text') out.push(props.narrow
     ? { group: 'text', label: 'Words', value: i.text.replace(/\s+/g, ' '), changed: ['text', 'look', 'size', 'fade', 'position'].some(n => changed.has(n)) }
-    : { group: 'text', label: 'Look', value: LOOKS[i.look || 'shadow'], changed: ['look', 'size', 'fade', 'position'].some(n => changed.has(n)) }, { group: 'text', label: 'Length', value: formatSeconds(i.duration), changed: changed.has('start') || changed.has('end') })
+    : { group: 'text', label: 'Look', value: lookName(i.look), changed: ['look', 'size', 'fade', 'position'].some(n => changed.has(n)) }, { group: 'text', label: 'Length', value: formatSeconds(i.duration), changed: changed.has('start') || changed.has('end') })
   const sound: typeof out = []
   if (i.kind === 'audio') sound.push({ group: 'sound', label: 'Volume', value: i.mute ? 'Muted' : formatDb(i.gain_db || 0), changed: changed.has('volume') || changed.has('fade') })
   else if (i.kind === 'clip' && i.has_audio && !i.hold) sound.push({ group: 'sound', label: 'Volume', value: i.mute ? 'Muted' : formatDb(i.volume_db || 0), changed: changed.has('volume') || changed.has('mute') })

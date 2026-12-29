@@ -93,11 +93,6 @@ function pictureParams(extra: Record<string, string> = {}): URLSearchParams {
   return params
 }
 
-/** The server's picture of a text item, transparent, the size of the frame. */
-export function textImageUrl(key: string): string {
-  return `${base()}/text/${encodeURIComponent(key)}.png?${pictureParams()}`
-}
-
 /**
  * A strip of `count` frames of a take side by side, each `height` pixels tall
  * at the take's shape; frame i is the one on screen at (i + 0.5) / count of its length.

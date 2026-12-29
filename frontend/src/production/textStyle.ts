@@ -1,7 +1,7 @@
 // The text looks as the editor shows them, and how a change of a few settings
 // lands on what was already changed by hand. The server owns what a style is
 // (backend/productions/looks.py); this only names and merges.
-import type { TextItem, TextStyle } from './types'
+import type { TextStyle } from './types'
 
 export const LOOKS = [
   { id: 'plain', name: 'Plain' },
@@ -38,17 +38,4 @@ export function mergeStyle(before: Partial<TextStyle>, change: Partial<TextStyle
     }
   }
   return out as Partial<TextStyle>
-}
-
-/** What words drawn the older way look like, in the terms of a style, for showing their settings. */
-export function oldLookStyle(item: TextItem): TextStyle {
-  const look = item.look || 'shadow'
-  return {
-    font: 'Liberation Sans', weight: 700, italic: false, caps: false, tracking: 0, line_height: 1.2, wrap: 0.88,
-    fill: item.color || '#FFFFFF',
-    stroke: look === 'outline' ? { paint: 'auto', width: 0.11, behind: true } : null,
-    shadow: look === 'shadow' ? { color: 'auto', opacity: 0.55, blur: 0.08, x: 0, y: 0.04 } : null,
-    box: look === 'box' ? { paint: 'auto', opacity: 1, padding: 0.34, radius: 0.44, lines: true } : null,
-    glow: null, long_shadow: null, knockout: false, emphasis: [],
-  }
 }

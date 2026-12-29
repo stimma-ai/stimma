@@ -472,9 +472,9 @@ async def test_look_color_and_font_by_hand():
     assert (it["tb"]["look"], it["tb"]["color"].upper(), it["tb"]["font"]) == ("pill", "#FFE14D", "Bangers")
     assert it["tb"]["look_style"]["box"] and it["tb"]["draw"] == "doodla"
     assert it["cap"]["look"] == "plain" and len(tl["warnings"]) == 2
-    # Under the rules a video was saved with, the same edits draw the words as they were drawn then.
+    # A video saved under older rules maps the same edits onto doodla's looks and fonts too.
     old = items(await run({"overrides": {"tb": {"look": "box", "color": "#ffe14d", "font": "Bangers-Regular"}}}, rules=5))
-    assert (old["tb"]["look"], old["tb"]["font"], old["tb"].get("draw")) == ("box", "Bangers-Regular", None)
+    assert (old["tb"]["look"], old["tb"]["font"], old["tb"]["draw"]) == ("pill", "Bangers", "doodla")
     src = program('a = p.shot("a", "a")\np.text("t", "Hi", over=a, look="outline")')
     assert items(await run(src=src))["t"]["look"] == "outline"
 
@@ -618,10 +618,12 @@ async def test_music_in_stretches_stays_put_when_shots_are_reordered():
 
 
 async def test_dark_words_have_a_light_glow():
+    from productions import looks
+
     src = program('a = p.shot("a", "a")\np.text("d", "Hi", over=a, color="#222222")\np.text("w", "Hi", over=a)')
     it = items(await run(src=src, rules=5))
-    assert it["d"].get("lit") is True and "lit" not in it["w"]
-    assert "lit" not in items(await run(src=src, rules=2))["d"]
+    assert looks.resolved(it["d"]["look_style"])["shadow"]["color"] == "#FFFFFF"
+    assert looks.resolved(it["w"]["look_style"])["shadow"]["color"] == "#000000"
 
 
 async def test_the_pieces_of_a_split_sound_stay_together():

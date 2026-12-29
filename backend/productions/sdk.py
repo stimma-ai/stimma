@@ -241,21 +241,15 @@ def add_sound(summary: dict[str, Any], timeline: dict[str, Any], measured: dict[
 
 def add_lines(summary: dict[str, Any], timeline: dict[str, Any]) -> None:
     """Put into a summary on how many lines each text comes out."""
-    from productions import text
+    from productions import frames, graphics
 
     items = {i["id"]: i for t in timeline.get("tracks") or [] for i in t.get("items") or [] if i.get("kind") == "text"}
     for row in summary.get("items") or []:
         item = items.get(row.get("id"))
-        if item and item.get("draw") == "doodla":
-            from productions import frames, graphics
-
+        if item:
             spec = frames.text_spec(item)
             lay = graphics.layout(frames._graphics_spec(spec), int(timeline["width"]), int(timeline["height"]))
             row["lines"] = max(1, len(lay["lines"]))
-        elif item:
-            box = text.layout_box(item, int(timeline["width"]), int(timeline["height"]))
-            size = text._font_size(item, int(timeline["height"]))
-            row["lines"] = max(1, round(box["h"] / (size * text.LINE_HEIGHT)))
 
 
 class VideoCheck(MediaRecord):
@@ -844,7 +838,7 @@ class StimmaVideoAPI:
         session = self._sdk.session
         slots_now, edits = state["slots"], state["edits"]
         B.drop_program_order(edits, timeline)
-        await B.fill_text_images(timeline)
+        await B.plan_frames(timeline)
         used = B.used_take_media(timeline)
         async with self._db_lock:
             media_paths = await B.resolve_media_paths(session, [mid for _, mid in used])
@@ -852,7 +846,7 @@ class StimmaVideoAPI:
         with tempfile.TemporaryDirectory(prefix="video-render-") as tmp:
             out_tmp = Path(tmp) / "out.mp4"
             facts = await render.render_timeline(
-                timeline, media_paths=media_paths, text_dir=B.text_cache_dir(), out_path=out_tmp,
+                timeline, media_paths=media_paths, out_path=out_tmp,
             )
             data = await asyncio.to_thread(out_tmp.read_bytes)
             whole = await probe.sound_facts(out_tmp, timeline.get("duration"))

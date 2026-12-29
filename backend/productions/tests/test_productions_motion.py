@@ -144,7 +144,7 @@ b = p.card("b", dur=1.5, color="#204060")
 p.text("ty", "Typed out", over=b, style="title", enter={"kind": "typewriter", "dur": 0.6})
 ''', slots={})
     out = tmp_path / "out.mp4"
-    await render_timeline(tl, media_paths={}, text_dir=tmp_path / "text", out_path=out)
+    await render_timeline(tl, media_paths={}, out_path=out)
     got = _decode(out, W, H)
     it = items(tl)
     bg = np.array([0x20, 0x40, 0x60], float)

@@ -130,7 +130,7 @@ p.shape("s", "rounded", box=(0.1, 0.2, 0.3, 0.3), fill="#FF0000", over=a)
 p.arrow("ar", (0.5, 0.8), (0.9, 0.3), color="#00FF00", over=a)
 ''')
     out = tmp_path / "out.mp4"
-    await render_timeline(tl, media_paths={}, text_dir=tmp_path / "text", out_path=out)
+    await render_timeline(tl, media_paths={}, out_path=out)
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                          check=True, capture_output=True).stdout
     n = W * H * 3

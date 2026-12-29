@@ -4,7 +4,7 @@ Started by ``runner.run_program`` as a fresh subprocess for every run. The reque
 stdin and the response goes to stdout, one JSON object each. This file imports only the
 standard library and ``program.py`` beside it, because it runs on every hand edit.
 
-Request: {"program_source", "filename", "slots", "edits", "fonts"}
+Request: {"program_source", "filename", "slots", "edits", "rules"}
 Response: {"ok": true, "timeline": {...}} or
           {"ok": false, "error_type", "message", "line"}
 """
@@ -163,7 +163,7 @@ def run(request):
             raise lib.ProgramError("more than one function is decorated with @production; keep exactly one",
                                    line=None)
         timeline = lib.build_timeline(builds[0], request.get("slots") or {}, request.get("edits") or {},
-                                      request.get("fonts"), rules=request.get("rules"))
+                                      rules=request.get("rules"))
     except _Reported:
         raise
     except lib.ProgramError as e:

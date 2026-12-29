@@ -16,7 +16,6 @@ import pytest
 from productions.probe import probe_media
 from productions.render import render_timeline
 from productions.runner import run_program
-from productions.text import ensure_text_images
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
                                 reason="ffmpeg and ffprobe required")
@@ -77,9 +76,8 @@ async def _slots(media):
 async def _render(media, tmp_path, body, edits=None, slots=None):
     src = f"@production(width={W}, height={H}, fps={FPS}, background=\"#000000\")\ndef build(p):\n" + body
     tl = await run_program(program_source=src, slots=slots or await _slots(media), edits=edits)
-    ensure_text_images(tl, tmp_path / "text")
     out = tmp_path / "out.mp4"
-    await render_timeline(tl, media_paths={m: media / f for m, f in FILES.items()}, text_dir=tmp_path / "text",
+    await render_timeline(tl, media_paths={m: media / f for m, f in FILES.items()},
                           out_path=out)
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                          check=True, capture_output=True).stdout

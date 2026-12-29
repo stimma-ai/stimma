@@ -33,7 +33,6 @@ DISPLAY_LABEL = "Video timeline"
 TOOL_ID = "video_program"
 TAKE_ROLE = "take"
 DRAFT_KEY_PREFIX = "production_draft:"
-TEXT_CACHE_SUBDIR = "video-text"
 FRAMES_CACHE_SUBDIR = "video-frames"
 
 _TAKE_ID_RE = re.compile(r"^t(\d+)$")
@@ -639,20 +638,6 @@ async def delete_draft(session: AsyncSession, asset_id: int) -> bool:
     return True
 
 
-# ---------------------------------------------------------------------------
-# Text pictures
-# ---------------------------------------------------------------------------
-
-
-def text_cache_dir() -> Path:
-    """Where the server keeps rendered text pictures (under the app's cache dir)."""
-    import app_dirs
-
-    path = Path(app_dirs.get_cache_dir()) / TEXT_CACHE_SUBDIR
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
 def frames_cache_dir() -> Path:
     """Where the server keeps strips of clip frames (under the app's cache dir)."""
     import app_dirs
@@ -662,11 +647,10 @@ def frames_cache_dir() -> Path:
     return path
 
 
-async def fill_text_images(timeline: dict[str, Any]) -> None:
-    """Words drawn the old way get their picture now; drawn ones get their frames planned (drawn behind)."""
-    from productions import frames, text
+async def plan_frames(timeline: dict[str, Any]) -> None:
+    """Plan the frames of every drawn item (words, graphics); they are drawn behind, near the playhead first."""
+    from productions import frames
 
-    await asyncio.to_thread(text.ensure_text_images, timeline, text_cache_dir())
     await asyncio.to_thread(frames.plan_timeline, timeline)
 
 

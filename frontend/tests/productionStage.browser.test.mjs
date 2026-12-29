@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -53,6 +54,17 @@ function makeMedia() {
 // removal, a hand order, held last frames and framing.
 
 const FPS = 24
+// What a drawn frame shows, by its key: [words, size, position, frame width, frame height].
+const FRAMES = new Map()
+function frameKey(spec) {
+  const key = createHash('md5').update(JSON.stringify(spec)).digest('hex')
+  FRAMES.set(key, spec)
+  return key
+}
+const FONTS = [{ family: 'Inter', role: 'sans', role_name: 'Sans', weights: [100, 900], italic: true },
+  { family: 'Bangers', role: 'display', role_name: 'Display', weights: [400, 400], italic: false }]
+const PLAIN = { font: 'Inter', weight: 700, italic: false, caps: false, tracking: 0, line_height: 1.2, wrap: 0.88, fill: '#FFFFFF',
+  stroke: null, shadow: { color: 'auto', opacity: 0.55, blur: 0.08, x: 0, y: 0.04 }, box: null, glow: null, long_shadow: null, knockout: false, emphasis: [] }
 // The frame: landscape unless a test asks for a portrait video.
 let W = 320
 let H = 180
@@ -202,9 +214,12 @@ function makeTimeline(edits) {
     const bw = text.length * px * 0.55
     const bh = px * 1.25
     const [fin, fout] = fadeOf(host, o)
+    // Drawn by doodla on the server: here one frame the size of the picture, its words set by the fake frame route.
+    const key = frameKey([text, px, position, W, H])
     return { id, label: id === 'title' ? 'Title' : 'Caption', kind: 'text', track: 'text', text, style: 'title', over: [over], start: host.start, duration: host.duration,
-      fade_in: fin, fade_out: fout, size, position,
-      image: { key: encodeURIComponent(JSON.stringify([text, px, position])), width: W, height: H, bbox: { x: position[0] * W - bw / 2, y: position[1] * H - bh / 2, w: bw, h: bh } },
+      fade_in: fin, fade_out: fout, size, position, draw: 'doodla', look: 'plain', look_style: PLAIN,
+      frames: { rect: { x: 0, y: 0, w: W, h: H }, full: [key], low: null, at: [0], low_scale: null, moves: false },
+      image: { key: null, width: W, height: H, bbox: { x: position[0] * W - bw / 2, y: position[1] * H - bh / 2, w: bw, h: bh } },
       line, ov: o, edited: keys(o), base: { text: words } }
   }
   const text = [textItem('title', 'Night market', 'title-card', 7), textItem('caption', 'Every stall', 'stalls', 8)].filter(Boolean)
@@ -214,7 +229,7 @@ function makeTimeline(edits) {
   const slots = Object.fromEntries(Object.entries(SLOTS).map(([k, s]) => [k, { ...s, chosen: chosen(k) }]))
   const programOrder = program.map(d => d.id)
   return {
-    width: W, height: H, fps: FPS, background: '#000000', duration: r6(now),
+    width: W, height: H, fps: FPS, background: '#000000', duration: r6(now), frames_token: 'stage',
     params: [
       { name: 'pace', kind: 'number', label: 'Pace', default: 1, value: pace, min: 0.6, max: 1.6, step: 0.05, line: 3 },
       { name: 'music', kind: 'toggle', label: 'Music', default: true, value: music, line: 4 },
@@ -297,11 +312,18 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
       return route.fulfill({ json: { asset_id: 1, revision_id: n, media_id: 100 + n - 1, revision_number: n } })
     }
     if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source: '@production(width=320, height=180, fps=24)\ndef build(p):\n    ...\n' } })
-    if (path.startsWith('/api/productions/text/')) {
-      const [words, px, [cx, cy]] = JSON.parse(decodeURIComponent(decodeURIComponent(path.slice('/api/productions/text/'.length).replace(/\.png$/, ''))))
-      const esc = String(words).replace(/[<&>]/g, c => ({ '<': '&lt;', '&': '&amp;', '>': '&gt;' }[c]))
-      return route.fulfill({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><text x="${cx * 320}" y="${cy * 180 + px * 0.35}" fill="white" font-size="${px}" text-anchor="middle" font-family="sans-serif">${esc}</text></svg>` })
+    if (path === '/api/productions/frames/status') {
+      const { since = 0 } = request.postDataJSON()
+      const all = [...FRAMES.keys()]
+      return route.fulfill({ json: { known: true, ready: all.slice(since), next: all.length, total: all.length, failed: [] } })
     }
+    const drawn = path.match(/^\/api\/productions\/frame\/([0-9a-f]{32})\.png$/)
+    if (drawn && FRAMES.has(drawn[1])) {
+      const [words, px, [cx, cy], fw, fh] = FRAMES.get(drawn[1])
+      const esc = String(words).replace(/[<&>]/g, c => ({ '<': '&lt;', '&': '&amp;', '>': '&gt;' }[c]))
+      return route.fulfill({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${fw}" height="${fh}"><text x="${cx * fw}" y="${cy * fh + px * 0.35}" fill="white" font-size="${px}" text-anchor="middle" font-family="sans-serif">${esc}</text></svg>` })
+    }
+    if (path === '/api/productions/fonts') return route.fulfill({ json: { fonts: FONTS, looks: [], gradients: {}, weights: {} } })
     if (path.endsWith('/markers')) return route.fulfill({ json: catalog })
     if (path.endsWith('/markers/batch-get')) return route.fulfill({ json: {} })
     const file = path.match(/\/media\/(\d+)\/file$/)
@@ -387,7 +409,7 @@ test('the timeline plays from its clips and seeks while paused', { timeout: 6000
 
   // Playing: the clock advances and each clip shows in its turn.
   await seekTo(page, 0)
-  await page.getByRole('button', { name: 'Play' }).click()
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
   await expect.poll(() => timeNow(page), { timeout: 8000 }).toBeGreaterThan(1.6)
   let rgb = await colorAt(page)
   assert.ok(near(rgb, COLORS[11]), `red clip at ~2 s, saw ${rgb}`)
@@ -397,7 +419,7 @@ test('the timeline plays from its clips and seeks while paused', { timeout: 6000
   // The clip's own sound plays from its element; the music through Web Audio.
   assert.equal(await page.evaluate(() => [...document.querySelectorAll('[data-testid="production-viewer"] video')].some(v => !v.paused && !v.muted)), true)
   await page.getByRole('button', { name: 'Pause' }).click()
-  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
   await page.waitForTimeout(100)
   const stopped = await timeNow(page)
   await page.waitForTimeout(400)
@@ -408,7 +430,7 @@ test('the timeline plays from its clips and seeks while paused', { timeout: 6000
   await page.keyboard.press('Space')
   await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
   await page.keyboard.press('Space')
-  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
 })
 
 test('with the switch off the same version plays as a plain video', { timeout: 30000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
@@ -881,7 +903,7 @@ test('the keys move through the video, never while typing', { timeout: 60000, sk
   await page.keyboard.press('l')
   await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
   await page.keyboard.press('k')
-  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
 
   // Space on a focused strip button plays once; it does not also click the button.
   await page.keyboard.press('Home')
@@ -992,7 +1014,7 @@ test('the picture and the words can be dragged into place in the viewer', { time
   await expect(outline).toHaveCount(0)
   await page.mouse.click(words.x + words.width / 2, words.y + words.height / 2)
   await expect(outline).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
   await page.mouse.click(words.x + words.width / 2, words.y + words.height / 2)
   await expect(page.getByTestId('production-words')).toBeFocused()
   await shot(page, 'text-selected')
@@ -1018,7 +1040,7 @@ test('the picture and the words can be dragged into place in the viewer', { time
   await dragBy(page, page.getByTestId('production-viewer'), 40, 0)
   await expect.poll(() => lastEdits(calls).overrides.arrive?.frame?.x < 0).toBe(true)
   assert.equal(lastEdits(calls).overrides.arrive.frame.zoom, 2)
-  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
 })
 
 test('the wheel scrolls the strip, and zooms toward the pointer with Ctrl', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
@@ -1159,8 +1181,9 @@ test('words have a look, and the video a shape', { timeout: 60000, skip: !hasFfm
   await expect.poll(() => lastEdits(calls).overrides.caption?.text).toBe('Fresh every night')
   await page.locator('[data-group="text"]').first().click()
   await page.getByTestId('production-look').locator('[data-look="pill"]').click()
-  await page.getByTestId('production-look').locator('[data-font="Bangers-Regular"]').click()
-  await expect.poll(() => lastEdits(calls).overrides.caption).toMatchObject({ look: 'pill', font: 'Bangers-Regular' })
+  await page.getByTestId('production-font').getByRole('button', { name: 'Display' }).click()
+  await page.getByTestId('production-look').locator('[data-font="Bangers"]').click()
+  await expect.poll(() => lastEdits(calls).overrides.caption).toMatchObject({ look: 'pill', style: { font: 'Bangers' } })
   await page.getByTestId('production-panel-open').click()
   await openTab(page, 'video')
   await page.locator('[data-shape="9:16"]').click()

@@ -1,4 +1,4 @@
-"""``/api/productions``: the live timeline, the program, text pictures, drafts and "Save version".
+"""``/api/productions``: the live timeline, the program, drawn frames, drafts and "Save version".
 
 A video built from clips with a program plays in the side panel straight from
 its takes. Every hand edit asks for a fresh timeline (fast: the program runs,
@@ -118,7 +118,7 @@ async def live_timeline(media_id: int, body: Optional[TimelineRequest] = None,
         timeline = await _run(session, stored, edits)
     except runner.ProductionProgramError as exc:
         return _program_error(exc)
-    await B.fill_text_images(timeline)
+    await B.plan_frames(timeline)
     if stored.get("plain_clip"):
         timeline["plain_clip"] = True
     return {"ok": True, "timeline": timeline}
@@ -257,18 +257,6 @@ async def frames_sprite(media_id: int, count: int = 12, height: int = 64,
             log.warning("Video frames failed", media_id=media_id, error=str(exc))
             raise HTTPException(status_code=422, detail="Unable to read frames from this clip.")
     return FileResponse(out, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=31536000, immutable"})
-
-
-@router.get("/text/{key}.png")
-async def text_picture(key: str):
-    from productions import text
-
-    if not _TEXT_KEY_RE.match(key):
-        raise HTTPException(status_code=404, detail="Not found")
-    path = Path(text.text_image_path(B.text_cache_dir(), key))
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="Not found")
-    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 class FramesStatusRequest(BaseModel):
@@ -450,7 +438,7 @@ async def _render(stored: dict[str, Any], edits: dict[str, Any], session: AsyncS
     except runner.ProductionProgramError as exc:
         detail = _program_error(exc)
         raise HTTPException(status_code=422, detail={"error": detail["error"], "line": detail["line"]})
-    await B.fill_text_images(timeline)
+    await B.plan_frames(timeline)
     try:
         paths = await B.resolve_media_paths(session, [mid for _, mid in B.used_take_media(timeline)])
     except B.ProductionMediaMissing as exc:
@@ -458,7 +446,7 @@ async def _render(stored: dict[str, Any], edits: dict[str, Any], session: AsyncS
     with tempfile.TemporaryDirectory(prefix="video-render-") as tmp:
         out = Path(tmp) / "out.mp4"
         try:
-            facts = await render.render_timeline(timeline, media_paths=paths, text_dir=B.text_cache_dir(), out_path=out)
+            facts = await render.render_timeline(timeline, media_paths=paths, out_path=out)
         except render.ProductionRenderError as exc:
             log.warning("Video render failed", media_id=media_id, error=str(exc))
             raise HTTPException(status_code=422, detail="Unable to render this video with these changes.")

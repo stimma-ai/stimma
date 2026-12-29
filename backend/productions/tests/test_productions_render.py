@@ -13,7 +13,6 @@ import pytest
 from productions.probe import probe_media
 from productions.render import ProductionRenderError, render_timeline
 from productions.runner import run_program
-from productions.text import ensure_text_images
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
                                 reason="ffmpeg and ffprobe required")
@@ -75,9 +74,8 @@ def _paths(d):
 async def _render(media, tmp_path, body, edits=None, name="out.mp4"):
     src = f"@production(width={W}, height={H}, fps={FPS}, background=\"#202020\")\ndef build(p):\n" + body
     tl = await run_program(program_source=src, slots=SLOTS, edits=edits)
-    ensure_text_images(tl, tmp_path / "text")
     out = tmp_path / name
-    result = await render_timeline(tl, media_paths=_paths(media), text_dir=tmp_path / "text", out_path=out)
+    result = await render_timeline(tl, media_paths=_paths(media), out_path=out)
     return tl, result, out
 
 
@@ -263,11 +261,11 @@ async def test_missing_media_is_a_clear_error(media, tmp_path):
     src = f"@production(width={W}, height={H}, fps={FPS})\ndef build(p):\n    p.shot('a', 'red')\n"
     tl = await run_program(program_source=src, slots=SLOTS)
     with pytest.raises(ProductionRenderError, match="media 1"):
-        await render_timeline(tl, media_paths={}, text_dir=tmp_path, out_path=tmp_path / "x.mp4")
+        await render_timeline(tl, media_paths={}, out_path=tmp_path / "x.mp4")
     broken = tmp_path / "broken.mp4"
     broken.write_bytes(b"not a video")
     with pytest.raises(ProductionRenderError, match="ffmpeg failed"):
-        await render_timeline(tl, media_paths={1: broken}, text_dir=tmp_path, out_path=tmp_path / "y.mp4")
+        await render_timeline(tl, media_paths={1: broken}, out_path=tmp_path / "y.mp4")
     assert not (tmp_path / "y.mp4").exists()
 
 
@@ -294,7 +292,7 @@ async def test_a_frame_asked_for_past_the_last_frame_shows_the_last_frame(media,
            "    p.shot('tail', 'halves', src=(2.05, 2.2), dur=0.5)\n")
     tl = await run_program(program_source=src, slots=slots)
     out = tmp_path / "tail.mp4"
-    await render_timeline(tl, media_paths=_paths(media), text_dir=tmp_path, out_path=out)
+    await render_timeline(tl, media_paths=_paths(media), out_path=out)
     frames = _frames(out)
     assert len(frames) == 24
     assert near(px(frames, 6, 160, 90), BLUE) and near(px(frames, 18, 160, 90), BLUE)
@@ -379,6 +377,6 @@ async def test_a_see_through_picture_stays_so_while_it_wipes_in(media, tmp_path)
     for rules, edits in ((None, {}), (4, {"overrides": {"logo": {"place": {"x": 0.5, "y": 0.5, "w": 0.5}}}})):
         tl = await run_program(program_source=src, slots=slots, edits=edits, rules=rules)
         out = tmp_path / "wipe.mp4"
-        await render_timeline(tl, media_paths={**_paths(media), 9: media / "clear.png"}, text_dir=tmp_path, out_path=out)
+        await render_timeline(tl, media_paths={**_paths(media), 9: media / "clear.png"}, out_path=out)
         f = _frames(out)
         assert near(px(f, 12, 110, 90), (0, 0, 255)) and near(px(f, 30, 160, 90), (0, 0, 255))
