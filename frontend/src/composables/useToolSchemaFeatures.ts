@@ -317,7 +317,7 @@ export function useToolSchemaFeatures(options: UseToolSchemaFeaturesOptions): Us
   // Output type detection
   const outputsVideo = computed(() => {
     const taskType = tool.value?.task_type || ''
-    return taskType.includes('video')
+    return taskType.includes('video') || taskType === 'lip-sync'
   })
 
   const outputsAudio = computed(() => {
