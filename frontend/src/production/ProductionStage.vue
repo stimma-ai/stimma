@@ -398,7 +398,7 @@ const menuActions = computed(() => {
     { id: 'trim-end', label: 'Trim end to the playhead', shortcut: 'W', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('end') },
   ]
   const copied = { id: 'copy', label: 'Copy', shortcut: 'Ctrl C', action: () => { editor.select(id); editor.copy() } }
-  const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => { void editor.duplicate(id) } }
+  const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => { editor.duplicate(id) } }
   const looped = loop([id])
   const apart = canSeparate(it) ? [{ id: 'separate', label: 'Separate its sound', action: () => editor.separateSound(id) }] : []
   const tighten = it.kind === 'audio' || (it.kind === 'clip' && it.has_audio && !it.hold && !it.mute)
@@ -507,6 +507,7 @@ function save(asNew = false, only?: Held): Promise<SavedVersion | null> {
 }
 /** What was changed is kept as a version, and the video plays. */
 async function done() {
+  await editor.allHere()
   if (editor.dirty.value && !await save()) return
   // Something was changed while it was saved: not done yet.
   if (!editor.dirty.value) setEditing(false)
@@ -585,8 +586,8 @@ function onKeydown(e: KeyboardEvent) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
     else if (key === 'a') { take(); editor.pickAll() }
-    else if (key === 'd' && state.selected) { take(); void editor.duplicate(state.selected) }
-    else if (key === 's') { take(); if (editor.dirty.value && !state.saving) void save() }
+    else if (key === 'd' && state.selected) { take(); editor.duplicate(state.selected) }
+    else if (key === 's') { take(); if (!state.saving) void save() }
     // Words marked on the page are what is copied then.
     else if ((key === 'c' || key === 'x') && !getSelection()?.toString()) { if (editor.copy()) { take(); if (key === 'x') editor.removeSelected() } }
     else if (key === 'v') { if (editor.paste()) take() }
@@ -654,5 +655,5 @@ onBeforeUnmount(() => {
   window.removeEventListener('keyup', onKeyup, true)
 })
 
-defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, mediaNow: editor.mediaNow, saving: () => saving })
+defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, goesOn: editor.goesOn, saving: () => saving })
 </script>
