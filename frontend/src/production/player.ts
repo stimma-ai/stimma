@@ -19,8 +19,6 @@ export interface PlayerSources {
   file(mediaId: number): string
   /** A still picture of the take, shown until its video has a frame. */
   poster(mediaId: number): string
-  /** The server's picture of a text item. */
-  text(key: string): string
   /** Drawn frames that are decoded and ready to show; null while a frame is not. */
   frames?: { image(key: string): HTMLImageElement | null }
 }
@@ -482,26 +480,6 @@ export class Player {
     return L
   }
 
-  private textLayer(it: TextItem): Layer | null {
-    if (!it.image?.key) return null
-    const key = `text|${it.id}|${it.image.key}`
-    let L = this.layers.get(key)
-    if (!L) {
-      const el = this.div('position:absolute;inset:0;opacity:0')
-      const img = document.createElement('img')
-      img.decoding = 'async'
-      img.draggable = false
-      img.alt = ''
-      img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block'
-      img.src = this.sources.text(it.image.key)
-      el.append(img)
-      this.textRoot.append(el)
-      L = { key, owner: `text|${it.id}`, el, area: null, box: null, pane: null, media: img, poster: null, ready: true, sig: '' }
-      this.layers.set(key, L)
-    }
-    return L
-  }
-
   private dropLayer(key: string) {
     const L = this.layers.get(key)
     if (!L) return
@@ -617,7 +595,7 @@ export class Player {
     for (const [n, it] of this.texts.entries()) {
       const end = it.start + it.duration
       if (tv < it.start - lead || tv >= end) continue
-      const L = it.frames ? this.drawnLayer(it, tv) : this.textLayer(it)
+      const L = it.frames ? this.drawnLayer(it, tv) : null
       if (!L) continue
       want.add(L.key)
       // Stacked in timeline order, as the export lays them, however recently a layer was made.

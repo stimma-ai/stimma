@@ -1,5 +1,6 @@
 """Graphic elements: settings and their checks, the program API, hand edits, frames and export."""
 
+import asyncio
 import shutil
 import subprocess
 
@@ -130,7 +131,7 @@ p.shape("s", "rounded", box=(0.1, 0.2, 0.3, 0.3), fill="#FF0000", over=a)
 p.arrow("ar", (0.5, 0.8), (0.9, 0.3), color="#00FF00", over=a)
 ''')
     out = tmp_path / "out.mp4"
-    await render_timeline(tl, media_paths={}, text_dir=tmp_path / "text", out_path=out)
+    await render_timeline(tl, media_paths={}, out_path=out)
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                          check=True, capture_output=True).stdout
     n = W * H * 3
@@ -181,6 +182,241 @@ async def test_a_drawing_of_ones_own_is_drawn_at_its_rate(store, tmp_path):
     assert first[..., 1].max() > 200 and (last[..., 3] > 128).sum() > 2 * (first[..., 3] > 128).sum()
     with pytest.raises(ProductionProgramError, match="doodla program"):
         await run('a = p.card("a", dur=1)\np.drawing("d", "print(1)", over=a)')
+
+
+@ffmpeg
+async def test_frames_of_a_drawing_are_drawn_many_to_a_process(tmp_path, monkeypatch):
+    """One sandboxed process draws a run of a drawing's frames (doodla's render_frames), the same pixels as alone."""
+    from productions import graphics
+
+    calls = []
+    real = graphics._program_frames
+
+    def counted(el, times, bw):
+        calls.append(list(times))
+        return real(el, times, bw)
+
+    monkeypatch.setattr(graphics, "_program_frames", counted)
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    frames.use_renderer(r)
+    try:
+        src = (f'a = p.card("a", dur=2)\n'
+               f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
+        tl = await run(src)
+        frames.plan_timeline(tl)
+        full = items(tl)["d"]["frames"]["full"]
+        assert len(full) == 24
+        r.wait(full, timeout=120)
+        assert len(calls) < 4 and max(len(c) for c in calls) > 12
+        # A frame drawn with the others is the frame drawn alone.
+        job = r._jobs[full[5]]
+        alone = tmp_path / "alone.png"
+        await asyncio.to_thread(graphics.draw_element, job.spec, job.lay, job.scale, alone, 640, 360)
+        assert calls[-1] == [job.spec["anim"]["t"]]
+        a = np.asarray(Image.open(alone).convert("RGBA")).astype(int)
+        b = np.asarray(Image.open(r.store.path(full[5])).convert("RGBA")).astype(int)
+        assert a.shape == b.shape and np.abs(a - b).max() <= 1
+    finally:
+        frames.use_renderer(None)
+
+
+STATEFUL = '''import doodla as dd
+seen = []
+@dd.program(size=(100, 50))
+def remembers(p, t: float = 0.0, marks: list = []):
+    seen.append(t)
+    marks.append(t)
+    p.no_stroke()
+    p.fill("#00FF00" if len(seen) == 1 and len(marks) == 1 else "#FF0000")
+    p.rect(0, 0, 100, 50)
+'''
+
+
+def test_frames_drawn_together_do_not_share_what_the_program_keeps():
+    """A program that keeps something between calls draws the same frame batched as alone."""
+    from productions import graphics
+
+    el = {"source": STATEFUL, "props": {"marks": []}}
+    batched = graphics.program_frames(el, [0.0, 0.5, 1.0], 100)
+    alone = graphics.program_frames(el, [0.5], 100)
+    a, b = np.asarray(alone[0]), np.asarray(batched[1])
+    assert tuple(a[25, 50]) == (0, 255, 0, 255)
+    assert np.array_equal(a, b) and all(np.array_equal(np.asarray(f), a) for f in batched)
+
+
+TALL = '''import doodla as dd
+@dd.program(size=(100, 1000))
+def tall(p, t: float = 0.0):
+    p.no_stroke()
+    p.fill("#3FA9F5")
+    p.rect(0, 0, 100, 1000 * min(1.0, 0.2 + t))
+'''
+
+
+def test_a_batch_too_big_or_too_slow_is_drawn_again_in_halves(monkeypatch):
+    """Batches are sized by the shape a drawing comes out in, not its box; one a process cannot return or
+    finish is drawn again in halves, down to single frames."""
+    from productions import graphics
+    from scalable_image_worker import ScalableImageTimeoutError
+
+    el = {"source": TALL, "props": {}, "box": [0.1, 0.1, 0.5, 0.1]}
+    W, H = 1280, 720
+    bw, _ = graphics._program_size(el, 1.0, W, H)
+    graphics._shapes.pop(graphics._shape_key(el), None)
+    guess = graphics.program_batch_limit(el, 1.0, W, H)  # from the box: far too many for a drawing 10x as tall
+    calls = []
+    real = graphics._program_frames
+
+    def counted(el_, times, bw_):
+        calls.append(len(times))
+        return real(el_, times, bw_)
+
+    monkeypatch.setattr(graphics, "_program_frames", counted)
+    # 24 frames of 640x6400 are more than one process may return (256 MiB); each alone is fine.
+    out = graphics.program_frames(el, [i / 24 for i in range(24)], bw)
+    assert bw == 640 and [im.size for im in out] == [(640, 6400)] * 24 and calls == [24, 12, 12]
+    # Once drawn, its own shape sizes its batches.
+    assert graphics.program_batch_limit(el, 1.0, W, H) < guess
+    # Too slow: halves, then single frames; only a single frame that is too slow fails.
+    calls.clear()
+
+    def slow(el_, times, bw_):
+        calls.append(len(times))
+        if len(times) > 1:
+            raise ScalableImageTimeoutError("too slow", error_type="TimeoutError")
+        return ["frame"]
+
+    monkeypatch.setattr(graphics, "_program_frames", slow)
+    assert graphics.program_frames(el, [0.0, 0.1, 0.2, 0.3], bw) == ["frame"] * 4
+    assert calls == [4, 2, 1, 1, 2, 1, 1]
+
+
+async def test_a_drawings_frames_go_together_from_the_playhead(tmp_path):
+    """Frames from the playhead on go in long runs; the frame a scrub asks for is drawn alone, at once, even
+    when a run already took it."""
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    r._start = lambda: None  # nothing draws: the test takes the jobs itself
+    src = (f'a = p.card("a", dur=2)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
+    tl = await run(src)
+    jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    n = len({j.key for j in jobs})
+
+    def take():
+        with r._lock:
+            job = r._next()
+            r._running.add(job.key)
+            return [job, *r._companions(job, r._picked[0] in (-2, -1))]
+
+    token = r.register(jobs)
+    r.focus(token, 0.0)
+    run_ = take()
+    assert [round(j.spans[0][0], 3) for j in run_[:3]] == [0.0, 0.083, 0.167] and len(run_) == n
+    assert all(j.batch == run_[0].batch for j in run_)
+    # A scrub to a frame that run took: it is drawn on its own, first.
+    r.focus(token, 1.0, exact=True)
+    alone = take()
+    assert [round(j.spans[0][0], 3) for j in alone] == [1.0]
+
+
+async def test_a_frame_that_fails_alone_fails_alone_and_the_rest_show_as_they_come(tmp_path, monkeypatch):
+    """A batch split down to a frame that cannot be drawn: every other frame is written as soon as its own
+    process is back, and only that frame is reported as failed."""
+    from productions import graphics
+    from scalable_image_worker import ScalableImageTimeoutError
+
+    src = (f'a = p.card("a", dur=2)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=4, over=a)')
+    tl = await run(src)
+    jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    ts = [j.spec["anim"]["t"] for j in jobs]
+    assert ts == [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75]
+    events = []
+
+    def fake(el, times, bw):
+        events.append(("draw", list(times)))
+        if len(times) > 1 or times == [0.5]:
+            raise ScalableImageTimeoutError("too slow", error_type="TimeoutError")
+        return [Image.new("RGBA", (bw, bw // 2), (0, 255, 0, 255))]
+
+    monkeypatch.setattr(graphics, "_program_frames", fake)
+    paths = [tmp_path / f"{n}.png" for n in range(len(jobs))]
+
+    def published(i, err):
+        events.append(("published", ts[i], None if err is None else err.error_type, paths[i].is_file()))
+
+    await asyncio.to_thread(graphics.draw_program_frames, [(j.spec, j.lay, j.scale, p) for j, p in zip(jobs, paths)],
+                            640, 360, published)
+    done = [e for e in events if e[0] == "published"]
+    assert sorted(e[1] for e in done) == ts
+    assert [e[1] for e in done if e[2]] == [0.5]  # only the frame that failed alone
+    assert all(e[3] for e in done if not e[2])
+    # The first frame was out before the second half was even started.
+    first = events.index(("published", 0.0, None, True))
+    assert first < events.index(("draw", ts[4:]))
+
+
+async def test_a_second_scrub_sends_the_first_ones_frame_back_to_its_batch(tmp_path):
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    r._start = lambda: None
+    src = (f'a = p.card("a", dur=2)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
+    tl = await run(src)
+    jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    token = r.register(jobs)
+    r.focus(token, 0.0)
+    with r._lock:
+        job = r._next()
+        r._running.add(job.key)
+        r._companions(job, False)  # one batch takes them all
+    at = {round(j.spans[0][0], 3): j.key for j in jobs}
+    r.focus(token, 1.0, exact=True)
+    r.focus(token, 1.5, exact=True)
+    with r._lock:
+        picked = r._next()
+    assert picked.key == at[1.5]
+    assert at[1.0] not in r._prio and at[1.0] in r._claimed  # back with its batch, which still draws it
+
+
+async def test_a_scrubbed_frame_stays_first_while_the_playhead_stays_on_it(tmp_path):
+    """Every thread busy when the scrub comes: the editor's next polls at the same frame keep it first."""
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    r._start = lambda: None
+    src = (f'a = p.card("a", dur=2)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
+    tl = await run(src)
+    jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    token = r.register(jobs)
+    r.focus(token, 0.0)
+    with r._lock:
+        job = r._next()
+        r._running.add(job.key)
+        r._companions(job, False)  # the one thread is busy with a batch of them all
+    at = {round(j.spans[0][0], 3): j.key for j in jobs}
+    r.focus(token, 1.0, exact=True)
+    r.focus(token, 1.0)  # the polls that follow, the playhead still there
+    r.focus(token, 1.04)
+    with r._lock:
+        assert r._next().key == at[1.0]
+
+
+def test_a_frame_one_attempt_drew_is_not_reported_failed(tmp_path):
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    job = frames.Job("0" * 32, {"kind": "text"}, {"rect": {}}, 1.0, False, [(0.0, 1.0)])
+    r._jobs[job.key] = job
+    r._published(job, "TimeoutError: too slow", 0.0)  # the batch failed on it
+    assert job.key in r._failed
+    r.store.path(job.key).parent.mkdir(parents=True, exist_ok=True)
+    r.store.path(job.key).write_bytes(b"png")
+    r._published(job, None, 0.0)  # drawn alone for a scrub
+    assert job.key not in r._failed
+    r._published(job, "TimeoutError: too slow", 0.0)  # or the batch fails after it was drawn
+    assert job.key not in r._failed
+    # Failed, then drawn by another attempt whose word is not in yet: status says ready, not failed.
+    token = r.register([job])
+    r._failed[job.key] = "TimeoutError: too slow"
+    st = r.status(token)
+    assert st["ready"] == [job.key] and st["failed"] == []
 
 
 async def test_captions_go_with_their_voice_when_shots_move():

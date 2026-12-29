@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, isBed, isLayer, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
+import { allItems, frameFloor, holdsTime, isBed, isLayer, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, valueInEffect, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -250,21 +250,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   /** The value in effect for one stored path, as the timeline shows it (null: the program's). */
-  function valueOf(p: EditPath): unknown {
-    const doc = state.timeline
-    if (!doc) return null
-    if (p[0] === 'o') {
-      const it = allItems(doc).find(i => i.id === p[1])
-      const v = (it?.ov as Record<string, unknown> | undefined)?.[p[2]]
-      return v === undefined ? null : v
-    }
-    if (p[0] === 't') return doc.slots?.[p[1]]?.chosen ?? null
-    if (p[0] === 'p' && p[1] === END_FADE) return doc.end_fade || null
-    if (p[0] === 'p' && p[1] === SHAPE) return doc.shape && (doc.shape[0] !== doc.width || doc.shape[1] !== doc.height) ? [doc.width, doc.height] : null
-    if (p[0] === 'p') return doc.params.find(x => x.name === p[1])?.value ?? null
-    if (p[0] === 'added' || p[0] === 'clips') return null
-    return doc.order?.hand ? rowsOf(doc).main.map(m => m.id) : null
-  }
+  const valueOf = (p: EditPath): unknown => valueInEffect(state.timeline, p)
 
   /**
    * Apply one hand edit: instant locally, then the timeline, then the stored
@@ -315,9 +301,11 @@ export function createProductionEditor(opts: EditorOptions) {
     edit(() => emptyEdits())
   }
 
-  /** Take what is selected out of the video. */
+  /** Take what is selected out of the video. One part of a template takes the whole template with it. */
   function removeSelected() {
     const ids = selectedItems.value.map(i => i.id)
+    const group = ids.length === 1 ? selectedItems.value[0].template?.id : null
+    if (group) { removeTemplate(group); return }
     if (ids.length < 2) { if (ids[0]) remove(ids[0]); return }
     edit(e => ids.reduce((next, id) => setOverride(next, id, 'hidden', true), e))
     select(rowsOf(state.timeline).main.find(m => !ids.includes(m.id))?.id ?? null)
@@ -337,6 +325,19 @@ export function createProductionEditor(opts: EditorOptions) {
     const neighbor = main[i + 1] || main[i - 1] || null
     edit(e => setOverride(e, id, 'hidden', true))
     select(neighbor ? neighbor.id : null)
+  }
+
+  /** Take a whole template out of the video: every part, in one step. */
+  function removeTemplate(templateId: string) {
+    edit(adding.removeTemplate(state.timeline, templateId))
+    select(shotAt(state.timeline, state.t)?.id ?? null)
+  }
+
+  /** Put every part of a removed template back, in one step. */
+  function restoreTemplate(templateId: string) {
+    const first = adding.templateParts(state.timeline, templateId)[0]
+    edit(adding.restoreTemplate(state.timeline, templateId), { reveal: first })
+    if (first) select(first)
   }
 
   /** Put a removed item back. */
@@ -772,7 +773,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
-    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
+    load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }

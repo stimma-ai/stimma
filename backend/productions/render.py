@@ -1,6 +1,6 @@
 """Render a production timeline to an mp4 with one ffmpeg run.
 
-The renderer reads only the timeline document (and the media and text pictures it names), and
+The renderer reads only the timeline document (and the media and drawn frames it names), and
 does exactly what the player does:
 
 * Time. Every start and length is a whole number of timeline frames. At timeline frame k of an
@@ -30,7 +30,6 @@ faststart, and always an audio stream.
 from __future__ import annotations
 
 import asyncio
-import math
 from fractions import Fraction
 import os
 import shutil
@@ -489,7 +488,7 @@ def _drawn(g: _Graph, cur: str, item: dict, frame_path, start: float, dur: float
     return _overlay(g, cur, timed, int(rect["x"]), int(rect["y"]), first / F, (first + count) / F)
 
 
-def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
+def build_graph(timeline: dict, *, media_paths: dict[int, Path],
                 channels: dict[str, int] | None = None, frame_path=None) -> _Graph:
     """The ffmpeg inputs and filter graph for a timeline (pure; nothing runs).
 
@@ -603,26 +602,7 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
         if item.get("frames"):
             cur = _drawn(g, cur, item, frame_path, start, dur)
             continue
-        image = item.get("image") or {}
-        key = image.get("key")
-        if not key:
-            raise ProductionRenderError(f"text '{item['id']}' has no rendered picture")
-        path = Path(text_dir) / f"{key}.png"
-        if not path.is_file():
-            raise ProductionRenderError(f"the picture for text '{item['id']}' is missing")
-        idx = g.add_input(["-i", str(path)])
-        count = max(1, math.ceil(dur * F - 1e-6)) + 1
-        t, timed = g.label("txt"), g.label("at")
-        fades = ""
-        fi, fo = float(item.get("fade_in") or 0.0), float(item.get("fade_out") or 0.0)
-        if fi > EPS:
-            fades += f",fade=t=in:st=0:d={_f(fi)}:alpha=1"
-        if fo > EPS:
-            fades += f",fade=t=out:st={_f(max(0.0, dur - fo))}:d={_f(fo)}:alpha=1"
-        g.chains.append(f"[{idx}:v]format=yuva444p,scale={W}:{H},loop=loop={count - 1}:size=1:start=0,"
-                        f"setpts=N/({_f(F)}*TB),trim=end={_f(dur)}{fades}[{t}]")
-        g.chains.append(f"[{t}]setpts=PTS+{_f(start)}/TB[{timed}]")
-        cur = _overlay(g, cur, timed, 0, 0, start, start + dur)
+        raise ProductionRenderError(f"text '{item['id']}' has no drawn frames")
 
     g.chains.append(f"[{cur}]trim=end_frame={frames},format=yuv420p[vout]")
 
@@ -651,23 +631,17 @@ def _ceiling(timeline: dict) -> str:
     return "alimiter=limit=0.891:attack=2:release=60:level=false:latency=true,"
 
 
-async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path, out_path: Path,
+async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], out_path: Path,
                           timeout: float = 900.0) -> dict:
     """Render the timeline to out_path with one ffmpeg run."""
     ffmpeg = ffmpeg_path()
     if not ffmpeg:
         raise ProductionRenderError("ffmpeg is not installed")
     texts = [i for i in _track(timeline, "text") if float(i.get("duration") or 0) > 0]
-    if any(i.get("draw") != "doodla" and (not (i.get("image") or {}).get("key")
-                                          or not (Path(text_dir) / f"{i['image']['key']}.png").is_file())
-           for i in texts):
-        from productions.text import ensure_text_images
-
-        ensure_text_images(timeline, Path(text_dir))
-    if any(i.get("draw") == "doodla" for i in texts):
+    if texts:
         from productions import frames
 
-        if any(i.get("draw") == "doodla" and not i.get("frames") for i in texts):
+        if any(not i.get("frames") for i in texts):
             await asyncio.to_thread(frames.plan_timeline, timeline)
         await asyncio.to_thread(frames.ensure_full, timeline)
 
@@ -686,13 +660,13 @@ async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_
                             it["_still"] = str(frames.still(it, Path(tmp)))
 
             await asyncio.to_thread(sequences)
-        return await _run_ffmpeg(timeline, texts, media_paths=media_paths, text_dir=text_dir, out_path=out_path,
+        return await _run_ffmpeg(timeline, texts, media_paths=media_paths, out_path=out_path,
                                  timeout=timeout, tmp=tmp, ffmpeg=ffmpeg)
 
 
-async def _run_ffmpeg(timeline, texts, *, media_paths, text_dir, out_path, timeout, tmp, ffmpeg) -> dict:
+async def _run_ffmpeg(timeline, texts, *, media_paths, out_path, timeout, tmp, ffmpeg) -> dict:
     channels = await _sound_channels(timeline, media_paths)
-    g = build_graph(timeline, media_paths=media_paths, text_dir=text_dir, channels=channels)
+    g = build_graph(timeline, media_paths=media_paths, channels=channels)
     for it in texts:
         it.pop("_sequence", None)
         it.pop("_still", None)

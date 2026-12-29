@@ -64,6 +64,18 @@ def build(p):
     g = p.card("end", dur=3, color="#1F3B73", transition=("dissolve", 0.4))
     p.template("bye", "end", over=g, title="See you there", action="Plan your visit", link="nightmarket.example", icon="pin")
 `
+// A video saved before every word was drawn by doodla (rules 5), with the old looks, font files and hand edits.
+const OLD = `@production(width=640, height=360, fps=24, background="#101014")
+def build(p):
+    a = p.card("old-a", dur=1.5, color="#2E4A3A")
+    p.text("old-cap", "Every stall has a story", over=a)
+    p.text("old-label", "Night market", over=a, style="label", font="PatrickHand-Regular")
+    b = p.card("old-b", dur=1.5, color="#EFE7DA")
+    p.text("old-title", "Fresh fish", over=b, style="title", look="box", color="#222222", font="Bangers-Regular")
+    p.text("old-out", "Open late", over=b, look="outline", align="right")
+`
+const OLD_EDITS = { overrides: { 'old-cap': { look: 'box', color: '#ffe14d', font: 'LiberationSerif-Bold', size: 1.3, position: [0.5, 0.7] } } }
+const OLD_FRAMES = [12, 48]
 const VOICE = { line: { kind: 'audio', takes: [{ id: 'v1', media_id: 9, media_hash: 'h9', label: 'Voice', marks: {}, duration: 4,
   has_audio: true, said: 'Every stall has a story worth telling tonight', sound: { lufs: -18, from: 0.3, to: 3.8 } }] } }
 const FRAMES = [3, 6, 9, 24, 50, 56]
@@ -91,15 +103,26 @@ async def main():
     # Only the stretch the test looks at: less work beside the other tests running.
     short = copy.deepcopy(tl)
     short['duration'] = 2.5
-    await render_timeline(short, media_paths={}, text_dir=Path(tempfile.mkdtemp()), out_path=out)
-    shots = {}
-    for k in json.loads(os.environ['FRAMES']):
-        png = frames.cache_dir() / f'export-{k}.png'
-        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(out), '-vf', f'select=eq(n\\,{k})', '-frames:v', '1', str(png)], check=True)
-        shots[k] = str(png)
+    await render_timeline(short, media_paths={}, out_path=out)
+
+    def grab(video, ks, name):
+        shots = {}
+        for k in ks:
+            png = frames.cache_dir() / f'{name}-{k}.png'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(video), '-vf', f'select=eq(n\\,{k})', '-frames:v', '1', str(png)], check=True)
+            shots[k] = str(png)
+        return shots
+    shots = grab(out, json.loads(os.environ['FRAMES']), 'export')
+    old = await run_program(program_source=os.environ['OLD'], slots={}, edits=json.loads(os.environ['OLD_EDITS']), rules=5)
+    ojobs = frames.plan_timeline(old)
+    r.wait(list(dict.fromkeys(j.key for j in ojobs)), 120)
+    old_out = frames.cache_dir() / 'old.mp4'
+    await render_timeline(copy.deepcopy(old), media_paths={}, out_path=old_out)
+    old_shots = grab(old_out, json.loads(os.environ['OLD_FRAMES']), 'old')
     catalog = {"fonts": looks.font_catalog(), "looks": [{"id": k, "name": looks.LOOK_NAMES[k]} for k in looks.LOOKS],
                "gradients": looks.GRADIENTS, "weights": {str(k): v for k, v in looks.WEIGHT_NAMES.items()}}
-    print(json.dumps({"timeline": tl, "frames": str(r.store.root), "names": str(names), "catalog": catalog, "exported": shots, "elements": el}))
+    print(json.dumps({"timeline": tl, "frames": str(r.store.root), "names": str(names), "catalog": catalog, "exported": shots, "elements": el,
+                      "old": old, "old_exported": old_shots}))
 
 asyncio.run(main())
 `
@@ -108,7 +131,8 @@ try {
   // At a low priority: the other browser tests run beside it.
   const [cmd, args] = process.platform === 'win32' ? ['uv', []] : ['nice', ['-n', '15', 'uv']]
   fixture = JSON.parse(execFileSync(cmd, [...args, 'run', '--no-sync', 'python', '-c', python], {
-    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM, ELEMENTS, VOICE: JSON.stringify(VOICE), FRAMES: JSON.stringify(FRAMES) }, encoding: 'utf8', timeout: 180_000,
+    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM, ELEMENTS, VOICE: JSON.stringify(VOICE), FRAMES: JSON.stringify(FRAMES),
+    OLD, OLD_EDITS: JSON.stringify(OLD_EDITS), OLD_FRAMES: JSON.stringify(OLD_FRAMES) }, encoding: 'utf8', timeout: 180_000,
   }))
 } catch (error) { rmSync(scratch, { recursive: true, force: true }); throw error }
 test.after(() => rmSync(scratch, { recursive: true, force: true }))
@@ -306,6 +330,29 @@ test('a moving title in the player is the exported frame', { timeout: 180000 }, 
   }
 })
 
+test('a video saved before every word was drawn by doodla plays and exports its words the same', { timeout: 180000 }, async t => {
+  const doc = fixture.old
+  const words = Object.fromEntries(doc.tracks.find(tr => tr.id === 'text').items.map(i => [i.id, i]))
+  // The old looks, font files and colors, mapped onto doodla's.
+  assert.deepEqual(Object.values(words).map(i => [i.id, i.draw, i.look, i.look_style.font]), [
+    ['old-cap', 'doodla', 'pill', 'Liberation Serif'], ['old-label', 'doodla', 'plain', 'Patrick Hand'],
+    ['old-title', 'doodla', 'pill', 'Bangers'], ['old-out', 'doodla', 'outline', 'Liberation Sans']])
+  assert.equal(words['old-cap'].look_style.fill, '#FFE14D')
+  const { page } = await boot(t, { held: false, doc })
+  await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 15000 })
+  await page.locator('[data-item="old-a"]').click()
+  for (const k of OLD_FRAMES) {
+    await page.keyboard.press('Home')
+    for (let i = 0; i < k; i++) await page.keyboard.press('ArrowRight')
+    await expect.poll(async () => (await page.getByTestId('production-time').innerText()).split('/')[0].trim()).toBe(clock(k / 24))
+    await page.waitForTimeout(250)
+    const d = await differenceFrom(page, fixture.old_exported[k])
+    if (SHOTS) await page.getByTestId('production-viewer').screenshot({ path: join(SHOTS, `old-video-player-${k}.png`) })
+    t.diagnostic(`old video, frame ${k}: ${d.toFixed(2)}`)
+    assert.ok(d < 4, `frame ${k}: the player differs from the file by ${d.toFixed(2)} on average`)
+  }
+})
+
 function clock(t) {
   const m = Math.floor(t / 60)
   const s = t - m * 60
@@ -342,7 +389,7 @@ test('graphics of every kind in the editor, and their settings', { timeout: 1800
   assert.ok(order.every(z => z != null) && order[0] < order[1] && order[1] < order[2], JSON.stringify(order))
   // A template's parts are ordinary items, each changed on its own.
   await page.locator('[data-item="q-quote"]').click()
-  await expect(page.getByTestId('production-part-of')).toHaveText('Part of the quote card')
+  await expect(page.getByTestId('production-part-of')).toHaveText('Part of the quote')
   // Each graphic has its own settings in the panel, and moves like words do.
   await page.locator('[data-item="point"]').click()
   if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
@@ -360,4 +407,28 @@ test('graphics of every kind in the editor, and their settings', { timeout: 1800
   await page.locator('[data-item="who"]').click()
   await expect(page.getByTestId('production-look')).toBeVisible()
   if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'graphics-panel-lower-third.png') })
+})
+
+test('a template is removed whole, in one step, or one part of it', { timeout: 120000 }, async t => {
+  const doc = fixture.elements
+  const { page, calls } = await boot(t, { held: false, doc })
+  const parts = doc.tracks.find(tr => tr.id === 'text').items.filter(i => i.template?.id === 'q').map(i => i.id)
+  assert.deepEqual(parts, ['q-marks', 'q-quote', 'q-by'])
+  const hidden = () => Object.entries(calls.timeline.at(-1)?.overrides || {}).filter(([, o]) => o.hidden).map(([id]) => id).sort()
+  // Its menu offers both; Delete takes the whole quote.
+  await page.locator('[data-item="q-quote"]').click({ button: 'right' })
+  await expect(page.getByText('Remove the whole quote')).toBeVisible()
+  await expect(page.getByText('Remove just this part')).toBeVisible()
+  if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'template-remove-menu.png') })
+  await page.keyboard.press('Escape')
+  await page.locator('[data-item="q-quote"]').click()
+  await page.keyboard.press('Delete')
+  await expect.poll(hidden).toEqual([...parts].sort())
+  // One undo puts every part back.
+  await page.keyboard.press('Control+z')
+  await expect.poll(hidden).toEqual([])
+  // Just this part.
+  await page.locator('[data-item="q-marks"]').click({ button: 'right' })
+  await page.getByText('Remove just this part').click()
+  await expect.poll(hidden).toEqual(['q-marks'])
 })

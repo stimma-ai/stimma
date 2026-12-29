@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
-import { diffPaths, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
-import { beatTimes, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
-import type { AudioItem, TextItem, Timeline, VisualItem } from './types'
+import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, removeTemplate, repeatToEnd, restoreTemplate, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
+import { diffPaths, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded, tidyEdits } from './edits.ts'
+import { beatTimes, valueInEffect, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import { record, undoStep } from './history.ts'
+import type { AudioItem, TextItem, TextStyle, Timeline, VisualItem } from './types'
 
 const clip = (over: Partial<VisualItem> = {}): VisualItem => ({
   id: 'stalls', kind: 'clip', track: 'V1', label: 'Stalls', slot: 'stalls', take: 't1', media_id: 3, start: 2, duration: 3, src_in: 1, src_out: 4,
@@ -116,16 +117,21 @@ test('words slide and stretch within the video, and keep their place in their sh
   assert.deepEqual(at.w, { start: at.stalls.start + 0.5, duration: 1 })
 })
 
-const words = (over: Partial<TextItem> = {}): TextItem => ({
-  id: 'cap', kind: 'text', track: 'text', text: 'Fresh fish', style: 'caption', start: 2, duration: 3, size: 1, font_size: 37,
-  look: 'shadow', color: '#FFFFFF', font: 'LiberationSans-Bold', position: [0.5, 0.88], placed: null, ...over,
-})
+// A style as the server sends it, cut down to what tells these apart.
+const styled = (look: string, fill = '#FFFFFF') => ({ look, fill } as unknown as TextStyle)
+const words = (over: Partial<TextItem> = {}): TextItem => {
+  const look = over.look || 'plain'
+  return {
+    id: 'cap', kind: 'text', track: 'text', text: 'Fresh fish', style: 'caption', start: 2, duration: 3, size: 1, font_size: 37,
+    look, color: '#FFFFFF', font: 'Inter', position: [0.5, 0.88], placed: null, look_style: styled(look, over.color), ...over,
+  }
+}
 
 test('new words are drawn like the ones of their kind before them', () => {
   const d = doc([clip(), clip({ id: 'end', start: 5 })])
-  d.tracks.push({ id: 'text', kind: 'text', items: [words({ look: 'box', font_size: 74, placed: [0.5, 0.3] }), words({ id: 'name', style: 'title', look: 'outline' })] })
+  d.tracks.push({ id: 'text', kind: 'text', items: [words({ look: 'pill', font_size: 74, placed: [0.5, 0.3] }), words({ id: 'name', style: 'title', look: 'outline' })] })
   const made = addWords(d, 'end', 'caption')
-  assert.deepEqual(made.change(emptyEdits()).overrides[made.id], { look: 'box', size: 2, position: [0.5, 0.3] })
+  assert.deepEqual(made.change(emptyEdits()).overrides[made.id], { look: 'pill', style: styled('pill'), size: 2, position: [0.5, 0.3] })
   // Nothing to say where they look the way their kind does by itself.
   const plain = addWords(doc([clip()]), 'stalls', 'caption')
   assert.equal(plain.change(emptyEdits()).overrides[plain.id], undefined)
@@ -133,22 +139,22 @@ test('new words are drawn like the ones of their kind before them', () => {
   const tall = { ...d, width: 720, height: 1280, shape: [1280, 720] as [number, number] }
   tall.tracks = tall.tracks.map(t => (t.id === 'text' ? { ...t, items: [words({ font_size: 74, size: 2 })] } : t))
   const there = addWords(tall, 'end', 'caption')
-  assert.deepEqual(there.change(emptyEdits()).overrides[there.id], { size: 2 })
-  const copy = duplicateText(d, words({ look: 'box' }))!
+  assert.deepEqual(there.change(emptyEdits()).overrides[there.id], { look: 'plain', style: styled('plain'), size: 2 })
+  const copy = duplicateText(d, words({ look: 'pill' }))!
   assert.deepEqual(copy.change(emptyEdits()).added?.[copy.id], { kind: 'text', style: 'caption', over: 'end', text: 'Fresh fish' })
 })
 
 test('one look goes to every caption, and only to captions', () => {
   const d = doc([clip()])
-  const like = words({ id: 'a', look: 'box', color: '#FFE14D', placed: [0.5, 0.2] })
+  const like = words({ id: 'a', look: 'pill', color: '#FFE14D', placed: [0.5, 0.2] })
   d.tracks.push({ id: 'text', kind: 'text', items: [like, words({ id: 'b', font_size: 74, size: 2 }), words({ id: 't', style: 'title' }), words({ ...like, id: 'c' })] })
   assert.deepEqual(unlikeTexts(d, like).map(t => t.id), ['b'])
-  assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { b: { look: 'box', color: '#FFE14D', size: 1, position: [0.5, 0.2] } })
+  assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { b: { look: 'pill', style: styled('pill', '#FFE14D'), size: 1, position: [0.5, 0.2] } })
   // A number the program put in the corner gets the look and stays there, at its size.
   const number = words({ id: 'n', font_size: 74, size: 2, placed: [0.05, 0.8], base: { position: [0.05, 0.8] } as any })
   d.tracks.pop()
   d.tracks.push({ id: 'text', kind: 'text', items: [like, number] })
-  assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { n: { look: 'box', color: '#FFE14D' } })
+  assert.deepEqual(matchTexts(d, like)(emptyEdits()).overrides, { n: { look: 'pill', style: styled('pill', '#FFE14D') } })
 })
 
 test('a sound is copied right behind itself', () => {
@@ -307,4 +313,40 @@ test('a muted sound stays silent in its pieces and copies', () => {
   const it = { id: 'n', kind: 'audio', track: 'audio', slot: 'n', take: 't1', media_id: 9, start: 0, duration: 4, src_in: 0, src_out: 4, media_duration: 4, gain_db: 0, fade_in: 0, fade_out: 0, envelope: [], mute: true } as any
   const piece = splitSound(it, 2), copy = duplicateSound(doc([clip({ id: 'a', start: 0, duration: 9 })]), it)
   assert.deepEqual([piece.change(emptyEdits()).overrides[piece.id].mute, copy.change(emptyEdits()).overrides[copy.id].mute], [true, true])
+})
+
+test('a template is removed whole in one step, put back whole, and its parts one by one', () => {
+  const tag = { id: 'q', name: 'quote' }
+  const d = doc([clip()])
+  d.tracks.push({ id: 'text', kind: 'text', items: [
+    words({ id: 'q-marks', template: tag, part: 'marks' }), words({ id: 'q-quote', template: tag, part: 'quote' }),
+    words({ id: 'cap' }),
+  ] })
+  d.removed = [{ id: 'q-by', kind: 'text', template: tag }]
+  const before = emptyEdits()
+  const after = removeTemplate(d, 'q')(before)
+  // Every part, the one already out too, and nothing else.
+  assert.deepEqual(after.overrides, { 'q-marks': { hidden: true }, 'q-quote': { hidden: true }, 'q-by': { hidden: true } })
+  // One gesture: a single undo brings all of it back.
+  const h = record({ undo: [], redo: [], base: {} }, before, after)
+  assert.equal(h.undo.length, 1)
+  assert.deepEqual(undoStep(h, after)!.draft.overrides, {})
+  // Put back whole; a part on its own is still just that part.
+  assert.deepEqual(restoreTemplate(d, 'q')(after).overrides, {})
+  assert.deepEqual(removeTemplate(d, 'nope')(before), before)
+})
+
+test('a template removed in a saved version is put back after it is opened again', () => {
+  // Saved with the quote removed, then opened again: the draft is empty, the parts are only in `removed`.
+  const tag = { id: 'q', name: 'quote' }
+  const d = doc([clip()])
+  d.removed = ['q-marks', 'q-quote', 'q-by'].map(id => ({ id, kind: 'text', template: tag }))
+  const draft = emptyEdits()
+  // What the editor does with an edit: record it (the value in effect before), then tidy what changes nothing.
+  const wanted = restoreTemplate(d, 'q')(draft)
+  const { base } = record({ undo: [], redo: [], base: {} }, draft, wanted, { valueOf: p => valueInEffect(d, p) })
+  const kept = tidyEdits(wanted, base)
+  // Each part's saved removal is undone in the draft, not dropped as no change.
+  assert.deepEqual(kept.overrides, { 'q-marks': { hidden: null }, 'q-quote': { hidden: null }, 'q-by': { hidden: null } })
+  assert.equal(valueInEffect(d, ['o', 'q-quote', 'hidden']), true)
 })

@@ -1276,32 +1276,152 @@ def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int
     os.replace(tmp, path)
 
 
-def _program_frame(el: dict, anim: dict, rect: dict, scale: float, W: int, H: int):
-    """One frame of a doodla program of the program's own, drawn in the sandbox Prints use, as a numpy RGBA array
-    fitted into the element's box within `rect` (at `scale`)."""
+# Frames of drawings drawn ahead, many in one sandboxed process (``draw_program_frames``), by
+# (drawing, t, width): the frames' own drawing picks them up instead of starting a process each.
+_ahead = threading.local()
+# What one sandboxed process returns at most: frames of packed RGBA, in bytes.
+PROGRAM_BATCH_BYTES = 96 * 1024 * 1024
+
+
+def _program_size(el: dict, scale: float, W: int, H: int) -> tuple[int, int]:
+    """The drawing's box in pixels at `scale`: it is drawn this wide and fitted into it."""
+    _, _, w, h = el["box"]
+    return max(2, round(w * W * scale)), max(2, round(h * H * scale))
+
+
+def _program_key(el: dict, t: float, bw: int) -> str:
+    import json
+
+    return json.dumps([el["source"], el.get("props") or {}, round(float(t), 6), bw], sort_keys=True)
+
+
+# The shape each drawing came out in, height over width, once one of its frames was drawn: what sizes its
+# batches (its box does not: the drawing is drawn in its own shape, then fitted).
+_shapes: dict[str, float] = {}
+# Why a batch is drawn again in halves, down to single frames: it was too big or too slow for one process.
+_SPLIT = ("TooManyFrames", "TimeoutError", "MemoryError")
+
+
+def _shape_key(el: dict) -> str:
+    import json
+
+    return json.dumps([el["source"], el.get("props") or {}], sort_keys=True)
+
+
+def program_frames_each(el: dict, times: list[float], bw: int, done, first: int = 0) -> None:
+    """Frames of an agent's doodla program at `times`, `bw` pixels wide, drawn in the sandbox Prints use: one
+    process for all of them. ``done(i, image or exception)`` is called for each, as soon as its process is
+    back. A batch one process cannot return or finish in time is drawn again in halves, down to single
+    frames, under the same limits; only a frame that fails on its own fails."""
+    from scalable_image_worker import ScalableImageWorkerError
+
+    try:
+        images = _program_frames(el, times, bw)
+    except ScalableImageWorkerError as exc:
+        if len(times) < 2 or exc.error_type not in _SPLIT:
+            for i in range(len(times)):
+                done(first + i, exc)
+            return
+        half = len(times) // 2
+        program_frames_each(el, times[:half], bw, done, first)
+        program_frames_each(el, times[half:], bw, done, first + half)
+        return
+    for i, im in enumerate(images):
+        done(first + i, im)
+
+
+def program_frames(el: dict, times: list[float], bw: int) -> list:
+    """``program_frames_each`` as a list of PIL RGBA images in the order of `times`; raises if any failed."""
+    out: list = [None] * len(times)
+
+    def done(i, res):
+        out[i] = res
+
+    program_frames_each(el, times, bw, done)
+    for res in out:
+        if isinstance(res, Exception):
+            raise res
+    return out
+
+
+def _program_frames(el: dict, times: list[float], bw: int) -> list:
     import asyncio
     import tempfile
 
-    import numpy as np
     from PIL import Image
 
     from scalable_image_worker import DEFAULT_RENDER_TIMEOUT, run_scalable_worker
 
-    x, y, w, h = el["box"]
-    bw, bh = max(2, round(w * W * scale)), max(2, round(h * H * scale))
     with tempfile.TemporaryDirectory(prefix="video-drawing-") as tmp:
-        out = Path(tmp) / "frame.png"
+        out = Path(tmp) / "frames.rgba"
         resp = asyncio.run(run_scalable_worker({
             "mode": "render", "program_source": el["source"], "filename": "drawing.py", "props": el.get("props") or {},
-            "t": float(anim.get("t", 0.0)), "width": bw, "format": "png", "facts": False,
+            "times": [float(t) for t in times], "width": bw, "format": "png", "facts": False,
             "output_path": str(out), "output_root": tmp,
         }, timeout=DEFAULT_RENDER_TIMEOUT))
         if not resp.get("ok", True):
-            raise RuntimeError(resp.get("error") or "the drawing failed")
-        im = Image.open(out).convert("RGBA")
-        # Fitted into its box, keeping its shape.
-        k = min(bw / im.width, bh / im.height)
-        fitted = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+            raise RuntimeError(resp.get("error") or resp.get("message") or "the drawing failed")
+        w, h = int(resp["width"]), int(resp["height"])
+        _shapes[_shape_key(el)] = h / max(1, w)
+        data = out.read_bytes()
+    n = w * h * 4
+    if len(data) != n * len(times):
+        raise RuntimeError("the drawing returned fewer frames than asked for")
+    return [Image.frombuffer("RGBA", (w, h), data[i * n:(i + 1) * n], "raw", "RGBA", 0, 1)
+            for i in range(len(times))]
+
+
+def program_batch_limit(el: dict, scale: float, W: int, H: int) -> int:
+    """How many frames of this drawing one process may draw: as many as fit PROGRAM_BATCH_BYTES."""
+    bw, bh = _program_size(el, scale, W, H)
+    # Its height is the drawing's own shape at that width: known once a frame of it was drawn; till then a guess
+    # from its box, and a batch that turns out too big is drawn again in halves (program_frames).
+    shape = _shapes.get(_shape_key(el))
+    h = math.ceil(bw * shape) if shape else max(bw, bh)
+    return max(1, PROGRAM_BATCH_BYTES // (bw * h * 4 * 2))
+
+
+def draw_program_frames(jobs: list[tuple[dict, dict, float, Path]], W: int, H: int, published=None) -> None:
+    """Draw several frames of one drawing (same program, props, rect and scale; different t): the program
+    runs once for all of them, then each frame is finished as ``draw_element`` finishes one, as soon as its
+    process is back. ``published(i, error or None)`` says when frame i is written, or why it is not."""
+    el, scale = jobs[0][0]["element"], jobs[0][2]
+    bw, _ = _program_size(el, scale, W, H)
+    times = [float((spec.get("anim") or {}).get("t", 0.0)) for spec, _, _, _ in jobs]
+    report = published or (lambda i, err: None)
+
+    def done(i, res):
+        if isinstance(res, Exception):
+            report(i, res)
+            return
+        spec, lay, sc, path = jobs[i]
+        _ahead.frames = {_program_key(el, times[i], bw): res}
+        try:
+            draw_element(spec, lay, sc, path, W, H)
+        except Exception as exc:
+            report(i, exc)
+            return
+        finally:
+            _ahead.frames = None
+        report(i, None)
+
+    program_frames_each(el, times, bw, done)
+
+
+def _program_frame(el: dict, anim: dict, rect: dict, scale: float, W: int, H: int):
+    """One frame of a doodla program of the program's own, as a PIL RGBA image the size of `rect` (at `scale`),
+    fitted into the element's box. Drawn ahead by ``draw_program_frames``, or here in a process of its own."""
+    from PIL import Image
+
+    x, y, _, _ = el["box"]
+    bw, bh = _program_size(el, scale, W, H)
+    t = float(anim.get("t", 0.0))
+    im = (getattr(_ahead, "frames", None) or {}).get(_program_key(el, t, bw))
+    if im is None:
+        im = program_frames(el, [t], bw)[0]
+    # Fitted into its box, keeping its shape.
+    k = min(bw / im.width, bh / im.height)
+    fitted = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
     canvas = Image.new("RGBA", (max(1, round(rect["w"] * scale)), max(1, round(rect["h"] * scale))), (0, 0, 0, 0))
     ox = round((x * W - rect["x"]) * scale + (bw - fitted.width) / 2)
     oy = round((y * H - rect["y"]) * scale + (bh - fitted.height) / 2)

@@ -11,7 +11,7 @@ export function kindOf(doc: Timeline | null, i: TimelineItem | null): { name: st
   if (i.kind === 'text') return { name: 'Text', icon: TextIcon }
   if (i.kind === 'graphic') return { name: ELEMENT_NAMES[i.element?.type] || 'Graphic', icon: SparklesIcon }
   if (i.kind === 'audio') return { name: 'Sound', icon: MusicalNoteIcon }
-  if (i.kind === 'card') return { name: 'Color card', icon: StopIcon }
+  if (i.kind === 'card') return { name: 'Color screen', icon: StopIcon }
   const shots = rowsOf(doc).main.filter(m => m.kind !== 'card')
   const at = shots.findIndex(m => m.id === i.id)
   return at < 0 ? { name: 'Picture on top', icon: Square3Stack3DIcon } : { name: i.label === `Shot ${at + 1}` ? `of ${shots.length}` : `Shot ${at + 1} of ${shots.length}`, icon: FilmIcon }

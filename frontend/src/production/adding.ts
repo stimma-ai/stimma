@@ -3,7 +3,7 @@
 // shots of one. Each is a hand edit like the others: plain data over the
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride, undoOverride } from './edits.ts'
-import { MIN_LENGTH, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
+import { MIN_LENGTH, allItems, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
 import type { AddedItem, AudioItem, CardItem, Edits, Override, Place, Rect, SoundPlace, TextItem, TextStyle, Timeline, TimelineItem, VisualItem } from './types'
 
 /** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
@@ -291,26 +291,18 @@ function textBase(doc: Timeline, style: string): number {
   const [w, h] = doc.shape || [doc.width, doc.height]
   return Math.max(8, Math.round(TEXT_SIZE[style] * h)) * (Math.min(doc.width, doc.height) / Math.min(w, h))
 }
-const LOOK_DEFAULT = { look: 'shadow', color: '#FFFFFF', font: 'LiberationSans-Bold' } as const
-const looks = (t: TextItem) => ({ look: t.look || LOOK_DEFAULT.look, color: (t.color || LOOK_DEFAULT.color).toUpperCase(), font: t.font || LOOK_DEFAULT.font })
+const UNSET = { size: 1, place: null, style: null }
 /** Where words were put, by the program or by hand; null for the usual place of their kind. */
 const placeOf = (t: TextItem) => t.placed ?? null
 const samePlace = (a: [number, number] | null, b: [number, number] | null) => (!a || !b ? a === b : Math.abs(a[0] - b[0]) < 0.004 && Math.abs(a[1] - b[1]) < 0.004)
 
 /** What makes words drawn at `basePx` look like `like`: only what differs from `now`. */
-function lookOf(like: TextItem, basePx: number, now: { look: string; color: string; font: string; size: number; place: [number, number] | null; style?: TextStyle | null }): Override {
-  const want = looks(like)
+function lookOf(like: TextItem, basePx: number, now: { size: number; place: [number, number] | null; style?: TextStyle | null }): Override {
   const ov: Override = {}
-  if (like.look_style) {
-    // Drawn words: the whole style, which says everything their look, color and font did.
-    if (JSON.stringify(like.look_style) !== JSON.stringify(now.style ?? null)) {
-      ov.look = want.look
-      ov.style = like.look_style
-    }
-  } else {
-    if (want.look !== now.look) ov.look = want.look
-    if (want.color !== now.color) ov.color = want.color
-    if (want.font !== now.font) ov.font = want.font
+  // The whole style, which says everything their look, color and font do.
+  if (like.look_style && JSON.stringify(like.look_style) !== JSON.stringify(now.style ?? null)) {
+    ov.look = like.look || 'plain'
+    ov.style = like.look_style
   }
   const size = like.font_size && basePx ? Math.round((like.font_size / basePx) * 100) / 100 : now.size
   if (Math.abs(size - now.size) > 0.02) ov.size = size
@@ -330,7 +322,7 @@ export function unlikeTexts(doc: Timeline | null | undefined, like: TextItem): T
 }
 function toLook(t: TextItem, like: TextItem): Override {
   const size = t.size || 1
-  const ov = lookOf(like, (t.font_size || 0) / size, { ...looks(t), size, place: placeOf(t), style: t.look_style })
+  const ov = lookOf(like, (t.font_size || 0) / size, { size, place: placeOf(t), style: t.look_style })
   if (!samePlace(madeAt(t), madeAt(like))) { delete ov.size; delete ov.position }
   return ov
 }
@@ -350,7 +342,7 @@ export function addWords(doc: Timeline, over: string, style: 'title' | 'caption'
   const at = rowsOf(doc).main.find(m => m.id === over)?.start ?? 0
   const kin = (rowsOf(doc).text as TextItem[]).filter(t => (t.style || 'caption') === style)
   const like = kin.filter(t => t.start <= at + 1e-6).pop() || kin[0]
-  const ov = like ? lookOf(like, textBase(doc, style), { ...LOOK_DEFAULT, size: 1, place: null }) : {}
+  const ov = like ? lookOf(like, textBase(doc, style), UNSET) : {}
   return { id, change: e => withItem(e, id, { kind: 'text', style, over, text }, ov) }
 }
 
@@ -360,10 +352,28 @@ export function addGraphic(over: string, type: string, settings: Record<string, 
   return { id, change: e => withItem(e, id, { kind: 'graphic', type, settings, over, ...(label ? { label } : {}) }) }
 }
 
-/** A card made of parts over a shot; the id of the part to pick first. */
+/** A template made of parts over a shot; the id of the part to pick first. */
 export function addTemplate(over: string, name: string, params: Record<string, unknown>, first: string): { id: string; change: Change } {
   const id = newId(name.replace('_', '-'))
   return { id: `${id}-${first}`, change: e => withItem(e, id, { kind: 'template', name, params, over } as AddedItem) }
+}
+
+/** Every part of template `id`, shown or removed. */
+export function templateParts(doc: Timeline | null | undefined, id: string): string[] {
+  const of = (i: { id: string; template?: { id: string } | null }) => i.template?.id === id
+  return [...new Set([...allItems(doc).filter(of).map(i => i.id), ...(doc?.removed || []).filter(of).map(r => r.id)])]
+}
+
+/** Take a whole template out (every part), as one change. */
+export function removeTemplate(doc: Timeline | null | undefined, id: string): Change {
+  const parts = templateParts(doc, id)
+  return e => parts.reduce((next, part) => setOverride(next, part, 'hidden', true), e)
+}
+
+/** Put every removed part of a template back, as one change. */
+export function restoreTemplate(doc: Timeline | null | undefined, id: string): Change {
+  const parts = templateParts(doc, id)
+  return e => parts.reduce((next, part) => undoOverride(next, part, ['hidden']), e)
 }
 
 /** The same words again: over the next shot, else over the same one. */
@@ -374,7 +384,7 @@ export function duplicateText(doc: Timeline, item: TextItem, shot?: string): { i
   if (!over) return null
   const style = item.style === 'title' || item.style === 'label' ? item.style : 'caption'
   const id = newId(style)
-  const ov = lookOf(item, textBase(doc, style), { ...LOOK_DEFAULT, size: 1, place: null })
+  const ov = lookOf(item, textBase(doc, style), UNSET)
   return { id, change: e => withItem(e, id, { kind: 'text', style, over: over.id, text: item.text }, ov) }
 }
 

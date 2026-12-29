@@ -71,15 +71,13 @@ async def clip_media(session, tmp_path: Path, name: str, **kwargs):
     )
 
 
-async def fake_render_timeline(timeline, *, media_paths, text_dir, out_path, timeout=900.0):
+async def fake_render_timeline(timeline, *, media_paths, out_path, timeout=900.0):
     """Stands in for the renderer: a gray mp4 of the timeline's size and length."""
     for item in (it for track in timeline.get("tracks") or [] for it in track.get("items") or []):
         if isinstance(item.get("media_id"), int):
             assert Path(media_paths[item["media_id"]]).is_file()
-        if item.get("kind") == "text" and item.get("draw") == "doodla":
+        if item.get("kind") == "text":
             assert item["frames"]["full"]  # planned; the real renderer draws what is missing
-        elif item.get("kind") == "text":
-            assert (Path(text_dir) / f"{item['image']['key']}.png").is_file()
     duration = max(float(timeline.get("duration") or 1.0), 0.2)
     w, h, fps = int(timeline["width"]), int(timeline["height"]), timeline.get("fps") or 24
     make_clip(Path(out_path), seconds=round(duration, 2), color="gray", size=f"{w}x{h}")

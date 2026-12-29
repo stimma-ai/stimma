@@ -43,6 +43,7 @@ TRACK_ORDER = ("text", "V2", "V1", "audio")
 TRANSITION_KINDS = ("cut", "dissolve", "wipe", "dip")
 TEXT_STYLES = ("title", "caption", "label")
 TEXT_ALIGNS = ("left", "center", "right")
+# The looks words had before rules 6 (looks.OLD_LOOKS maps them onto today's).
 TEXT_LOOKS = ("shadow", "box", "outline")
 FIT_MODES = ("fill", "fit")
 # Text size in output pixels for each style, as a fraction of the frame height.
@@ -64,7 +65,8 @@ def _words_label(text):
 
 
 STYLE_SIZES = {"title": 0.085, "caption": 0.052, "label": 0.036}
-DEFAULT_FONT = "LiberationSans-Bold"
+# The font file videos saved before rules 6 set their words in when the program named none.
+OLD_DEFAULT_FONT = "LiberationSans-Bold"
 # Override keys each item kind honors. Anything else is reported, never silently used.
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
@@ -95,7 +97,7 @@ _APPLIES = {
 }
 _KIND_NAMES = {
     "shot_clip": "a shot of a clip", "shot_hold": "a held frame", "shot_still": "a shot of a still",
-    "card": "a card", "layer_clip": "a layer of a clip", "layer_hold": "a layer holding a frame",
+    "card": "a color screen", "layer_clip": "a layer of a clip", "layer_hold": "a layer holding a frame",
     "layer_still": "a layer of a still", "text_over": "text shown over items",
     "text_at": "text placed with at/dur", "audio": "an audio item",
     "graphic_over": "a graphic shown over items", "graphic_at": "a graphic placed with at/dur",
@@ -113,7 +115,7 @@ _KIND_NAMES = {
 #   4  a shot that ends at a set time keeps that end when its speed is changed, and shows more or less of its clip;
 #      one that makes up for a longer shot before it keeps half a second instead of being squeezed to a flash
 #   5  a see-through picture on top stays see-through while it wipes in
-#   6  words are drawn with the full set of fonts and looks (before, only words given a new look, font or style were)
+#   6  words are set in Inter by default (before, in Liberation Sans Bold); every text, under any rules, is drawn by doodla
 RULES = 6
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
@@ -348,7 +350,7 @@ def _intersect(a, b):
 
 
 class Production:
-    def __init__(self, meta, slots, edits, fonts=None, rules=None):
+    def __init__(self, meta, slots, edits, rules=None):
         self._rules = int(rules or RULES)
         # The program works in the size it was written for; what it places is moved into the frame's.
         self.width = int(meta["width"])
@@ -376,7 +378,6 @@ class Production:
                 self._split_out.setdefault(a["piece_of"], (a.get("take"), _ov_num(a, "was_out")))
         self._after = {}  # main-track items added by hand: id -> the item each follows, or None
         self._program_end = None  # where the program's own main track ended, in frames
-        self._fonts = list(fonts) if fonts else None
         self._params = []
         self._param_names = {}
         self._items = {t: [] for t in TRACK_ORDER}
@@ -1194,26 +1195,21 @@ class Production:
                                    ("line_height", line_height), ("wrap", wrap), ("fill", fill), ("stroke", stroke),
                                    ("shadow", shadow), ("box", box), ("glow", glow), ("long_shadow", long_shadow),
                                    ("knockout", knockout), ("emphasis", emphasis)) if v is not None}
-        # Words are drawn the new way under the latest rules, and under older ones as soon as they ask for
-        # something only the new way draws, so a finished video's words never change by themselves.
-        new_font = font is not None and font in _looks.FONTS and font not in (self._fonts or ())
+        # Every text is drawn by doodla. Before rules 6, words that asked for nothing only the new way draws
+        # were set in one font file by default and keep it; their old looks and font files map onto today's
+        # (looks.OLD_LOOKS, looks.OLD_FONTS). Words that asked for more were drawn the new way then already.
+        new_font = font is not None and font in _looks.FONTS and font not in _looks.OLD_FONTS
         hand_new = ov.get("style") is not None or (ov.get("look") is not None and ov["look"] not in TEXT_LOOKS) \
             or (isinstance(ov.get("font"), str) and ov["font"] in _looks.FONTS)
         moving = enter is not None or exit is not None or motion is not None or ov.get("motion") is not None
-        drawn = (self._rules >= 6 or bool(given) or new_font or hand_new or moving
-                 or (look is not None and look not in TEXT_LOOKS))
-        if not drawn:
-            look = look or "shadow"
-            color = _color(color if color is not None else "#FFFFFF", f"'{id}' color")
-            if font is None:
-                font = DEFAULT_FONT
-            elif self._fonts is not None and font not in self._fonts:
-                raise ProgramError(f"'{id}': there is no font {font!r}; fonts: {', '.join(self._fonts)}")
-        else:
-            if color is not None:
-                given.setdefault("fill", _color(color, f"'{id}' color"))
-            if font is not None:
-                given["font"] = font
+        old_way = self._rules < 6 and not (given or new_font or hand_new or moving
+                                           or (look is not None and look not in TEXT_LOOKS))
+        if color is not None:
+            given.setdefault("fill", _color(color, f"'{id}' color"))
+        if font is not None:
+            given["font"] = font
+        elif old_way:
+            given["font"] = OLD_DEFAULT_FONT
         if size is None:
             px = _bmax(8, int(round(STYLE_SIZES[style] * self.height)))
         else:
@@ -1287,31 +1283,9 @@ class Production:
                 edited.append("align")
             else:
                 self._warnings.append(f"'{id}': the hand-set alignment is unknown and was set aside")
-        drawn_style = None
-        if drawn:
-            look, drawn_style, align = self._text_look(id, ov, look, given, align, edited)
-            color = _looks.first_color(drawn_style["fill"])
-            font = drawn_style["font"]
-        else:
-            align = align or "center"
-            if ov.get("look") is not None:
-                if ov["look"] in TEXT_LOOKS:
-                    look = ov["look"]
-                    edited.append("look")
-                else:
-                    self._warnings.append(f"'{id}': the hand-set look is unknown and was set aside")
-            if ov.get("color") is not None:
-                try:
-                    color = _color(ov["color"], f"'{id}' color")
-                    edited.append("color")
-                except ProgramError:
-                    self._warnings.append(f"'{id}': the hand-set color is not a color and was set aside")
-            if ov.get("font") is not None:
-                if isinstance(ov["font"], str) and (self._fonts is None or ov["font"] in self._fonts):
-                    font = ov["font"]
-                    edited.append("font")
-                else:
-                    self._warnings.append(f"'{id}': the hand-set font is unknown and was set aside")
+        look, drawn_style, align = self._text_look(id, ov, look, given, align, edited, old_way)
+        color = _looks.first_color(drawn_style["fill"])
+        font = drawn_style["font"]
         if ef - sf < 1:
             self._warnings.append(f"'{id}' is shown for less than a frame")
         # Words keep their size against the frame's short side.
@@ -1322,15 +1296,9 @@ class Production:
              "placed": position, "look": look, "font": font, "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)), "over": over_ids,
              "fade_in": 0.0, "fade_out": 0.0, "_fade": fade, "_at": at, "_sf": sf, "_nf": _bmax(0, ef - sf),
              "edited": edited, "base": base, "line": line, "ov": ov}
-        if drawn:
-            d["draw"] = "doodla"
-            d["look_style"] = drawn_style
-            d["motion"] = self._item_motion(id, ov, enter, exit, motion, drawn_style, self._sec(sf), edited)
-        else:
-            if self._rules >= 3 and look == "shadow" and _is_dark(color):
-                d["lit"] = True  # a dark shadow under dark words only smears them
-            if self._rules >= 3:
-                d["even"] = True
+        d["draw"] = "doodla"
+        d["look_style"] = drawn_style
+        d["motion"] = self._item_motion(id, ov, enter, exit, motion, drawn_style, self._sec(sf), edited)
         self._items["text"].append(d)
         self._decl.append(d)
         return Item(d)
@@ -1581,21 +1549,28 @@ class Production:
         d["_voice"] = (a["id"], d["_sf"] - a["_sf"], d["_nf"] - a["_nf"])
         return item
 
-    def template(self, id, name, /, *, over=None, at=None, dur=None, **params):
-        """A title, lower third, quote, chapter or end card, made of parts you (and the person) can change.
+    def template(self, id, name, /, *, over=None, at=None, dur=None, without=(), **params):
+        """An opening title, lower third, quote, chapter title or end screen, made of parts you (and the person)
+        can change.
 
         Returns its parts by name (``parts["title"]`` ...); each is an ordinary item with the id
-        ``<id>-<part>``.
+        ``<id>-<part>``. ``without`` names parts to leave out.
         """
         what = f"'{id}'"
         try:
             given = _templates.params_of(name, params, what)
         except _templates.TemplateError as exc:
             raise ProgramError(str(exc)) from None
+        if isinstance(without, str):
+            without = (without,)
+        unknown = [w for w in without if w not in _templates.PARTS[name]] if isinstance(without, (list, tuple)) else [without]
+        if unknown:
+            raise ProgramError(f"{what}: without= takes part names of the {_templates.NAMES[name].lower()}: "
+                               f"{', '.join(_templates.PARTS[name])}; got {unknown[0]!r}")
         when = {"over": over} if over is not None else {"at": at, "dur": dur}
         if over is None and (at is None or dur is None):
             raise ProgramError(f"{what} needs over= (an item or list of items) or both at= and dur=")
-        return _templates.build(self, id, name, when, given)
+        return _templates.build(self, id, name, when, given, without)
 
     def word_times(self, voice):
         """(word, start, end) in the video's seconds for each word a voice says, spread over its speech by length."""
@@ -1626,7 +1601,7 @@ class Production:
     def move(self, item, *, by=None, **keys):
         """Add keyframes to a drawn item after it was declared: p.move(title, scale=p.pulse(beats, of=title))."""
         if not isinstance(item, Item) or item._d.get("draw") != "doodla":
-            raise ProgramError("move needs words drawn the new way (what p.text returned)")
+            raise ProgramError("move needs a text or graphic (what p.text or a graphic call returned)")
         d = item._d
         what = f"'{d['id']}'"
         m = d.get("motion") or {"keys": {}}
@@ -1663,8 +1638,8 @@ class Production:
                      [_r(rel + length, 4), rest, "smooth"]]
         return keys[: _motion.MAX_KEYS]
 
-    def _text_look(self, id, ov, look, given, align, edited):
-        """(look, style, align) of words drawn the new way: the look, the program's settings, then the hand's."""
+    def _text_look(self, id, ov, look, given, align, edited, old_way=False):
+        """(look, style, align) of the words: the look, the program's settings, then the hand's."""
         what = f"'{id}'"
         name = _looks.look_name(look) or _looks.DEFAULT_LOOK
         if ov.get("look") is not None:
@@ -1685,9 +1660,11 @@ class Production:
             hand.update(ov["style"])
         elif ov.get("style") is not None:
             self._warnings.append(f"{what}: the hand-set style is not a set of settings and was set aside")
-        # A look picked by hand starts over from that look: what the program set is put aside.
+        # A look picked by hand starts over from that look: what the program set is put aside. One of the
+        # old looks, picked on words drawn the old way, kept their font and color.
         if "look" in edited:
-            given = {}
+            old = old_way and ov["look"] in TEXT_LOOKS
+            given = {k: given[k] for k in ("font", "fill") if k in given} if old else {}
         try:
             style, warnings = _looks.style_of(name, given, hand, what=what)
         except _looks.StyleError as exc:
@@ -2364,7 +2341,8 @@ class Production:
         self._add_by_hand()
         natural = self._natural_order(self._items["V1"])
         removed = [{"id": m["id"], "label": m["label"], "kind": m["kind"], "line": m["line"],
-                    **({"media_id": m["media_id"]} if m.get("media_id") is not None else {})}
+                    **({"media_id": m["media_id"]} if m.get("media_id") is not None else {}),
+                    **({"template": m["template"]} if m.get("template") else {})}
                    for t in ("V1", "V2", "text", "audio") for m in self._items[t]
                    if (m["_hidden"] if t == "V1" else m["ov"].get("hidden") is True)]
         removed += [{"id": m["id"], "label": m["label"], "kind": "audio", "line": m["line"],
@@ -2471,12 +2449,6 @@ def _move(value, what):
     return move
 
 
-def _is_dark(color):
-    r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
-    # Black, navy, dark brown; a strong red or blue is a color, and stands out in a dark shadow.
-    return 0.299 * r + 0.587 * g + 0.114 * b < 70 and max(r, g, b) < 160
-
-
 def _dips(spoken, down):
     """Envelope points that go down by `down` dB while something is heard, without pumping between lines."""
     quiet = []
@@ -2541,13 +2513,13 @@ def production(width=1280, height=720, fps=24, background="#000000"):
     return wrap
 
 
-def build_timeline(fn, slots, edits, fonts=None, rules=None):
+def build_timeline(fn, slots, edits, rules=None):
     """Run a decorated build function and return the timeline document."""
-    p = Production(fn.__production__, slots, edits, fonts, rules)
+    p = Production(fn.__production__, slots, edits, rules)
     fn(p)
     overrides = (edits or {}).get("overrides") or {}
     if p._rules >= 3 and any(isinstance(o, dict) and LENGTH_KEYS & set(o) for o in overrides.values()):
-        p._keep_with_shots(_as_written(fn, slots, edits, fonts, rules))
+        p._keep_with_shots(_as_written(fn, slots, edits, rules))
     return p.document()
 
 
@@ -2555,11 +2527,11 @@ def build_timeline(fn, slots, edits, fonts=None, rules=None):
 LENGTH_KEYS = {"in_delta", "out_delta", "dur_delta", "freeze", "speed"}
 
 
-def _as_written(fn, slots, edits, fonts, rules):
+def _as_written(fn, slots, edits, rules):
     """The production before any length was changed by hand, or None when the program can't run that way."""
     plain = {i: {k: v for k, v in o.items() if k not in LENGTH_KEYS and k != "trim_take"}
              for i, o in (edits.get("overrides") or {}).items() if isinstance(o, dict)}
-    natural = Production(fn.__production__, slots, {**edits, "overrides": plain}, fonts, rules)
+    natural = Production(fn.__production__, slots, {**edits, "overrides": plain}, rules)
     builtins = fn.__globals__.get("__builtins__")
     said = builtins.get("print") if isinstance(builtins, dict) else None
     try:

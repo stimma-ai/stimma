@@ -144,14 +144,31 @@ async def test_a_lower_third_sits_at_the_left():
     assert t["align"] == "left"
 
 
-async def test_older_videos_keep_their_words_until_asked_for_something_new():
-    body = 'a = p.shot("a", "a", dur=2)\np.text("t", "hi", over=a, look="box")'
-    t = items(await run(body, rules=5))["t"]
-    assert t.get("draw") is None and t["look"] == "box" and t["font"] == "LiberationSans-Bold"
-    t = items(await run(body, {"overrides": {"t": {"style": {"weight": 900}}}}, rules=5))["t"]
-    assert t["draw"] == "doodla" and t["look"] == "pill"
-    t = items(await run('a = p.shot("a", "a", dur=2)\np.text("t", "hi", over=a, look="neon")', rules=5))["t"]
-    assert t["draw"] == "doodla"
+async def test_older_videos_map_their_words_onto_doodla():
+    """Words in a video saved before rules 6 are drawn by doodla too, in the font and look they had."""
+    body = 'a = p.shot("a", "a", dur=2)\np.text("t", "hi", over=a, look="box")\np.text("u", "yo", over=a)'
+    it = items(await run(body, rules=5))
+    t, u = it["t"], it["u"]
+    assert (t["draw"], t["look"], t["font"], t["look_style"]["weight"]) == ("doodla", "pill", "Liberation Sans", 700)
+    assert (u["look"], u["font"]) == ("plain", "Liberation Sans")  # the old default look ("shadow") is Plain
+    assert items(await run(body))["u"]["font"] == "Inter"  # today's default
+    # An old look picked by hand keeps the old font; a new one starts over from its own.
+    t = items(await run(body, {"overrides": {"t": {"look": "outline"}}}, rules=5))["t"]
+    assert (t["look"], t["font"]) == ("outline", "Liberation Sans")
+    t = items(await run(body, {"overrides": {"t": {"look": "editorial"}}}, rules=5))["t"]
+    assert (t["look"], t["font"]) == ("editorial", "Fraunces")
+    t = items(await run(body, {"overrides": {"t": {"style": {"weight": 400}}}}, rules=5))["t"]
+    assert t["look_style"]["weight"] == 400
+    # An old look saved by hand keeps the program's color as well as its font.
+    red = 'a = p.shot("a", "a", dur=2)\np.text("r", "hi", over=a, color="#FF0000")'
+    r = items(await run(red, {"overrides": {"r": {"look": "box"}}}, rules=5))["r"]
+    assert (r["look"], r["look_style"]["fill"], r["font"]) == ("pill", "#FF0000", "Liberation Sans")
+    # Words that were drawn the new way already keep what they asked for: a look's own font, an italic file.
+    e = items(await run('a = p.shot("a", "a", dur=2)\np.text("e", "hi", over=a, look="editorial")', rules=5))["e"]
+    assert e["font"] == "Fraunces" and e["look_style"]["italic"]
+    i = items(await run('a = p.shot("a", "a", dur=2)\np.text("i", "hi", over=a, font="LiberationSans-BoldItalic")',
+                        rules=5))["i"]
+    assert (i["font"], i["look_style"]["weight"], i["look_style"]["italic"]) == ("Liberation Sans", 700, True)
 
 
 # ---- layout, keys and the cache ------------------------------------------------------------------
@@ -262,7 +279,7 @@ p.text("t", "Make it move", over=c, style="title", look="neon", fade=0.5, emphas
            + "\n".join("    " + ln for ln in body.strip().splitlines()) + "\n")
     tl = await run_program(program_source=src, slots={}, edits=None)
     out = tmp_path / "out.mp4"
-    await render_timeline(tl, media_paths={}, text_dir=tmp_path / "text", out_path=out)
+    await render_timeline(tl, media_paths={}, out_path=out)
     t = items(tl)["t"]
     fr = t["frames"]
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
@@ -310,7 +327,7 @@ async def test_an_element_starting_on_a_frame_shows_its_first_frame_there(store,
            '    p.counter("n", 0, 23, at=2/24, dur=1, separator=False, motion={"progress": [(0, 0, "linear"), (23/24, 1, "linear")]})\n')
     tl = await run_program(program_source=src, slots={}, edits=None)
     out = tmp_path / "out.mp4"
-    await render_timeline(tl, media_paths={}, text_dir=tmp_path / "text", out_path=out)
+    await render_timeline(tl, media_paths={}, out_path=out)
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
                          check=True, capture_output=True).stdout
     got = [np.frombuffer(raw[i:i + 320 * 180], np.uint8).reshape(180, 320).astype(float) for i in range(0, len(raw), 320 * 180)]

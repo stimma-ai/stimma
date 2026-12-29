@@ -33,7 +33,7 @@ afterwards by the program; how, is all in this guide, so do not look into the
 SDK or its files for more. A word of what you are making, before the first long
 step, tells the person that it has begun.
   - Length: a narrator says about two and a half words a second. A narrated
-    video of N seconds with a title and an end card has room for about 1.8 x N
+    video of N seconds with a title and an end screen has room for about 1.8 x N
     words (30 s: some 55 words in all).
   - Clips: ask for each clip a second longer than what is said over it takes
     (words / 2.5 + 1), so nothing has to be stretched.
@@ -159,7 +159,7 @@ When the person refers to a shot
   video they picked, like:
       Video item · **Stalls (0:02-0:06)** — in "Night market" `video-item:stalls`
   The text after video-item: is that item's id in your program (a shot, a
-  card, a text or a sound); the name in quotes is the video's title, and the
+  color screen, a text or a sound); the name in quotes is the video's title, and the
   video they have open is the artifact in your context. Change that item in
   the program, then save with base= and show with revises=.
 
@@ -187,7 +187,7 @@ item call returns an item with .id, .start, .duration and .end.
 
 Knobs (the person can turn these; the value is their setting, else the default)
   A knob is for what no single hand change does: something that touches several
-  items at once, or a choice you planned. The length of one card or shot, the
+  items at once, or a choice you planned. The length of one color screen or shot, the
   words or size of one text and the volume of one sound already have controls of
   their own; a knob for the same thing would disagree with them.
   Name a knob so that turning it up gives more of what its name says (a
@@ -246,7 +246,8 @@ The main track (one item after another)
       Times snap to whole frames.
   p.card(id, *, dur=None, last=None, color="#000000", transition=None,
          label=None)
-      a solid color on the main track, for dur seconds, or last= like a shot
+      a color screen: a solid color on the main track, for dur seconds, or
+      last= like a shot
 
 Above the main track
   p.layer(id, slot, *, over, src=None, dur=None, hold=False, crop=None,
@@ -409,33 +410,38 @@ Graphics
       It lasts as long as the line.
 
 Templates
-  Cards made of ordinary parts, sized and moving well: pick one and fill it
-  in. Each part has the id <id>-<part> and is changed like any item, by the
-  person or by you (look, words, motion, timing). Over items or at/dur like
-  text; background="#RRGGBB" puts a color behind it.
+  Ready-made titles made of ordinary parts, sized and moving well: pick one and
+  fill it in. Each part has the id <id>-<part> and is changed like any item, by
+  the person or by you (look, words, motion, timing). Over items or at/dur like
+  text; background="#RRGGBB" puts a color behind it; without=("rule",) leaves
+  parts out. Call them what they are when you talk to the person: an opening
+  title, a lower third, a quote, a chapter title, an end screen.
   p.template(id, "title", *, over=None, at=None, dur=None, title="Title",
              subtitle="", accent="#FFB000", look="plain", font=None,
-             color="#FFFFFF", background=None)
-      parts: title, rule, subtitle
+             color="#FFFFFF", background=None, without=())
+      an opening title. parts: background, title, rule, subtitle
   p.template(id, "lower_third", ..., name="Name", role="", accent="#FFB000")
       part: bar
   p.template(id, "quote", ..., quote="Quote", by="", accent="#B5401F",
              look="editorial")
-      parts: marks, quote, by
+      parts: background, marks, quote, by
   p.template(id, "chapter", ..., number=1, title="Chapter", accent="#FFB000",
              look="bold_condensed")
-      parts: number, rule, title
+      a chapter title. parts: background, number, rule, title
   p.template(id, "end", ..., title="Thanks for watching", action="", link="",
              icon=None, accent="#FFB000")
-      parts: icon, title, action (a pill), link
+      an end screen. parts: background, icon, title, action (a pill), link
   It returns its parts by name: parts = p.template(...); parts["title"].
+  To take one out, delete its p.template call: every part goes with it. To
+  drop one part, name it in without=. The person removes a whole template at
+  once too; check and save then report it as removed, whole.
   When none fits, make your own the same way: a def in the program that
   declares a few parts with p.text, p.shape and the rest, and call it.
 
 The end
   p.fade_out(seconds=1.0)
       fades the picture and the sound out at the end. A video that just stops
-      feels cut off: end on this, a card, or a shot that settles.
+      feels cut off: end on this, a color screen, or a shot that settles.
 
 Sound
   level= is how loud something should sound, in LUFS (nearer 0 is louder); the
@@ -489,7 +495,7 @@ options), write the program, check it, save it, show it.
       length = p.number("length", 1.0, min=0.6, max=1.6, step=0.1, label="Length")
       music_on = p.toggle("music", True, label="Music")
 
-      p.card("title-card", dur=2.0 * length, color="#0B0D11")
+      p.card("opening", dur=2.0 * length, color="#0B0D11")
       p.text("title", "Night market", over=p.last, style="title")
 
       a = p.shot("arrive", "arrive")
@@ -538,7 +544,7 @@ last as long as its line:
           p.text("cap-" + id, caption, over=s, look="pill")
       step("pour", "First, pour the water in slowly.", "1. Pour slowly")
       step("wait", "Then wait for one minute.", "2. Wait a minute")
-      p.card("end-card", dur=2.5, color="#0B0D11", transition=("dip", 0.4))
+      p.card("closing", dur=2.5, color="#0B0D11", transition=("dip", 0.4))
       p.text("end", "That's it", over=p.last, style="title")
       p.music("music", "music")
       p.fade_out(0.8)

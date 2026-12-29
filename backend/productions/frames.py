@@ -14,7 +14,9 @@ turned into frames ahead of time, and the player and the exporter show the same 
   past its limit.
 * **Drawing.** A pool of threads draws frames in the background as soon as a timeline names them:
   frames near the playhead first (small, then full), then the rest. The frame under a scrub jumps
-  the queue. doodla does its work without holding the GIL, so threads draw in parallel.
+  the queue. doodla does its work without holding the GIL, so threads draw in parallel. Frames of
+  an agent's own drawing (``p.drawing``) run in the Prints sandbox, a run of nearby frames to a
+  process (doodla's ``render_frames``), because a process costs more to start than a frame to draw.
 
 The editor asks how far along a timeline's frames are with its ``token`` (``status``); the player
 shows what is ready and a thin bar for what is not.
@@ -45,6 +47,9 @@ EVICT_EVERY = 200               # frames written between checks of the folder's 
 MAX_PLANS = 64
 MAX_JOBS = 20000
 MAX_LAYOUTS = 512
+# Frames of one agent drawing (p.drawing) drawn by one sandboxed process: many, as the process costs more
+# to start than a frame does to draw. A frame a scrub asks for is drawn alone, so nothing waits on others.
+PROGRAM_BATCH = 24
 
 
 def low_scale(width: int, height: int) -> float | None:
@@ -144,6 +149,14 @@ class Job:
     low: bool
     # Seconds of the timeline the frame is on screen: (start, end).
     spans: list = field(default_factory=list)
+    # Frames of one agent drawing share this (all but their t): they are drawn together.
+    batch: str | None = None
+
+    def __post_init__(self):
+        sp = self.spec
+        if sp.get("kind") == "graphic" and (sp.get("element") or {}).get("type") == "program" and self.batch is None:
+            anim = {k: v for k, v in (sp.get("anim") or {}).items() if k != "t"}
+            self.batch = _digest([dict(sp, anim=anim), self.lay["rect"], self.scale])
 
 
 @dataclass
@@ -358,6 +371,10 @@ class Renderer:
         self._plans: OrderedDict[str, Plan] = OrderedDict()
         self._lock = threading.Condition()
         self._threads: list[threading.Thread] = []
+        self._picked: tuple = (0, 0.0)  # the priority of the job _next returned last (read under the lock)
+        # Frames taken along with another frame of their drawing, not drawn yet: a scrub may still take one
+        # to draw alone, at once (the batch writes the same pixels again later).
+        self._claimed: set[str] = set()
         self.timings: list[tuple[str, float, float]] = []  # (key, scale, ms), the last few hundred
 
     # -- what is wanted
@@ -407,10 +424,18 @@ class Renderer:
 
     def _prioritize(self, plan: Plan, t: float, exact: float | None) -> None:
         for k in plan.keys:
-            if k in plan.done_set or k in self._running or k in self._failed:
+            if k in plan.done_set or k in self._failed:
                 continue
             job = self._jobs.get(k)
             if job is None:
+                continue
+            if k in self._running and not (k in self._claimed and exact is not None
+                                           and any(a <= exact < b for a, b in job.spans)):
+                # A frame an earlier scrub took from its batch, not drawn yet, goes back to the batch it was in
+                # once the scrub goes to another frame; while the playhead stays on it, it stays first.
+                here = exact if exact is not None else t
+                if k in self._claimed and not any(a <= here < b for a, b in job.spans):
+                    self._prio.pop(k, None)
                 continue
             pr = self._priority(job, t, exact)
             if self._prio.get(k) != pr:
@@ -436,6 +461,8 @@ class Renderer:
             for k in plan.keys:
                 if k not in plan.done_set and k not in self._running and self.store.has(k) and k not in self._prio:
                     self._mark_done(plan, k)
+                if k in self._failed and self.store.has(k):
+                    del self._failed[k]  # another attempt drew it
             since = max(0, int(since))
             return {"ready": plan.done[since:], "next": len(plan.done), "total": len(plan.keys),
                     "failed": [k for k in plan.keys if k in self._failed]}
@@ -486,16 +513,47 @@ class Renderer:
     def _next(self) -> Job | None:
         while self._heap:
             pr, _, k = heapq.heappop(self._heap)
-            if self._prio.get(k) != pr or k in self._running:
+            if self._prio.get(k) != pr or (k in self._running and k not in self._claimed):
                 continue
+            self._claimed.discard(k)
             del self._prio[k]
             if self.store.has(k):
                 self._finish(k)
                 continue
             job = self._jobs.get(k)
             if job is not None:
+                self._picked = pr
                 return job
         return None
+
+    def _companions(self, job: Job, exact: bool) -> list[Job]:
+        """Frames of the same drawing waiting to be drawn, nearest in time to `job` first (later ones before
+        earlier ones: playback goes forward), taken off the queue to be drawn with it."""
+        t0 = job.spans[0][0] if job.spans else 0.0
+        near = []
+        for k in self._prio:
+            j = self._jobs.get(k)
+            if j is not None and j.batch == job.batch and k not in self._running and j.spans:
+                d = j.spans[0][0] - t0
+                near.append((d if d >= 0 else -4 * d, k, j))
+        near.sort(key=lambda x: (x[0], x[1]))
+        # Shared out among the threads, so all of them draw while there are frames for all of them.
+        if exact:
+            return []
+        W, H = job.spec["frame"]
+        share = math.ceil((len(near) + 1) / self.workers)
+        limit = min(PROGRAM_BATCH, share, graphics.program_batch_limit(job.spec["element"], job.scale, W, H)) - 1
+        if limit <= 0:
+            return []
+        out = []
+        for _, k, j in near[:limit]:
+            if self.store.has(k):
+                continue
+            del self._prio[k]
+            self._running.add(k)
+            self._claimed.add(k)
+            out.append(j)
+        return out
 
     def _finish(self, key: str) -> None:
         for plan in self._plans.values():
@@ -515,8 +573,25 @@ class Renderer:
                             self._threads = [t for t in self._threads if t is not threading.current_thread()]
                             return
                 self._running.add(job.key)
+                batch = [job] + (self._companions(job, self._picked[0] in (-2, -1)) if job.batch else [])
             t0 = time.perf_counter()
             error = None
+            if len(batch) > 1:
+                W, H = job.spec["frame"]
+                told: set[int] = set()
+
+                def published(i, err, batch=batch, told=told, t0=t0):
+                    told.add(i)
+                    self._published(batch[i], err and f"{type(err).__name__}: {err}", t0)
+
+                try:
+                    graphics.draw_program_frames([(j.spec, j.lay, j.scale, self.store.path(j.key)) for j in batch],
+                                                 W, H, published)
+                except Exception as exc:  # whatever was not told yet failed with it
+                    for i in range(len(batch)):
+                        if i not in told:
+                            published(i, exc)
+                continue
             try:
                 if job.spec.get("kind") == "graphic":
                     W, H = job.spec["frame"]
@@ -525,18 +600,25 @@ class Renderer:
                     graphics.draw(_graphics_spec(job.spec), job.lay, job.scale, self.store.path(job.key))
             except Exception as exc:  # a frame that cannot be drawn is reported, never retried in a loop
                 error = f"{type(exc).__name__}: {exc}"
-            ms = (time.perf_counter() - t0) * 1000
-            with self._lock:
-                self._running.discard(job.key)
-                if error:
-                    self._failed[job.key] = error
-                else:
-                    self._finish(job.key)
-                    self.timings.append((job.key, job.scale, ms))
-                    del self.timings[:-400]
-                self._lock.notify_all()
-            if not error:
-                self.store.wrote()
+            self._published(job, error, t0)
+
+    def _published(self, job: Job, error: str | None, t0: float) -> None:
+        """One frame is drawn (or failed): the editor may show it at once. It fails only when no attempt at it
+        drew it (a scrub may have drawn alone a frame its batch then failed on, or the other way round)."""
+        ms = (time.perf_counter() - t0) * 1000
+        with self._lock:
+            self._running.discard(job.key)
+            self._claimed.discard(job.key)
+            if error and not self.store.has(job.key):
+                self._failed[job.key] = error
+            else:
+                self._failed.pop(job.key, None)
+                self._finish(job.key)
+                self.timings.append((job.key, job.scale, ms))
+                del self.timings[:-400]
+            self._lock.notify_all()
+        if not error:
+            self.store.wrote()
 
 
 _renderer: Renderer | None = None

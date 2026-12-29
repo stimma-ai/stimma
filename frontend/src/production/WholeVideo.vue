@@ -19,7 +19,7 @@
               <MediaImage :media-id="r.media_id" :thumbnail-size="128" :enable-context-menu="false" :draggable="false" container-class="w-full h-full" img-class="object-cover" />
             </div>
             <span class="min-w-0 flex-1 truncate text-xs text-content-secondary">{{ r.label || 'Shot' }}</span>
-            <Button variant="ghost" size="sm" class="flex-none" @click="editor.restore(r.id)">Put back</Button>
+            <Button variant="ghost" size="sm" class="flex-none" @click="r.group ? editor.restoreTemplate(r.group) : editor.restore(r.id)">Put back</Button>
           </div>
         </div>
       </section>
@@ -53,7 +53,9 @@ import ShapeControl from './ShapeControl.vue'
 import { fetchProgram } from './api'
 import InspectorRow from './InspectorRow.vue'
 import { END_FADE, setParam } from './edits'
-import { formatSeconds, readableWarnings } from './timeline'
+import { allItems, formatSeconds, readableWarnings } from './timeline'
+import { TEMPLATE_NAMES } from './elements'
+import type { RemovedItem } from './types'
 import { useEditor } from './useProductionEditor'
 
 const evening = ref(false)
@@ -67,7 +69,18 @@ async function even() {
 
 const props = defineProps<{ mediaId: number }>()
 const editor = useEditor()
-const removed = computed(() => editor.state.timeline?.removed || [])
+// A template removed whole is one row, put back whole.
+const removed = computed(() => {
+  const doc = editor.state.timeline
+  const shown = new Set(allItems(doc).map(i => i.template?.id).filter(Boolean))
+  const rows: Array<RemovedItem & { group?: string }> = []
+  for (const r of doc?.removed || []) {
+    const t = r.template
+    if (!t || shown.has(t.id)) rows.push(r)
+    else if (!rows.some(x => x.group === t.id)) rows.push({ ...r, id: t.id, label: TEMPLATE_NAMES[t.name] || 'Template', group: t.id })
+  }
+  return rows
+})
 const endFade = computed(() => Math.round((editor.state.timeline?.end_fade || 0) * 100) / 100)
 const warnings = computed(() => readableWarnings(editor.state.timeline))
 

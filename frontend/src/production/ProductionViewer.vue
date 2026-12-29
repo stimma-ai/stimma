@@ -46,7 +46,6 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import Spinner from '../components/ui/Spinner.vue'
 import { useMediaApi } from '../composables/useMediaApi'
 import { Player } from './player'
-import { textImageUrl } from './api'
 import { useEditor } from './useProductionEditor'
 import { clamp, isLayer, isWholeFrame, layerRect, rowsOf } from './timeline'
 import { setOverride } from './edits'
@@ -87,7 +86,6 @@ onMounted(() => {
   const p = new Player(stageRef.value!, {
     file: (id: number) => getMediaFileUrl(id),
     poster: (id: number) => getThumbnailUrl(id, 512, { mode: 'fit' }),
-    text: textImageUrl,
     frames: editor.frames,
   }, {
     onTime: (t) => {
