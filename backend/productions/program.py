@@ -28,9 +28,11 @@ import math
 import sys
 
 try:
+    from productions import elements as _elements
     from productions import looks as _looks
     from productions import motion as _motion
 except ImportError:  # the worker imports this file as a top-level module
+    import elements as _elements
     import looks as _looks
     import motion as _motion
 
@@ -65,7 +67,7 @@ DEFAULT_FONT = "LiberationSans-Bold"
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
                  "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot", "adjust", "move",
-                 "place", "opacity", "from_delta", "to_delta", "style", "align", "motion")
+                 "place", "opacity", "from_delta", "to_delta", "style", "align", "motion", "element")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
                   "trim_take", "freeze", "speed", "hidden", "slot", "adjust", "move"},
@@ -82,6 +84,10 @@ _APPLIES = {
                   "style", "align", "motion"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
                 "color", "font", "style", "align", "motion"},
+    "graphic_over": {"size", "position", "fade", "hidden", "in_delta", "out_delta", "style", "motion", "element",
+                     "look", "color", "font"},
+    "graphic_at": {"dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "style",
+                   "motion", "element", "look", "color", "font"},
     "audio": {"in_delta", "out_delta", "gain_db", "mute", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck", "on",
               "slot"},
 }
@@ -90,6 +96,7 @@ _KIND_NAMES = {
     "card": "a card", "layer_clip": "a layer of a clip", "layer_hold": "a layer holding a frame",
     "layer_still": "a layer of a still", "text_over": "text shown over items",
     "text_at": "text placed with at/dur", "audio": "an audio item",
+    "graphic_over": "a graphic shown over items", "graphic_at": "a graphic placed with at/dur",
 }
 # How hand edits are laid over a program. A saved video keeps the rules it was saved under, so a
 # finished video never changes when these do; everything new is made under the latest.
@@ -1415,6 +1422,152 @@ class Production:
         checked["own"] = own
         return checked
 
+    # ---- graphic elements ---------------------------------------------------------------
+
+    def _graphic(self, id, type_, settings, *, over=None, at=None, dur=None, look=None, font=None, color=None,
+                 enter=None, exit=None, motion=None, fade=None, label=None, words=None, text_style=None):
+        """A drawn element above everything, across `over` or at `at` for `dur`, with its settings checked."""
+        line = _caller_line()
+        ov = self._claim(id, line)
+        what = f"'{id}'"
+        edited = []
+        if over is not None:
+            if at is not None or dur is not None:
+                raise ProgramError(f"{what}: give either over= or at= with dur=, not both")
+            items = _items_of(over, f"{what} over")
+            sf, ef = self._span(items)
+            over_ids = [i.id for i in items]
+            role = "graphic_over"
+        else:
+            if at is None or dur is None:
+                raise ProgramError(f"{what} needs over= (an item or list of items) or both at= and dur=")
+            start = _num(at, f"{what} at", minimum=0.0)
+            d0 = _num(dur, f"{what} dur", minimum=0.0)
+            sf = self._fr(start)
+            if "dur_delta" in ov:
+                dd = _ov_num(ov, "dur_delta")
+                if dd:
+                    d0 = _bmax(1.0 / self._F, d0 + dd)
+                    edited.append("dur_delta")
+            if "shift" in ov:
+                sf = _bmax(0, self._fr(start + _ov_num(ov, "shift")))
+                edited.append("shift")
+            ef = sf + self._fr(d0)
+            over_ids = []
+            role = "graphic_at"
+        self._check_keys(id, ov, role)
+        if fade is not None:
+            fade = _num(fade, f"{what} fade", minimum=0.0, maximum=10.0)
+        if "fade" in ov and isinstance(ov["fade"], (int, float)) and not isinstance(ov["fade"], bool):
+            fade = _bmin(_bmax(float(ov["fade"]), 0.0), TEXT_FADE_MAX)
+            edited.append("fade")
+        try:
+            el, warns = _elements.element_of(type_, settings, ov.get("element"), what=what)
+        except _elements.ElementError as exc:
+            raise ProgramError(str(exc)) from None
+        self._warnings.extend(warns)
+        if ov.get("element"):
+            edited.append("element")
+        base_center = list(_elements.center(el))
+        position = None
+        if isinstance(ov.get("position"), (list, tuple)) and len(ov["position"]) == 2 and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) for v in ov["position"]):
+            position = [_bmin(_bmax(float(v), -0.5), 1.5) for v in ov["position"]]
+            edited.append("position")
+        mult = 1.0
+        if isinstance(ov.get("size"), (int, float)) and not isinstance(ov["size"], bool) and math.isfinite(ov["size"]):
+            mult = _r(_bmin(_bmax(float(ov["size"]), 0.1), 10.0), 4)
+            edited.append("size")
+        el = _elements.placed(el, position, mult)
+        style = None
+        if type_ in _elements.WORDED:
+            given = dict(text_style or {})
+            if color is not None:
+                given.setdefault("fill", _color(color, f"{what} color"))
+            if font is not None:
+                given["font"] = font
+            look_, style, _align = self._text_look(id, ov, look, given, "left", edited)
+        if ef - sf < 1:
+            self._warnings.append(f"{what} is shown for less than a frame")
+        d = {"id": id, "label": label or _elements.TYPE_NAMES[type_], "kind": "graphic", "track": "text",
+             "element": el, "draw": "doodla", "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)),
+             "over": over_ids, "fade_in": 0.0, "fade_out": 0.0, "size": mult, "position": base_center,
+             "placed": position, "_fade": fade, "_at": at, "_sf": sf, "_nf": _bmax(0, ef - sf), "edited": edited,
+             "base": {"element": type_}, "line": line, "ov": ov}
+        if style is not None:
+            d["look_style"] = style
+            d["look"] = look_
+            # The size of its words, in output pixels, against the short side.
+            d["font_size"] = int(round(_bmin(self._w, self._h) * {"lower_third": 0.06, "counter": 0.12, "captions": 0.062}[type_] * mult))
+        motion_style = style or {"tracking": 0}
+        if type_ == "counter" and enter is None and motion is None and not (ov.get("motion") or {}):
+            motion = {"progress": [(0.0, 0.0, "linear"), (_bmin(1.5, (ef - sf) / self._F * 0.8), 1.0, "out")]}
+        if type_ == "arrow" and enter is None and motion is None:
+            enter = {"kind": "draw", "dur": 0.6}
+        d["motion"] = self._item_motion(id, ov, enter, exit, motion, motion_style, self._sec(sf), edited)
+        self._items["text"].append(d)
+        self._decl.append(d)
+        return Item(d)
+
+    def shape(self, id, shape="rect", *, box=None, fill=None, stroke=None, radius=None, sides=None, hand=None,
+              glow=None, shadow=None, **when):
+        """A rectangle, rounded rectangle, ellipse, polygon, star or line in `box` (x, y, width, height)."""
+        settings = _given(shape=shape, box=box, fill=fill, stroke=stroke, radius=radius, sides=sides, hand=hand,
+                          glow=glow, shadow=shadow)
+        if fill is False:
+            settings["fill"] = None
+        return self._graphic(id, "shape", settings, **when)
+
+    def arrow(self, id, start, end, *, bend=None, color=None, width=None, head=None, tail=None, hand=None,
+              glow=None, shadow=None, **when):
+        """An arrow from `start` to `end` (x, y fractions of the frame), curved by `bend`; it draws itself on."""
+        return self._graphic(id, "arrow", _given(start=start, end=end, bend=bend, color=color, width=width, head=head,
+                                                 tail=tail, hand=hand, glow=glow, shadow=shadow), **when)
+
+    def callout(self, id, kind="circle", *, box, color=None, width=None, hand=None, dim=None, glow=None, **when):
+        """Something in the picture pointed out: a circle round it, a highlight, an underline, brackets or a spotlight."""
+        return self._graphic(id, "callout", _given(kind=kind, box=box, color=color, width=width, hand=hand, dim=dim,
+                                                   glow=glow), **when)
+
+    def lower_third(self, id, name, role="", *, box=None, accent=None, panel=None, panel_opacity=None, side=None,
+                    look=None, font=None, color=None, style=None, **when):
+        """A name and what they do, on a bar in the lower part of the frame."""
+        return self._graphic(id, "lower_third", _given(name=name, role=role, box=box, accent=accent, side=side,
+                                                       panel=panel, panel_opacity=panel_opacity),
+                             look=look, font=font, color=color, text_style=style, **when)
+
+    def icon(self, id, name="check", *, box=None, svg=None, color=None, glow=None, shadow=None, **when):
+        """A simple icon by name, or a logo or icon from the text of an SVG file, fitted into `box`."""
+        return self._graphic(id, "icon", _given(name=name, box=box, svg=svg, color=color, glow=glow, shadow=shadow), **when)
+
+    def counter(self, id, start=0, end=100, *, place=None, decimals=None, prefix=None, suffix=None, separator=None,
+                look=None, font=None, color=None, style=None, **when):
+        """A number that counts from `start` to `end` (over its first 1.5 s unless motion= says otherwise)."""
+        return self._graphic(id, "counter", _given(start=start, end=end, decimals=decimals, prefix=prefix,
+                                                   suffix=suffix, separator=separator, at=place),
+                             look=look, font=font, color=color, text_style=style, **when)
+
+    def progress_bar(self, id, *, box=None, value=None, color=None, track=None, track_opacity=None, radius=None,
+                     steps=None, **when):
+        """A bar that fills (keyframe its progress, or set value=); steps= makes it dots, one per step."""
+        return self._graphic(id, "progress", _given(box=box, value=value, color=color, track=track,
+                                                    track_opacity=track_opacity, radius=radius, steps=steps), **when)
+
+    def captions(self, id, line, *, place=None, group=None, mode=None, accent=None, look=None, font=None, color=None,
+                 style=None, label=None, **when):
+        """What a voice says, a few words at a time, the word being said picked out as it is said."""
+        if not isinstance(line, Item) or line._d.get("kind") != "audio":
+            raise ProgramError(f"'{id}': captions follow a voice line (what p.audio returned)")
+        words = self.word_times(line)
+        start = float(line._d["start"])
+        dur = float(line._d["duration"])
+        settings = _given(words=[w for w, _, _ in words], times=[_r(t - start, 4) for _, t, _ in words], group=group,
+                          mode=mode, accent=accent, at=place)
+        when.setdefault("at", start)
+        when.setdefault("dur", dur)
+        return self._graphic(id, "captions", settings, look=look or "bold_condensed", font=font, color=color,
+                             text_style=style, label=label or "Captions", **when)
+
     def word_times(self, voice):
         """(word, start, end) in the video's seconds for each word a voice says, spread over its speech by length."""
         if not isinstance(voice, Item):
@@ -1875,6 +2028,17 @@ class Production:
                 self.layer(id, a.get("slot"), over=shots, label=a.get("label"))
                 if a.get("through") is True:
                     self._decl[-1]["through"] = True
+        elif kind == "graphic":
+            over = a.get("over")
+            type_ = a.get("type")
+            if over not in items or type_ not in _elements.TYPES or type_ in ("captions",):
+                return  # what it was shown over is gone, and so is it
+            settings = a.get("settings") if isinstance(a.get("settings"), dict) else {}
+            try:
+                self._graphic(id, type_, settings, over=Item(items[over]), label=a.get("label"))
+            except ProgramError as exc:
+                self._warnings.append(f"'{id}': {exc}")
+                self._ids.pop(id, None)
         elif kind == "text":
             over = a.get("over")
             if over not in items:
@@ -2217,6 +2381,11 @@ class Production:
             "orphans": orphans,
             "warnings": self._warnings,
         }
+
+
+def _given(**settings):
+    """The settings a call was given: the ones left out keep their defaults."""
+    return {k: v for k, v in settings.items() if v is not None}
 
 
 def _adjust(value, what):

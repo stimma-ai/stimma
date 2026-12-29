@@ -9,6 +9,7 @@ export function tabsFor(it: TimelineItem | null | undefined, waiting = 0): Array
   const video = { value: 'video' as const, label: 'Video', ...(waiting ? { count: waiting } : {}) }
   if (!it) return [video]
   if (it.kind === 'text') return [{ value: 'part', label: 'Text' }, video]
+  if (it.kind === 'graphic') return [{ value: 'part', label: 'Graphic' }, video]
   if (it.kind === 'audio') return [{ value: 'part', label: 'Sound' }, video]
   if (it.kind === 'card') return [{ value: 'part', label: 'Card' }, video]
   return [

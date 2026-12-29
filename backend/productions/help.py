@@ -350,6 +350,56 @@ Above the main track
       seconds of the video. Spread over its speech by the words' lengths, so
       close, not exact.
 
+Graphics
+  Shapes, arrows, callouts, lower thirds, icons, counters, progress bars and
+  captions. Each is shown over items (over=) or from at= for dur=, above
+  everything, like text, and takes enter=, exit=, motion= and fade= the same
+  way. Places are fractions of the frame: x across, y down; a box is (x, y,
+  width, height). Widths are fractions of the frame's short side (0.008 is a
+  firm line). glow= and shadow= take a dict of settings or True, as for text.
+  The person can change every setting, move graphics and change their size.
+  p.arrow(id, start, end, *, bend=0, color="#FFFFFF", width=0.008,
+          head="arrow-solid", tail="none", hand=False, ...)
+      an arrow from start to end; bend (-1 to 1) curves it. It draws itself
+      on unless enter= says otherwise. Ends: none, arrow, arrow-solid,
+      circle, circle-solid, square, square-solid, bar. hand=True looks drawn
+      by hand.
+  p.callout(id, kind="circle", *, box, color="#FFD84D", width=0.007, hand=True,
+            dim=0.6, ...)
+      points something out in the picture: "circle" (a loop round box),
+      "highlight" (a marker stroke across it), "underline", "bracket"
+      (corners), "spotlight" (darkens everything else; dim= how much).
+      enter={"kind": "draw", "dur": 0.8} draws it on.
+  p.shape(id, shape="rect", *, box, fill="#FFFFFF", stroke=None, radius=0.25,
+          sides=6, hand=False, ...)
+      "rect", "rounded", "ellipse", "polygon", "star" (sides= points) or
+      "line" (corner to corner of box). fill= a color or gradient, False for
+      none; stroke={"paint": "#FFFFFF", "width": 0.006}. Bars and panels
+      behind words, frames, dividers.
+  p.lower_third(id, name, role="", *, box=(0.06, 0.74, 0.5, 0.14),
+                accent="#FFB000", panel="#111114", side="left", look=None,
+                font=None, color=None, style=None, ...)
+      a name and what they do on a bar with an accent; style= is a dict of
+      text settings (as p.text takes) for the name.
+  p.icon(id, name="check", *, box, svg=None, color="#FFFFFF", ...)
+      check, cross, arrow, play, star, heart, pin, bolt, plus, dot, info,
+      warning; or svg= the text of an SVG file (a logo), fitted into box.
+  p.counter(id, start=0, end=100, *, place=(0.5, 0.5), decimals=0, prefix="",
+            suffix="", separator=True, look=None, ...)
+      a number that counts up over its first 1.5 s, centered on place;
+      motion={"progress": [(0, 0), (3, 1, "out")]} counts at another pace.
+  p.progress_bar(id, *, box=(0.2, 0.86, 0.6, 0.02), value=1.0,
+                 color="#FFFFFF", track="#FFFFFF", track_opacity=0.25,
+                 radius=1.0, steps=0, ...)
+      a bar filled to value; keyframe motion={"progress": [...]} to fill it
+      over time; steps=5 makes it five dots ("step 2 of 5").
+  p.captions(id, line, *, place=(0.5, 0.86), group=4, mode="highlight",
+             accent="#FFD84D", look="bold_condensed", ...)
+      what a voice line says (what p.audio returned for a voice made from
+      words), group words at a time, the word being said picked out:
+      "highlight" (a marker behind it), "color", "pop" (bolder) or "plain".
+      It lasts as long as the line.
+
 The end
   p.fade_out(seconds=1.0)
       fades the picture and the sound out at the end. A video that just stops

@@ -140,7 +140,7 @@ const movable = computed(() => {
 
 const selectedText = computed(() => {
   const it = selected.value
-  return it && it.kind === 'text' && it.image?.bbox ? it as TextItem : null
+  return it && (it.kind === 'text' || it.kind === 'graphic') && it.image?.bbox ? it as TextItem : null
 })
 
 // ---- a picture on top --------------------------------------------------------------------
@@ -342,7 +342,7 @@ function onDown(e: PointerEvent) {
       const cy = clamp((b.y + b.h / 2 + dy) / d.height, 0, 1)
       const position: [number, number] = [Math.round(cx * 1000) / 1000, Math.round(cy * 1000) / 1000]
       // Picked together, they go to the same place.
-      const ids = editor.state.picked.includes(text.id) ? editor.selectedItems.value.filter(i => i.kind === 'text').map(i => i.id) : [text.id]
+      const ids = editor.state.picked.includes(text.id) ? editor.selectedItems.value.filter(i => i.kind === 'text' || i.kind === 'graphic').map(i => i.id) : [text.id]
       editor.edit(e2 => ids.reduce((next, id) => setOverride(next, id, 'position', position), e2))
       // The outline follows the words until the new picture of them arrives.
       const stop = watch(() => selectedText.value?.image?.bbox, () => {

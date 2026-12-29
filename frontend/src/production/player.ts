@@ -140,7 +140,8 @@ export class Player {
       ...rows.main.map((item, i) => ({ item, z: 1 + i, main: true })),
       ...rows.overlay.map((item, i) => ({ item, z: 1000 + i, main: false })),
     ]
-    this.texts = rows.text.filter((t): t is TextItem => t.kind === 'text')
+    // Words and graphics: both are the server's pictures over everything.
+    this.texts = rows.text.filter(t => t.kind === 'text' || t.kind === 'graphic') as TextItem[]
     this.audio = rows.audio
     this.byId = Object.fromEntries(rows.main.concat(rows.overlay as any).map(it => [it.id, it]))
     this.nextOf = {}

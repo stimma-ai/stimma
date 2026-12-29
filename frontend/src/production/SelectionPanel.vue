@@ -61,6 +61,16 @@
           <div v-if="shared.length" class="text-xs text-content-tertiary" data-testid="production-shared">Also changes {{ shared.join(', ') }}</div>
         </div>
 
+        <!-- A graphic: its own settings, its words' look when it has words, and how it moves. -->
+        <div v-if="shows('text') && it.kind === 'graphic'" class="space-y-1" data-testid="production-graphic">
+          <ElementPanel :item="it" />
+          <TextLook v-if="it.look_style" :item="(it as any)" class="pt-2" />
+          <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
+          <InspectorRow label="Size" ratio :value="it.size || 1" :min="0.2" :max="5" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="undo('size')" />
+          <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
+          <MotionPanel :item="(it as any)" class="pt-3" />
+        </div>
+
         <!-- Text -->
         <div v-if="shows('text') && it.kind === 'text'" class="space-y-1" data-testid="production-text">
           <template v-if="!noWords && !many">
@@ -194,6 +204,7 @@ import SpokenField from './SpokenField.vue'
 import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
 import MotionPanel from './MotionPanel.vue'
+import ElementPanel from './ElementPanel.vue'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import { tabOf, type PanelTab } from './panelTabs'

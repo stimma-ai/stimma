@@ -26,10 +26,7 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
-try:
-    from productions import looks
-except ImportError:  # imported beside program.py
-    import looks  # type: ignore
+from productions import elements, looks
 
 # Part of every frame's key: a change here that moves a pixel must bump it.
 ENGINE_VERSION = 1
@@ -544,3 +541,608 @@ def _place(c, layer) -> None:
 
 def _hex_alpha(hex_color: str, alpha: float) -> str:
     return f"{hex_color}{int(round(alpha * 255)):02X}"
+
+
+# ---- graphic elements ----------------------------------------------------------------------------
+#
+# An element spec is {"element": {...settings, "type"}, "style": a text style or None, "font_size",
+# "anim": {draw, progress, word, blur}}. Places in the element are fractions of the frame; the
+# adapter works in output pixels.
+
+def _hash01(seed: str, i: int) -> float:
+    import hashlib
+
+    h = hashlib.blake2b(f"{seed}:{i}".encode(), digest_size=4).digest()
+    return int.from_bytes(h, "little") / 2 ** 32
+
+
+def _wobble(points, amount: float, seed: str):
+    """Points nudged off their line a little, the same way every time: a hand-drawn line."""
+    import numpy as np
+
+    pts = np.asarray(points, float)
+    if len(pts) < 3 or amount <= 0:
+        return pts
+    d = np.gradient(pts, axis=0)
+    n = np.stack([-d[:, 1], d[:, 0]], axis=1)
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
+    k = len(pts)
+    phase = [_hash01(seed, j) * 6.283 for j in range(3)]
+    s = np.linspace(0, 1, k)
+    off = amount * (0.6 * np.sin(s * 6.283 * 1.3 + phase[0]) + 0.3 * np.sin(s * 6.283 * 3.1 + phase[1])
+                    + 0.1 * np.sin(s * 6.283 * 7.0 + phase[2]))
+    return pts + n * off[:, None]
+
+
+def _arrow_points(el: dict, W: int, H: int, n: int = 64):
+    import numpy as np
+
+    (x0, y0), (x1, y1) = el["start"], el["end"]
+    a = np.array([x0 * W, y0 * H])
+    b = np.array([x1 * W, y1 * H])
+    mid = (a + b) / 2
+    d = b - a
+    normal = np.array([-d[1], d[0]])
+    ctrl = mid + normal * float(el["bend"]) * 0.5
+    t = np.linspace(0, 1, n)[:, None]
+    return (1 - t) ** 2 * a + 2 * (1 - t) * t * ctrl + t ** 2 * b
+
+
+def _ellipse_points(cx, cy, rx, ry, n=96, start=-1.9, turns=1.06):
+    import numpy as np
+
+    a = start + np.linspace(0, 6.283185 * turns, n)
+    return np.stack([cx + rx * np.cos(a), cy + ry * np.sin(a)], axis=1)
+
+
+def _short(W: int, H: int) -> float:
+    return float(min(W, H))
+
+
+def element_layout(spec: dict, W: int, H: int) -> dict:
+    """The rect an element draws in (output pixels) and its main box, for the editor's outline."""
+    el = spec["element"]
+    t = el["type"]
+    S = _short(W, H)
+    reach = 2.0
+    if el.get("glow"):
+        reach += el["glow"]["size"] * S * 2.5
+    if el.get("shadow"):
+        sh = el["shadow"]
+        reach += sh["blur"] * S * 3 + max(abs(sh["x"]), abs(sh["y"])) * S
+    texts = None
+    if t == "arrow":
+        pts = _arrow_points(el, W, H)
+        w = el["width"] * S
+        x0, y0 = pts.min(axis=0)
+        x1, y1 = pts.max(axis=0)
+        reach += w * 4 + (S * 0.01 if el["hand"] else 0)
+        main = {"x": float(x0), "y": float(y0), "w": float(x1 - x0), "h": float(y1 - y0)}
+    elif t == "callout" and el["kind"] == "spotlight":
+        x, y, w, h = el["box"]
+        main = {"x": x * W, "y": y * H, "w": w * W, "h": h * H}
+        return {"rect": {"x": 0, "y": 0, "w": int(W), "h": int(H)}, "words": main, "texts": None}
+    elif t in ("lower_third", "counter", "captions"):
+        texts, main = _worded_layout(spec, W, H)
+        reach += _reach(spec["style"], float(spec["font_size"]))
+    else:
+        x, y, w, h = el["box"]
+        main = {"x": x * W, "y": y * H, "w": w * W, "h": h * H}
+        if t == "callout":
+            pad = {"circle": 0.18, "highlight": 0.06, "underline": 0.0, "bracket": 0.08}[el["kind"]]
+            reach += max(main["w"], main["h"]) * pad + el["width"] * S * 3
+            if el["kind"] == "underline":
+                reach += main["h"] * 0.4
+        elif t == "shape" and el.get("stroke"):
+            reach += el["stroke"]["width"] * S
+    x0 = math.floor(max(0.0, main["x"] - reach))
+    y0 = math.floor(max(0.0, main["y"] - reach))
+    x1 = math.ceil(min(float(W), main["x"] + main["w"] + reach))
+    y1 = math.ceil(min(float(H), main["y"] + main["h"] + reach))
+    rect = {"x": x0, "y": y0, "w": max(1, x1 - x0), "h": max(1, y1 - y0)}
+    return {"rect": rect, "words": main, "texts": texts}
+
+
+def counter_text(el: dict, progress: float) -> str:
+    v = el["start"] + (el["end"] - el["start"]) * max(0.0, min(1.0, progress))
+    d = int(el["decimals"])
+    body = f"{v:,.{d}f}" if el["separator"] else f"{v:.{d}f}"
+    return f"{el['prefix']}{body}{el['suffix']}"
+
+
+def caption_page(el: dict, word: int) -> tuple[int, int]:
+    """The words on screen while word `word` is said: (first, end) of its group."""
+    g = max(1, int(el["group"]))
+    n = len(el["words"])
+    first = (max(0, min(word, n - 1)) // g) * g
+    return first, min(n, first + g)
+
+
+def _worded_layout(spec: dict, W: int, H: int):
+    """Text layouts of an element's words, in the element's text style."""
+    el = spec["element"]
+    style = spec["style"]
+    size = float(spec["font_size"])
+    anim = spec.get("anim") or {}
+    t = el["type"]
+    out = []
+    if t == "lower_third":
+        x, y, w, h = el["box"]
+        left = x * W
+        name = {"text": el["name"], "style": style, "font_size": size, "align": "left", "kind": "label",
+                "position": None}
+        role_style = dict(style, weight=looks.font_weight(style["font"], 500), caps=True, tracking=max(80, style["tracking"]),
+                          fill=el["accent"], box=None, shadow=None, glow=None, long_shadow=None, emphasis=[])
+        role = {"text": el["role"], "style": role_style, "font_size": size * 0.5, "align": "left", "kind": "label",
+                "position": None}
+        nl = layout(name, W, H)
+        rl = layout(role, W, H) if el["role"] else None
+        bar = size * 0.14
+        gap = size * 0.22
+        block_h = nl["words"]["h"] + ((rl["words"]["h"] + gap) if rl else 0)
+        top = (y + h) * H - block_h
+        tx = left + bar + size * 0.45
+        if el["side"] == "right":
+            tx = (x + w) * W - bar - size * 0.45 - max(nl["words"]["w"], rl["words"]["w"] if rl else 0)
+        nl = _moved(nl, tx - nl["words"]["x"], top - nl["words"]["y"])
+        out.append(("name", name, nl))
+        if rl:
+            rl = _moved(rl, tx - rl["words"]["x"], top + nl["words"]["h"] + gap - rl["words"]["y"])
+            out.append(("role", role, rl))
+        wmax = max(lay["words"]["w"] for _, _, lay in out)
+        pad = size * 0.35
+        bx = (tx - bar - size * 0.45) if el["side"] == "left" else tx - pad
+        main = {"x": bx, "y": top - pad, "w": wmax + bar + size * 0.45 + pad * (1 if el["side"] == "left" else 2) + pad,
+                "h": block_h + 2 * pad}
+        return out, main
+    if t == "counter":
+        text = anim["counted"] if "counted" in anim else counter_text(el, float(anim.get("progress", 1.0)))
+        final = counter_text(el, 1.0)
+        spec_t = {"text": text, "style": style, "font_size": size, "align": "center", "kind": "title",
+                  "position": el["at"]}
+        lay = layout(spec_t, W, H)
+        widest = layout(dict(spec_t, text=final), W, H)
+        main = dict(widest["words"])
+        main["x"] = min(main["x"], lay["words"]["x"])
+        main["w"] = max(main["w"], lay["words"]["w"])
+        out.append(("number", spec_t, lay))
+        return out, main
+    # captions: the group of words being said, the current one picked out.
+    word = int(anim.get("word", 0))
+    first, end = caption_page(el, word)
+    words = el["words"][first:end]
+    text = " ".join(words)
+    current = word - first
+    st = dict(style)
+    if el["mode"] != "plain" and 0 <= current < len(words) and anim.get("word") is not None:
+        # The word being said, in the style the captions pick it out with.
+        emph = {"words": words[current]}
+        if el["mode"] == "highlight":
+            emph["highlight"] = el["accent"]
+        elif el["mode"] == "color":
+            emph["fill"] = el["accent"]
+        else:
+            emph["fill"] = el["accent"]
+            emph["weight"] = looks.font_weight(style["font"], 900)
+        st["emphasis"] = [emph]
+    spec_t = {"text": text, "style": st, "font_size": size, "align": "center", "kind": "caption",
+              "position": el["at"]}
+    lay = layout(spec_t, W, H)
+    # The longest group, so the rect holds every page.
+    widest = lay["rect"]
+    out.append(("words", spec_t, lay))
+    return out, dict(lay["words"], **{"_widest": widest})
+
+
+def _moved(lay: dict, dx: float, dy: float) -> dict:
+    out = dict(lay)
+    out["lines"] = [dict(ln, x=ln["x"] + dx, baseline=ln["baseline"] + dy, top=ln["top"] + dy) for ln in lay["lines"]]
+    out["words"] = dict(lay["words"], x=lay["words"]["x"] + dx, y=lay["words"]["y"] + dy)
+    r = lay["rect"]
+    out["rect"] = dict(r, x=r["x"] + dx, y=r["y"] + dy)
+    return out
+
+
+def _line_end(g, kind: str, tip, direction, w: float, color):
+    """An arrow's end: its head, a dot, a square or a bar, at `tip` pointing along `direction`."""
+    if kind == "none":
+        return
+    import numpy as np
+
+    d = np.asarray(direction, float)
+    d /= max(1e-9, float(np.linalg.norm(d)))
+    n = np.array([-d[1], d[0]])
+    tip = np.asarray(tip, float)
+    size = w * 3.6
+    g.push()
+    solid = kind.endswith("-solid")
+    if kind.startswith("arrow"):
+        back = tip - d * size
+        a, b = back + n * size * 0.62, back - n * size * 0.62
+        if solid:
+            g.no_stroke()
+            g.fill(color)
+            g.triangle(float(tip[0]), float(tip[1]), float(a[0]), float(a[1]), float(b[0]), float(b[1]))
+        else:
+            g.no_fill()
+            g.stroke(color)
+            g.stroke_weight(w)
+            g.stroke_join("round")
+            g.begin_shape()
+            g.vertex(float(a[0]), float(a[1]))
+            g.vertex(float(tip[0]), float(tip[1]))
+            g.vertex(float(b[0]), float(b[1]))
+            g.end_shape()
+    elif kind.startswith("circle"):
+        r = size * 0.42
+        if solid:
+            g.no_stroke()
+            g.fill(color)
+        else:
+            g.no_fill()
+            g.stroke(color)
+            g.stroke_weight(w)
+        g.circle(float(tip[0]), float(tip[1]), r * 2)
+    elif kind.startswith("square"):
+        r = size * 0.4
+        pts = [tip + (d * sx + n * sy) * r for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        if solid:
+            g.no_stroke()
+            g.fill(color)
+        else:
+            g.no_fill()
+            g.stroke(color)
+            g.stroke_weight(w)
+        g.begin_shape()
+        for p in pts:
+            g.vertex(float(p[0]), float(p[1]))
+        g.end_shape(g.CLOSE)
+    elif kind == "bar":
+        a, b = tip + n * size * 0.55, tip - n * size * 0.55
+        g.stroke(color)
+        g.stroke_weight(w)
+        g.line(float(a[0]), float(a[1]), float(b[0]), float(b[1]))
+    g.pop()
+
+
+def _poly(g, pts, close=False):
+    g.begin_shape()
+    for p in pts:
+        g.vertex(float(p[0]), float(p[1]))
+    g.end_shape(g.CLOSE if close else None)
+
+
+def _partial(pts, p: float):
+    """The first `p` of a polyline's length."""
+    import numpy as np
+
+    pts = np.asarray(pts, float)
+    if p >= 1 or len(pts) < 2:
+        return pts
+    seg = np.linalg.norm(pts[1:] - pts[:-1], axis=1)
+    total = float(seg.sum())
+    want = total * max(0.0, p)
+    acc = np.concatenate([[0.0], np.cumsum(seg)])
+    k = int(np.searchsorted(acc, want))
+    if k <= 0:
+        return pts[:1]
+    f = (want - acc[k - 1]) / max(1e-9, seg[k - 1])
+    end = pts[k - 1] + (pts[k] - pts[k - 1]) * f
+    return np.vstack([pts[:k], end])
+
+
+def _svg_paths(svg: str):
+    """(viewBox, [(path data, fill, stroke, stroke width)]) from the text of a simple SVG file."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(svg)
+    vb = root.get("viewBox")
+    if vb:
+        box = [float(v) for v in vb.replace(",", " ").split()]
+    else:
+        box = [0.0, 0.0, float(str(root.get("width", "24")).rstrip("px")), float(str(root.get("height", "24")).rstrip("px"))]
+    out = []
+    for node in root.iter():
+        tag = node.tag.split("}")[-1]
+        d = None
+        if tag == "path":
+            d = node.get("d")
+        elif tag == "rect":
+            x, y = float(node.get("x", 0)), float(node.get("y", 0))
+            w, h = float(node.get("width", 0)), float(node.get("height", 0))
+            d = f"M{x} {y} L{x + w} {y} L{x + w} {y + h} L{x} {y + h} Z"
+        elif tag in ("circle", "ellipse"):
+            cx, cy = float(node.get("cx", 0)), float(node.get("cy", 0))
+            rx = float(node.get("r", node.get("rx", 0)))
+            ry = float(node.get("r", node.get("ry", 0)))
+            d = (f"M{cx - rx} {cy} A{rx} {ry} 0 1 0 {cx + rx} {cy} A{rx} {ry} 0 1 0 {cx - rx} {cy} Z")
+        elif tag in ("polygon", "polyline"):
+            nums = [float(v) for v in node.get("points", "").replace(",", " ").split()]
+            pts = list(zip(nums[::2], nums[1::2]))
+            if pts:
+                d = "M" + " L".join(f"{a} {b}" for a, b in pts) + (" Z" if tag == "polygon" else "")
+        elif tag == "line":
+            d = f"M{node.get('x1', 0)} {node.get('y1', 0)} L{node.get('x2', 0)} {node.get('y2', 0)}"
+        if d:
+            out.append((d, node.get("fill"), node.get("stroke"), node.get("stroke-width")))
+    return box, out
+
+
+def _draw_icon(g, el: dict, W: int, H: int, progress_draw: float):
+    dd = _dd()
+    x, y, w, h = el["box"]
+    bx, by, bw, bh = x * W, y * H, w * W, h * H
+    color = looks.first_color(el["color"])
+    if el.get("svg"):
+        box, paths = _svg_paths(el["svg"])
+        lines = False
+    else:
+        box, paths = [0.0, 0.0, 24.0, 24.0], [(elements.ICON_PATHS[el["name"]], None, None, None)]
+        lines = el["name"] in elements.ICON_LINES
+    s = min(bw / box[2], bh / box[3])
+    ox = bx + (bw - box[2] * s) / 2 - box[0] * s
+    oy = by + (bh - box[3] * s) / 2 - box[1] * s
+    for d, fill, stroke, sw in paths:
+        path = dd.Path(d).transform(s, 0, 0, s, ox, oy)
+        g.push()
+        if lines or (fill == "none" and stroke):
+            g.no_fill()
+            g.stroke(color)
+            g.stroke_weight(float(sw or 2.2) * s)
+            g.stroke_join("round")
+            if progress_draw < 1:
+                L = path.length()
+                g.stroke_dash(L * progress_draw + 1e-3, L + 1)
+        else:
+            g.no_stroke()
+            # A logo keeps its own colors; parts it leaves uncolored take the element's color.
+            own = fill if (el.get("svg") and fill and fill != "none" and fill.startswith("#")) else None
+            try:
+                g.fill(looks.color(own, "fill") if own else color)
+            except looks.StyleError:
+                g.fill(color)
+            if progress_draw < 1:
+                g.opacity(progress_draw)
+        g.draw_path(path)
+        g.pop()
+
+
+def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int) -> None:
+    """Draw a graphic element into its rect at `scale` and write it to `path` (PNG)."""
+    import numpy as np
+
+    dd = _dd()
+    el = spec["element"]
+    t = el["type"]
+    anim = spec.get("anim") or {}
+    drawn = float(anim.get("draw", 1.0))
+    progress = float(anim.get("progress", 1.0))
+    rect = lay["rect"]
+    S = _short(W, H)
+    c = dd.Canvas(rect["w"], rect["h"], density=float(scale))
+    body = c.create_graphics(rect["w"], rect["h"])
+    body.translate(-rect["x"], -rect["y"])
+    seed = spec.get("seed", "")
+    glow_src = None
+
+    if t == "shape":
+        x, y, w, h = (el["box"][0] * W, el["box"][1] * H, el["box"][2] * W, el["box"][3] * H)
+        cx, cy = x + w / 2, y + h / 2
+        sh = el["shape"]
+        if sh == "line":
+            pts = np.array([[x, y], [x + w, y + h]])
+        elif sh == "ellipse":
+            pts = _ellipse_points(cx, cy, w / 2, h / 2, 128, 0.0, 1.0)
+        elif sh in ("polygon", "star"):
+            n = int(el["sides"])
+            k = n * 2 if sh == "star" else n
+            a = -math.pi / 2 + np.arange(k) * 2 * math.pi / k
+            r = np.where(np.arange(k) % 2 == 1, 0.45, 1.0) if sh == "star" else np.ones(k)
+            pts = np.stack([cx + r * np.cos(a) * w / 2, cy + r * np.sin(a) * h / 2], axis=1)
+        else:
+            pts = None
+        if el["hand"] and pts is not None:
+            pts = _wobble(np.vstack([pts, pts[:1]]) if sh != "line" else np.linspace(pts[0], pts[1], 32), S * 0.004, seed)
+        body.push()
+        fill_a = 1.0 if drawn >= 1 else max(0.0, (drawn - 0.6) / 0.4)
+        if el["fill"] is not None and sh != "line" and fill_a > 0:
+            body.fill(_paint(body, el["fill"], (x, y, w, h), fill_a))
+        else:
+            body.no_fill()
+        st = el.get("stroke")
+        if st or sh == "line":
+            paint = st["paint"] if st else el["fill"] or "#FFFFFF"
+            sw = (st["width"] if st else 0.006) * S
+            body.stroke(_paint(body, paint, (x, y, w, h)))
+            body.stroke_weight(sw)
+            body.stroke_join("round")
+        else:
+            body.no_stroke()
+        if pts is None:
+            r = el["radius"] * min(w, h) / 2 if sh == "rounded" else 0
+            body.rect(x, y, w, h, r) if r else body.rect(x, y, w, h)
+        else:
+            if drawn < 1:
+                if sh != "line" and el["fill"] is not None and fill_a > 0:
+                    body.push()
+                    body.no_stroke()
+                    _poly(body, pts, close=True)
+                    body.pop()
+                body.no_fill()
+                _poly(body, _partial(pts, drawn), close=False)
+            else:
+                _poly(body, pts, close=sh != "line")
+        body.pop()
+    elif t == "arrow":
+        pts = _arrow_points(el, W, H)
+        w = el["width"] * S
+        if el["hand"]:
+            pts = _wobble(pts, S * 0.004, seed)
+        color = _paint(body, el["color"], (float(pts[:, 0].min()), float(pts[:, 1].min()), 1, 1))
+        solid_color = looks.first_color(el["color"])
+        shown = _partial(pts, drawn)
+        # The line stops short of a solid head, so the head's point is the end.
+        head_len = w * 3.6 if el["head"].startswith("arrow") and drawn >= 0.999 else 0
+        line_pts = _partial(shown, 1 - head_len / max(1e-6, float(np.linalg.norm(np.diff(shown, axis=0), axis=1).sum()))) if head_len else shown
+        body.push()
+        body.no_fill()
+        body.stroke(color)
+        body.stroke_weight(w)
+        body.stroke_join("round")
+        if len(line_pts) > 1:
+            _poly(body, line_pts)
+        body.pop()
+        if len(shown) > 1:
+            tip = shown[-1]
+            direction = shown[-1] - shown[max(0, len(shown) - 4)]
+            if drawn > 0.02:
+                _line_end(body, el["head"], tip, direction, w, solid_color)
+            _line_end(body, el["tail"], pts[0], pts[0] - pts[min(3, len(pts) - 1)], w, solid_color)
+    elif t == "callout":
+        x, y, w, h = (el["box"][0] * W, el["box"][1] * H, el["box"][2] * W, el["box"][3] * H)
+        kind = el["kind"]
+        sw = el["width"] * S
+        color = looks.first_color(el["color"])
+        if kind == "spotlight":
+            body.push()
+            body.no_stroke()
+            body.fill(0, 0, 0, int(255 * el["dim"] * drawn))
+            body.rect(rect["x"], rect["y"], rect["w"], rect["h"])
+            body.erase()
+            cx, cy = x + w / 2, y + h / 2
+            steps = 16
+            for i in range(steps):
+                k = 1.0 + (steps - 1 - i) * 0.012
+                body.erase(255 / (steps - i), 0)
+                body.ellipse(cx, cy, w * k, h * k)
+            body.no_erase()
+            body.pop()
+        elif kind == "highlight":
+            body.push()
+            body.no_stroke()
+            body.fill(_paint(body, el["color"], (x, y, w, h), 0.45))
+            ww = w * drawn
+            body.rect(x - h * 0.06, y, ww + h * 0.12, h, h * 0.18)
+            body.pop()
+        else:
+            if kind == "circle":
+                pts = _ellipse_points(x + w / 2, y + h / 2, w * 0.62, h * 0.66, 110)
+            elif kind == "underline":
+                pts = np.linspace([x, y + h + sw * 1.5], [x + w, y + h + sw * 0.5], 40)
+            else:  # bracket: two corners, top left and bottom right
+                m = min(w, h) * 0.22
+                pad = sw * 2
+                a = [[x - pad + m, y - pad], [x - pad, y - pad], [x - pad, y - pad + m]]
+                b = [[x + w + pad - m, y + h + pad], [x + w + pad, y + h + pad], [x + w + pad, y + h + pad - m]]
+                pts = None
+                body.push()
+                body.no_fill()
+                body.stroke(color)
+                body.stroke_weight(sw)
+                body.stroke_join("round")
+                _poly(body, _partial(np.array(a, float), min(1.0, drawn * 2)))
+                if drawn > 0.5:
+                    _poly(body, _partial(np.array(b, float), (drawn - 0.5) * 2))
+                body.pop()
+            if pts is not None:
+                if el["hand"]:
+                    pts = _wobble(pts, S * 0.005, seed)
+                body.push()
+                body.no_fill()
+                body.stroke(color)
+                body.stroke_weight(sw)
+                body.stroke_join("round")
+                _poly(body, _partial(pts, drawn))
+                body.pop()
+    elif t == "icon":
+        _draw_icon(body, el, W, H, drawn)
+    elif t == "progress":
+        x, y, w, h = (el["box"][0] * W, el["box"][1] * H, el["box"][2] * W, el["box"][3] * H)
+        value = float(el["value"]) * progress
+        r = el["radius"] * h / 2
+        body.push()
+        body.no_stroke()
+        steps = int(el["steps"])
+        if steps:
+            gap = w / steps
+            d = min(h, gap * 0.6)
+            for i in range(steps):
+                on = (i + 0.5) / steps <= value + 1e-6
+                if on:
+                    body.fill(_paint(body, el["color"], (x, y, w, h)))
+                elif el["track"] is not None:
+                    body.fill(_paint(body, el["track"], (x, y, w, h), el["track_opacity"]))
+                else:
+                    continue
+                body.circle(x + gap * (i + 0.5), y + h / 2, d)
+        else:
+            if el["track"] is not None:
+                body.fill(_paint(body, el["track"], (x, y, w, h), el["track_opacity"]))
+                body.rect(x, y, w, h, r)
+            if value > 0:
+                body.fill(_paint(body, el["color"], (x, y, w, h)))
+                body.rect(x, y, max(h * 0.0, w * value), h, min(r, w * value / 2))
+        body.pop()
+    else:  # worded: lower third, counter, captions
+        texts = lay.get("texts") or []
+        if t == "lower_third":
+            main = lay["words"]
+            size = float(spec["font_size"])
+            bar = size * 0.14
+            body.push()
+            body.no_stroke()
+            if el["panel"] is not None:
+                body.fill(_paint(body, el["panel"], (main["x"], main["y"], main["w"], main["h"]), el["panel_opacity"]))
+                body.rect(main["x"], main["y"], main["w"] * min(1.0, drawn * 1.4), main["h"], size * 0.08)
+            body.fill(_paint(body, el["accent"], (main["x"], main["y"], bar, main["h"])))
+            bx = main["x"] if el["side"] == "left" else main["x"] + main["w"] - bar
+            body.rect(bx, main["y"], bar, main["h"] * min(1.0, drawn * 2))
+            body.pop()
+        words = c.create_graphics(rect["w"], rect["h"])
+        words.translate(-rect["x"], -rect["y"])
+        for name, sp, ly in texts:
+            st = looks.resolved(sp["style"])
+            if st.get("box"):
+                _draw_boxes(words, ly, st)
+            _draw_highlights(words, ly, st)
+            alpha = 1.0 if t != "lower_third" else max(0.0, min(1.0, (drawn - 0.3) / 0.5))
+            if alpha > 0:
+                _draw_letters(words, ly, st, alpha=alpha)
+        st0 = looks.resolved(texts[0][1]["style"]) if texts else None
+        if st0 and st0.get("shadow"):
+            s = st0["shadow"]
+            size = float(spec["font_size"])
+            words.drop_shadow(shadow_offset=(s["x"] * size, s["y"] * size), blur=s["blur"] * size, color=s["color"],
+                              opacity=s["opacity"])
+        if st0 and st0.get("glow"):
+            gl = st0["glow"]
+            size = float(spec["font_size"])
+            light = c.create_graphics(rect["w"], rect["h"])
+            light.translate(-rect["x"], -rect["y"])
+            for name, sp, ly in texts:
+                _draw_letters(light, ly, looks.resolved(sp["style"]), stroke=False)
+            light.neon(color=gl["color"], width=max(1.0, size * 0.035), glow=gl["size"] * size, strength=gl["strength"],
+                       tube=False, fill=0.0, effect_only=True)
+            glow_src = light
+        _place(c, body)
+        body = words
+
+    if t not in ("lower_third", "counter", "captions"):
+        if el.get("shadow"):
+            s = el["shadow"]
+            body.drop_shadow(shadow_offset=(s["x"] * S, s["y"] * S), blur=s["blur"] * S, color=s["color"], opacity=s["opacity"])
+        if el.get("glow"):
+            gl = el["glow"]
+            body.neon(color=gl["color"], width=max(1.0, S * 0.003), glow=gl["size"] * S, strength=gl["strength"],
+                      tube=False, fill=1.0)
+    if glow_src is not None:
+        _place(c, glow_src)
+    _place(c, body)
+    blur = float(anim.get("blur", 0.0))
+    if blur > 0:
+        c.blur(radius=blur * S * 0.1, edges="transparent")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.png")
+    c.save(str(tmp))
+    os.replace(tmp, path)

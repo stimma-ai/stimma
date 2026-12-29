@@ -196,7 +196,7 @@ export function createProductionEditor(opts: EditorOptions) {
     const fps = state.timeline?.fps || 24
     // Past its end (it got shorter), its last frame; else where it is fully there.
     if (state.t >= itemEnd(it) && state.t - itemEnd(it) < 1) return seek(frameFloor(itemEnd(it) - 0.5 / fps, fps))
-    const lead = it.kind === 'text' ? textLead(it) : transitionOf(it).duration
+    const lead = it.kind === 'text' || it.kind === 'graphic' ? textLead(it) : transitionOf(it).duration
     seek(frameFloor(Math.min(it.start + lead + 0.5 / fps, itemEnd(it) - 0.5 / fps), fps))
   }
 
@@ -470,7 +470,7 @@ export function createProductionEditor(opts: EditorOptions) {
     const dt = side === 'start' ? at - it.start : at - itemEnd(it)
     const onMain = rowsOf(doc).main.some(m => m.id === it.id)
     const edits = onMain ? planTrim(it, side, dt, doc.fps).edits
-      : it.kind === 'text' || isLayer(it) ? planTextTrim(it, side, dt, doc.fps, doc.duration).edits
+      : it.kind === 'text' || it.kind === 'graphic' || isLayer(it) ? planTextTrim(it, side, dt, doc.fps, doc.duration).edits
       : planSoundTrim(it as AudioItem, side, dt, doc.fps).edits
     const ov = (it.ov || {}) as Record<string, unknown>
     edit(e => Object.entries(edits).reduce((next, [key, value]) =>
@@ -547,6 +547,13 @@ export function createProductionEditor(opts: EditorOptions) {
     if (!over || !state.timeline) return
     const made = adding.addWords(state.timeline, over.id, style)
     editAndSelect(made.change, made.id, 'words')
+  }
+
+  function addGraphic(type: string, settings: Record<string, unknown>, label?: string) {
+    const over = shotAtPlayhead()
+    if (!over || !state.timeline) return
+    const made = adding.addGraphic(over.id, type, settings, label)
+    editAndSelect(made.change, made.id)
   }
 
   function addSound(mediaId: number) {
@@ -759,7 +766,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

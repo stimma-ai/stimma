@@ -12,8 +12,9 @@ Two kinds of property:
   Changing these never draws anything again.
 * Drawn (part of each frame): ``blur`` (of the letters' size), ``color`` (the letters' color),
   ``tracking`` (as in a style), ``reveal`` (0 to 1: how much of the words is out, ``by``
-  letters, words, a typewriter or a wipe) and ``draw`` (0 to 1: the outlines drawing themselves
-  on). Frames only differ where these do.
+  letters, words, a typewriter or a wipe), ``draw`` (0 to 1: the outlines drawing themselves
+  on) and ``progress`` (0 to 1: how far a counter has counted or a bar has filled). Frames only
+  differ where these do.
 
 Presets (``enter=`` and ``exit=``) are written out as ordinary keyframes, which can then be
 changed like any other.
@@ -25,13 +26,15 @@ Pure on purpose: the program worker imports it on every run, and the editor mirr
 import math
 
 MOVED = ("x", "y", "scale", "rotation", "opacity")
-DRAWN = ("blur", "color", "tracking", "reveal", "draw")
+DRAWN = ("blur", "color", "tracking", "reveal", "draw", "progress")
 PROPS = MOVED + DRAWN
 EASES = ("linear", "smooth", "in", "out", "snappy", "overshoot", "anticipate")
 REVEAL_BY = ("letters", "words", "typewriter", "wipe")
-DEFAULTS = {"x": 0.0, "y": 0.0, "scale": 1.0, "rotation": 0.0, "opacity": 1.0, "blur": 0.0, "reveal": 1.0, "draw": 1.0}
+DEFAULTS = {"x": 0.0, "y": 0.0, "scale": 1.0, "rotation": 0.0, "opacity": 1.0, "blur": 0.0, "reveal": 1.0, "draw": 1.0,
+            "progress": 1.0}
 LIMITS = {"x": (-2.0, 2.0), "y": (-2.0, 2.0), "scale": (0.0, 20.0), "rotation": (-3600.0, 3600.0), "opacity": (0.0, 1.0),
-          "blur": (0.0, 2.0), "tracking": (-200.0, 1000.0), "reveal": (0.0, 1.0), "draw": (0.0, 1.0)}
+          "blur": (0.0, 2.0), "tracking": (-200.0, 1000.0), "reveal": (0.0, 1.0), "draw": (0.0, 1.0),
+          "progress": (0.0, 1.0)}
 ENTER = ("fade", "slide", "pop", "blur", "spread", "wipe", "typewriter", "words", "letters", "draw")
 EXIT = ("fade", "slide", "pop", "blur", "spread", "wipe")
 DIRECTIONS = ("up", "down", "left", "right")
