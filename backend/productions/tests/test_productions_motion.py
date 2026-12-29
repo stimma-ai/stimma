@@ -51,6 +51,15 @@ def test_eases_end_where_they_should():
     assert motion.value([[0, "#000000", "linear"], [1, "#FFFFFF", "linear"]], 0.5, 1, "#000000") == "#808080"
 
 
+def test_a_color_stays_a_color_when_its_ease_overshoots():
+    for how in ("overshoot", "anticipate"):
+        for t in (0.1, 0.2, 0.5, 0.8, 0.9):
+            v = motion.value([[0, "#FFFFFF", "linear"], [1, "#000000", how]], t, 3.0, "#FFFFFF")
+            assert motion.check_keys("color", [[0, v]], "t")[0][1] == v
+    assert motion.value([[0, "#FFFFFF", "linear"], [1, "#000000", "overshoot"]], 0.8, 3.0, "#FFFFFF") == "#000000"
+    assert motion.value([[0, "#102030", "linear"], [1, "#304050", "linear"]], 0.5, 3.0, "#FFFFFF") == "#203040"
+
+
 def test_presets_write_keyframes():
     keys, by, given = motion.preset("enter", {"kind": "slide", "from": "left", "dur": 0.4}, "t")
     assert keys["x"] == [[0.0, -0.06, "linear"], [0.4, 0.0, "out"]] and keys["opacity"][0][1] == 0.0 and by is None
