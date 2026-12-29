@@ -56,27 +56,31 @@ export async function renameVideo(assetId: number, title: string): Promise<void>
   await axios.put(`${base()}/assets/${assetId}/title`, { title })
 }
 
-export async function fetchDraft(assetId: number): Promise<Edits> {
+/** The unsaved changes as they are stored, as seen over one version, and which writing of them that is. */
+export async function fetchDraft(assetId: number, mediaId: number): Promise<{ edits: Edits; token: string | null }> {
   try {
-    const { data } = await axios.get(`${base()}/assets/${assetId}/draft`)
-    return normalizeEdits(data?.edits)
+    const { data } = await axios.get(`${base()}/assets/${assetId}/draft`, { params: { media_id: mediaId } })
+    return { edits: normalizeEdits(data?.edits), token: data?.token ?? null }
   } catch (error: any) {
-    if (error?.response?.status === 404) return normalizeEdits(null)
+    if (error?.response?.status === 404) return { edits: normalizeEdits(null), token: null }
     throw error
   }
 }
 
-export async function saveDraft(assetId: number, edits: Edits): Promise<void> {
-  await axios.put(`${base()}/assets/${assetId}/draft`, { edits })
+/** Store them; what this writing is called. */
+export async function saveDraft(assetId: number, edits: Edits): Promise<string | null> {
+  const { data } = await axios.put(`${base()}/assets/${assetId}/draft`, { edits })
+  return data?.token ?? null
 }
 
-export async function deleteDraft(assetId: number): Promise<void> {
-  await axios.delete(`${base()}/assets/${assetId}/draft`)
+/** Let go of them, while they are still that writing. */
+export async function deleteDraft(assetId: number, token: string): Promise<void> {
+  await axios.delete(`${base()}/assets/${assetId}/draft`, { params: { token } })
 }
 
 export interface SavedVersion { asset_id: number; revision_id: number; media_id: number; revision_number: number }
 
-export async function saveVersion(mediaId: number, body: { edits: Edits; note: string; chat_id: number | string | null; as_new_asset?: boolean }): Promise<SavedVersion> {
+export async function saveVersion(mediaId: number, body: { edits: Edits; note: string; chat_id: number | string | null; as_new_asset?: boolean; /** The stored draft they are, let go of with the save. */ draft?: string | null }): Promise<SavedVersion> {
   const { data } = await axios.post(`${base()}/media/${mediaId}/revision`, body)
   return data as SavedVersion
 }

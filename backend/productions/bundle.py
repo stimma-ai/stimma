@@ -18,11 +18,12 @@ import copy
 import hashlib
 import json
 import re
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import Asset, AssetRevision, MediaItem, UserPreference
@@ -587,6 +588,25 @@ async def get_draft(session: AsyncSession, asset_id: int) -> dict[str, Any] | No
     return normalize_edits(value.get("edits")) if isinstance(value, dict) else None
 
 
+def _draft_token(value: str) -> str:
+    """Which writing of a draft this is: its own mark, or one made of what it says when it was written before there were marks."""
+    try:
+        mark = json.loads(value).get("rev")
+    except (TypeError, ValueError, AttributeError):
+        mark = None
+    return mark if isinstance(mark, str) else hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:32]
+
+
+async def _draft_value(session: AsyncSession, asset_id: int) -> str | None:
+    # The column, not the row object: what is stored right now, whatever this session read before.
+    return await session.scalar(select(UserPreference.value).where(UserPreference.key == draft_key(asset_id)))
+
+
+async def draft_token(session: AsyncSession, asset_id: int) -> str | None:
+    value = await _draft_value(session, asset_id)
+    return None if value is None else _draft_token(value)
+
+
 def _prune_flat(saved: Any, draft: Any) -> dict[str, Any]:
     saved = saved if isinstance(saved, dict) else {}
     return {k: v for k, v in (draft or {}).items() if (k in saved if v is None else saved.get(k) != v)}
@@ -618,7 +638,8 @@ def prune_draft(saved: Any, draft: Any) -> dict[str, Any]:
 
 async def put_draft(session: AsyncSession, asset_id: int, edits: Any) -> dict[str, Any]:
     clean = normalize_edits(edits)
-    value = json.dumps({"edits": clean})
+    # Every writing is told apart from the one before, so that a save lets go only of the one it took.
+    value = json.dumps({"edits": clean, "rev": uuid.uuid4().hex})
     row = await session.get(UserPreference, draft_key(asset_id))
     if row is None:
         session.add(UserPreference(key=draft_key(asset_id), value=value, updated_at=datetime.utcnow()))
@@ -629,13 +650,14 @@ async def put_draft(session: AsyncSession, asset_id: int, edits: Any) -> dict[st
     return clean
 
 
-async def delete_draft(session: AsyncSession, asset_id: int) -> bool:
-    row = await session.get(UserPreference, draft_key(asset_id))
-    if row is None:
+async def delete_draft(session: AsyncSession, asset_id: int, token: str | None = None) -> bool:
+    """Let go of the draft; with ``token``, only while it is still that writing of it."""
+    value = await _draft_value(session, asset_id)
+    if value is None or (token is not None and _draft_token(value) != token):
         return False
-    await session.delete(row)
-    await session.flush()
-    return True
+    done = await session.execute(delete(UserPreference).where(
+        UserPreference.key == draft_key(asset_id), UserPreference.value == value))
+    return done.rowcount > 0
 
 
 def frames_cache_dir() -> Path:

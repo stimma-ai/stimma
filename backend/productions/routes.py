@@ -69,6 +69,8 @@ class RevisionRequest(BaseModel):
     note: str = ""
     chat_id: Optional[int] = None
     as_new_asset: bool = False
+    # The stored draft that ``edits`` came from, as reading or writing it named it.
+    draft: Optional[str] = None
 
 
 async def _bundle(session: AsyncSession, media_id: int) -> dict[str, Any]:
@@ -387,12 +389,16 @@ async def rename_video(asset_id: int, body: TitleBody, session: AsyncSession = D
 
 
 @router.get("/assets/{asset_id}/draft")
-async def get_draft(asset_id: int, session: AsyncSession = Depends(get_db_session)):
-    """The person's unsaved hand edits, minus what the current version has already saved."""
+async def get_draft(asset_id: int, media_id: Optional[int] = None, session: AsyncSession = Depends(get_db_session)):
+    """The person's unsaved hand edits, minus what the current version has already saved.
+
+    Seen over an older version (``media_id``) nothing is taken off: that one has not got it.
+    """
     draft = await B.get_draft(session, asset_id)
     if draft is not None:
         try:
-            stored = await _bundle(session, await B.current_media_id(session, asset_id))
+            current = await B.current_media_id(session, asset_id)
+            stored = await _bundle(session, current) if media_id in (None, current) else None
         except Exception:  # not one of these videos (any more): leave the draft as it is
             stored = None
         if stored is not None:
@@ -405,21 +411,22 @@ async def get_draft(asset_id: int, session: AsyncSession = Depends(get_db_sessio
                     await B.delete_draft(session, asset_id)
                     draft = None
                 await session.commit()
-    return {"asset_id": asset_id, "edits": draft}
+    return {"asset_id": asset_id, "edits": draft, "token": await B.draft_token(session, asset_id)}
 
 
 @router.put("/assets/{asset_id}/draft")
 async def put_draft(asset_id: int, body: DraftBody, session: AsyncSession = Depends(get_db_session)):
     edits = await B.put_draft(session, asset_id, body.edits)
+    token = await B.draft_token(session, asset_id)
     await session.commit()
     if B.has_edits(edits):
         await chats.keep_for_asset(session, asset_id)
-    return {"asset_id": asset_id, "edits": edits}
+    return {"asset_id": asset_id, "edits": edits, "token": token}
 
 
 @router.delete("/assets/{asset_id}/draft")
-async def delete_draft(asset_id: int, session: AsyncSession = Depends(get_db_session)):
-    deleted = await B.delete_draft(session, asset_id)
+async def delete_draft(asset_id: int, token: Optional[str] = None, session: AsyncSession = Depends(get_db_session)):
+    deleted = await B.delete_draft(session, asset_id, token)
     await session.commit()
     return {"asset_id": asset_id, "deleted": deleted}
 
@@ -538,7 +545,7 @@ async def _record(session: AsyncSession, *, media: MediaItem, stored: dict[str, 
 
 @router.post("/media/{media_id}/revision")
 async def save_revision(media_id: int, body: RevisionRequest, session: AsyncSession = Depends(get_db_session)):
-    """Render with the hand edits folded in and commit the next version of the asset, or a video of its own; clears the draft."""
+    """Render with the hand edits folded in and commit the next version of the asset, or a video of its own; lets go of the draft they came from."""
     from routes.scalable_images import _announce_version, _commit_version, _live_chat, _source_version
 
     source_item, source_revision, source_asset = await _source_version(session, media_id)
@@ -557,8 +564,8 @@ async def save_revision(media_id: int, body: RevisionRequest, session: AsyncSess
         if media is None:
             raise RuntimeError(f"Media item {new_media_id} not found after upload")
         await _record(session, media=media, stored=stored, edits=edits, timeline=timeline, source_media_id=media_id)
-        if not (body.as_new_asset and body.edits is None):
-            await B.delete_draft(session, asset_id)  # a plain copy leaves unsaved changes where they are
+        if body.draft:  # one written since, from another version or another window, stays
+            await B.delete_draft(session, asset_id, body.draft)
 
     media = await session.get(MediaItem, new_media_id)
     done = await _commit_version(

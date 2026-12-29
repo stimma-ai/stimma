@@ -13,7 +13,9 @@ import '../../src/style.css'
 const width = ref(1100)
 const height = ref(700)
 const generation = ref(0)
-const assetId = ref(1)
+// The video shown: the tests' own, or one a server really has.
+const given = (window as any).video ?? { asset: 1, chat: 1, versions: [[1, 100]] }
+const assetId = ref(given.asset)
 const referred: unknown[] = []
 const saved: unknown[] = []
 const showAfter = ref(80)
@@ -21,9 +23,9 @@ const revision = (id: number, mediaId: number) => ({
   id, media_id: mediaId, media_hash: `hash-${mediaId}`, file_format: 'mp4', revision_number: id, width: 320, height: 180,
   sidecars: [{ format: 'production.source', status: 'available' }],
 })
-const revisions = ref([revision(1, 100)])
-const viewed = ref(revisions.value[0])
-const refs = useFlowReferences(1)
+const revisions = ref(given.versions.map(([id, media]: [number, number]) => revision(id, media)))
+const viewed = ref(revisions.value.at(-1)!)
+const refs = useFlowReferences(given.chat)
 ;(window as any).stage = {
   width, height, referred, saved, showAfter,
   shown: () => viewed.value.media_id,
@@ -38,11 +40,11 @@ const refs = useFlowReferences(1)
 useMarkers().init()
 void loadProductionsPreference().then(() => createApp({
   setup: () => () => h('div', { style: `display: flex; flex-direction: column; height: ${height.value}px; width: ${width.value}px` }, [
-    h('div', { style: 'flex: none' }, [h(ProductionRefTray, { chatId: 1 })]),
+    h('div', { style: 'flex: none' }, [h(ProductionRefTray, { chatId: given.chat })]),
     h('div', { style: 'display: flex; flex: 1; min-height: 0' }, [
       h(ArtifactStage, {
         key: generation.value,
-        active: true, chatId: 1, projectId: null,
+        active: true, chatId: given.chat, projectId: null,
         asset: { id: assetId.value, title: 'Night market', current_revision_id: viewed.value.id }, revisions: revisions.value,
         viewedRevision: viewed.value, viewedRevisionId: viewed.value.id, latestRevisionId: viewed.value.id, onNewest: true, loading: false,
         onReferItem: (r: any) => { referred.push(r); refs.add(r) },

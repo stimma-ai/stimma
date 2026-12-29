@@ -4,7 +4,7 @@
     ref="rootRef"
     class="relative -mx-3 -mt-3 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     data-testid="production-stage"
-    :data-mode="session.editing ? 'edit' : 'watch'"
+    :data-mode="editing ? 'edit' : 'watch'"
     :data-panel="panel"
     @pointerenter="pointerInside = true"
     @pointerleave="pointerInside = false"
@@ -19,12 +19,12 @@
         </IconButton>
         <Spinner v-if="state.updating && !state.saving && editor.dirty.value" size="sm" class="text-content-muted" />
         <template v-if="editor.dirty.value || state.saving">
-          <Button v-if="session.editing" variant="ghost" size="sm" title="Drop the changes since the last version" :disabled="state.saving || !editor.dirty.value" @click="editor.reset()">Discard</Button>
+          <Button v-if="editing" variant="ghost" size="sm" title="Drop the changes since the last version" :disabled="state.saving || !editor.dirty.value" @click="editor.reset()">Discard</Button>
           <Button variant="secondary" size="sm" :loading="state.saving" :disabled="state.saving || !editor.dirty.value" data-testid="production-save" @click="save()">Save version</Button>
           <IconButton title="More ways to save" aria-label="More ways to save" :disabled="state.saving || !editor.dirty.value" data-testid="production-save-more" @click.stop="openSaveMenu"><ChevronDownIcon class="h-icon-inline w-icon-inline" /></IconButton>
         </template>
-        <Button v-if="session.editing" variant="primary" size="sm" :title="editor.dirty.value ? 'Save and go back to watching' : 'Back to watching'" :disabled="state.saving" data-testid="production-done" @click="done">Done</Button>
-        <Button v-else variant="primary" size="sm" data-testid="production-edit" @click="setEditing(true)">Edit</Button>
+        <Button v-if="editing" variant="primary" size="sm" :title="editor.dirty.value ? 'Save and go back to watching' : 'Back to watching'" :disabled="state.saving" data-testid="production-done" @click="done">Done</Button>
+        <Button v-else variant="primary" size="sm" :disabled="locked" :title="locked ? 'Another version of this video is being saved' : undefined" data-testid="production-edit" @click="setEditing(true)">{{ locked ? 'Saving…' : 'Edit' }}</Button>
       </div>
     </Teleport>
 
@@ -32,14 +32,14 @@
       <ProductionViewer class="flex-1" />
       <div v-if="panel === 'beside'" ref="panelRef" class="custom-scrollbar w-80 flex-none overflow-y-auto overflow-x-hidden border-l border-edge-subtle bg-surface" data-testid="production-panel">
         <PanelHead :tab="tab" :tabs="tabs" @tab="wantedTab = $event" @close="setPanel(false)" />
-        <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
+        <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1" :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
         <div v-else class="px-4 py-3"><WholeVideo :media-id="mediaId" /></div>
       </div>
     </div>
 
     <div class="flex-none bg-surface">
-      <ProductionTransport v-show="!cramped" :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!session.editing || panel === 'below'" />
-      <template v-if="session.editing">
+      <ProductionTransport v-show="!cramped" :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!editing || panel === 'below'" />
+      <template v-if="editing">
         <div v-if="flat" class="flex items-center gap-2 border-t border-edge-subtle px-3 py-1.5 text-xs text-content-secondary" data-testid="production-flat">
           <span class="min-w-0 flex-1 truncate">This clip has {{ flat.cuts.length + 1 }} shots in it.</span>
           <Button variant="secondary" size="sm" @click="editor.splitAtCuts(flat.id, flat.cuts)">Split into shots</Button>
@@ -58,7 +58,7 @@
           </div>
         </div>
         <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle" @focusin="typingInBar = ($event.target as HTMLElement).tagName === 'TEXTAREA'" @focusout="typingInBar = false">
-          <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @ask="askAbout" @say="sayCaption" @menu="menu = $event" />
+          <ShotBar :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''" :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @ask="askAbout" @say="sayCaption" @menu="menu = $event" />
         </div>
         <div v-if="panel !== 'below'" v-show="!cramped" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
           <ProductionTimeline ref="stripRef" :tall="tall" :sheet-height="Math.round(box.height * 0.3)" @menu="menu = $event" @add="openAdd" @open="openPart" />
@@ -79,19 +79,19 @@
     <!-- With no room beside the picture, the panel takes the strip's place and the picture stays in view. -->
     <div v-if="panel === 'below'" ref="panelRef" class="custom-scrollbar h-1/2 flex-none overflow-y-auto overflow-x-hidden border-t border-edge-subtle bg-surface" data-testid="production-panel">
       <PanelHead :tab="tab" :tabs="tabs" @tab="wantedTab = $event" @close="setPanel(false)" />
-      <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
+      <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1" :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
       <div v-else class="px-4 py-3"><WholeVideo :media-id="mediaId" /></div>
     </div>
 
     <!-- One group of properties, over the value in the bar that opened it. -->
     <div
-      v-if="group && panel === 'closed' && session.editing"
+      v-if="group && panel === 'closed' && editing"
       ref="popRef"
       class="absolute z-chrome max-w-[calc(100%-16px)] overflow-y-auto overscroll-contain rounded-lg border border-edge-subtle bg-surface p-3 shadow-lg"
       :style="popStyle"
       data-testid="production-pop"
     >
-      <SelectionPanel :title="title" :only="group" :no-words="box.width >= 460" />
+      <SelectionPanel :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''" :title="title" :only="group" :no-words="box.width >= 460" />
     </div>
 
     <ActionMenu v-if="menu" :x="menu.x" :y="menu.y" :actions="menuActions" @close="menu = null" />
@@ -166,6 +166,7 @@ const editor = createProductionEditor({
 provideEditor(editor)
 const state = editor.state
 const session = editor.session
+const { editing, locked } = editor
 onMounted(() => { void editor.load() })
 // After the fields in it are gone: they hand over what was still being typed.
 onUnmounted(() => editor.dispose())
@@ -173,22 +174,22 @@ onUnmounted(() => editor.dispose())
 // ---- watching and editing ---------------------------------------------------------------
 // Editing happens in the chat: everything around the video stays as it is.
 
-watch(() => session.editing, on => { videoEditorOnScreen.value = on }, { immediate: true })
+watch(() => editing.value, on => { videoEditorOnScreen.value = on }, { immediate: true })
 // A page that is left stays alive behind the next one.
-onActivated(() => { videoEditorOnScreen.value = session.editing })
+onActivated(() => { videoEditorOnScreen.value = editing.value })
 onDeactivated(() => { videoEditorOnScreen.value = false })
 onBeforeUnmount(() => { videoEditorOnScreen.value = false })
 function setEditing(on: boolean) {
   group.value = null
   session.editing = on
 }
-useBackOverride(() => session.editing, () => setEditing(false))
+useBackOverride(() => editing.value, () => setEditing(false))
 
 // ---- a video that was already cut together ----------------------------------------------
 // Several shots in one file come in as one; opening it for editing offers to take it apart.
 
 const cuts = ref<number[]>([])
-watch(() => session.editing && !!state.timeline?.plain_clip, async (look) => {
+watch(() => editing.value && !!state.timeline?.plain_clip, async (look) => {
   if (!look || cuts.value.length || session.flatSeen) return
   try { cuts.value = await fetchCuts(props.mediaId) } catch { /* It stays one shot. */ }
 }, { immediate: true })
@@ -247,7 +248,7 @@ const roomy = computed(() => {
 const shape = computed(() => (aspect.value > 1.2 ? 'wide' : 'tall'))
 const panelOpen = computed(() => panelChoice[shape.value] ?? roomy.value)
 const panel = computed<'none' | 'closed' | 'beside' | 'below'>(() => {
-  if (!session.editing || !state.timeline) return 'none'
+  if (!editing.value || !state.timeline) return 'none'
   // The bar stays while words are typed in it, whatever a keyboard leaves of the screen.
   if (typingInBar.value) return 'closed'
   // Too narrow for both, it opens in the strip's place, and only for as long as it is wanted.
@@ -539,7 +540,7 @@ let spaceTaken = false
 /** The key held down since it took keyframes out: until it is let go, it does nothing else. */
 let deleteHeld: string | null = null
 /** The dope sheet is there to be seen, with rows in it. */
-const sheetShown = computed(() => session.editing && session.keyframes && panel.value !== 'below' && !cramped.value && editor.sheetItems.value.length > 0)
+const sheetShown = computed(() => editing.value && session.keyframes && panel.value !== 'below' && !cramped.value && editor.sheetItems.value.length > 0)
 
 function ours(e: KeyboardEvent): boolean {
   const root = rootRef.value
@@ -559,7 +560,7 @@ function onKeydown(e: KeyboardEvent) {
   // A drag under way is what Escape stops first.
   if (e.key === 'Escape' && editor.keyDrag.cancel) { consumeEscape(e); editor.keyDrag.cancel(); return }
   // Escape lets go of a field or a popover, and never of the editor: Done does that.
-  if (e.key === 'Escape' && session.editing && !e.defaultPrevented && !hasEscapeLayer()) {
+  if (e.key === 'Escape' && editing.value && !e.defaultPrevented && !hasEscapeLayer()) {
     const field = (e.target as HTMLElement | null)?.closest?.<HTMLElement>(FIELD)
     if ((field && rootRef.value?.contains(field)) || ours(e)) {
       consumeEscape(e)
@@ -576,7 +577,9 @@ function onKeydown(e: KeyboardEvent) {
   const take = () => { e.preventDefault(); e.stopPropagation() }
   const doc = state.timeline
   // Only watching, nothing changes by a key.
-  if (!session.editing && (mod || key === 'Delete' || key === 'Backspace')) return
+  if (!editing.value && (mod || key === 'Delete' || key === 'Backspace')) return
+  // What is typed is meant for what is on its way, and nothing is to be done to what was picked before.
+  if (state.making && (!mod || /^[dxc]$/.test(key))) return take()
   if (mod) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
@@ -620,10 +623,10 @@ function onKeydown(e: KeyboardEvent) {
       take(); editor.removeSelected(); break
     }
     case '[':
-    case 'q': if (session.editing) { take(); editor.trimToPlayhead('start') } break
+    case 'q': if (editing.value) { take(); editor.trimToPlayhead('start') } break
     case ']':
-    case 'w': if (session.editing) { take(); editor.trimToPlayhead('end') } break
-    case 's': if (session.editing) { take(); editor.split() } break
+    case 'w': if (editing.value) { take(); editor.trimToPlayhead('end') } break
+    case 's': if (editing.value) { take(); editor.split() } break
   }
 }
 

@@ -1170,3 +1170,46 @@ test('the length of a way in dragged past a key of the person\'s and back leaves
   await page.getByTestId('production-undo').click()
   await expect.poll(by).toBe('words')
 })
+
+test('until a copy is there nothing meant for it goes into the original, and picking something else is picking that', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t, { source: MANY })
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  await page.locator('[data-item="title"]').click()
+  await page.waitForTimeout(400)
+  calls.delay = 490
+  const added = () => Object.keys(calls.timeline.at(-1)?.added || {})
+  const at = await page.getByTestId('production-words').first().boundingBox()
+  await page.getByRole('button', { name: 'Duplicate' }).click()
+  await page.waitForTimeout(200)
+  // A press where the words are, and letters: at the original nothing happens, and none of them is a shortcut.
+  await page.mouse.click(at.x + 20, at.y + 15)
+  await page.keyboard.type('swq', { delay: 20 })
+  if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'duplicate-waiting.png') })
+  await expect.poll(() => added().length).toBe(1)
+  const copy = added()[0]
+  await expect(page.locator(`[data-item="${copy}"]`)).toHaveAttribute('aria-pressed', 'true')
+  assert.equal(calls.timeline.at(-1).overrides.title, undefined)
+  // Now it is the copy's.
+  await page.getByTestId('production-words').first().click()
+  await page.keyboard.press('Control+a')
+  await page.keyboard.type('Sunset')
+  await expect.poll(() => calls.timeline.at(-1).overrides[copy]?.text, { timeout: 8000 }).toBe('Sunset')
+  assert.equal(calls.timeline.at(-1).overrides.title, undefined)
+  // Something else picked while another one is made: it stays picked, and the playhead where it is.
+  await page.locator('[data-item="arrow"]').click()
+  await page.waitForTimeout(1200)
+  await page.getByRole('button', { name: 'Duplicate' }).click()
+  await page.waitForTimeout(150)
+  await page.locator('[data-item="star"]').click()
+  const time = await page.getByTestId('production-time').innerText()
+  await expect.poll(() => added().length).toBe(2)
+  const other = added().find(i => i !== copy)
+  await expect(page.locator(`[data-item="${other}"]`)).toBeVisible()
+  await page.waitForTimeout(300)
+  await expect(page.locator('[data-item="star"]')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator(`[data-item="${other}"]`)).toHaveAttribute('aria-pressed', 'false')
+  assert.equal(await page.getByTestId('production-time').innerText(), time)
+  // And what is picked can be changed at once.
+  await expect(page.getByTestId('production-element')).toBeVisible()
+  assert.equal(await page.locator('[data-testid="production-panel"] [inert]').count(), 0)
+})

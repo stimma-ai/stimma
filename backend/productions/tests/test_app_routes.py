@@ -226,7 +226,7 @@ async def test_one_video_from_picked_clips(client, db_session, tmp_path, product
 
 @pytest.mark.asyncio
 async def test_draft_get_put_delete(client, productions_routes):
-    assert (await client.get("/api/productions/assets/4242/draft")).json() == {"asset_id": 4242, "edits": None}
+    assert (await client.get("/api/productions/assets/4242/draft")).json() == {"asset_id": 4242, "edits": None, "token": None}
     put = await client.put("/api/productions/assets/4242/draft",
                            json={"edits": {"params": {"pace": 1.2}, "takes": {"b": "t2"}, "junk": 1}})
     assert put.status_code == 200
@@ -257,12 +257,13 @@ async def test_save_version_commits_next_revision_with_edits_and_clears_draft(
         session.add(chat)
         await session.commit()
         chat_id = chat.id
-    await client.put(f"/api/productions/assets/{asset_id}/draft", json={"edits": {"overrides": {"b": {"out_delta": -0.5}}}})
+    put = await client.put(f"/api/productions/assets/{asset_id}/draft", json={"edits": {"overrides": {"b": {"out_delta": -0.5}}}})
 
     resp = await client.post(f"/api/productions/media/{media_id}/revision", json={
         "edits": {"overrides": {"b": {"out_delta": -0.5}}, "params": {"pace": 1.5}},
         "note": "Shorter second shot",
         "chat_id": chat_id,
+        "draft": put.json()["token"],
     })
     assert resp.status_code == 200, resp.text
     v2 = resp.json()
@@ -394,14 +395,64 @@ async def test_cuts_in_a_flat_video_are_found(client, db_session, tmp_path, prod
 
 
 @pytest.mark.asyncio
+async def test_a_save_lets_go_only_of_the_draft_it_took(client, db_session, tmp_path, productions_routes, fake_render, monkeypatch):
+    async with db_session() as session:
+        media_id, asset_id, _, _ = await make_video(session, tmp_path, name="kept")
+        await session.commit()
+    url = f"/api/productions/assets/{asset_id}/draft"
+    mine, other = ({"overrides": {"b": {"out_delta": d}}} for d in (-0.5, -0.25))
+    token = (await client.put(url, json={"edits": mine})).json()["token"]
+    assert (await client.get(url)).json()["token"] == token
+    # Written again while it renders, even with the very same words: it is another writing.
+    render = fake_render.render_timeline
+
+    async def slow(*args, **kwargs):
+        await client.put(url, json={"edits": written})
+        return await render(*args, **kwargs)
+
+    monkeypatch.setattr(fake_render, "render_timeline", slow)
+    for written in (other, mine):
+        saved = await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": mine, "draft": token})
+        assert saved.status_code == 200, saved.text
+        async with db_session() as session:
+            assert (await B.get_draft(session, asset_id))["overrides"] == written["overrides"]
+    monkeypatch.setattr(fake_render, "render_timeline", render)
+    # A save that says nothing of a draft leaves it, and so does letting go of one that is not there any more.
+    await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": mine})
+    assert (await client.delete(url, params={"token": token})).json()["deleted"] is False
+    async with db_session() as session:
+        assert await B.get_draft(session, asset_id) is not None
+        now = await B.draft_token(session, asset_id)
+    await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": mine, "draft": now})
+    async with db_session() as session:
+        assert await B.get_draft(session, asset_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_draft_is_whole_over_an_older_version_and_one_from_before_tokens_has_one(client, db_session, tmp_path, productions_routes, fake_render):
+    async with db_session() as session:
+        media_id, asset_id, _, _ = await make_video(session, tmp_path, name="older")
+        session.add(UserPreference(key=B.draft_key(asset_id), value=json.dumps({"edits": {"overrides": {"b": {"out_delta": -0.5}}}})))
+        await session.commit()
+    url = f"/api/productions/assets/{asset_id}/draft"
+    edits = {"overrides": {"b": {"out_delta": -0.5}}}
+    old = (await client.get(url, params={"media_id": media_id})).json()
+    assert old["edits"]["overrides"] == edits["overrides"] and old["token"]
+    # The newest version has these already; the one before it has not.
+    await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": edits})
+    assert (await client.get(url, params={"media_id": media_id})).json()["edits"]["overrides"] == edits["overrides"]
+    assert (await client.get(url)).json()["edits"] is None
+
+
+@pytest.mark.asyncio
 async def test_changes_can_be_saved_as_a_video_of_their_own(client, db_session, tmp_path, productions_routes, fake_render):
     async with db_session() as session:
         media_id, asset_id, _, _ = await make_video(session, tmp_path, name="fork")
         (await session.get(Asset, asset_id)).title = "Night market"
         await session.commit()
     edits = {"overrides": {"b": {"hidden": True}}}
-    await client.put(f"/api/productions/assets/{asset_id}/draft", json={"edits": edits})
-    saved = await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": edits, "as_new_asset": True})
+    token = (await client.put(f"/api/productions/assets/{asset_id}/draft", json={"edits": edits})).json()["token"]
+    saved = await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": edits, "as_new_asset": True, "draft": token})
     assert saved.status_code == 200, saved.text
     new = saved.json()
     assert new["asset_id"] != asset_id and new["revision_number"] == 1
