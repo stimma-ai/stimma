@@ -1295,9 +1295,35 @@ def _program_key(el: dict, t: float, bw: int) -> str:
     return json.dumps([el["source"], el.get("props") or {}, round(float(t), 6), bw], sort_keys=True)
 
 
+# The shape each drawing came out in, height over width, once one of its frames was drawn: what sizes its
+# batches (its box does not: the drawing is drawn in its own shape, then fitted).
+_shapes: dict[str, float] = {}
+# Why a batch is drawn again in halves, down to single frames: it was too big or too slow for one process.
+_SPLIT = ("TooManyFrames", "TimeoutError", "MemoryError")
+
+
+def _shape_key(el: dict) -> str:
+    import json
+
+    return json.dumps([el["source"], el.get("props") or {}], sort_keys=True)
+
+
 def program_frames(el: dict, times: list[float], bw: int) -> list:
     """Frames of an agent's doodla program at `times`, `bw` pixels wide, drawn in the sandbox Prints use: one
-    process for all of them (doodla's ``render_frames``). PIL RGBA images, in the order of `times`."""
+    process for all of them. PIL RGBA images, in the order of `times`. A batch one process cannot return
+    or finish in time is drawn again in halves, down to single frames, under the same limits."""
+    from scalable_image_worker import ScalableImageWorkerError
+
+    try:
+        return _program_frames(el, times, bw)
+    except ScalableImageWorkerError as exc:
+        if len(times) < 2 or exc.error_type not in _SPLIT:
+            raise
+    half = len(times) // 2
+    return program_frames(el, times[:half], bw) + program_frames(el, times[half:], bw)
+
+
+def _program_frames(el: dict, times: list[float], bw: int) -> list:
     import asyncio
     import tempfile
 
@@ -1315,6 +1341,7 @@ def program_frames(el: dict, times: list[float], bw: int) -> list:
         if not resp.get("ok", True):
             raise RuntimeError(resp.get("error") or resp.get("message") or "the drawing failed")
         w, h = int(resp["width"]), int(resp["height"])
+        _shapes[_shape_key(el)] = h / max(1, w)
         data = out.read_bytes()
     n = w * h * 4
     if len(data) != n * len(times):
@@ -1326,8 +1353,11 @@ def program_frames(el: dict, times: list[float], bw: int) -> list:
 def program_batch_limit(el: dict, scale: float, W: int, H: int) -> int:
     """How many frames of this drawing one process may draw: as many as fit PROGRAM_BATCH_BYTES."""
     bw, bh = _program_size(el, scale, W, H)
-    # Its height is the program's shape at that width, not known before; the box's long side bounds it well.
-    return max(1, PROGRAM_BATCH_BYTES // (bw * max(bw, bh) * 4 * 2))
+    # Its height is the drawing's own shape at that width: known once a frame of it was drawn; till then a guess
+    # from its box, and a batch that turns out too big is drawn again in halves (program_frames).
+    shape = _shapes.get(_shape_key(el))
+    h = math.ceil(bw * shape) if shape else max(bw, bh)
+    return max(1, PROGRAM_BATCH_BYTES // (bw * h * 4 * 2))
 
 
 def draw_program_frames(jobs: list[tuple[dict, dict, float, Path]], W: int, H: int) -> None:

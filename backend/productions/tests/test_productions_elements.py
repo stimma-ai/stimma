@@ -220,6 +220,77 @@ async def test_frames_of_a_drawing_are_drawn_many_to_a_process(tmp_path, monkeyp
         frames.use_renderer(None)
 
 
+STATEFUL = '''import doodla as dd
+seen = []
+@dd.program(size=(100, 50))
+def remembers(p, t: float = 0.0, marks: list = []):
+    seen.append(t)
+    marks.append(t)
+    p.no_stroke()
+    p.fill("#00FF00" if len(seen) == 1 and len(marks) == 1 else "#FF0000")
+    p.rect(0, 0, 100, 50)
+'''
+
+
+def test_frames_drawn_together_do_not_share_what_the_program_keeps():
+    """A program that keeps something between calls draws the same frame batched as alone."""
+    from productions import graphics
+
+    el = {"source": STATEFUL, "props": {"marks": []}}
+    batched = graphics.program_frames(el, [0.0, 0.5, 1.0], 100)
+    alone = graphics.program_frames(el, [0.5], 100)
+    a, b = np.asarray(alone[0]), np.asarray(batched[1])
+    assert tuple(a[25, 50]) == (0, 255, 0, 255)
+    assert np.array_equal(a, b) and all(np.array_equal(np.asarray(f), a) for f in batched)
+
+
+TALL = '''import doodla as dd
+@dd.program(size=(100, 1000))
+def tall(p, t: float = 0.0):
+    p.no_stroke()
+    p.fill("#3FA9F5")
+    p.rect(0, 0, 100, 1000 * min(1.0, 0.2 + t))
+'''
+
+
+def test_a_batch_too_big_or_too_slow_is_drawn_again_in_halves(monkeypatch):
+    """Batches are sized by the shape a drawing comes out in, not its box; one a process cannot return or
+    finish is drawn again in halves, down to single frames."""
+    from productions import graphics
+    from scalable_image_worker import ScalableImageTimeoutError
+
+    el = {"source": TALL, "props": {}, "box": [0.1, 0.1, 0.5, 0.1]}
+    W, H = 1280, 720
+    bw, _ = graphics._program_size(el, 1.0, W, H)
+    graphics._shapes.pop(graphics._shape_key(el), None)
+    guess = graphics.program_batch_limit(el, 1.0, W, H)  # from the box: far too many for a drawing 10x as tall
+    calls = []
+    real = graphics._program_frames
+
+    def counted(el_, times, bw_):
+        calls.append(len(times))
+        return real(el_, times, bw_)
+
+    monkeypatch.setattr(graphics, "_program_frames", counted)
+    # 24 frames of 640x6400 are more than one process may return (256 MiB); each alone is fine.
+    out = graphics.program_frames(el, [i / 24 for i in range(24)], bw)
+    assert bw == 640 and [im.size for im in out] == [(640, 6400)] * 24 and calls == [24, 12, 12]
+    # Once drawn, its own shape sizes its batches.
+    assert graphics.program_batch_limit(el, 1.0, W, H) < guess
+    # Too slow: halves, then single frames; only a single frame that is too slow fails.
+    calls.clear()
+
+    def slow(el_, times, bw_):
+        calls.append(len(times))
+        if len(times) > 1:
+            raise ScalableImageTimeoutError("too slow", error_type="TimeoutError")
+        return ["frame"]
+
+    monkeypatch.setattr(graphics, "_program_frames", slow)
+    assert graphics.program_frames(el, [0.0, 0.1, 0.2, 0.3], bw) == ["frame"] * 4
+    assert calls == [4, 2, 1, 1, 2, 1, 1]
+
+
 async def test_a_drawings_frames_go_together_from_the_playhead(tmp_path):
     """The frame a scrub asks for comes first, with a few after it; the rest go in long runs."""
     r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
