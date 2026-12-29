@@ -556,6 +556,13 @@ export function createProductionEditor(opts: EditorOptions) {
     editAndSelect(made.change, made.id)
   }
 
+  function addTemplate(name: string, params: Record<string, unknown>, first: string) {
+    const over = shotAtPlayhead()
+    if (!over || !state.timeline) return
+    const made = adding.addTemplate(over.id, name, params, first)
+    editAndSelect(made.change, made.id)
+  }
+
   function addSound(mediaId: number) {
     const made = adding.addSound(mediaId, state.t >= (state.timeline?.duration || 0) - 0.1 ? 0 : frameFloor(state.t, state.timeline?.fps || 24))
     editAndSelect(made.change, made.id, null, it => { if (it.kind === 'audio') void settleSound(it) })
@@ -766,7 +773,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
-    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

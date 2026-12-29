@@ -48,6 +48,8 @@ TYPES = {
                  "track": ("#FFFFFF", "paint?", None), "track_opacity": (0.25, "number", (0.0, 1.0)),
                  "radius": (1.0, "number", (0.0, 1.0)), "value": (1.0, "number", (0.0, 1.0)),
                  "steps": (0, "int", (0, 20))},
+    "program": {"source": ("", "program", None), "props": ({}, "props", None), "box": ((0.0, 0.0, 1.0, 1.0), "box", None),
+                "moving": (False, "bool", None), "rate": (12, "int", (1, 60))},
     "captions": {"words": ((), "words", None), "times": ((), "times", None), "group": (4, "int", (1, 12)),
                  "mode": ("highlight", "choice", CAPTION_MODES), "accent": ("#FFD84D", "paint", None),
                  "at": ((0.5, 0.86), "point", None)},
@@ -62,7 +64,7 @@ PART_LIMITS = {"width": (0.0, 0.08), "size": (0.001, 0.2), "strength": (0.1, 5.0
 # Types whose words are drawn in a text style (look=, font= and the rest, as for p.text).
 WORDED = ("lower_third", "counter", "captions")
 TYPE_NAMES = {"shape": "Shape", "arrow": "Arrow", "callout": "Callout", "lower_third": "Lower third", "icon": "Icon",
-              "counter": "Counter", "progress": "Progress bar", "captions": "Captions"}
+              "counter": "Counter", "progress": "Progress bar", "captions": "Captions", "program": "Drawing"}
 
 
 class ElementError(ValueError):
@@ -155,6 +157,22 @@ def _check(kind, v, limits, what, base=None):
         if not isinstance(v, (list, tuple)) or not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in v):
             raise ElementError(f"{what} must be a list of seconds")
         return [round(float(t), 4) for t in v][:600]
+    if kind == "program":
+        if not isinstance(v, str) or "@dd.program" not in v or len(v) > 200_000:
+            raise ElementError(f"{what} must be the text of a doodla program (with @dd.program), as stimma.draw takes")
+        return v
+    if kind == "props":
+        if not isinstance(v, dict) or not all(isinstance(k, str) for k in v):
+            raise ElementError(f"{what} must be a dict of the program's settings")
+        import json
+
+        try:
+            text = json.dumps(v)
+        except (TypeError, ValueError):
+            raise ElementError(f"{what} must hold only numbers, words, lists and dicts") from None
+        if len(text) > 50_000:
+            raise ElementError(f"{what} is too large")
+        return json.loads(text)
     if kind.startswith("part:"):
         return _part(kind[5:], v, base, what)
     raise ElementError(f"{what}: unknown setting kind {kind}")

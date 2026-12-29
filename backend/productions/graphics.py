@@ -611,6 +611,13 @@ def element_layout(spec: dict, W: int, H: int) -> dict:
         sh = el["shadow"]
         reach += sh["blur"] * S * 3 + max(abs(sh["x"]), abs(sh["y"])) * S
     texts = None
+    if t == "program":
+        x, y, w, h = el["box"]
+        main = {"x": x * W, "y": y * H, "w": w * W, "h": h * H}
+        x0, y0 = math.floor(max(0.0, main["x"] - reach)), math.floor(max(0.0, main["y"] - reach))
+        x1 = math.ceil(min(float(W), main["x"] + main["w"] + reach))
+        y1 = math.ceil(min(float(H), main["y"] + main["h"] + reach))
+        return {"rect": {"x": x0, "y": y0, "w": max(1, x1 - x0), "h": max(1, y1 - y0)}, "words": main, "texts": None}
     if t == "arrow":
         pts = _arrow_points(el, W, H)
         w = el["width"] * S
@@ -1056,6 +1063,9 @@ def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int
                 body.pop()
     elif t == "icon":
         _draw_icon(body, el, W, H, drawn)
+    elif t == "program":
+        img = _program_frame(el, anim, rect, scale, W, H)
+        body.image(img, rect["x"], rect["y"], rect["w"], rect["h"])
     elif t == "progress":
         x, y, w, h = (el["box"][0] * W, el["box"][1] * H, el["box"][2] * W, el["box"][3] * H)
         value = float(el["value"]) * progress
@@ -1146,3 +1156,36 @@ def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int
     tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.png")
     c.save(str(tmp))
     os.replace(tmp, path)
+
+
+def _program_frame(el: dict, anim: dict, rect: dict, scale: float, W: int, H: int):
+    """One frame of a doodla program of the program's own, drawn in the sandbox Prints use, as a numpy RGBA array
+    fitted into the element's box within `rect` (at `scale`)."""
+    import asyncio
+    import tempfile
+
+    import numpy as np
+    from PIL import Image
+
+    from scalable_image_worker import DEFAULT_RENDER_TIMEOUT, run_scalable_worker
+
+    x, y, w, h = el["box"]
+    bw, bh = max(2, round(w * W * scale)), max(2, round(h * H * scale))
+    with tempfile.TemporaryDirectory(prefix="video-drawing-") as tmp:
+        out = Path(tmp) / "frame.png"
+        resp = asyncio.run(run_scalable_worker({
+            "mode": "render", "program_source": el["source"], "filename": "drawing.py", "props": el.get("props") or {},
+            "t": float(anim.get("t", 0.0)), "width": bw, "format": "png", "facts": False,
+            "output_path": str(out), "output_root": tmp,
+        }, timeout=DEFAULT_RENDER_TIMEOUT))
+        if not resp.get("ok", True):
+            raise RuntimeError(resp.get("error") or "the drawing failed")
+        im = Image.open(out).convert("RGBA")
+        # Fitted into its box, keeping its shape.
+        k = min(bw / im.width, bh / im.height)
+        fitted = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+    canvas = Image.new("RGBA", (max(1, round(rect["w"] * scale)), max(1, round(rect["h"] * scale))), (0, 0, 0, 0))
+    ox = round((x * W - rect["x"]) * scale + (bw - fitted.width) / 2)
+    oy = round((y * H - rect["y"]) * scale + (bh - fitted.height) / 2)
+    canvas.alpha_composite(fitted, (max(0, ox), max(0, oy)))
+    return canvas

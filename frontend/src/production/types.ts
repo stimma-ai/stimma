@@ -83,7 +83,10 @@ export interface Override {
 export interface SoundPlace { shot: string; offset: number; src?: number; take?: string }
 
 export interface AddedItem {
-  kind: 'shot' | 'card' | 'layer' | 'text' | 'audio' | 'graphic'
+  kind: 'shot' | 'card' | 'layer' | 'text' | 'audio' | 'graphic' | 'template'
+  /** A card made of parts added by hand: which one, and what it says. */
+  name?: string
+  params?: Record<string, unknown>
   /** A graphic added by hand: which one, and its settings. */
   type?: string
   settings?: Record<string, unknown>

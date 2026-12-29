@@ -393,12 +393,44 @@ Graphics
                  radius=1.0, steps=0, ...)
       a bar filled to value; keyframe motion={"progress": [...]} to fill it
       over time; steps=5 makes it five dots ("step 2 of 5").
+  p.drawing(id, source, *, box=(0, 0, 1, 1), props=None, moving=False,
+            rate=12, ...)
+      a graphic of your own: the text of a doodla program, as stimma.draw
+      takes, drawn into box and fitted there keeping its shape. Leave out
+      p.background(): whatever it does not draw shows the video. props= sets
+      its settings. moving=True draws it again rate times a second, with t
+      the seconds since it came on; that is slower than the graphics above,
+      so use those where they do the job and keep rate low.
   p.captions(id, line, *, place=(0.5, 0.86), group=4, mode="highlight",
              accent="#FFD84D", look="bold_condensed", ...)
       what a voice line says (what p.audio returned for a voice made from
       words), group words at a time, the word being said picked out:
       "highlight" (a marker behind it), "color", "pop" (bolder) or "plain".
       It lasts as long as the line.
+
+Templates
+  Cards made of ordinary parts, sized and moving well: pick one and fill it
+  in. Each part has the id <id>-<part> and is changed like any item, by the
+  person or by you (look, words, motion, timing). Over items or at/dur like
+  text; background="#RRGGBB" puts a color behind it.
+  p.template(id, "title", *, over=None, at=None, dur=None, title="Title",
+             subtitle="", accent="#FFB000", look="plain", font=None,
+             color="#FFFFFF", background=None)
+      parts: title, rule, subtitle
+  p.template(id, "lower_third", ..., name="Name", role="", accent="#FFB000")
+      part: bar
+  p.template(id, "quote", ..., quote="Quote", by="", accent="#B5401F",
+             look="editorial")
+      parts: marks, quote, by
+  p.template(id, "chapter", ..., number=1, title="Chapter", accent="#FFB000",
+             look="bold_condensed")
+      parts: number, rule, title
+  p.template(id, "end", ..., title="Thanks for watching", action="", link="",
+             icon=None, accent="#FFB000")
+      parts: icon, title, action (a pill), link
+  It returns its parts by name: parts = p.template(...); parts["title"].
+  When none fits, make your own the same way: a def in the program that
+  declares a few parts with p.text, p.shape and the rest, and call it.
 
 The end
   p.fade_out(seconds=1.0)

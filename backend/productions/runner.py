@@ -231,6 +231,18 @@ def summarize_timeline(timeline: dict) -> dict:
                 row["freeze"] = _s(it["freeze"])
             if it.get("kind") == "text":
                 row["text"] = it.get("text")
+            if it.get("kind") == "graphic":
+                el = it.get("element") or {}
+                row["graphic"] = el.get("type")
+                words = el.get("name") or (" ".join(el.get("words") or [])[:60] if el.get("words") else None)
+                if words:
+                    row["text"] = words
+            if it.get("look") and it.get("draw") == "doodla":
+                row["look"] = it["look"]
+            m = it.get("motion") or {}
+            moves = [m[s]["kind"] for s in ("enter", "exit") if m.get(s)]
+            if moves:
+                row["moves"] = moves
             tr = it.get("transition")
             if tr and tr.get("kind") not in (None, "cut"):
                 row["transition"] = f"{tr['kind']} {round(float(tr.get('duration') or 0), 2):g}s"

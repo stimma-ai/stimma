@@ -43,6 +43,7 @@ NEAR = 4.0                      # seconds around the playhead drawn before the r
 MAX_BYTES = 3 * 1024 ** 3       # the folder's limit
 EVICT_EVERY = 200               # frames written between checks of the folder's size
 MAX_PLANS = 64
+MAX_JOBS = 20000
 MAX_LAYOUTS = 512
 
 
@@ -199,7 +200,7 @@ def _frame_spec(base: dict, vals: dict, units: list | None) -> dict:
     if not vals and units is None:
         return base
     if base.get("kind") == "graphic":
-        anim = {k: v for k, v in vals.items() if k in ("draw", "progress", "word", "blur", "counted")}
+        anim = {k: v for k, v in vals.items() if k in ("draw", "progress", "word", "blur", "counted", "t")}
         return dict(base, anim=anim) if anim else base
     style = dict(base["style"])
     if "tracking" in vals:
@@ -250,7 +251,8 @@ def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Jo
     times = (m or {}).get("times")
     word_times = item["element"]["times"] if graphic and item["element"]["type"] == "captions" else None
     spans: list[tuple[int, dict, list | None]] = []  # (first frame, values, units)
-    if changing or times or word_times:
+    program_rate = item["element"]["rate"] if graphic and item["element"]["type"] == "program" and item["element"]["moving"] else None
+    if changing or times or word_times or program_rate:
         n = max(1, round(dur * fps))
         st = base.get("style") or {"tracking": 0, "fill": "#FFFFFF"}
         defaults = {"tracking": float(st["tracking"]), "color": looks.first_color(st["fill"])}
@@ -273,6 +275,9 @@ def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Jo
             if graphic and item["element"]["type"] == "counter" and "progress" in changing:
                 # A counter's frames are the numbers it shows, not every step between them.
                 vals["counted"] = graphics.counter_text(item["element"], vals.pop("progress", 1.0))
+            if program_rate:
+                # A moving drawing of one's own is drawn again at its own rate, t the seconds since it began.
+                vals["t"] = round(math.floor(t * program_rate + 1e-6) / program_rate, 4)
             if word_times:
                 # The word being said: the last one whose time has come.
                 vals["word"] = max(0, sum(1 for w in word_times if w <= t + 1e-6) - 1)
@@ -372,6 +377,11 @@ class Renderer:
             for k in keys:
                 if k not in plan.done_set and self.store.has(k):
                     self._mark_done(plan, k)
+            if len(self._jobs) > MAX_JOBS:
+                # Forget what no timeline still being edited names; drawn frames stay on disk.
+                wanted = {k for p in self._plans.values() for k in p.keys} | self._running
+                self._jobs = {k: j for k, j in self._jobs.items() if k in wanted}
+                self._failed = {k: e for k, e in self._failed.items() if k in wanted}
             self._prioritize(plan, playhead, None)
             self._start()
         return token

@@ -55,6 +55,14 @@ def build(p):
     p.callout("spot", "spotlight", box=(0.3, 0.12, 0.4, 0.5), over=c)
     line = p.audio("vo", "line", at=6)
     p.captions("caps", line, mode="highlight")
+    d = p.card("open", dur=3, color="#1B1430", transition=("dissolve", 0.4))
+    p.template("t", "title", over=d, title="Night market", subtitle="Every Friday on Main Street")
+    e = p.card("quote", dur=3, color="#EFE7DA", transition=("dissolve", 0.4))
+    p.template("q", "quote", over=e, quote="The best food is cooked where people can watch.", by="Ana, stall 12", color="#2B2118")
+    f = p.card("chapter", dur=3, color="#141414", transition=("dissolve", 0.4))
+    p.template("ch", "chapter", over=f, number=2, title="The kitchens")
+    g = p.card("end", dur=3, color="#1F3B73", transition=("dissolve", 0.4))
+    p.template("bye", "end", over=g, title="See you there", action="Plan your visit", link="nightmarket.example", icon="pin")
 `
 const VOICE = { line: { kind: 'audio', takes: [{ id: 'v1', media_id: 9, media_hash: 'h9', label: 'Voice', marks: {}, duration: 4,
   has_audio: true, said: 'Every stall has a story worth telling tonight', sound: { lufs: -18, from: 0.3, to: 3.8 } }] } }
@@ -306,15 +314,22 @@ test('graphics of every kind in the editor, and their settings', { timeout: 1800
   const doc = fixture.elements
   const { page, calls } = await boot(t, { held: false, doc })
   await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 20000 })
-  const shots = [['explain', 2.0], ['promo', 5.4], ['words', 7.2], ['words', 9.4]]
+  // Each card well after its graphics came in (the captions twice: two of their pages).
+  const startOf = id => doc.tracks.find(tr => tr.id === 'V1').items.find(i => i.id === id).start
+  const shots = [['explain', 2.0], ['promo', 2.4], ['words', 1.2], ['words', 3.4], ['open', 2.2], ['quote', 2.4], ['chapter', 2.0], ['end', 1.8]]
+    .map(([id, dt]) => [id, Math.round((startOf(id) + dt) * 10) / 10])
   for (const [card, at] of shots) {
     await page.locator(`[data-item="${card}"]`).click()
     await page.keyboard.press('Home')
     await page.keyboard.press('ArrowRight')
-    for (let i = 0; i < Math.round(at); i++) await page.keyboard.press('Shift+ArrowRight')
+    for (let i = 0; i < Math.floor(at); i++) await page.keyboard.press('Shift+ArrowRight')
+    for (let i = 0; i < Math.round((at - Math.floor(at)) * 24) - 1; i++) await page.keyboard.press('ArrowRight')
     await page.waitForTimeout(300)
     if (SHOTS) await page.getByTestId('production-viewer').screenshot({ path: join(SHOTS, `graphics-${card}-${at}.png`) })
   }
+  // A template's parts are ordinary items, each changed on its own.
+  await page.locator('[data-item="q-quote"]').click()
+  await expect(page.getByTestId('production-part-of')).toHaveText('Part of the quote card')
   // Each graphic has its own settings in the panel, and moves like words do.
   await page.locator('[data-item="point"]').click()
   if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()

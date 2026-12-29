@@ -31,10 +31,12 @@ try:
     from productions import elements as _elements
     from productions import looks as _looks
     from productions import motion as _motion
+    from productions import templates as _templates
 except ImportError:  # the worker imports this file as a top-level module
     import elements as _elements
     import looks as _looks
     import motion as _motion
+    import templates as _templates
 
 VIDEO_TRACKS = ("V2", "V1")
 TRACK_ORDER = ("text", "V2", "V1", "audio")
@@ -1553,6 +1555,12 @@ class Production:
         return self._graphic(id, "progress", _given(box=box, value=value, color=color, track=track,
                                                     track_opacity=track_opacity, radius=radius, steps=steps), **when)
 
+    def drawing(self, id, source, *, box=None, props=None, moving=None, rate=None, glow=None, shadow=None, **when):
+        """A doodla program of your own (as stimma.draw takes), drawn into `box`; with moving=True it is drawn
+        again `rate` times a second, its t the seconds since it began."""
+        return self._graphic(id, "program", _given(source=source, box=box, props=props, moving=moving, rate=rate,
+                                                   glow=glow, shadow=shadow), **when)
+
     def captions(self, id, line, *, place=None, group=None, mode=None, accent=None, look=None, font=None, color=None,
                  style=None, label=None, **when):
         """What a voice says, a few words at a time, the word being said picked out as it is said."""
@@ -1567,6 +1575,22 @@ class Production:
         when.setdefault("dur", dur)
         return self._graphic(id, "captions", settings, look=look or "bold_condensed", font=font, color=color,
                              text_style=style, label=label or "Captions", **when)
+
+    def template(self, id, name, /, *, over=None, at=None, dur=None, **params):
+        """A title, lower third, quote, chapter or end card, made of parts you (and the person) can change.
+
+        Returns its parts by name (``parts["title"]`` ...); each is an ordinary item with the id
+        ``<id>-<part>``.
+        """
+        what = f"'{id}'"
+        try:
+            given = _templates.params_of(name, params, what)
+        except _templates.TemplateError as exc:
+            raise ProgramError(str(exc)) from None
+        when = {"over": over} if over is not None else {"at": at, "dur": dur}
+        if over is None and (at is None or dur is None):
+            raise ProgramError(f"{what} needs over= (an item or list of items) or both at= and dur=")
+        return _templates.build(self, id, name, when, given)
 
     def word_times(self, voice):
         """(word, start, end) in the video's seconds for each word a voice says, spread over its speech by length."""
@@ -2028,6 +2052,15 @@ class Production:
                 self.layer(id, a.get("slot"), over=shots, label=a.get("label"))
                 if a.get("through") is True:
                     self._decl[-1]["through"] = True
+        elif kind == "template":
+            over = a.get("over")
+            if over not in items or a.get("name") not in _templates.TEMPLATES:
+                return
+            params = a.get("params") if isinstance(a.get("params"), dict) else {}
+            try:
+                self.template(id, a["name"], over=Item(items[over]), **params)
+            except ProgramError as exc:
+                self._warnings.append(f"'{id}': {exc}")
         elif kind == "graphic":
             over = a.get("over")
             type_ = a.get("type")

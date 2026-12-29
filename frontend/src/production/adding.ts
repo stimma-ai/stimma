@@ -360,6 +360,12 @@ export function addGraphic(over: string, type: string, settings: Record<string, 
   return { id, change: e => withItem(e, id, { kind: 'graphic', type, settings, over, ...(label ? { label } : {}) }) }
 }
 
+/** A card made of parts over a shot; the id of the part to pick first. */
+export function addTemplate(over: string, name: string, params: Record<string, unknown>, first: string): { id: string; change: Change } {
+  const id = newId(name.replace('_', '-'))
+  return { id: `${id}-${first}`, change: e => withItem(e, id, { kind: 'template', name, params, over } as AddedItem) }
+}
+
 /** The same words again: over the next shot, else over the same one. */
 export function duplicateText(doc: Timeline, item: TextItem, shot?: string): { id: string; change: Change } | null {
   const main = rowsOf(doc).main
