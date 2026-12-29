@@ -1,9 +1,9 @@
 <template>
-  <!-- What the options are decides whether a click may answer, so nothing is
-       clickable until that is known. -->
+  <!-- What the options are decides whether a click may answer: nothing is
+       clickable until that is known, and only pictures answer on a click. -->
   <div v-if="!settled" class="h-[168px]" aria-busy="true"></div>
   <AskOptionClips
-    v-else-if="hasClips"
+    v-else-if="!allStills"
     :options="options"
     :selected-label="selectedLabel"
     @select="label => $emit('select', label)"
@@ -73,6 +73,6 @@ defineEmits<{
   (e: 'view-image', mediaId: number): void
 }>()
 
-const { settled, isAudioMedia, isVideoMedia } = usePlayableMedia(() => props.options.map(opt => opt.media_id))
-const hasClips = computed(() => props.options.some(opt => isAudioMedia(opt.media_id) || isVideoMedia(opt.media_id)))
+const { settled, isStillMedia } = usePlayableMedia(() => props.options.map(opt => opt.media_id))
+const allStills = computed(() => props.options.every(opt => opt.media_id == null || isStillMedia(opt.media_id)))
 </script>

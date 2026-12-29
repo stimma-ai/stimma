@@ -571,6 +571,7 @@
                     v-for="(attachment, idx) in getMessageAttachments(item)"
                     :key="idx"
                     :media-id="attachment.deleted ? null : attachment.media_id"
+                    @open="openMediaDetails(attachment.media_id)"
                     class="w-80"
                   >
                     <div class="w-16 h-16 rounded overflow-hidden flex-shrink-0">
@@ -687,7 +688,7 @@
                 >
                   <template v-for="(seg, segIdx) in parseMarkdownSegments(getDisplayText(item))" :key="segIdx">
                     <ChatMarkdown v-if="seg.type === 'html'" :html="seg.content" />
-                    <AudioOr v-else-if="seg.type === 'media'" :media-id="seg.mediaId" class="not-prose my-2 w-[480px]">
+                    <AudioOr v-else-if="seg.type === 'media'" :media-id="seg.mediaId" class="not-prose my-2 w-[480px]" @open="openSlideshow(seg.mediaId, item.id, `message:${seg.mediaIndex}`)">
                       <MediaImage
                         :media-id="seg.mediaId"
                         :thumbnail="true"

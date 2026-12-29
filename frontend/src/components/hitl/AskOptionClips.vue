@@ -28,8 +28,8 @@
         >{{ selectedLabel === opt.label ? 'Chosen' : 'Choose' }}</Button>
       </div>
       <div v-if="opt.media_id" :class="tiled ? '' : 'pl-7 compact:pl-0'">
-        <VideoClip v-if="isVideoMedia(opt.media_id)" :media-id="opt.media_id" :name="opt.label" @open="$emit('view-image', opt.media_id)" />
-        <AudioClip v-else-if="isAudioMedia(opt.media_id)" :media-id="opt.media_id" :name="opt.label" />
+        <VideoClip v-if="isVideoMedia(opt.media_id)" :key="opt.media_id" :media-id="opt.media_id" :name="opt.label" @open="$emit('view-image', opt.media_id)" />
+        <AudioClip v-else-if="isAudioMedia(opt.media_id)" :key="opt.media_id" :media-id="opt.media_id" :name="opt.label" @open="$emit('view-image', opt.media_id)" />
         <button
           v-else
           type="button"

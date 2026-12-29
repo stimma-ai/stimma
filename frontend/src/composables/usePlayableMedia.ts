@@ -11,11 +11,13 @@ export function usePlayableMedia(ids: () => Array<number | null | undefined>) {
   const { mediaState, loadStateForMedia } = useMediaState()
   /** The lookup has finished, whether or not every item was found. */
   const settled = ref(false)
-  watch(() => [...new Set(ids().filter((id): id is number => typeof id === 'number'))].join(), async key => {
+  watch(() => [...new Set(ids().filter((id): id is number => typeof id === 'number'))].join(), async (key, _old, onCleanup) => {
     settled.value = false
     const wanted = key ? key.split(',').map(Number) : []
+    let current = true
+    onCleanup(() => { current = false })
     if (wanted.some(id => !mediaState.value[id]?.file_format)) await loadStateForMedia(wanted)
-    settled.value = true
+    if (current) settled.value = true
   }, { immediate: true })
 
   function isType(id: number | null | undefined, type: 'audio' | 'video'): boolean {
@@ -24,5 +26,8 @@ export function usePlayableMedia(ids: () => Array<number | null | undefined>) {
   }
   const isAudioMedia = (id: number | null | undefined) => isType(id, 'audio')
   const isVideoMedia = (id: number | null | undefined) => isType(id, 'video')
-  return { settled, isAudioMedia, isVideoMedia }
+  /** Found, and not a clip: a click on it can mean something other than play. */
+  const isStillMedia = (id: number | null | undefined) =>
+    id != null && !!mediaState.value[id]?.file_format && !isAudioMedia(id) && !isVideoMedia(id)
+  return { settled, isAudioMedia, isVideoMedia, isStillMedia }
 }

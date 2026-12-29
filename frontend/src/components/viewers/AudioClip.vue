@@ -14,12 +14,12 @@
       <PauseIcon v-if="isPlaying" class="h-4 w-4" />
       <PlayIcon v-else class="ml-0.5 h-4 w-4" />
     </button>
-    <div ref="bandRef" class="relative h-9 min-w-0 flex-1 cursor-pointer overflow-hidden rounded-media bg-matte coarse:h-11" @click="playFrom">
+    <div ref="bandRef" class="relative h-9 min-w-0 flex-1 cursor-pointer overflow-hidden rounded-media bg-matte coarse:h-11" @click="playFrom" @contextmenu="onContextMenu">
       <MediaImage
         :media-id="mediaId"
         is-audio
         :thumbnail-size="512"
-        :enable-context-menu="enableContextMenu"
+        :enable-context-menu="false"
         container-class="h-full w-full"
         img-class="h-full w-full !object-fill"
       />
@@ -38,6 +38,7 @@ import { computed, ref, watch } from 'vue'
 import { PauseIcon, PlayIcon } from '@heroicons/vue/24/solid'
 import { MediaImage } from '../media'
 import { useMediaApi } from '../../composables/useMediaApi'
+import { useMediaContextMenu } from '../../composables/useMediaContextMenu'
 import { useMediaState } from '../../composables/useMediaState'
 import { formatClock, useInlineClip } from '../../composables/useInlineClip'
 
@@ -46,9 +47,12 @@ const props = withDefaults(defineProps<{
   /** What the clip is called, for the play button's label. */
   name?: string
   enableContextMenu?: boolean
+  /** Listened to as @open: the clip's menu then offers the full view. */
+  onOpen?: () => void
 }>(), { name: '', enableContextMenu: true })
 
 const { getMediaFileUrl } = useMediaApi()
+const contextMenu = useMediaContextMenu()
 const { mediaState, loadStateForMedia } = useMediaState()
 // The media facts came back without a length, so the file itself has to say.
 const needsLength = ref(false)
@@ -66,6 +70,11 @@ const { isPlaying, failed, currentTime, effectiveDuration, progress, play, toggl
   useInlineClip(audioRef, () => duration.value)
 // The clip's length at rest, the position once it has started.
 const started = computed(() => isPlaying.value || currentTime.value > 0)
+
+function onContextMenu(event: MouseEvent) {
+  if (!props.enableContextMenu) return
+  contextMenu.show({ event, mediaId: props.mediaId, assetId: mediaState.value[props.mediaId]?.asset_id, onOpen: props.onOpen })
+}
 
 function playFrom(event: MouseEvent) {
   if (!bandRef.value) return

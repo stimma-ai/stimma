@@ -50,7 +50,7 @@
         type="button"
         @click.stop="togglePlay"
         :aria-label="isPlaying ? 'Pause' : 'Play'"
-        :class="centered && !hideTime ? 'w-10 h-10 coarse:w-11 coarse:h-11' : 'w-7 h-7'"
+        :class="centered ? 'w-10 h-10 coarse:w-11 coarse:h-11' : 'w-7 h-7'"
         class="pointer-events-auto rounded-full bg-black/60 backdrop-blur-md text-white flex items-center justify-center hover:bg-black/75 transition-colors"
         :title="isPlaying ? 'Pause' : 'Play'"
       >
@@ -61,7 +61,7 @@
           <path fill-rule="evenodd" d="M6.75 5.25a.75.75 0 01.75-.75H9a.75.75 0 01.75.75v13.5a.75.75 0 01-.75.75H7.5a.75.75 0 01-.75-.75V5.25zm7.5 0A.75.75 0 0115 4.5h1.5a.75.75 0 01.75.75v13.5a.75.75 0 01-.75.75H15a.75.75 0 01-.75-.75V5.25z" clip-rule="evenodd" />
         </svg>
       </button>
-      <span v-if="!hideTime" class="px-1.5 py-0.5 rounded bg-black/60 backdrop-blur-md text-[10px] text-white font-mono tabular-nums leading-none">
+      <span class="px-1.5 py-0.5 rounded bg-black/60 backdrop-blur-md text-[10px] text-white font-mono tabular-nums leading-none">
         {{ formatClock(currentTime) }} / {{ formatClock(effectiveDuration) }}
       </span>
     </div>
@@ -87,7 +87,6 @@ const props = defineProps<{
   duration?: number | null
   /** Controls in the middle of the tile instead of its bottom-left corner. */
   centered?: boolean
-  hideTime?: boolean
 }>()
 
 const { getThumbnailUrl } = useMediaApi()

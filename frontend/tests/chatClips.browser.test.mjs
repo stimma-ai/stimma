@@ -27,17 +27,17 @@ function wav(seconds = 8) {
 const formatOf = id => (id < 10 ? 'wav' : id < 20 ? 'webm' : 'png')
 const facts = id => ({ id, asset_id: id, file_hash: `hash-${id}`, file_format: formatOf(id), width: id < 10 ? 0 : 320, height: id < 10 ? 0 : 180, duration: id < 20 ? 8 : null })
 
-async function open(t, query) {
+async function open(t, query, { phone = false, unknown = false } = {}) {
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
   t.after(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: 900, height: 900 } })
+  const page = await browser.newPage(phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : { viewport: { width: 900, height: 900 } })
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   let video = Buffer.alloc(0)
   await page.route('**/*', route => {
     const request = route.request()
     const path = new URL(request.url()).pathname
-    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<html data-theme="dark"><body><div id="app"></div></body></html>' })
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<html data-theme="dark"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="app"></div></body></html>' })
     if (path.endsWith('/file')) {
       const isVideo = Number(path.match(/(\d+)\/file$/)?.[1]) >= 10
       const body = isVideo ? video : wav()
@@ -48,6 +48,7 @@ async function open(t, query) {
     if (path.includes('thumbnail')) return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="teal"/></svg>' })
     if (path.includes('markers')) return route.fulfill({ json: [] })
     if (request.method() === 'POST' && path.includes('media')) {
+      if (unknown) return route.fulfill({ status: 500, json: {} })
       const ids = request.postDataJSON()?.media_ids || []
       return route.fulfill({ json: { items: Object.fromEntries(ids.map(id => [id, facts(id)])) } })
     }
@@ -127,4 +128,35 @@ test('shown audio is a list played in place; the full view is its own button', {
   assert.deepEqual((await events(page)).opened, [])
   await rows.nth(1).getByRole('button', { name: 'Open full view' }).click()
   assert.deepEqual((await events(page)).opened, [2])
+})
+
+test('grouped questions: each tab starts its own players, and the chosen clip survives a colon', { timeout: 30000 }, async t => {
+  const page = await open(t, 'ids=1,2,3,4&grouped&prefix=Voice:')
+  const options = page.getByTestId('ask-clip-option')
+  await options.nth(0).getByRole('button', { name: /^Play/ }).click()
+  await expect.poll(() => playing(page)).toEqual([true, false])
+  await page.getByRole('button', { name: 'Second' }).click()
+  await options.nth(0).getByRole('button', { name: 'Play Voice: 3' }).click()
+  await expect.poll(() => playing(page)).toEqual([true, false])
+  await options.nth(0).getByRole('button', { name: /^Choose/ }).click()
+  await options.nth(1).getByRole('button', { name: 'Choose Voice: 2' }).click()
+  await page.getByRole('button', { name: 'Submit answers' }).click()
+  await expect(page.getByRole('button', { name: 'Play Voice: 2' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Play Voice: 3' })).toBeVisible()
+})
+
+test('an option whose type cannot be read is not answered by a click on it', { timeout: 30000 }, async t => {
+  const page = await open(t, 'ids=1,2', { unknown: true })
+  await page.getByText('Option 1').click()
+  assert.deepEqual((await events(page)).answers, [])
+  await page.getByRole('button', { name: 'Choose Option 1' }).click()
+  assert.deepEqual((await events(page)).answers, ['Option 1'])
+})
+
+test('on a phone, playing an attached clip does not remove it', { timeout: 30000 }, async t => {
+  const page = await open(t, 'attach=1&viewport=compact&pointer=coarse', { phone: true })
+  await page.getByRole('button', { name: 'Play' }).tap()
+  await expect.poll(() => playing(page)).toEqual([true])
+  await page.getByRole('button', { name: 'Remove attachment' }).tap()
+  await expect(page.getByTestId('audio-clip')).toHaveCount(0)
 })
