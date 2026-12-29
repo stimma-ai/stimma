@@ -19,7 +19,8 @@ the editor:
      no-op (mirrors translateViaApi).
   4. Final cleanup — strip # comments, unwrap <slots> (their words as
      written; only Fluent varies them) and [verbatim], and resolve any
-     wildcard syntax the LLM may have introduced.
+     wildcard syntax the LLM may have introduced. Speech, music and sound
+     tools keep their brackets: [whispering] and [Verse] direct the model.
   5. Ideogram JSON — when Enhance is on and the tool is Ideogram 4,
      convert the fully-resolved prompt to structured JSON (final step):
      a caption of the whole image, or for an edit (input images, Ideogram
@@ -27,6 +28,10 @@ the editor:
 
 All steps are non-destructive: the stored step prompt is untouched; only
 the prompt actually sent to the tool is transformed.
+
+The syntax belongs to the prompt box. A prompt an agent wrote carries the
+`literal` option: nothing in it is syntax, so it is only ever rewritten (step 2
+or 5, when asked for), never filled, stripped or unwrapped.
 """
 
 from __future__ import annotations
@@ -108,12 +113,15 @@ def mark_values(prompt: str, spans: Sequence[Sequence[Any]]) -> str:
     return "".join(out)
 
 
-def _reference_spans(prompt: str, taken: Optional[Sequence[Sequence[Any]]]) -> List[Tuple[int, int]]:
+def _reference_spans(prompt: str, taken: Optional[Sequence[Sequence[Any]]], *,
+                     literal: bool = False) -> List[Tuple[int, int]]:
     """Where the prompt's input references sit, leaving those inside a span already taken,
-    a [verbatim] (kept already) or a # comment line."""
+    a [verbatim] (kept already) or a # comment line. In a `literal` prompt the last two
+    are ordinary text, so their references count too."""
     from prompt_programs.slots import REFERENCE_RE
     taken = [(int(s[0]), int(s[1])) for s in taken or []]
-    taken += [m.span() for m in re.finditer(r"\[[^\[\]]+\]|^[ \t]*#.*$", prompt, re.MULTILINE)]
+    if not literal:
+        taken += [m.span() for m in re.finditer(r"\[[^\[\]]+\]|^[ \t]*#.*$", prompt, re.MULTILINE)]
     return [m.span() for m in REFERENCE_RE.finditer(prompt)
             if not any(a < m.end() and m.start() < b for a, b in taken)]
 
@@ -381,8 +389,10 @@ def _prepare_marked_prompt(
     ref_spans: Sequence[Tuple[int, int]],
     *,
     preserve_h3_structure: bool,
+    literal: bool = False,
 ) -> Tuple[str, List[Dict[str, str]], List[str], List[str], List[str]]:
-    """Mark fixed spans and standalone input references, extract [verbatim] placeholders,
+    """Mark fixed spans and standalone input references, extract [verbatim] placeholders
+    (none in a `literal` prompt, whose brackets are ordinary text),
     and return ``(prompt_with_placeholders, segments, all_values, drawn_values, all_refs)``."""
     from prompt_programs.slots import REFERENCE_RE
 
@@ -404,7 +414,7 @@ def _prepare_marked_prompt(
     out.append(prompt[pos:])
     source = "".join(out) if accepted_kinds else prompt
 
-    prompt_with_placeholders, segments = extract_verbatim(
+    prompt_with_placeholders, segments = (source, []) if literal else extract_verbatim(
         source,
         preserve_h3_structure=preserve_h3_structure,
     )
@@ -503,13 +513,15 @@ async def _improve_with_verbatim_protection(
     scope_key: Optional[str] = None,
     target_language: Optional[str] = None,
     session_id: Optional[str] = None,
+    literal: bool = False,
 ) -> str:
     """Improve one prompt, keeping [verbatim] text and the values at `fixed_spans`
     ((start, end, ...) in `prompt`) exactly. `level` makes this the per-image
     improver: the "off" level sends the prompt as it is, and a rewrite that
     keeps changing a fixed value is dropped for the prompt as given. `outcome`,
     when passed, records what happened: improved "true", "skipped" or "fallback",
-    the length target, and the reason for a fallback."""
+    the length target, and the reason for a fallback. A `literal` prompt has no
+    [verbatim] text: its brackets are its author's own."""
     from model_family import model_family
     from routes.prompt_enhancement import (
         ImprovePromptRequest,
@@ -534,7 +546,7 @@ async def _improve_with_verbatim_protection(
 
     # Input references (<Picture 1>, <image2>) name the model's inputs: kept exactly, like
     # a drawn value. H3 video checks its own tags in the Context-IR.
-    ref_spans = [] if h3_task is not None else _reference_spans(prompt, fixed_spans)
+    ref_spans = [] if h3_task is not None else _reference_spans(prompt, fixed_spans, literal=literal)
     prompt_with_placeholders, segments, values, drawn_values, all_refs = _prepare_marked_prompt(
         prompt,
         fixed_spans,
@@ -542,6 +554,7 @@ async def _improve_with_verbatim_protection(
         preserve_h3_structure=(
             h3_task is not None and "integrated_multimodal_description:" in prompt
         ),
+        literal=literal,
     )
     translated_drawn_json = bool(target_language) and bool(drawn_values)
 
@@ -590,6 +603,7 @@ async def _improve_with_verbatim_protection(
             element_context=element_context,
             level=level,
             marked=bool(values),
+            literal=literal,
             input_roles=input_roles,
             scope_key=cleaned_scope,
             target_language=target_language,
@@ -1733,6 +1747,9 @@ async def run_prompt_pipeline(
     # for prompts another stage (a downstream wildcard node, say) will process.
     if options.get("raw"):
         return prompt
+    # Literal: an agent's prompt. It may still be rewritten below, but nothing in it (or
+    # in the rewrite) is syntax, so it is never filled, stripped or unwrapped.
+    literal = bool(options.get("literal"))
     auto_improve = options.get("autoImprove") or {}
     translate = options.get("translate") or {}
     from prompt_programs.session import normalize_scope_key
@@ -1758,7 +1775,7 @@ async def run_prompt_pipeline(
         is_ideogram4(model_vendor, model) or auto_improve.get("mode") == "ideogram-json"
     ) and _looks_like_ideogram_json(prompt)
 
-    wildcards, segments = _profile_wildcards_and_segments(profile_id)
+    wildcards, segments = ([], []) if literal else _profile_wildcards_and_segments(profile_id)
     source_signature = prompt_sources_signature(wildcards, segments)
     instructions = (auto_improve.get("instructions") or "").strip() or None
 
@@ -1792,7 +1809,7 @@ async def run_prompt_pipeline(
         processed = preloaded_improved
         if outcome is not None:
             outcome["improved"] = "true"
-    elif keep_json:
+    elif keep_json or literal:
         processed = prompt
         spans = None
     elif fixed_spans:
@@ -1858,6 +1875,7 @@ async def run_prompt_pipeline(
             element_context=element_context,
             scope_key=effective_scope_key,
             target_language=translate_target if combine_improve_translate else None,
+            **({"literal": True} if literal else {}),
             **improve_session_kwargs,
         )
         model_wrote = improve_state.get("improved") == "true"
@@ -1894,12 +1912,12 @@ async def run_prompt_pipeline(
     # by the LLM. Keep [verbatim] boundaries intact when Step 5 runs a combined
     # translate + Ideogram JSON pass (so both conversion and its fallback
     # translator protect exact lettering).
-    if not (keep_json and _looks_like_ideogram_json(processed)):
+    if not literal and not (keep_json and _looks_like_ideogram_json(processed)):
         processed = process_final_prompt(
             processed,
             wildcards,
             segments,
-            preserve_brackets=(h3_task is not None or combine_json_translate),
+            preserve_brackets=(h3_task is not None or combine_json_translate or is_audio),
         )
 
     # A LoRA may do little without its trigger. When the improver wrote the prompt it

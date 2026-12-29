@@ -1197,3 +1197,15 @@ def test_h3_dialogue_blocks_are_tidied():
     assert '<d>[English] He said "no" twice.</d>' in out
     source = 'she says "hello there", he says "Hi." and she says "He said no twice."'
     assert pp._h3_dialogue_problem(out, source) is None
+
+
+@pytest.mark.parametrize("prompt, sent", [
+    ("[flat] I never {liked|liked} him. [sighs]\n# tired", "[flat] I never liked him. [sighs]"),
+    ("[Verse]\nhello\n[Chorus]\nhey", "[Verse]\nhello\n[Chorus]\nhey"),
+])
+async def test_audio_tools_keep_their_brackets(monkeypatch, prompt, sent):
+    """[sighs] directs a speech model and [Verse] a music one; the rest of the prompt
+    box's syntax still works there, and other tools still unwrap [exact text]."""
+    monkeypatch.setattr(pp, "_profile_wildcards_and_segments", lambda profile_id: ([], []))
+    assert await pp.run_prompt_pipeline(None, prompt, None, is_audio=True) == sent
+    assert "[" not in await pp.run_prompt_pipeline(None, prompt, None)

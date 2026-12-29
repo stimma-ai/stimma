@@ -13,6 +13,8 @@
  *                (a name that is neither: nothing        unknown-name
  *                fills it, in any mode)
  *   [text]       sent exactly as written                 verbatim
+ *                (a speech, music or sound tool: the
+ *                model's own tag, so not marked)
  *   <Picture 1>  a model's input reference: never a      reference
  *                slot, sent exactly as written
  *   # a note     a line for the chat model               comment
@@ -42,6 +44,8 @@ export interface PromptSyntaxOptions {
   mode?: PromptSyntaxMode
   /** Saved wildcard and segment names, lowercased. Without it no name is marked unknown. */
   known?: ReadonlySet<string>
+  /** Brackets are the model's own ([whispering], [Verse]) and are sent as typed, so they aren't marked. */
+  modelBrackets?: boolean
 }
 
 /**
@@ -104,7 +108,7 @@ export function lineSyntaxRanges(text: string, options: PromptSyntaxOptions = {}
   const out: PromptSyntaxRange[] = []
   const named = findNamedWildcards(text, known, out)
   const lists = findBraceGroups(text, out, named)
-  const verbatim = findVerbatim(text, out)
+  const verbatim = findVerbatim(text, options.modelBrackets ? [] : out)
   const references = findReferences(text, out)
   const techTags = findTechTags(text)
   for (const [from, to] of lineSlots(text, [...named, ...lists, ...verbatim, ...references, ...techTags])) {

@@ -1,7 +1,7 @@
 """How an agent's (and an MCP client's, a flow's) prompt reaches the image model.
 
-Default: the person's Direct handling (syntax applied, no model). vary: the person's
-prepared prompt, with keep_choices as pins and draw_seed as Same draws. These run the
+Default: exactly as written; the prompt box's syntax is a person's, not an agent's. vary:
+the person's prepared prompt, with keep_choices as pins and draw_seed as Same draws. These run the
 real pipeline (routes.generation / prompt_pipeline / prompt_programs) with the chat
 model stubbed.
 """
@@ -49,37 +49,49 @@ async def _direct(prompt, enhance=False, **kw):
     return out
 
 
-class TestDirectByDefault:
+# Every mark the prompt box reads, as an agent might mean it for the model.
+MARKED = "# Scene 1\n[flat] I never liked {him|her}. [sighs] <softly> {{hairstyle}}\n\n\n[Verse] arr[0]"
+
+
+class TestAsWrittenByDefault:
     async def test_plain_prompt_is_byte_exact(self, prose_model):
         text = "  A lighthouse at dusk, oil on canvas.  "
         out = await _direct(text, enhance="auto")
         assert out.params["prompt"] == text
-        assert out.params["prompt_metadata"] == {"original_prompt": text, "auto_improve_enabled": False}
+        assert out.params["prompt_metadata"] == {"original_prompt": text, "auto_improve_enabled": False, "literal": True}
         assert out.choices is None and out.draw_seed is None
 
-    async def test_inline_list_picks_one(self, prose_model):
-        for _ in range(10):
-            out = await _direct("a {nun|nurse} in a garden")
-            assert out.params["prompt"] in ("a nun in a garden", "a nurse in a garden")
-            assert out.params["prompt_metadata"]["original_prompt"] == "a {nun|nurse} in a garden"
+    @pytest.mark.parametrize("enhance", ["auto", False])
+    async def test_no_character_is_syntax(self, prose_model, enhance):
+        out = await _direct(MARKED, enhance=enhance)
+        assert out.params["prompt"] == MARKED and out.note is None
 
-    async def test_saved_lists_and_segments_fill(self, prose_model):
-        out = await _direct("a woman in {{outfit}}, {{House Style}}")
-        assert out.params["prompt"] == "a woman in a red raincoat, soft window light"
+    @pytest.mark.parametrize("task_type", ["text-to-speech", "text-to-music"])
+    async def test_delivery_tags_reach_an_audio_model(self, monkeypatch, lists, task_type):
+        """The real context for an audio tool: [sighs] is a direction, not a word to say."""
+        monkeypatch.setattr(gen, "_prompt_pipeline_context", lambda *a, **k: ("eleven_v4", "elevenlabs", task_type, SCHEMA))
+        script = "[flat] I never liked him. [sighs] But [pause] here we are."
+        out = await prepare_prompt({"prompt": script}, tool_id="t", task_type=task_type,
+                                   request=PromptRequest(), project_id=None)
+        assert out.params["prompt"] == script
+        assert "prompt_way" not in out.params["prompt_metadata"]  # Tool View keeps them too
 
-    async def test_brackets_unwrap_and_notes_drop(self, prose_model):
-        out = await _direct("[Shot on Portra 400] a harbour\n# keep it calm\nat noon")
-        assert out.params["prompt"] == "Shot on Portra 400 a harbour\nat noon"
+    async def test_opens_in_tool_view_as_raw_only_when_it_would_change_there(self, prose_model):
+        for text in ("a [b] c", "a {b|c}", "# note\na", "a <young woman>"):
+            assert (await _direct(text)).params["prompt_metadata"]["prompt_way"] == "raw", text
+        for text in ("a cat", "f(x) < 3 at #1", '{"scene": "a door"}'):
+            assert "prompt_way" not in (await _direct(text)).params["prompt_metadata"], text
 
-    async def test_unknown_name_stops_the_call(self, prose_model):
+    async def test_a_persons_typed_prompt_keeps_its_meaning(self, prose_model):
+        out = await _direct("[Shot on Portra 400] a woman in {{outfit}}, {{House Style}}\n# calm", typed=True)
+        assert out.params["prompt"] == "Shot on Portra 400 a woman in a red raincoat, soft window light"
+        assert "literal" not in out.params["prompt_metadata"]
+
+    async def test_unknown_name_stops_a_varied_call(self, prose_model):
         with pytest.raises(PromptHandlingError) as e:
-            await _direct("a woman in {{hairstyle}}")
+            await _direct("a woman in {{hairstyle}}", vary=True)
         assert str(e.value) == ("{{hairstyle}} isn't one of your saved lists. Write its options as {a|b|c}, "
-                                "or write it as <hairstyle> and pass vary=True for options to be found. Nothing was generated.")
-
-    async def test_unknown_name_in_a_note_is_fine(self, prose_model):
-        out = await _direct("a harbour\n# maybe {{weather}} later")
-        assert out.params["prompt"] == "a harbour"
+                                "or write it as <hairstyle> with vary=True for options to be found. Nothing was generated.")
 
     async def test_json_prompt_untouched(self, prose_model):
         text = '{"scene": "a {red|blue} door", "layout": [1, 2]}'
@@ -110,11 +122,46 @@ class TestDirectByDefault:
         monkeypatch.setattr(gen, "enhance_tool_prompt", rewrite)
         out = await _direct("a cat", enhance="auto")
         assert out.params["prompt"] == "REWRITTEN" and "rewritten for Qwen-Image-2.1" in out.note
-        assert out.params["prompt_metadata"] == {"original_prompt": "a cat", "auto_improve_enabled": True}
-        # False sends your wording (with the syntax applied), no rewrite.
+        assert out.params["prompt_metadata"] == {"original_prompt": "a cat", "auto_improve_enabled": True, "literal": True}
+        # False sends it as written, no rewrite.
         seen.clear()
         out = await _direct("a {cat|cat}", enhance=False)
-        assert out.params["prompt"] == "a cat" and not seen
+        assert out.params["prompt"] == "a {cat|cat}" and not seen
+
+    @pytest.mark.parametrize("typed", [False, True])
+    async def test_a_rewrite_reads_an_agents_prompt_as_plain_text(self, lists, monkeypatch, typed):
+        """The real pipeline with the rewriter stubbed: it sees the agent's prompt whole and
+        its reply goes out whole. A person's typed prompt is filled and cleaned as before."""
+        import routes.prompt_enhancement as pe
+        monkeypatch.setattr(gen, "_prompt_pipeline_context", lambda *a, **k: ("krea-2", None, "text-to-image", SCHEMA))
+        asked = []
+
+        async def improve(request, session):
+            asked.append((request.prompt, request.literal))
+            return pe.ImprovePromptResponse(improved_prompt=request.prompt + " [soft light]")
+
+        class _Session:
+            async def __aenter__(self):
+                return None
+
+            async def __aexit__(self, *exc):
+                return False
+
+        async def no_context(*a, **k):
+            return []
+
+        monkeypatch.setattr(pe, "improve_prompt", improve)
+        monkeypatch.setattr("lora_notes.lora_context_for", no_context)
+        monkeypatch.setattr(gen, "get_database_registry", lambda: type("R", (), {
+            "get_database": lambda self, p: type("D", (), {"async_session_maker": _Session})()})())
+        text = "# Poster\n[NOIR] a woman in {{outfit}}"
+        out = await _direct(text, enhance=True, typed=typed)
+        if typed:
+            assert asked == [("# Poster\n__VERBATIM_A__ a woman in a red raincoat", False)]
+            assert out.params["prompt"] == "NOIR a woman in a red raincoat soft light"
+        else:
+            assert asked == [(text, True)]
+            assert out.params["prompt"] == text + " [soft light]"
 
 
 class TestSameAcrossReleaseBranches:
@@ -143,7 +190,7 @@ class TestSameAcrossReleaseBranches:
         out = await _direct("a [red] {cat|cat}", enhance=enhance)
         assert "prompt_program" not in out.params
         assert all("program" not in (o or {}) for o in seen)
-        expected = "REWRITTEN" if enhance in ("auto", True) else "a red cat"
+        expected = "REWRITTEN" if enhance in ("auto", True) else "a [red] {cat|cat}"
         assert out.params["prompt"] == expected
 
 
@@ -282,18 +329,23 @@ class TestVary:
         record = out.params["prompt_program"]
         assert record["improve"]["improved"] == "fallback" and out.params["prompt"] == record["sent"]
 
-    async def test_models_that_cant_vary_write_each_prompt(self, lists, monkeypatch):
+    @pytest.mark.parametrize("mode", ["audio", "minimax-h3", "edit"])
+    async def test_tools_that_cant_vary_say_so_and_generate_nothing(self, prose_model, monkeypatch, mode):
         monkeypatch.setattr(gen, "prompt_enhance_context", lambda *a, **k: {
-            "model": "h3", "mode": "minimax-h3", "program_supported": False, "schema_props": {}, "enhance": {}})
-        monkeypatch.setattr(gen, "native_prompt_format", lambda *a, **k: "MiniMax H3")
+            "model": "m", "mode": mode, "program_supported": False, "schema_props": {}, "enhance": {}})
+        with pytest.raises(PromptHandlingError) as e:
+            await _vary()
+        assert str(e.value) == ph.CANT_VARY and not prose_model
 
-        async def rewrite(params, **kw):
-            return {**params, "prompt": "WRITTEN"}
+    def test_which_tools_offer_vary(self, monkeypatch):
+        def offered(model, task, vendor=None):
+            monkeypatch.setattr(gen, "_prompt_pipeline_context", lambda *a, **k: (model, vendor, task, {}))
+            return gen.can_vary_prompt("t", task)
 
-        monkeypatch.setattr(gen, "enhance_tool_prompt", rewrite)
-        out = await _vary()
-        assert out.params["prompt"] == "WRITTEN" and out.note == ph.NO_CHOICES_NOTE
-        assert out.choices is None and "prompt_program" not in out.params
+        assert offered("krea-2", "text-to-image") and offered("wan", "image-to-video")
+        assert not offered("eleven_v4", "text-to-speech") and not offered("music_v2_5", "text-to-music")
+        assert not offered("qwen-image-2.1", "image-to-image") and not offered("MiniMax H3", "text-to-video")
+        assert not offered("ideogram:4@0", "text-to-image", "ideogram")
 
 
 class TestRequestArguments:

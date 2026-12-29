@@ -73,7 +73,8 @@ def _media_summary(item: MediaItem, asset_id: int | None = None) -> Dict[str, An
         "asset_id": asset_id,
         "media_id": item.id,
         "filename": os.path.basename(item.file_path) if item.file_path else None,
-        "prompt": _best_prompt(item),
+        "prompt": _best_prompt(item, gen),
+        **_written_prompt(item, gen),
         "width": item.width,
         "height": item.height,
         "tool_id": item.tool_id or gen.get("tool_id"),
@@ -752,12 +753,28 @@ def _parse_generation_metadata(item: MediaItem) -> Optional[Dict[str, Any]]:
 
 
 def _best_prompt(item: MediaItem, generation_metadata: Optional[Dict[str, Any]] = None) -> Optional[str]:
-    """Prefer the user-authored generation prompt over extracted prompt."""
+    """The prompt the model received, so it can be read and reused as it stands. What a
+    person typed can hold prompt box syntax ({a|b}, saved names) that means nothing in an
+    agent's prompt; _written_prompt gives that beside it."""
     gen = generation_metadata if generation_metadata is not None else _parse_generation_metadata(item)
-    prompt_metadata = gen.get("prompt_metadata") if isinstance(gen, dict) else None
-    original_prompt = prompt_metadata.get("original_prompt") if isinstance(prompt_metadata, dict) else None
     rendered_prompt = gen.get("prompt") if isinstance(gen, dict) else None
-    return original_prompt or rendered_prompt or item.extracted_prompt
+    return rendered_prompt or _original_prompt(gen) or item.extracted_prompt
+
+
+def _original_prompt(gen: Optional[Dict[str, Any]]) -> Optional[str]:
+    meta = gen.get("prompt_metadata") if isinstance(gen, dict) else None
+    original = meta.get("original_prompt") if isinstance(meta, dict) else None
+    return original if isinstance(original, str) and original.strip() else None
+
+
+def _written_prompt(item: MediaItem, generation_metadata: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    """{"written_prompt": ...} when the prompt was written differently from how it was
+    sent (filled in or rewritten), under the name media_info uses; else {}."""
+    gen = generation_metadata if generation_metadata is not None else _parse_generation_metadata(item)
+    written = _original_prompt(gen)
+    if not written or written.strip() == (_best_prompt(item, gen) or "").strip():
+        return {}
+    return {"written_prompt": written}
 
 
 def _build_generation_history(
@@ -887,13 +904,9 @@ def build_generation_params(
 
     # Reproduction must use the prompt actually sent to the generator — wildcards
     # already resolved and auto-improve already applied — not the pre-processing
-    # user input. _best_prompt prefers prompt_metadata.original_prompt (the raw
-    # input) so the agent can read human intent, but for a faithful re-run / grid
-    # we need the rendered prompt. Fall back to original/extracted only when no
-    # rendered prompt was recorded (older or externally imported items).
-    prompt_metadata = gen.get("prompt_metadata") if isinstance(gen, dict) else None
-    original_prompt = prompt_metadata.get("original_prompt") if isinstance(prompt_metadata, dict) else None
-    prompt = gen.get("prompt") or original_prompt or item.extracted_prompt
+    # user input. Original/extracted only when no rendered prompt was recorded
+    # (older or externally imported items).
+    prompt = _best_prompt(item, gen)
     if prompt:
         params["prompt"] = prompt
 
@@ -1396,6 +1409,7 @@ async def get_media_for_workspace(
         "filename": filename,
         "path": dest_path,
         "prompt": _best_prompt(item, generation_metadata),
+        **_written_prompt(item, generation_metadata),
         "negative_prompt": top_history_step.get("negative_prompt"),
         "history": history,
         "width": item.width,

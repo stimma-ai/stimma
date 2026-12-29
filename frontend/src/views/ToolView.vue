@@ -388,6 +388,7 @@
             :suggest-suspended="promptProgram.sessionSuspended.value"
             :suggest-session="promptProgram.sessionGeneration.value"
             prompt-control
+            :model-brackets="outputsAudio"
             :slot-marks="promptProgram.marks.value"
           >
             <template #mode="{ openHelp }"><FluentControl

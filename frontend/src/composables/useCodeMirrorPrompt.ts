@@ -54,7 +54,7 @@ const diffMark = Decoration.mark({ class: 'cm-diff-added' })
 // --- How the prompt will be read: drives what the highlighter marks ---
 // (see PromptSyntaxMode in utils/promptSyntax.ts, which also holds the tokenizer)
 export type { PromptSyntaxMode }
-interface SyntaxConfig { mode: PromptSyntaxMode; known: Set<string> }
+interface SyntaxConfig { mode: PromptSyntaxMode; known: Set<string>; modelBrackets?: boolean }
 const setSyntaxEffect = StateEffect.define<SyntaxConfig>()
 const syntaxField = StateField.define<SyntaxConfig>({
   create: () => ({ mode: 'enhance', known: new Set() }),
@@ -488,9 +488,10 @@ export function useCodeMirrorPrompt(options: UseCodeMirrorPromptOptions) {
   }
 
   let pendingSyntax: SyntaxConfig | null = null
-  /** How the prompt will be read (see PromptSyntaxMode), with the global wildcard and segment names. */
-  function setSyntax(mode: PromptSyntaxMode, knownNames: Iterable<string>) {
-    const next = { mode, known: new Set([...knownNames].map(n => n.trim().toLowerCase())) }
+  /** How the prompt will be read (see PromptSyntaxMode), with the global wildcard and segment
+      names, and whether [brackets] belong to the tool's model. */
+  function setSyntax(mode: PromptSyntaxMode, knownNames: Iterable<string>, modelBrackets = false) {
+    const next = { mode, known: new Set([...knownNames].map(n => n.trim().toLowerCase())), modelBrackets }
     if (!view) { pendingSyntax = next; return }
     view.dispatch({ effects: setSyntaxEffect.of(next) })
   }

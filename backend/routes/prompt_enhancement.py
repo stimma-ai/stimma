@@ -794,7 +794,7 @@ _DIALOGUE_QUOTE_RE = re.compile(r'["“][^"“”]+["”]')
 def _protected_text_guidance(
     prompt: str, *, keyword_mode: bool = False, cinematography: bool = False,
     audio_conditioned: bool = False, marked: bool = False,
-    translate: bool = False,
+    translate: bool = False, literal: bool = False,
 ) -> str:
     """Build the 'PRESERVING PROTECTED TEXT' block for the spans actually present.
 
@@ -811,7 +811,8 @@ def _protected_text_guidance(
     that the model voices the line: with a supplied track it doesn't, and the words
     are there to align the visible performance. ``marked``: the prompt carries
     ⟦marked⟧ values, the user's choices, to be copied exactly (or translated
-    naturally when ``translate`` is True).
+    naturally when ``translate`` is True). ``literal``: an agent's prompt, whose braces
+    and # lines are ordinary text; its [tags] may be the model's own, so they stay.
     """
     bullets: List[str] = []
     if marked:
@@ -865,9 +866,9 @@ def _protected_text_guidance(
         )
     if re.search(r"\[[^\[\]]+\]", prompt):
         bullets.append("- [Bracketed text]: keep the brackets and their contents exactly as written.")
-    if re.search(r"\{[^{}]+\}", prompt):
+    if not literal and re.search(r"\{[^{}]+\}", prompt):
         bullets.append("- {a|b|c} and {{name}} wildcards: keep the braces and structure intact.")
-    if any(line.lstrip().startswith("#") for line in prompt.splitlines()):
+    if not literal and any(line.lstrip().startswith("#") for line in prompt.splitlines()):
         bullets.append(
             "- Lines starting with '#' are notes to you — follow them, but never include them in your output."
         )
@@ -1091,6 +1092,8 @@ class ImprovePromptRequest(BaseModel):
     level: Optional[Literal["off", "fill", "expand"]] = None
     # Whether the prompt carries ⟦marked⟧ values to be copied exactly.
     marked: bool = False
+    # An agent's prompt: nothing in it is prompt box syntax (prompt_pipeline's `literal`).
+    literal: bool = False
     # Tab's Fluent session scope key: when set, runs as a throwaway fork off the
     # tab's `fluent` scoped chat instead of a cold standalone completion.
     scope_key: Optional[str] = Field(default=None, max_length=256)
@@ -1314,6 +1317,7 @@ async def style_guide(request: "ImprovePromptRequest", session,
             request.prompt,
             keyword_mode=(mode == "keyword"),
             marked=request.marked and not (request.target_language and request.drawn_values),
+            literal=request.literal,
             # H3's dialogue guidance says where its lines go (<d> blocks).
             cinematography=(mode in {"cinematography", "ltx-2.5"}),
             audio_conditioned=request.audio_conditioned,

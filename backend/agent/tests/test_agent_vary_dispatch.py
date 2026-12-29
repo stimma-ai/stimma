@@ -128,14 +128,14 @@ async def test_media_info_lists_choices(session, tmp_path):
     assert info["written_prompt"] == "a {nun|nurse} in {{setting}}"
 
 
-async def _start_frame_clip(session, tmp_path, frame_id):
+async def _start_frame_clip(session, tmp_path, frame_id, **prompt_metadata):
     path = tmp_path / "clip.png"
     file_hash = generate_test_image(path, width=8, height=8)
     meta = {
         "version": 3, "tool_id": "mock:gen", "task_type": "image-to-video",
         "prompt": "A red-haired woman in a green coat turns and waves at the camera.",
         "parameters": {"seed": 5, "steps": 9},
-        "prompt_metadata": {"original_prompt": "she turns and waves", "auto_improve_enabled": True},
+        "prompt_metadata": {"original_prompt": "she turns and waves", "auto_improve_enabled": True, **prompt_metadata},
         "source_inputs": [{"media_id": frame_id, "role": "start_image"},
                           {"media_id": 777, "role": "end_image"}],
     }
@@ -151,7 +151,7 @@ async def test_params_from_onto_a_new_start_frame_rewrites_the_written_prompt(ha
     # from the words as written and rewrite them against the new frame.
     await run(f"from stimma.tools.text_to_image import gen\nawait gen(params_from={clip}, input_images=[502])\n")
     assert calls[0]["parameters"]["prompt"] == "she turns and waves"
-    assert calls[0]["request"].enhance is True
+    assert calls[0]["request"].enhance is True and calls[0]["request"].typed is True
     # The same start frame reproduces exactly.
     await run(f"from stimma.tools.text_to_image import gen\nawait gen(params_from={clip}, input_images=[501])\n")
     assert calls[1]["parameters"]["prompt"].startswith("A red-haired woman")
@@ -164,3 +164,7 @@ async def test_params_from_onto_a_new_start_frame_rewrites_the_written_prompt(ha
     await run(f"from stimma.tools.text_to_image import gen\n"
               f"await gen(params_from={clip}, input_images=[502], enhance_prompt=False)\n")
     assert calls[4]["parameters"]["prompt"] == "she turns and waves" and calls[4]["request"].enhance is False
+    # An agent's own prompt stays plain text; only a person's is read as they typed it.
+    own = await _start_frame_clip(session, tmp_path, frame_id=501, literal=True)
+    await run(f"from stimma.tools.text_to_image import gen\nawait gen(params_from={own}, input_images=[502])\n")
+    assert calls[5]["parameters"]["prompt"] == "she turns and waves" and calls[5]["request"].typed is False

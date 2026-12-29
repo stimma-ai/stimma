@@ -48,7 +48,9 @@ async def test_library_get_prioritizes_prompt_and_includes_history(session):
     raw = await library(action="get", media_id=media.id, session=session, workspace_dir=None)
     data = json.loads(raw)
 
-    assert data["prompt"] == "original user intent prompt"
+    # What the model received, ready to reuse; what the person typed beside it.
+    assert data["prompt"] == "rendered prompt text"
+    assert data["written_prompt"] == "original user intent prompt"
     assert "caption" not in data
     assert data["history"][0]["prompt"] == "rendered prompt text"
     assert data["history"][1]["prompt"] == "ancestor prompt"

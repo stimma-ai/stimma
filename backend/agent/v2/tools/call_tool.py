@@ -831,9 +831,9 @@ async def execute_call_tool(
         if val is not None:
             job_params[meta_key] = val
 
-    # How the prompt goes out (prompt_handling.py): the person's Direct handling by
-    # default, a rewrite per enhance_prompt, or fresh choices with vary. Internal callers
-    # that pass no flag (flows) get Direct with no rewrite. A caller that already ran
+    # How the prompt goes out (prompt_handling.py): as written by default, a rewrite per
+    # enhance_prompt, or fresh choices with vary. Internal callers that pass no flag
+    # (flows) get it as written. A caller that already ran
     # the prompt through its own pipeline (a chain step, Raw included) sends it as given.
     from ..prompt_handling import PreparedPrompt, prepare_prompt
     prompt_request = kwargs.get("prompt_request") or prompt_request_for
@@ -1070,9 +1070,8 @@ async def execute_call_tool(
             description=(
                 "Rewrite the prompt for the selected model before generating. "
                 "Omit for the default: on for models with their own prompt format (get_schema "
-                "reports it as prompt_format), off otherwise. Pass false to keep your wording, "
-                "with the prompt syntax applied ({a|b} picks one, [brackets] unwrap, # lines drop), "
-                "true to enhance for any model. A model's required "
+                "reports it as prompt_format), off otherwise. Pass false to send your prompt "
+                "exactly as written, true to enhance for any model. A model's required "
                 "input format still applies when enhancement is off; see prompt_format_requirements."
             ),
             required=False,

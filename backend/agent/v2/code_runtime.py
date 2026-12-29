@@ -874,7 +874,7 @@ class ToolResult:
     input_media_ids: list[int] = field(default_factory=list)
     prompt: str | None = None
     # The prompt the model actually received, when it differs from what was written
-    # (a rewrite, or {a|b} picks and saved lists filled in).
+    # (a rewrite, or with vary its choices filled in).
     sent_prompt: str | None = None
     # With vary: what this image drew ({choice: value}) and the seed that repeats it.
     choices: dict[str, Any] | None = None
@@ -2595,6 +2595,7 @@ class StimmaSDK:
                         params_session, params_from, kwargs.get("input_images"))
                     if source:
                         kwargs["prompt"] = source["prompt"]
+                        prompt_request.typed = source["typed"]
                         if explicit_enhance is None:
                             prompt_request.enhance = source["enhance"]
 
