@@ -69,6 +69,8 @@ async function flushPendingMediaState() {
           width: media.width,
           height: media.height,
           file_size: media.file_size,
+          // Lets an audio clip show its length before any of it loads.
+          duration: media.duration,
         }
       }
       if (Object.keys(updates).length > 0) {

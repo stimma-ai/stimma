@@ -1,5 +1,15 @@
 <template>
-  <div class="flex flex-wrap items-start gap-2">
+  <!-- What the options are decides whether a click may answer, so nothing is
+       clickable until that is known. -->
+  <div v-if="!settled" class="h-[168px]" aria-busy="true"></div>
+  <AskOptionClips
+    v-else-if="hasClips"
+    :options="options"
+    :selected-label="selectedLabel"
+    @select="label => $emit('select', label)"
+    @view-image="id => $emit('view-image', id)"
+  />
+  <div v-else class="flex flex-wrap items-start gap-2">
     <button
       v-for="(opt, index) in options"
       :key="index"
@@ -48,9 +58,12 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { MediaImage } from '../media'
+import AskOptionClips from './AskOptionClips.vue'
+import { usePlayableMedia } from '../../composables/usePlayableMedia'
 
-defineProps<{
+const props = defineProps<{
   options: { label: string; description?: string; media_id?: number }[]
   selectedLabel?: string | null
 }>()
@@ -59,4 +72,7 @@ defineEmits<{
   (e: 'select', label: string): void
   (e: 'view-image', mediaId: number): void
 }>()
+
+const { settled, isAudioMedia, isVideoMedia } = usePlayableMedia(() => props.options.map(opt => opt.media_id))
+const hasClips = computed(() => props.options.some(opt => isAudioMedia(opt.media_id) || isVideoMedia(opt.media_id)))
 </script>

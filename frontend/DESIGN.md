@@ -1295,6 +1295,17 @@ the media menu stay in one place.
 - **Selection** belongs to one collection at a time and docks on the composer
   like the message queue, keeping one bottom bar (§1.11).
 
+**Clips play where they stand.** Audio in chat is a list, not tiles
+(`AudioCollection`): each clip is one line of play button, waveform and time
+(`AudioClip`), and a click on the waveform plays from that point. The full view
+is one of the line's actions, never what a click on the clip does. Beside
+pictures, an audio tile carries the same player.
+
+**A question about clips separates playing from answering** (`AskOptionClips`).
+The clip only plays; a labeled Choose button is the only thing that answers.
+Audio options are lines; video options are tiles side by side (`VideoClip`),
+played with sound in the tile. Picture options stay one-click tiles.
+
 ### 3.5b Composer and flow header (adopted 2026-11-05)
 
 - **One transcript column.** Messages, media and the composer share one centred

@@ -14,7 +14,13 @@
           class="text-sm"
         >
           <div v-if="entry.label" class="text-content-muted text-xs mb-0.5">{{ entry.label }}</div>
-          <div class="flex items-center gap-2" :class="entry.mediaId ? 'mt-2' : ''">
+          <!-- The chosen clip stays playable. -->
+          <template v-if="isAudioMedia(entry.mediaId) || isVideoMedia(entry.mediaId)">
+            <div class="text-content">{{ entry.value }}</div>
+            <VideoClip v-if="isVideoMedia(entry.mediaId)" class="mt-2" :media-id="entry.mediaId!" :name="entry.value" @open="emit('view-image', entry.mediaId!)" />
+            <AudioClip v-else class="mt-2 w-[480px] max-w-full" :media-id="entry.mediaId!" :name="entry.value" />
+          </template>
+          <div v-else class="flex items-center gap-2" :class="entry.mediaId ? 'mt-2' : ''">
             <button
               v-if="entry.mediaId"
               type="button"
@@ -178,6 +184,9 @@
 import { useViewport } from '../../composables/useViewport'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { MediaImage } from '../media'
+import AudioClip from '../viewers/AudioClip.vue'
+import VideoClip from '../viewers/VideoClip.vue'
+import { usePlayableMedia } from '../../composables/usePlayableMedia'
 import AskOptionTiles from './AskOptionTiles.vue'
 
 const { allowsAutofocus } = useViewport()
@@ -255,6 +264,7 @@ const resolvedAnswerEntries = computed(() => {
   // Single answer: use action.prompt as the question
   return [{ label: props.action.prompt, value: answer, mediaId: mediaIdForAnswer(props.action.ask_options, answer) }]
 })
+const { isAudioMedia, isVideoMedia } = usePlayableMedia(() => resolvedAnswerEntries.value.map(entry => entry.mediaId))
 const activeQuestion = computed(() => groupedQuestions.value[activeTabIndex.value] || { question: '', options: [] })
 const currentAnswer = computed(() => groupedAnswer(activeQuestion.value.question))
 
