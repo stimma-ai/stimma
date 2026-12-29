@@ -206,13 +206,15 @@ async function videoFrom(tiles: readonly string[]): Promise<number[]> {
 const videoPicks = ref<number[]>([])
 watch(() => [...sheet.selected.value], async picked => {
   videoPicks.value = []
+  const selection = sheet.selected.value
   const ids = await videoFrom(picked)
-  if (sheet.selected.value.size === picked.length) videoPicks.value = ids
+  if (sheet.selected.value === selection) videoPicks.value = ids
 })
 /** The pictures with a thumb up, or four stars and more. */
 const liked = sheet.liked
 const likedVideo = ref<number[]>([])
-watch([() => liked.value.join(), () => sheet.content.value], async ([key, content]) => {
+watch([() => liked.value.join(), () => sheet.content.value], async ([key, content], previous) => {
+  if (previous && content !== previous[1]) likedVideo.value = []
   const ids = await videoFrom(liked.value)
   if (key === liked.value.join() && content === sheet.content.value) likedVideo.value = ids
 }, { immediate: true })
