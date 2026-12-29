@@ -1547,7 +1547,9 @@ test('the picture never has a new look on old words', { timeout: 60000, skip: !h
   // Every picture of the words that is shown, as [words, size].
   await page.evaluate(() => {
     window.shown = []
+    window.empty = 0
     const look = () => {
+      window.empty += [...document.querySelectorAll('[data-testid="production-viewer"] img:not([src])')].filter(i => Number(getComputedStyle(i.parentElement).opacity) > 0).length
       const img = [...document.querySelectorAll('[data-testid="production-viewer"] img')].filter(i => i.src.includes('/productions/frame/') && Number(getComputedStyle(i.parentElement).opacity) > 0).map(i => i.src.match(/frame\/([0-9a-f]{32})/)[1])
       for (const key of img) if (!window.shown.includes(key)) window.shown.push(key)
       requestAnimationFrame(look)
@@ -1556,6 +1558,8 @@ test('the picture never has a new look on old words', { timeout: 60000, skip: !h
   })
   const pairs = async () => (await page.evaluate(() => window.shown)).map(k => FRAMES.get(k)).map(([words, px]) => [words, Math.round(px)]).filter(([w]) => w !== 'Every stall')
   await expect.poll(pairs).toEqual([['Night market', 22]])
+  // New pictures take their time, as they do when they are drawn first.
+  await page.route('**/api/productions/frame/*.png*', async route => { await new Promise(resolve => setTimeout(resolve, 150)); return route.fallback() })
   // Words, then at once another size; the other way about, with the answer to the size still on its way.
   await typeWords(page, 'Daybreak')
   const size = page.getByTestId('production-panel').getByRole('slider', { name: 'Size' })
@@ -1574,6 +1578,8 @@ test('the picture never has a new look on old words', { timeout: 60000, skip: !h
   await expect.poll(async () => (await pairs()).at(-1)[0], { timeout: 6000 }).toBe('Nightfall')
   all = await pairs()
   assert.ok(!all.some(([w, px]) => w === 'Daybreak' && px !== grown), JSON.stringify(all))
+  // Nor an empty box where words are on their way.
+  assert.equal(await page.evaluate(() => window.empty), 0)
   // What is typed while an answer is on its way stays in the field.
   await typeWords(page, 'One two')
   await page.waitForTimeout(450)
@@ -1729,7 +1735,7 @@ test('what did not get through is sent again by itself', { timeout: 60000, skip:
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
   await expect(problem).toHaveCount(0)
   await expect.poll(() => calls.draftPuts.at(-1)?.overrides?.title?.text).toBe('No signal')
-  assert.equal(calls.timeline.at(-1).overrides.title.text, 'No signal')
+  await expect.poll(() => calls.timeline.at(-1).overrides.title?.text).toBe('No signal')
   // And without one: now and then it is tried.
   calls.offline = true
   await typeWords(page, 'Recovered')
@@ -1738,7 +1744,7 @@ test('what did not get through is sent again by itself', { timeout: 60000, skip:
   calls.offline = false
   await expect.poll(() => calls.draftPuts.at(-1)?.overrides?.title?.text, { timeout: 9000 }).toBe('Recovered')
   await expect(problem).toHaveCount(0)
-  assert.equal(calls.timeline.at(-1).overrides.title.text, 'Recovered')
+  await expect.poll(() => calls.timeline.at(-1).overrides.title?.text).toBe('Recovered')
 })
 
 test('a file goes out under the name just typed', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
@@ -1762,14 +1768,15 @@ test('another version picked while one is being saved is not taken for it', { ti
   await page.getByTestId('production-save').click()
   await expect.poll(() => calls.revisions.length).toBe(1)
   await page.evaluate(() => window.stage.pick(150))
-  // An editor of its own, with that version's shots and none of the other's changes.
-  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  // That version, only watched for now, and nothing of what is being saved in it.
+  await expect(page.getByTestId('production-edit')).toHaveText('Saving…')
+  await expect(page.getByTestId('production-edit')).toBeDisabled()
+  rendered()
   await expect(page.locator('[data-item="title"]')).toContainText('Title')
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
   await page.locator('[data-item="title"]').click()
   await expect(page.getByTestId('production-words').first()).toHaveValue('Night market')
   await typeWords(page, 'Over the second')
-  rendered()
-  await page.waitForTimeout(600)
   await page.getByTestId('production-save').click()
   await expect.poll(() => calls.saves).toEqual([100, 150])
   assert.deepEqual(calls.revisions.map(r => r.edits.overrides), [{ title: { text: 'Over the first' } }, { title: { text: 'Over the second' } }])

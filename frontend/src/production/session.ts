@@ -25,7 +25,13 @@ export interface EditorSession {
   draftMedia: number | null
   /** The stored draft could not be read yet: until it is, nothing is written over it. */
   unread: boolean
-  /** A version is being saved: what is stored as the draft goes into it. */
+  /** The draft here has changes the stored one has not. */
+  unsent: boolean
+  /** The last writing of it on its way, and whether it got there: whoever reads it waits for that. */
+  storing: Promise<boolean> | null
+  /** Which writing of it is the stored one, as far as is known here. */
+  token: string | null
+  /** A version is being saved: the others are only watched until it is. */
   saving: boolean
   /** The offer to take a flat video apart was turned down. */
   flatSeen: boolean
@@ -54,7 +60,7 @@ export function sessionKey(assetId: number | null | undefined, mediaId: number):
 export function sessionFor(key: string): EditorSession {
   let s = sessions.get(key)
   if (!s) {
-    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, unread: false, saving: false, flatSeen: false, copied: [], copying: null, keyframes: false, quietBefore: new Map() }) as EditorSession
+    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, unread: false, unsent: false, storing: null, token: null, saving: false, flatSeen: false, copied: [], copying: null, keyframes: false, quietBefore: new Map() }) as EditorSession
     sessions.set(key, s)
   }
   return s

@@ -289,7 +289,7 @@
           </template>
         </div>
 
-        <DopeSheet v-if="session.keyframes" ref="sheetRef" :x="x" :pps="pps" :time-at="timeAt" :beats="beatStops" :snap-px="SNAP_PX" :max-height="sheetMax" @scrolled="onSheetScrolled" />
+        <DopeSheet v-if="session.keyframes" ref="sheetRef" :inert="state.making || undefined" :x="x" :pps="pps" :time-at="timeAt" :beats="beatStops" :snap-px="SNAP_PX" :max-height="sheetMax" @scrolled="onSheetScrolled" />
 
         <!-- The playhead: a flag in the ruler and a line down every track. -->
         <div class="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 bg-content shadow-[0_0_0_1px_rgb(var(--color-matte-rgb)/0.7)]" :style="{ left: x(state.t) + 'px', zIndex: 300 }" data-testid="production-playhead">
