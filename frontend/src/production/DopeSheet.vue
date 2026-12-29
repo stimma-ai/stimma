@@ -1,5 +1,12 @@
 <template>
-  <div ref="rootRef" class="relative flex flex-none flex-col gap-px" data-testid="production-dope-sheet">
+  <div
+    ref="rootRef"
+    class="relative flex flex-none flex-col gap-px overflow-y-auto overflow-x-hidden overscroll-contain [scrollbar-width:none]"
+    :style="{ maxHeight: maxHeight + 'px' }"
+    data-testid="production-dope-sheet"
+    @scroll="emit('scrolled', ($event.target as HTMLElement).scrollTop)"
+    @wheel="onWheel"
+  >
     <div
       v-if="!rows.length"
       class="relative flex-none overflow-hidden rounded-md bg-overlay-subtle"
@@ -40,6 +47,7 @@
         :aria-pressed="m.picked === 'all'"
         :data-key="m.key"
         :data-at="m.at.toFixed(4)"
+        :data-past="m.past || undefined"
         @pointerdown.stop="onKeyDown($event, m)"
         @dblclick.stop
         @contextmenu.prevent.stop="openMenu($event, m)"
@@ -49,6 +57,7 @@
           :class="[
             row.kind === 'item' ? 'h-2.5 w-2.5' : 'h-2 w-2',
             m.picked === 'all' ? 'border-selection bg-selection' : m.picked === 'some' ? 'border-selection bg-surface' : 'border-content/70 bg-content/80 group-hover:bg-content',
+            m.past ? 'border-dashed opacity-50' : '',
           ]"
         />
       </button>
@@ -86,8 +95,8 @@ import type { TimelineItem } from './types'
 import { formatClock, itemLabel } from './timeline'
 import { useEditor } from './useProductionEditor'
 import {
-  ADDABLE, EASES, PROP_LABELS, addedKey, easedKeys, keyedProps, keysOf, moments, moveRange, movedKeys, refName, snapDt,
-  type Animated, type KeyLists, type SheetKey,
+  ADDABLE, EASES, PROP_LABELS, addedKey, easedKeys, joined, keyedProps, keysOf, moments, moveRange, movedKeys, parseRef, refName, snapDt,
+  type Animated, type KeyChange, type SheetKey,
 } from './dopeSheet'
 
 const props = defineProps<{
@@ -99,28 +108,38 @@ const props = defineProps<{
   /** The beats a key can catch on. */
   beats: readonly number[]
   snapPx: number
+  /** The most room the rows take; past it they scroll. */
+  maxHeight: number
 }>()
+const emit = defineEmits<{ scrolled: [top: number] }>()
 const ROW = 22
-const MOST = 4
 const editor = useEditor()
 const state = editor.state
 const fps = computed(() => state.timeline?.fps || 24)
 
-/** The items shown: the selected words and graphics, a few at most. */
-const items = computed(() => editor.selectedItems.value.filter(i => i.kind === 'text' || i.kind === 'graphic').slice(0, MOST) as Array<TimelineItem & Animated>)
+/** The items shown: the selected words and graphics, a few at most, with the keys the draft gives them. */
+const items = computed(() => editor.sheetItems.value)
 
 interface Row { key: string; kind: 'item' | 'prop'; item: TimelineItem & Animated; prop?: string; label: string }
 const rows = computed<Row[]>(() => items.value.flatMap(it => [
   { key: `${it.id}`, kind: 'item' as const, item: it, label: itemLabel(it) },
   ...keyedProps(it).map(p => ({ key: `${it.id}:${p}`, kind: 'prop' as const, item: it, prop: p, label: PROP_LABELS[p] || p })),
 ]))
-defineExpose({ rows, addMenu, addAtPlayhead, ROW })
+defineExpose({ rows, addMenu, addAtPlayhead, ROW, scrollBy: (dy: number) => { if (rootRef.value) rootRef.value.scrollTop += dy } })
+
+/** Up and down over rows that run past their room scrolls them, not the strip sideways. */
+function onWheel(e: WheelEvent) {
+  const el = rootRef.value
+  if (!el || e.ctrlKey || e.metaKey || el.scrollHeight <= el.clientHeight + 1 || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+  e.stopPropagation()
+}
 
 const picked = computed(() => new Set(editor.pickedKeys.value.map(refName)))
+const pickNames = (names: Iterable<string>) => editor.pickKeys([...names].map(n => ({ ref: parseRef(n) })))
 
 // ---- marks ------------------------------------------------------------------------
 
-interface Mark { key: string; at: number; left: number; names: string[]; picked: 'all' | 'some' | 'none'; title: string; item: TimelineItem & Animated }
+interface Mark { key: string; at: number; left: number; names: string[]; picked: 'all' | 'some' | 'none'; title: string; item: TimelineItem & Animated; past: boolean }
 
 /** How far the picked keys are being dragged. */
 const dragDt = ref(0)
@@ -137,13 +156,15 @@ function marksOf(row: Row): Mark[] {
   if (row.kind === 'prop') {
     return keysOf(it, row.prop).map(k => {
       const at = shownAt(k)
-      return { key: k.name, at, left: props.x(at), names: [k.name], picked: pickedOf([k.name]), title: `${row.label} at ${formatClock(at, true)}: ${shown(k.prop, k.value)}`, item: it }
+      const title = `${row.label} at ${formatClock(at, true)}: ${shown(k.prop, k.value)}${k.past ? ' (after the end)' : ''}`
+      return { key: k.name, at, left: props.x(at), names: [k.name], picked: pickedOf([k.name]), title, item: it, past: k.past }
     })
   }
   return moments(it).map(m => {
     const names = m.keys.map(k => k.name)
     const at = m.keys.every(k => picked.value.has(k.name)) ? shownAt(m.keys[0]) : m.at
-    return { key: `${it.id}@${m.at}`, at, left: props.x(at), names, picked: pickedOf(names), title: `${m.keys.map(k => PROP_LABELS[k.prop] || k.prop).join(', ')} at ${formatClock(at, true)}`, item: it }
+    const past = m.keys.some(k => k.past)
+    return { key: `${it.id}@${m.at}`, at, left: props.x(at), names, picked: pickedOf(names), title: `${m.keys.map(k => PROP_LABELS[k.prop] || k.prop).join(', ')} at ${formatClock(at, true)}${past ? ' (after the end)' : ''}`, item: it, past }
   })
 }
 
@@ -168,9 +189,12 @@ function spanStyle(it: TimelineItem) {
 // ---- picking and dragging -----------------------------------------------------------
 
 const rootRef = ref<HTMLElement | null>(null)
+const HOLD_MS = 500
 
+/** The key's item becomes the one the panel shows; picked with others, it stays among them. */
 function show(it: TimelineItem) {
   if (!editor.selectedItems.value.some(i => i.id === it.id)) editor.select(it.id)
+  else if (state.selected !== it.id) state.selected = it.id
 }
 
 /** Inside the item, so the panel and the picture stay on it. */
@@ -204,7 +228,7 @@ function onKeyDown(e: PointerEvent, m: Mark) {
     now.clear()
     m.names.forEach(n => now.add(n))
   }
-  state.keys = [...now]
+  pickNames(now)
   if (more && had) return
 
   const refs = editor.pickedKeys.value
@@ -214,9 +238,18 @@ function onKeyDown(e: PointerEvent, m: Mark) {
   const target = e.currentTarget as HTMLElement
   const x0 = e.clientX + el.scrollLeft
   capture(target, e.pointerId)
+  // A finger held still on a key opens its menu.
+  let held = false
+  const hold = e.pointerType === 'touch' ? setTimeout(() => {
+    held = true
+    done(true)
+    openMenuAt(e.clientX, e.clientY, m)
+  }, HOLD_MS) : null
   const move = (ev: PointerEvent) => {
     const dx = ev.clientX + el.scrollLeft - x0
-    if (!dragging.value && Math.abs(dx) < 3) return
+    if (!dragging.value && Math.abs(dx) < (ev.pointerType === 'touch' ? 6 : 3)) return
+    if (hold) clearTimeout(hold)
+    if (held) return
     if (!dragging.value) { dragging.value = true; editor.player.value?.pause() }
     // Near either end of the strip, it scrolls along.
     const r = el.getBoundingClientRect()
@@ -227,6 +260,7 @@ function onKeyDown(e: PointerEvent, m: Mark) {
     dragDt.value = Math.min(hi, Math.max(lo, dt))
   }
   const done = (cancelled = false) => {
+    if (hold) clearTimeout(hold)
     target.removeEventListener('pointermove', move)
     target.removeEventListener('pointerup', up)
     target.removeEventListener('pointercancel', cancel)
@@ -234,14 +268,14 @@ function onKeyDown(e: PointerEvent, m: Mark) {
     const was = dragging.value
     dragging.value = false
     dragDt.value = 0
-    if (cancelled) return
+    if (cancelled || held) return
     if (was) {
       if (Math.abs(dt) > 1e-6) editor.editKeys(movedKeys(all, refs, dt))
       return
     }
     // A plain click picks just this one and takes the playhead to it.
     if (!more) {
-      state.keys = [...m.names]
+      pickNames(m.names)
       seekInside(m.item, m.at)
     }
   }
@@ -266,8 +300,9 @@ const readout = computed(() => {
 const box = shallowRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null)
 
 function localPoint(e: PointerEvent) {
-  const r = rootRef.value!.getBoundingClientRect()
-  return { x: e.clientX - r.left, y: e.clientY - r.top }
+  const el = rootRef.value!
+  const r = el.getBoundingClientRect()
+  return { x: e.clientX - r.left, y: e.clientY - r.top + el.scrollTop }
 }
 
 function onEmptyDown(e: PointerEvent) {
@@ -291,7 +326,7 @@ function onRowDown(e: PointerEvent) {
     moved = true
     if (touch) return
     box.value = { x0: start.x, y0: start.y, x1: p.x, y1: p.y }
-    state.keys = [...new Set([...keep, ...inBox(t0, props.timeAt(ev.clientX), start.y, p.y)])]
+    pickNames(new Set([...keep, ...inBox(t0, props.timeAt(ev.clientX), start.y, p.y)]))
   }
   const finish = (ev: PointerEvent, cancelled: boolean) => {
     target.removeEventListener('pointermove', move)
@@ -299,7 +334,7 @@ function onRowDown(e: PointerEvent) {
     target.removeEventListener('pointercancel', cancel)
     box.value = null
     if (cancelled || moved) return
-    state.keys = []
+    editor.pickKeys([])
     editor.seek(props.timeAt(ev.clientX))
   }
   const up = (ev: PointerEvent) => finish(ev, false)
@@ -314,12 +349,13 @@ function inBox(ta: number, tb: number, ya: number, yb: number): string[] {
   const [a, b] = ta <= tb ? [ta, tb] : [tb, ta]
   const [top, bottom] = ya <= yb ? [ya, yb] : [yb, ya]
   const root = rootRef.value!.getBoundingClientRect()
+  const scrolled = rootRef.value!.scrollTop
   const out: string[] = []
   for (const row of rows.value) {
     const el = rootRef.value!.querySelector(`[data-sheet-row="${CSS.escape(row.key)}"]`) as HTMLElement | null
     if (!el) continue
     const r = el.getBoundingClientRect()
-    if (r.bottom - root.top < top || r.top - root.top > bottom) continue
+    if (r.bottom - root.top + scrolled < top || r.top - root.top + scrolled > bottom) continue
     for (const k of keysOf(row.item, row.prop)) if (k.at >= a - 1e-6 && k.at <= b + 1e-6) out.push(k.name)
   }
   return out
@@ -327,20 +363,11 @@ function inBox(ta: number, tb: number, ya: number, yb: number): string[] {
 
 // ---- adding -------------------------------------------------------------------------
 
-function merge(a: KeyLists, b: KeyLists): KeyLists {
-  const out: KeyLists = { ...a }
-  for (const [id, lists] of Object.entries(b)) out[id] = { ...(out[id] || {}), ...lists }
-  return out
-}
-
 /** Keys at a time: one on a property's row, one on each of the item's properties on its own row. */
 function addAt(it: TimelineItem & Animated, propsToKey: string[], t: number) {
   const rel = Math.max(0, Math.min(it.duration, t - it.start))
-  const lists = propsToKey.reduce((acc, p) => merge(acc, addedKey(it, p, rel)), {} as KeyLists)
-  if (!Object.keys(lists).length) return
-  editor.editKeys(lists)
-  // The new keys are picked: each went at the end of its list.
-  state.keys = Object.entries(lists[it.id] || {}).map(([p, l]) => refName({ id: it.id, prop: p, i: l.length - 1 }))
+  // The new keys come picked.
+  editor.editKeys(propsToKey.reduce((acc, p) => joined(acc, addedKey(it, p, rel)), { lists: {}, picks: [] } as KeyChange))
 }
 
 function onRowDouble(e: MouseEvent, row: Row) {
@@ -368,18 +395,22 @@ const CHECK = '<svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="eve
 const BLANK = '<svg viewBox="0 0 20 20"></svg>'
 
 function openMenu(e: MouseEvent, m: Mark) {
+  openMenuAt(e.clientX, e.clientY, m)
+}
+
+function openMenuAt(x: number, y: number, m: Mark) {
   show(m.item)
-  if (m.picked !== 'all') state.keys = [...m.names]
-  const refs = editor.pickedKeys.value
-  const all = items.value
-  const eases = new Set(all.flatMap(it => keysOf(it)).filter(k => picked.value.has(k.name)).map(k => k.ease))
+  if (m.picked !== 'all') pickNames(m.names)
+  const n = editor.pickedKeys.value.length
+  const eases = new Set(items.value.flatMap(it => keysOf(it)).filter(k => picked.value.has(k.name)).map(k => k.ease))
   const one = eases.size === 1 ? [...eases][0] : null
   menu.value = {
-    x: e.clientX, y: e.clientY,
+    x, y,
+    // The keys as they are when it is chosen, not as they were when the menu opened.
     actions: [
-      ...EASES.map(x => ({ id: `ease-${x.id}`, label: x.label, icon: one === x.id ? CHECK : BLANK, action: () => editor.editKeys(easedKeys(all, refs, x.id)) })),
+      ...EASES.map(x => ({ id: `ease-${x.id}`, label: x.label, icon: one === x.id ? CHECK : BLANK, action: () => editor.editKeys(easedKeys(items.value, editor.pickedKeys.value, x.id)) })),
       { id: 'divider' },
-      { id: 'delete-keys', label: refs.length > 1 ? `Delete ${refs.length} keyframes` : 'Delete keyframe', shortcut: 'Del', danger: true, action: () => editor.removeKeys() },
+      { id: 'delete-keys', label: n > 1 ? `Delete ${n} keyframes` : 'Delete keyframe', shortcut: 'Del', danger: true, action: () => editor.removeKeys() },
     ],
   }
 }

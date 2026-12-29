@@ -116,7 +116,7 @@ async function boot(t, { width = 1180, height = 760, touch = false } = {}) {
   const context = await browser.newContext({ viewport: { width: width + 40, height: height + 40 }, colorScheme: 'dark', hasTouch: touch })
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
-  const calls = { timeline: [], puts: [] }
+  const calls = { timeline: [], puts: [], delay: 0 }
   const saved = { edits: null }
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
@@ -130,6 +130,7 @@ async function boot(t, { width = 1180, height = 760, touch = false } = {}) {
     if (/^\/api\/productions\/media\/\d+\/timeline$/.test(path)) {
       const edits = request.postDataJSON().edits
       calls.timeline.push(edits)
+      if (calls.delay) await new Promise(resolve => setTimeout(resolve, calls.delay))
       return route.fulfill({ json: { ok: true, timeline: timelineFor(edits) } })
     }
     if (path === '/api/productions/frames/status') {
@@ -335,3 +336,109 @@ test('the dope sheet at a phone width, keys dragged by touch', { timeout: 120000
   assert.ok(Math.abs(scale[1][0] - 1) < 1 / 24 + 1e-6, JSON.stringify(scale))
   if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'dope-sheet-phone.png') })
 })
+
+/** A finger on an element: down, then (optionally) moved, then up after `holdMs`. */
+async function touch(page, selector, { dx = 0, holdMs = 0, up = true } = {}) {
+  await page.evaluate(async ({ selector, dx, holdMs, up }) => {
+    const el = document.querySelector(selector)
+    const b = el.getBoundingClientRect()
+    const x = b.x + b.width / 2
+    const y = b.y + b.height / 2
+    const ev = (type, cx) => el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 9, pointerType: 'touch', isPrimary: true, button: type === 'pointermove' ? -1 : 0, buttons: type === 'pointerup' ? 0 : 1, clientX: cx, clientY: y }))
+    ev('pointerdown', x)
+    for (let i = 1; i <= (dx ? 6 : 0); i++) ev('pointermove', x + (dx * i) / 6)
+    if (holdMs) await new Promise(resolve => setTimeout(resolve, holdMs))
+    if (up) ev('pointerup', x + dx)
+  }, { selector, dx, holdMs, up })
+}
+
+test('held Delete, long-press, picks that follow their keys, and the panel on the picked key', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t, { height: 520 })
+  const sheet = page.getByTestId('production-dope-sheet')
+  await page.locator('[data-item="title"]').click()
+  await page.getByTestId('production-keyframes').click()
+  await settled(page, KEY('opacity', 1))
+  const hidden = () => Object.entries(calls.timeline.at(-1)?.overrides || {}).filter(([, o]) => o.hidden).map(([id]) => id)
+
+  // Delete held down takes the picked key and never the item.
+  await page.locator(KEY('opacity', 3)).click()
+  for (let i = 0; i < 4; i++) await page.keyboard.press('Delete')
+  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(3)
+  await page.waitForTimeout(300)
+  assert.deepEqual(hidden(), [])
+  await expect(page.locator('[data-item="title"]')).toBeVisible()
+
+  // Long-press on a key opens its menu.
+  await touch(page, KEY('scale', 1), { holdMs: 700 })
+  const menu = page.locator('[data-escape-layer]')
+  await expect(menu.getByText('Snappy', { exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
+
+  // An easing chosen right after a drag, before the video is back, keeps the drag.
+  calls.delay = 800
+  const pps = await page.evaluate(() => {
+    const a = document.querySelector('[data-key="title|scale|0"]').getBoundingClientRect()
+    const b = document.querySelector('[data-key="title|scale|1"]').getBoundingClientRect()
+    return (b.x - a.x) / 0.5
+  })
+  await drag(page, await centerOf(page, KEY('scale', 1)), pps * 0.5)
+  await page.locator(KEY('scale', 1)).click({ button: 'right' })
+  await menu.getByText('Snappy', { exact: true }).click()
+  await expect.poll(() => JSON.stringify(lastKeys(calls, 'scale')?.[1])).toBe(JSON.stringify([1, 1, 'snappy']))
+  calls.delay = 0
+
+  // A key added in the Motion panel sorts its list; the picked key is still the one Delete takes.
+  await page.locator(KEY('opacity', 2)).click()
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  const motion = page.getByTestId('production-motion')
+  await expect(motion.locator('[data-prop="opacity"]')).toHaveAttribute('aria-pressed', 'true')
+  const picked = lastKeys(calls, 'opacity')?.[2] ?? title0().motion.keys.opacity[2]
+  await goToFrame(page, 4)
+  await motion.getByTestId('production-add-key').click()
+  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(4)
+  await page.mouse.move(10, 10)
+  await sheet.hover()
+  await page.keyboard.press('Delete')
+  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(3)
+  assert.ok(!lastKeys(calls, 'opacity').some(k => JSON.stringify(k) === JSON.stringify(picked)), JSON.stringify(lastKeys(calls, 'opacity')))
+
+  // The panel opens on the picked key's property.
+  await page.locator(KEY('rotation', 1)).click()
+  await expect(motion.locator('[data-prop="rotation"]')).toHaveAttribute('aria-pressed', 'true')
+
+  // Two items picked: a key of the second makes it the one in the panel, and both stay picked.
+  await page.locator('[data-item="name"]').click({ modifiers: ['Control'] })
+  await expect(sheet.locator('[data-key^="name|"]').first()).toBeVisible()
+  await sheet.locator('[data-key^="name|x|"]').first().click()
+  // The panel is the second item's: across, with its slide's two keys (the first item has none there).
+  await expect(motion.locator('[data-prop="x"]')).toHaveAttribute('aria-pressed', 'true')
+  await expect(motion.locator('[data-key]')).toHaveCount(2)
+  await expect(motion.locator('[data-key="0"]')).toHaveAttribute('data-picked', 'true')
+  await expect(page.locator('[data-item="title"]')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('[data-item="name"]')).toHaveAttribute('aria-pressed', 'true')
+
+  // Rows past their room scroll, labels and rows together.
+  const box = await sheet.evaluate(el => ({ client: el.clientHeight, scroll: el.scrollHeight }))
+  assert.ok(box.client <= Math.round(520 * 0.3) + 1 && box.scroll > box.client, JSON.stringify(box))
+  await sheet.evaluate(el => { el.scrollTop = el.scrollHeight })
+  const top = box.scroll - box.client
+  await expect.poll(() => page.getByTestId('production-dope-labels').evaluate(el => el.scrollTop)).toBe(top)
+  // The wheel over the labels scrolls both back.
+  await page.getByTestId('production-dope-labels').hover()
+  await page.mouse.wheel(0, -200)
+  await expect.poll(() => sheet.evaluate(el => el.scrollTop)).toBe(0)
+  await expect.poll(() => page.getByTestId('production-dope-labels').evaluate(el => el.scrollTop)).toBe(0)
+  if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'dope-sheet-two-items.png') })
+
+  // A key of the item taken out of the group is no longer picked: Delete leaves it.
+  const nameX = lastKeys(calls, 'x', 'name')
+  await page.locator('[data-item="name"]').click({ modifiers: ['Control'] })
+  await expect(sheet.locator('[data-key^="name|"]')).toHaveCount(0)
+  await sheet.hover()
+  await page.keyboard.press('Delete')
+  await page.waitForTimeout(300)
+  assert.deepEqual(lastKeys(calls, 'x', 'name'), nameX)
+})
+
+const title0 = () => program.tracks.find(tr => tr.id === 'text').items.find(i => i.id === 'title')

@@ -142,7 +142,7 @@ const changed = computed(() => itemChanges(props.item).some(c => c.name === 'mot
 const prop = ref<PropId>('opacity')
 // A key picked on the dope sheet shows here, among its property's keys.
 const pickedHere = computed(() => new Set(editor.pickedKeys.value.filter(r => r.id === props.item.id && r.prop === prop.value).map(r => r.i)))
-watch(() => editor.pickedKeys.value.find(r => r.id === props.item.id)?.prop, p => { if (p && PROPS.some(x => x.id === p)) prop.value = p as PropId })
+watch(() => editor.pickedKeys.value.find(r => r.id === props.item.id)?.prop, p => { if (p && PROPS.some(x => x.id === p)) prop.value = p as PropId }, { immediate: true })
 const meta = computed(() => PROPS.find(p => p.id === prop.value)!)
 const keysOf = (p: string) => (motion.value?.keys?.[p] || []) as Key[]
 const keys = computed(() => keysOf(prop.value))

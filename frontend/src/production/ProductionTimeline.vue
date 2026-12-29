@@ -24,7 +24,14 @@
         </div>
       </template>
       <!-- The dope sheet's rows: each item, then what of it has keyframes. -->
-      <div v-if="session.keyframes" class="flex w-full flex-none flex-col gap-px" data-testid="production-dope-labels">
+      <div
+        v-if="session.keyframes"
+        ref="labelsRef"
+        class="flex w-full flex-none flex-col gap-px overflow-hidden"
+        :style="{ maxHeight: sheetMax + 'px' }"
+        data-testid="production-dope-labels"
+        @wheel="onLabelsWheel"
+      >
         <div v-if="!sheetRows.length" class="flex-none" :style="{ height: sheetRow + 'px' }" />
         <div
           v-for="row in sheetRows"
@@ -282,7 +289,7 @@
           </template>
         </div>
 
-        <DopeSheet v-if="session.keyframes" ref="sheetRef" :x="x" :pps="pps" :time-at="timeAt" :beats="beatStops" :snap-px="SNAP_PX" />
+        <DopeSheet v-if="session.keyframes" ref="sheetRef" :x="x" :pps="pps" :time-at="timeAt" :beats="beatStops" :snap-px="SNAP_PX" :max-height="sheetMax" @scrolled="onSheetScrolled" />
 
         <!-- The playhead: a flag in the ruler and a line down every track. -->
         <div class="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 bg-content shadow-[0_0_0_1px_rgb(var(--color-matte-rgb)/0.7)]" :style="{ left: x(state.t) + 'px', zIndex: 300 }" data-testid="production-playhead">
@@ -307,7 +314,7 @@
         ><PlusIcon class="h-icon-nav w-icon-nav" /></button>
         <div v-else class="flex-none" :style="{ height: lane.height + 'px' }" />
       </template>
-      <div v-if="session.keyframes" class="flex-none" :style="{ height: Math.max(1, sheetRows.length) * (sheetRow + 1) - 1 + 'px' }" />
+      <div v-if="session.keyframes" class="flex-none" :style="{ height: Math.min(sheetMax, Math.max(1, sheetRows.length) * (sheetRow + 1) - 1) + 'px' }" />
     </div>
   </div>
 </template>
@@ -338,7 +345,9 @@ import { textLead } from './timeline'
 const props = withDefaults(defineProps<{
   /** There is height to spare: the shots' frames are drawn larger. */
   tall?: boolean
-}>(), { tall: false })
+  /** The most room the dope sheet takes; past it, its rows scroll. */
+  sheetHeight?: number
+}>(), { tall: false, sheetHeight: 200 })
 const emit = defineEmits<{ open: [id: string]; menu: [at: { x: number; y: number; id: string }]; add: [at: HTMLElement] }>()
 const SIDES: Side[] = ['start', 'end']
 
@@ -357,6 +366,16 @@ const scrollerRef = ref<HTMLElement | null>(null)
 const sheetRef = ref<InstanceType<typeof DopeSheet> | null>(null)
 const sheetRows = computed(() => sheetRef.value?.rows ?? [])
 const sheetRow = computed(() => sheetRef.value?.ROW ?? 22)
+/** At least three rows, whatever the room. */
+const sheetMax = computed(() => Math.max(3 * 23 - 1, props.sheetHeight))
+const labelsRef = ref<HTMLElement | null>(null)
+function onSheetScrolled(top: number) {
+  if (labelsRef.value) labelsRef.value.scrollTop = top
+}
+function onLabelsWheel(e: WheelEvent) {
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+  sheetRef.value?.scrollBy(e.deltaY)
+}
 const viewWidth = ref(300)
 const rows = computed(() => rowsOf(state.timeline))
 const frameHeight = computed(() => (props.tall ? 64 : 44))

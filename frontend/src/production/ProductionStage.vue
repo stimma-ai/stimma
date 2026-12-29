@@ -61,7 +61,7 @@
           <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @ask="askAbout" @say="sayCaption" @menu="menu = $event" />
         </div>
         <div v-if="panel !== 'below'" v-show="!cramped" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
-          <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" @open="openPart" />
+          <ProductionTimeline ref="stripRef" :tall="tall" :sheet-height="Math.round(box.height * 0.3)" @menu="menu = $event" @add="openAdd" @open="openPart" />
           <TimelineToolbar
             :can-zoom-in="stripRef?.canZoomIn ?? false"
             :can-zoom-out="stripRef?.canZoomOut ?? false"
@@ -613,7 +613,8 @@ function onKeydown(e: KeyboardEvent) {
     case 'l': take(); editor.play(); break
     case 'Delete':
     case 'Backspace': {
-      if (editor.removeKeys()) { take(); break }
+      // With the dope sheet open on words or graphics, Delete is for their keys: held down, it never takes the item.
+      if (session.keyframes && editor.sheetItems.value.length) { take(); editor.removeKeys(); break }
       if (!state.selected) return
       take(); editor.removeSelected(); break
     }
