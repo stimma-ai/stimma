@@ -49,6 +49,7 @@ from productions import frames, graphics, looks
 
 async def main():
     tl = await run_program(program_source=os.environ['PROGRAM'], slots={}, edits=None)
+    frames.use_renderer(frames.Renderer(frames.Store(frames.cache_dir()), workers=2))
     jobs = frames.plan_timeline(tl)
     r = frames.renderer()
     r.wait(list(dict.fromkeys(j.key for j in jobs)), 120)
@@ -57,7 +58,10 @@ async def main():
     # The exported file's frames at the times the test looks at, to hold the player to.
     import copy
     out = frames.cache_dir() / 'out.mp4'
-    await render_timeline(copy.deepcopy(tl), media_paths={}, text_dir=Path(tempfile.mkdtemp()), out_path=out)
+    # Only the stretch the test looks at: less work beside the other tests running.
+    short = copy.deepcopy(tl)
+    short['duration'] = 2.5
+    await render_timeline(short, media_paths={}, text_dir=Path(tempfile.mkdtemp()), out_path=out)
     shots = {}
     for k in json.loads(os.environ['FRAMES']):
         png = frames.cache_dir() / f'export-{k}.png'
