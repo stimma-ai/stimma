@@ -15,7 +15,8 @@ import * as adding from './adding'
 import type { Player } from './player'
 import { FrameFeed } from './frameFeed'
 import { textLead } from './timeline'
-import { applyLists, parseRef, removedKeys, type Animated, type KeyLists, type KeyRef } from './dopeSheet'
+import { applyLists, keySig, parseRef, refName, remapPicks, removedKeys, type Animated, type KeyChange, type KeyRef } from './dopeSheet'
+import type { Key } from './motion'
 
 const DRAFT_SAVE_DELAY = 500
 
@@ -304,28 +305,68 @@ export function createProductionEditor(opts: EditorOptions) {
     edit(() => emptyEdits())
   }
 
-  /** Take what is selected out of the video. One part of a template takes the whole template with it. */
-  /** The keyframes picked on the dope sheet that are still there. */
-  const pickedKeys = computed<KeyRef[]>(() => state.keys.map(parseRef).filter(r => {
-    const it = items.value.find(i => i.id === r.id) as Animated | undefined
-    return !!it?.motion?.keys?.[r.prop]?.[r.i]
-  }))
+  // ---- the dope sheet's keyframes -------------------------------------------------------
 
-  /** New keyframe lists by item and property, written by hand as one step. */
-  function editKeys(lists: KeyLists) {
-    const all = items.value as Animated[]
-    edit(e => applyLists(e, all, lists))
+  /** The words and graphics, with the keyframes the draft sets by hand already in place (as the program will put them). */
+  const animated = computed<Array<TimelineItem & Animated>>(() => items.value.filter(i => i.kind === 'text' || i.kind === 'graphic').map(it => {
+    const hand = state.draft.overrides[it.id]?.motion as { keys?: Record<string, Key[]> } | null | undefined
+    if (!hand?.keys) return it as TimelineItem & Animated
+    const keys = { ...(it.motion?.keys || {}) }
+    for (const [p, l] of Object.entries(hand.keys)) {
+      if (l?.length) keys[p] = l
+      else delete keys[p]
+    }
+    return { ...it, motion: { ...(it.motion || {}), keys } } as TimelineItem & Animated
+  }))
+  /** What the dope sheet shows: the selected words and graphics, a few at most. */
+  const sheetItems = computed(() => {
+    const ids = selectedItems.value.map(i => i.id)
+    return animated.value.filter(i => ids.includes(i.id)).slice(0, 4)
+  })
+
+  /** What each picked key held when it was picked, to find it again when its list changes. */
+  let pickSigs = new Map<string, string>()
+  /** Pick keyframes on the dope sheet; `key` is what one will hold once a change being made lands. */
+  function pickKeys(list: ReadonlyArray<{ ref: KeyRef; key?: Key }>) {
+    const next = new Map<string, string>()
+    for (const p of list) {
+      const key = p.key ?? (sheetItems.value.find(i => i.id === p.ref.id)?.motion?.keys?.[p.ref.prop]?.[p.ref.i] as Key | undefined)
+      if (key) next.set(refName(p.ref), keySig(key))
+    }
+    pickSigs = next
+    state.keys = [...next.keys()]
+  }
+  /** The keyframes picked on the dope sheet that are still there, on items it shows. */
+  const pickedKeys = computed<KeyRef[]>(() => state.keys.map(parseRef).filter(r => {
+    const k = sheetItems.value.find(i => i.id === r.id)?.motion?.keys?.[r.prop]?.[r.i]
+    return !!k && keySig(k) === pickSigs.get(refName(r))
+  }))
+  // A list reordered or changed elsewhere (the Motion panel, undo) keeps the picks on their keys; picks on items no longer shown go.
+  watch(sheetItems, all => {
+    if (!state.keys.length) return
+    const now = remapPicks(all, state.keys.map(n => ({ ref: parseRef(n), sig: pickSigs.get(n) || '' })))
+    if (now.length === state.keys.length && now.every((p, i) => refName(p.ref) === state.keys[i])) return
+    pickSigs = new Map(now.map(p => [refName(p.ref), p.sig]))
+    state.keys = [...pickSigs.keys()]
+  })
+
+  /** A change to keyframe lists, written by hand as one step, and the keys picked after it. */
+  function editKeys(change: KeyChange) {
+    if (!Object.keys(change.lists).length) return
+    const all = animated.value
+    edit(e => applyLists(e, all, change.lists))
+    pickKeys(change.picks)
   }
 
   /** Take out the keyframes picked on the dope sheet; false when none are. */
   function removeKeys(): boolean {
     const refs = session.keyframes ? pickedKeys.value : []
     if (!refs.length) return false
-    editKeys(removedKeys(items.value as Animated[], refs))
-    state.keys = []
+    editKeys(removedKeys(animated.value, refs))
     return true
   }
 
+  /** Take what is selected out of the video. One part of a template takes the whole template with it. */
   function removeSelected() {
     const ids = selectedItems.value.map(i => i.id)
     const group = ids.length === 1 ? selectedItems.value[0].template?.id : null
@@ -798,7 +839,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
-    pickedKeys, editKeys, removeKeys,
+    animated, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
     load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,

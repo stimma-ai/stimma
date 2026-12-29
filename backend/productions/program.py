@@ -1383,7 +1383,8 @@ class Production:
             out["by"] = by
         if times is not None:
             out["times"] = times
-        if not out["keys"] and not times:
+        # With every key taken out by hand, a way in or out that was chosen is still shown as chosen.
+        if not out["keys"] and not times and not (out.get("enter") or out.get("exit")):
             return None
         try:
             checked = _motion.check(out, what)

@@ -182,4 +182,9 @@ p.move(t, scale=p.pulse(p.beats("music"), of=t))
     assert items(tl)["t"]["motion"] is None or "scale" not in items(tl)["t"]["motion"]["keys"]
     tl = await run('a = p.card("a", dur=3)\np.text("t", "Hi", over=a, enter="pop")',
                    {"overrides": {"t": {"motion": {"keys": {"scale": [], "opacity": []}}}}})
+    # Nothing moves, and the way in is still the one chosen.
+    m = items(tl)["t"]["motion"]
+    assert m["keys"] == {} and m["enter"]["kind"] == "pop"
+    assert motion.values(m, 0.0, 3.0, motion.MOVED) == {"x": 0.0, "y": 0.0, "scale": 1.0, "rotation": 0.0, "opacity": 1.0}
+    tl = await run('a = p.card("a", dur=3)\np.text("t", "Hi", over=a)', {"overrides": {"t": {"motion": {"keys": {"opacity": []}}}}})
     assert items(tl)["t"]["motion"] is None
