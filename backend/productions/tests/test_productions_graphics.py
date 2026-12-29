@@ -159,6 +159,16 @@ async def test_older_videos_map_their_words_onto_doodla():
     assert (t["look"], t["font"]) == ("editorial", "Fraunces")
     t = items(await run(body, {"overrides": {"t": {"style": {"weight": 400}}}}, rules=5))["t"]
     assert t["look_style"]["weight"] == 400
+    # An old look saved by hand keeps the program's color as well as its font.
+    red = 'a = p.shot("a", "a", dur=2)\np.text("r", "hi", over=a, color="#FF0000")'
+    r = items(await run(red, {"overrides": {"r": {"look": "box"}}}, rules=5))["r"]
+    assert (r["look"], r["look_style"]["fill"], r["font"]) == ("pill", "#FF0000", "Liberation Sans")
+    # Words that were drawn the new way already keep what they asked for: a look's own font, an italic file.
+    e = items(await run('a = p.shot("a", "a", dur=2)\np.text("e", "hi", over=a, look="editorial")', rules=5))["e"]
+    assert e["font"] == "Fraunces" and e["look_style"]["italic"]
+    i = items(await run('a = p.shot("a", "a", dur=2)\np.text("i", "hi", over=a, font="LiberationSans-BoldItalic")',
+                        rules=5))["i"]
+    assert (i["font"], i["look_style"]["weight"], i["look_style"]["italic"]) == ("Liberation Sans", 700, True)
 
 
 # ---- layout, keys and the cache ------------------------------------------------------------------

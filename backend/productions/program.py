@@ -1195,13 +1195,20 @@ class Production:
                                    ("line_height", line_height), ("wrap", wrap), ("fill", fill), ("stroke", stroke),
                                    ("shadow", shadow), ("box", box), ("glow", glow), ("long_shadow", long_shadow),
                                    ("knockout", knockout), ("emphasis", emphasis)) if v is not None}
-        # Every text is drawn by doodla. Videos saved before rules 6 were set in one font file by default
-        # and keep it; their old looks and font files map onto today's (looks.OLD_LOOKS, looks.OLD_FONTS).
+        # Every text is drawn by doodla. Before rules 6, words that asked for nothing only the new way draws
+        # were set in one font file by default and keep it; their old looks and font files map onto today's
+        # (looks.OLD_LOOKS, looks.OLD_FONTS). Words that asked for more were drawn the new way then already.
+        new_font = font is not None and font in _looks.FONTS and font not in _looks.OLD_FONTS
+        hand_new = ov.get("style") is not None or (ov.get("look") is not None and ov["look"] not in TEXT_LOOKS) \
+            or (isinstance(ov.get("font"), str) and ov["font"] in _looks.FONTS)
+        moving = enter is not None or exit is not None or motion is not None or ov.get("motion") is not None
+        old_way = self._rules < 6 and not (given or new_font or hand_new or moving
+                                           or (look is not None and look not in TEXT_LOOKS))
         if color is not None:
             given.setdefault("fill", _color(color, f"'{id}' color"))
         if font is not None:
             given["font"] = font
-        elif self._rules < 6:
+        elif old_way:
             given["font"] = OLD_DEFAULT_FONT
         if size is None:
             px = _bmax(8, int(round(STYLE_SIZES[style] * self.height)))
@@ -1276,7 +1283,7 @@ class Production:
                 edited.append("align")
             else:
                 self._warnings.append(f"'{id}': the hand-set alignment is unknown and was set aside")
-        look, drawn_style, align = self._text_look(id, ov, look, given, align, edited)
+        look, drawn_style, align = self._text_look(id, ov, look, given, align, edited, old_way)
         color = _looks.first_color(drawn_style["fill"])
         font = drawn_style["font"]
         if ef - sf < 1:
@@ -1631,7 +1638,7 @@ class Production:
                      [_r(rel + length, 4), rest, "smooth"]]
         return keys[: _motion.MAX_KEYS]
 
-    def _text_look(self, id, ov, look, given, align, edited):
+    def _text_look(self, id, ov, look, given, align, edited, old_way=False):
         """(look, style, align) of the words: the look, the program's settings, then the hand's."""
         what = f"'{id}'"
         name = _looks.look_name(look) or _looks.DEFAULT_LOOK
@@ -1654,10 +1661,10 @@ class Production:
         elif ov.get("style") is not None:
             self._warnings.append(f"{what}: the hand-set style is not a set of settings and was set aside")
         # A look picked by hand starts over from that look: what the program set is put aside. One of the
-        # old looks, picked in a video saved before rules 6, kept the words' font.
+        # old looks, picked on words drawn the old way, kept their font and color.
         if "look" in edited:
-            old = self._rules < 6 and ov["look"] in TEXT_LOOKS and "font" in given
-            given = {"font": given["font"]} if old else {}
+            old = old_way and ov["look"] in TEXT_LOOKS
+            given = {k: given[k] for k in ("font", "fill") if k in given} if old else {}
         try:
             style, warnings = _looks.style_of(name, given, hand, what=what)
         except _looks.StyleError as exc:

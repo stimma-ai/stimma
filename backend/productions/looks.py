@@ -48,16 +48,16 @@ FONTS = {
     "Zen Maru Gothic": ("rounded", (400, 400), False),
 }
 DEFAULT_FONT = "Inter"
-# The font file names videos used before words were drawn this way, as (family, weight).
+# The font file names videos used before words were drawn this way, as (family, weight, italic).
 OLD_FONTS = {
-    "LiberationSans-Bold": ("Liberation Sans", 700), "LiberationSans-Regular": ("Liberation Sans", 400),
-    "LiberationSans-BoldItalic": ("Liberation Sans", 700), "LiberationSans-Italic": ("Liberation Sans", 400),
-    "LiberationSerif-Bold": ("Liberation Serif", 700), "LiberationSerif-Regular": ("Liberation Serif", 400),
-    "LiberationSerif-BoldItalic": ("Liberation Serif", 700), "LiberationSerif-Italic": ("Liberation Serif", 400),
-    "LiberationMono-Bold": ("Liberation Mono", 700), "LiberationMono-Regular": ("Liberation Mono", 400),
-    "LiberationMono-BoldItalic": ("Liberation Mono", 700), "LiberationMono-Italic": ("Liberation Mono", 400),
-    "Bangers-Regular": ("Bangers", 400), "PatrickHand-Regular": ("Patrick Hand", 400),
-    "Jua-Regular": ("Jua", 400), "ZenMaruGothic-Regular": ("Zen Maru Gothic", 400),
+    "LiberationSans-Bold": ("Liberation Sans", 700, False), "LiberationSans-Regular": ("Liberation Sans", 400, False),
+    "LiberationSans-BoldItalic": ("Liberation Sans", 700, True), "LiberationSans-Italic": ("Liberation Sans", 400, True),
+    "LiberationSerif-Bold": ("Liberation Serif", 700, False), "LiberationSerif-Regular": ("Liberation Serif", 400, False),
+    "LiberationSerif-BoldItalic": ("Liberation Serif", 700, True), "LiberationSerif-Italic": ("Liberation Serif", 400, True),
+    "LiberationMono-Bold": ("Liberation Mono", 700, False), "LiberationMono-Regular": ("Liberation Mono", 400, False),
+    "LiberationMono-BoldItalic": ("Liberation Mono", 700, True), "LiberationMono-Italic": ("Liberation Mono", 400, True),
+    "Bangers-Regular": ("Bangers", 400, False), "PatrickHand-Regular": ("Patrick Hand", 400, False),
+    "Jua-Regular": ("Jua", 400, False), "ZenMaruGothic-Regular": ("Zen Maru Gothic", 400, False),
 }
 _ROLE_NAMES = {"sans": "Sans", "display": "Display", "serif": "Serif", "condensed": "Condensed",
                "script": "Script", "mono": "Mono", "rounded": "Rounded"}
@@ -298,13 +298,13 @@ def _emphasis(value, what, fonts=None):
 
 
 def _family(value, what, fonts=None):
-    """(family, weight from an old font name or None)."""
+    """(family, weight from an old font name or None, italic from an old font name or None)."""
     if isinstance(value, str) and value in OLD_FONTS:
         return OLD_FONTS[value]
     known = fonts if fonts is not None else FONTS
     if not isinstance(value, str) or value not in known:
         raise StyleError(f"{what}: there is no font {value!r}; fonts: {', '.join(known)}")
-    return value, None
+    return value, None, None
 
 
 def apply(style, given, what, fonts=None):
@@ -321,9 +321,11 @@ def apply(style, given, what, fonts=None):
             # A part set again keeps what the layer below set, unless it is turned off.
             out[k] = _part(k, v, out.get(k), sub)
         elif k == "font":
-            out["font"], w = _family(v, sub, fonts)
+            out["font"], w, it = _family(v, sub, fonts)
             if w is not None and "weight" not in given:
                 out["weight"] = w
+            if it is not None and "italic" not in given:
+                out["italic"] = it
         elif k == "weight":
             out["weight"] = int(_number(v, sub, (100, 1000)))
         elif k in ("italic", "caps", "knockout"):
