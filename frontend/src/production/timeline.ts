@@ -1,5 +1,6 @@
 // Pure time math over a timeline document: formatting, lookups, trims and
 // gains. No DOM, no Vue, so it runs under the plain node test runner.
+import { END_FADE, SHAPE, type EditPath } from './edits.ts'
 import type { Adjust, AudioItem, CardItem, GraphicItem, Move, Override, OverrideKey, Rect, TextItem, Timeline, TimelineItem, Transition, VisualItem } from './types'
 
 export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
@@ -758,4 +759,22 @@ export function readableWarnings(doc: Timeline | null | undefined): string[] {
 export function textLead(it: TextItem | GraphicItem): number {
   const enter = it.motion?.enter
   return Math.max(it.fade_in || 0, enter ? (enter.dur || 0) + (enter.delay || 0) : 0)
+}
+
+/** The value in effect for one stored path of the edits, as the timeline shows it (null: the program's). */
+export function valueInEffect(doc: Timeline | null | undefined, p: EditPath): unknown {
+  if (!doc) return null
+  if (p[0] === 'o') {
+    // Something removed (and saved that way) is not on any track: it is in `removed`.
+    if (p[2] === 'hidden' && (doc.removed || []).some(r => r.id === p[1])) return true
+    const it = allItems(doc).find(i => i.id === p[1])
+    const v = (it?.ov as Record<string, unknown> | undefined)?.[p[2]]
+    return v === undefined ? null : v
+  }
+  if (p[0] === 't') return doc.slots?.[p[1]]?.chosen ?? null
+  if (p[0] === 'p' && p[1] === END_FADE) return doc.end_fade || null
+  if (p[0] === 'p' && p[1] === SHAPE) return doc.shape && (doc.shape[0] !== doc.width || doc.shape[1] !== doc.height) ? [doc.width, doc.height] : null
+  if (p[0] === 'p') return doc.params.find(x => x.name === p[1])?.value ?? null
+  if (p[0] === 'added' || p[0] === 'clips') return null
+  return doc.order?.hand ? rowsOf(doc).main.map(m => m.id) : null
 }

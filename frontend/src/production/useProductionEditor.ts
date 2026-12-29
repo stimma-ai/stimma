@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, isBed, isLayer, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, type Side } from './timeline'
+import { allItems, frameFloor, holdsTime, isBed, isLayer, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, valueInEffect, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
 import * as api from './api'
@@ -250,21 +250,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   /** The value in effect for one stored path, as the timeline shows it (null: the program's). */
-  function valueOf(p: EditPath): unknown {
-    const doc = state.timeline
-    if (!doc) return null
-    if (p[0] === 'o') {
-      const it = allItems(doc).find(i => i.id === p[1])
-      const v = (it?.ov as Record<string, unknown> | undefined)?.[p[2]]
-      return v === undefined ? null : v
-    }
-    if (p[0] === 't') return doc.slots?.[p[1]]?.chosen ?? null
-    if (p[0] === 'p' && p[1] === END_FADE) return doc.end_fade || null
-    if (p[0] === 'p' && p[1] === SHAPE) return doc.shape && (doc.shape[0] !== doc.width || doc.shape[1] !== doc.height) ? [doc.width, doc.height] : null
-    if (p[0] === 'p') return doc.params.find(x => x.name === p[1])?.value ?? null
-    if (p[0] === 'added' || p[0] === 'clips') return null
-    return doc.order?.hand ? rowsOf(doc).main.map(m => m.id) : null
-  }
+  const valueOf = (p: EditPath): unknown => valueInEffect(state.timeline, p)
 
   /**
    * Apply one hand edit: instant locally, then the timeline, then the stored

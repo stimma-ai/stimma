@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, removeTemplate, repeatToEnd, restoreTemplate, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
-import { diffPaths, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
-import { beatTimes, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import { diffPaths, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded, tidyEdits } from './edits.ts'
+import { beatTimes, valueInEffect, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import { record, undoStep } from './history.ts'
 import type { AudioItem, TextItem, TextStyle, Timeline, VisualItem } from './types'
 
@@ -334,4 +334,19 @@ test('a template is removed whole in one step, put back whole, and its parts one
   // Put back whole; a part on its own is still just that part.
   assert.deepEqual(restoreTemplate(d, 'q')(after).overrides, {})
   assert.deepEqual(removeTemplate(d, 'nope')(before), before)
+})
+
+test('a template removed in a saved version is put back after it is opened again', () => {
+  // Saved with the quote removed, then opened again: the draft is empty, the parts are only in `removed`.
+  const tag = { id: 'q', name: 'quote' }
+  const d = doc([clip()])
+  d.removed = ['q-marks', 'q-quote', 'q-by'].map(id => ({ id, kind: 'text', template: tag }))
+  const draft = emptyEdits()
+  // What the editor does with an edit: record it (the value in effect before), then tidy what changes nothing.
+  const wanted = restoreTemplate(d, 'q')(draft)
+  const { base } = record({ undo: [], redo: [], base: {} }, draft, wanted, { valueOf: p => valueInEffect(d, p) })
+  const kept = tidyEdits(wanted, base)
+  // Each part's saved removal is undone in the draft, not dropped as no change.
+  assert.deepEqual(kept.overrides, { 'q-marks': { hidden: null }, 'q-quote': { hidden: null }, 'q-by': { hidden: null } })
+  assert.equal(valueInEffect(d, ['o', 'q-quote', 'hidden']), true)
 })

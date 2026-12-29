@@ -254,7 +254,7 @@ const icon = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>'
 const catalog = ['Favorite', 'Star'].map((name, i) => ({ id: i + 1, name, color: '#f43f5e', icon_svg: icon }))
 let media = null
 
-async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true } = {}) {
+async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true, saved = null } = {}) {
   media ??= makeMedia()
   ;[W, H] = portrait ? [180, 320] : [320, 180]
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
@@ -263,7 +263,7 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
   page.setDefaultTimeout(8000)
   const calls = { timeline: [], draftPuts: [], draftDeletes: 0, revisions: [], frames: 0 }
   // What each version has saved, as the server keeps it.
-  const versions = { 100: { overrides: {}, takes: {}, params: {} } }
+  const versions = { 100: saved || { overrides: {}, takes: {}, params: {} } }
   let stored = null
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
@@ -1241,6 +1241,18 @@ test('Done saves what was changed, and the file is always what is on screen', { 
   await expect.poll(() => calls.revisions.length).toBe(2)
   await expect(page.getByTestId('production-stage')).toHaveAttribute('data-mode', 'watch')
   await expect(page.getByTestId('production-save')).toHaveCount(0)
+})
+
+test('a part removed in a saved version is put back after it is opened again', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  // A version saved with a shot removed, opened in a fresh editor: the removal is saved, not in the draft.
+  const { page, calls } = await boot(t, { panel: false, saved: { overrides: { stalls: { hidden: true } }, takes: {}, params: {} } })
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await page.locator('[data-item="arrive"]').click()
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  await openTab(page, 'video')
+  await page.getByTestId('production-removed').getByRole('button', { name: 'Put back' }).click()
+  await expect.poll(() => lastEdits(calls)?.overrides?.stalls).toEqual({ hidden: null })
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(1)
 })
 
 test('what is changed while a version is saved is in the file too', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
