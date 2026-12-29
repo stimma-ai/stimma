@@ -13,7 +13,7 @@ const built = await build({ ...base, configFile: false, logLevel: 'error',
 })
 const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
 
-const html = `<stimma-media-group id="g" layout="rows">${[1, 2, 3].map(n => `<stimma-media id="t${n}" ref="media:${n}" caption="Picture ${n}"></stimma-media>`).join('')}</stimma-media-group>`
+const sheetHtml = ids => `<stimma-media-group id="g" layout="rows">${ids.map(n => `<stimma-media id="t${n}" ref="media:${n}" caption="Picture ${n}"></stimma-media>`).join('')}</stimma-media-group>`
 
 test('new marks stay put while you look, clear when opened or on the next visit', { timeout: 30000 }, async t => {
   const browser = await chromium.launch()
@@ -24,9 +24,12 @@ test('new marks stay put while you look, clear when opened or on the next visit'
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<html><body><div id="app"></div></body></html>' })
     if (url.pathname.includes('thumbnail')) return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="teal"/></svg>' })
     if (url.pathname.includes('markers')) return route.fulfill({ json: [] })
-    if (url.pathname.includes('/50')) {
-      return route.fulfill({ json: { type: 'contact_sheet', version: 1, title: 'New', asset_id: 77, html,
-        members: Object.fromEntries([1, 2, 3].map(id => [id, { media_id: id, asset_id: null, file_hash: `h${id}`, file_path: null, file_format: 'png', width: 300, height: 200, duration: null, has_alpha: false }])) } })
+    // Version 51 is the agent's next version of the same sheet, with one more picture.
+    const version = ['/50', '/51'].find(v => url.pathname.includes(v))
+    if (version) {
+      const ids = version === '/51' ? [1, 2, 3, 4] : [1, 2, 3]
+      return route.fulfill({ json: { type: 'contact_sheet', version: 1, title: 'New', asset_id: 77, html: sheetHtml(ids),
+        members: Object.fromEntries(ids.map(id => [id, { media_id: id, asset_id: null, file_hash: `h${id}`, file_path: null, file_format: 'png', width: 300, height: 200, duration: null, has_alpha: false }])) } })
     }
     return route.fulfill({ json: {} })
   })
@@ -54,6 +57,12 @@ test('new marks stay put while you look, clear when opened or on the next visit'
   await expect(dot('t2')).toHaveCount(0)
   await expect(dot('t3')).toBeVisible()
   assert.equal(await captionX('t2'), before, 'the caption does not move when the mark goes')
+
+  // A new version arriving while you look keeps the marks you haven't opened.
+  await page.evaluate(() => window.sheetTest.revise())
+  await expect(dot('t4')).toBeVisible()
+  await expect(dot('t3')).toBeVisible()
+  await expect(dot('t2')).toHaveCount(0)
 
   // Next visit: what was on screen is no longer new.
   await page.evaluate(() => window.sheetTest.leave())
