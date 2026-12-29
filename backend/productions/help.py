@@ -141,6 +141,8 @@ What the person can change by hand
   last frame longer, fit or fill the picture and zoom or move it,
   let the shot move slowly over it, adjust its color, change the
   words, size, font, color, look, place, time on screen and fade of a text item,
+  change how words and graphics come in, go out and move (their keyframes, in
+  the panel or on the timeline, where they can be dragged along time),
   put a picture or clip on top of the shots, size and place it, and set how
   see-through it is and when it is seen, change the fades of a sound,
   remove a shot, reorder the shots, and turn the knobs your program declares.
