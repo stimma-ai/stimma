@@ -25,7 +25,7 @@ export function useProductionHero(
   const isNamed = computed(() => assetId() != null && (production.value || plainVideo.value))
   const canEdit = computed(() => plainVideo.value && !editingPlain.value)
   function startEditing() { if (session.value) session.value.editing = true }
-  const productionRef = ref<{ togglePlayback: () => void; savedMedia: () => Promise<number | null>; mediaNow: () => number; saving: () => Promise<unknown> | null } | null>(null)
+  const productionRef = ref<{ togglePlayback: () => void; savedMedia: () => Promise<number | null>; mediaNow: () => number; saving: () => Promise<{ media_id: number } | null> | null } | null>(null)
   /** The place in the header for the editor's buttons. */
   const productionActions = ref<HTMLElement | null>(null)
   /** The media that is what is on screen as it is asked for, saved first where it is not; null when it could not be. */
@@ -37,7 +37,7 @@ export function useProductionHero(
     if (id === before || (id != null && editor?.mediaNow() === id)) return
     // One nobody knew of, while a version is being saved, is most likely that one, heard of before the answer: which it is, the answer says.
     const saving = id != null && asset === was && !seen.includes(id) && editor?.saving()
-    if (saving && (await saving || revision()?.media_id !== id)) return
+    if (saving && ((await saving)?.media_id === id || revision()?.media_id !== id)) return
     productionKey.value++
   })
   return { savedMedia, productionKey, production, productionRef, productionActions, canEdit, isNamed, startEditing }

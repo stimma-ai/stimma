@@ -135,7 +135,8 @@ import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans } from './edits'
 import { canDuplicate, canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
-import type { AudioItem, Edits, PanelGroup, TimelineItem } from './types'
+import type { AudioItem, PanelGroup, TimelineItem } from './types'
+import type { Held } from './history'
 import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
 import { ADDABLE, TEMPLATE_NAMES, TEMPLATES } from './elements'
 
@@ -501,8 +502,8 @@ function openSaveMenu(e: MouseEvent) {
 }
 /** The save on its way: another one, or a download, waits for it. */
 let saving: Promise<SavedVersion | null> | null = null
-function save(asNew = false, edits?: Edits): Promise<SavedVersion | null> {
-  return saving ||= saveNow(asNew, edits).finally(() => { saving = null })
+function save(asNew = false, only?: Held): Promise<SavedVersion | null> {
+  return saving ||= saveNow(asNew, only).finally(() => { saving = null })
 }
 /** What was changed is kept as a version, and the video plays. */
 async function done() {
@@ -511,13 +512,13 @@ async function done() {
   if (!editor.dirty.value) setEditing(false)
 }
 /** What is on screen as a file: the version it is saved in, null when it could not be saved. */
-const savedMedia = () => editor.savedMedia(async edits => {
+const savedMedia = () => editor.savedMedia(async what => {
   if (saving) { await saving; return true }
-  return save(false, edits)
+  return save(false, what)
 })
-async function saveNow(asNew: boolean, edits?: Edits): Promise<SavedVersion | null> {
+async function saveNow(asNew: boolean, only?: Held): Promise<SavedVersion | null> {
   try {
-    const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew, edits)
+    const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew, only)
     if (!saved) return null
     addToast(asNew ? 'Saved as a new video. The original is as it was.' : `Saved version ${saved.revision_number}`, 'success')
     emit('saved', saved)

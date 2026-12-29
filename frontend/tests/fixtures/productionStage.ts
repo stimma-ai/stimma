@@ -4,6 +4,7 @@ import ProductionRefTray from '../../src/production/ProductionRefTray.vue'
 import { loadProductionsPreference } from '../../src/production/useExperimentalProductions'
 import { useFlowReferences, formatReferencesForMessage } from '../../src/composables/useFlowReferences'
 import { useMarkers } from '../../src/composables/useMarkers'
+import { useToasts } from '../../src/composables/useToasts'
 import '../../src/style.css'
 
 // The chat's split view showing a video built from clips, inside a box whose
@@ -29,6 +30,7 @@ const refs = useFlowReferences(given.chat)
 ;(window as any).stage = {
   width, height, referred, saved, showAfter,
   shown: () => viewed.value.media_id,
+  toasts: () => useToasts().toasts.value.map((t: any) => t.message),
   message: () => formatReferencesForMessage(refs.items.value),
   remount: () => { generation.value++ },
   // A version comes into view by itself: the chat heard of it before the editor did.

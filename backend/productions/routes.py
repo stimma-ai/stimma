@@ -392,9 +392,10 @@ async def rename_video(asset_id: int, body: TitleBody, session: AsyncSession = D
 async def get_draft(asset_id: int, media_id: Optional[int] = None, session: AsyncSession = Depends(get_db_session)):
     """The person's unsaved hand edits, minus what the current version has already saved.
 
-    Seen over an older version (``media_id``) nothing is taken off: that one has not got it.
+    Seen over an older version (``media_id``) nothing is taken off: that one has not got it. What is
+    stored stays as it is either way, for the versions that need it.
     """
-    draft = await B.get_draft(session, asset_id)
+    draft, token = await B.read_draft(session, asset_id)
     if draft is not None:
         try:
             current = await B.current_media_id(session, asset_id)
@@ -402,22 +403,15 @@ async def get_draft(asset_id: int, media_id: Optional[int] = None, session: Asyn
         except Exception:  # not one of these videos (any more): leave the draft as it is
             stored = None
         if stored is not None:
-            pruned = B.prune_draft(stored.get("edits"), draft)
-            if pruned != draft:
-                draft = pruned
-                if B.has_edits(draft):
-                    await B.put_draft(session, asset_id, draft)
-                else:
-                    await B.delete_draft(session, asset_id)
-                    draft = None
-                await session.commit()
-    return {"asset_id": asset_id, "edits": draft, "token": await B.draft_token(session, asset_id)}
+            draft = B.prune_draft(stored.get("edits"), draft)
+            draft = draft if B.has_edits(draft) else None
+    return {"asset_id": asset_id, "edits": draft, "token": token}
 
 
 @router.put("/assets/{asset_id}/draft")
 async def put_draft(asset_id: int, body: DraftBody, session: AsyncSession = Depends(get_db_session)):
     edits = await B.put_draft(session, asset_id, body.edits)
-    token = await B.draft_token(session, asset_id)
+    _, token = await B.read_draft(session, asset_id)
     await session.commit()
     if B.has_edits(edits):
         await chats.keep_for_asset(session, asset_id)

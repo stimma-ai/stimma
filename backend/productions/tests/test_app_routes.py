@@ -422,7 +422,7 @@ async def test_a_save_lets_go_only_of_the_draft_it_took(client, db_session, tmp_
     assert (await client.delete(url, params={"token": token})).json()["deleted"] is False
     async with db_session() as session:
         assert await B.get_draft(session, asset_id) is not None
-        now = await B.draft_token(session, asset_id)
+        _, now = await B.read_draft(session, asset_id)
     await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": mine, "draft": now})
     async with db_session() as session:
         assert await B.get_draft(session, asset_id) is None
@@ -442,6 +442,8 @@ async def test_a_draft_is_whole_over_an_older_version_and_one_from_before_tokens
     await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": edits})
     assert (await client.get(url, params={"media_id": media_id})).json()["edits"]["overrides"] == edits["overrides"]
     assert (await client.get(url)).json()["edits"] is None
+    # Looked at over the newest it is still there for the older one, the very same writing of it.
+    assert (await client.get(url, params={"media_id": media_id})).json() == old
 
 
 @pytest.mark.asyncio

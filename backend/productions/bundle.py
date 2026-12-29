@@ -577,15 +577,20 @@ def draft_key(asset_id: int) -> str:
     return f"{DRAFT_KEY_PREFIX}{int(asset_id)}"
 
 
-async def get_draft(session: AsyncSession, asset_id: int) -> dict[str, Any] | None:
-    row = await session.get(UserPreference, draft_key(asset_id))
-    if row is None:
-        return None
+async def read_draft(session: AsyncSession, asset_id: int) -> tuple[dict[str, Any] | None, str | None]:
+    """The draft and its token, of one and the same writing."""
+    text = await _draft_value(session, asset_id)
+    if text is None:
+        return None, None
     try:
-        value = json.loads(row.value)
+        value = json.loads(text)
     except (TypeError, ValueError):
-        return None
-    return normalize_edits(value.get("edits")) if isinstance(value, dict) else None
+        value = None
+    return normalize_edits(value.get("edits")) if isinstance(value, dict) else None, _draft_token(text)
+
+
+async def get_draft(session: AsyncSession, asset_id: int) -> dict[str, Any] | None:
+    return (await read_draft(session, asset_id))[0]
 
 
 def _draft_token(value: str) -> str:
@@ -602,9 +607,6 @@ async def _draft_value(session: AsyncSession, asset_id: int) -> str | None:
     return await session.scalar(select(UserPreference.value).where(UserPreference.key == draft_key(asset_id)))
 
 
-async def draft_token(session: AsyncSession, asset_id: int) -> str | None:
-    value = await _draft_value(session, asset_id)
-    return None if value is None else _draft_token(value)
 
 
 def _prune_flat(saved: Any, draft: Any) -> dict[str, Any]:
