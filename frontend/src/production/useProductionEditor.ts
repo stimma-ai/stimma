@@ -856,8 +856,10 @@ export function createProductionEditor(opts: EditorOptions) {
       version = { media: saved.media_id, asset: saved.asset_id }
       if (asNew) {
         // What is left goes to the new video first, and only then from the original.
-        Object.assign(session, { written: null, unsent: hasEdits(state.draft) })
-        if (session.unsent) store(state.draft)
+        submittedNow = null
+        const left = toStore()
+        Object.assign(session, { written: null, unsent: hasEdits(left) })
+        if (session.unsent) store(left)
         if (asset != null && written) void Promise.resolve(!session.unsent || session.storing).then(ok => ok && api.deleteDraft(asset, written.token)).catch(() => {})
       }
       savedHere.add(saved.media_id)
