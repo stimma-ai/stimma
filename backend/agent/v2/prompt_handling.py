@@ -277,6 +277,8 @@ async def prepare_prompt(
     """
     prompt = job_params.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
+        if request.vary:
+            raise PromptHandlingError("vary needs a prompt with parts to vary. Nothing was generated.")
         return PreparedPrompt(job_params)
     if not request.vary and (request.keep_choices or request.draw_seed is not None):
         raise PromptHandlingError(

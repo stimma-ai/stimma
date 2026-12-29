@@ -345,6 +345,10 @@ class TestVary:
             await _direct("hello <friend> {{nobody}}", vary=True)
         assert str(e.value) == ph.CANT_VARY and not prose_model
 
+    async def test_vary_needs_a_prompt(self, prose_model):
+        with pytest.raises(PromptHandlingError, match="needs a prompt"):
+            await _direct("  ", vary=True)
+
     def test_which_tools_offer_vary(self, monkeypatch):
         def offered(model, task, vendor=None):
             monkeypatch.setattr(gen, "_prompt_pipeline_context", lambda *a, **k: (model, vendor, task, {}))
