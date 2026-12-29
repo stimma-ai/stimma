@@ -8,7 +8,7 @@ import { computed, inject, provide, reactive, shallowRef, watch, type InjectionK
 import type { AudioItem, CardItem, Edits, GraphicItem, Override, OverrideKey, Take, TextItem, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, pathKey, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
 import { allItems, frameFloor, holdsTime, isBed, isLayer, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, valueInEffect, type Side } from './timeline'
-import { closeStep, emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
+import { closeStep, emptyHistory, heldAfter, record, redoStep, rebaseHistory, undoStep, type Held } from './history'
 import { moveSession, sessionFor, sessionKey } from './session'
 import { effective, type Effective } from './effective'
 import * as api from './api'
@@ -223,44 +223,45 @@ export function createProductionEditor(opts: EditorOptions) {
 
   // ---- the draft -----------------------------------------------------------------------
 
-  // The version this editor saved last, until it is the one in view: the editor stays and goes on over it.
-  let savedAs: { media: number; asset: number } | null = null
-  const mediaNow = () => savedAs?.media ?? opts.mediaId()
-  const assetNow = () => savedAs?.asset ?? opts.assetId()
-  /** Whether this editor goes on with a version that comes into view: the one it saved, or is saving (that may come before the answer). */
-  const continues = (mediaId: number, assetId: number | null) => savedAs?.media === mediaId || (state.saving && assetId === opts.assetId() && mediaId > opts.mediaId())
-  watch(opts.mediaId, id => {
-    if (savedAs?.media === id) savedAs = null
-    void refresh()
-  })
+  // The version this editor is over: the one it was opened on, then each it saves. Only a save changes it, whatever comes into view.
+  let version = { media: opts.mediaId(), asset: null as number | null }
+  const mediaNow = () => version.media
+  const assetNow = () => version.asset ?? opts.assetId()
   let draftTimer: ReturnType<typeof setTimeout> | null = null
-  let editedDuringLoad: Edits | null = null
 
   async function load() {
     state.loading = true
-    const assetId = opts.assetId()
-    editedDuringLoad = emptyEdits()
-    try {
-      if (session.draft && session.draftMedia === opts.mediaId()) {
-        // This editor was built again: the draft it had is newer than the stored one.
-        state.draft = mergeEdits(session.draft, editedDuringLoad)
-      } else if (assetId != null) {
-        const fetched = await api.fetchDraft(assetId)
-        if (disposed) return
-        // Edits made before the saved draft arrived win over it.
-        state.draft = mergeEdits(fetched, editedDuringLoad)
-        // Somebody else, the agent mostly, made a version since: the steps before it have nothing left to take back.
-        if (session.draftMedia != null && opts.mediaId() > session.draftMedia && !hasEdits(state.draft)) session.history = emptyHistory()
-        session.draft = state.draft
-        session.draftMedia = opts.mediaId()
-      }
-    } catch {
-      /* No draft to resume: start clean. */
-    } finally {
-      editedDuringLoad = null
-    }
+    const mine = session.draftMedia === mediaNow()
+    // This editor was built again: the draft it had is newer than the stored one.
+    if (session.draft && mine) state.draft = mergeEdits(session.draft, state.draft)
+    // What is stored while another editor saves is that version's.
+    if (!session.saving && (!session.draft || !mine || session.unread)) await readDraft()
+    if (disposed) return
+    // Somebody else, the agent mostly, made a version since: the steps before it have nothing left to take back.
+    // Nor have those that are going into a version being saved.
+    if (!mine && (session.saving || (session.draftMedia != null && mediaNow() > session.draftMedia && !hasEdits(state.draft)))) session.history = emptyHistory()
+    session.draft = state.draft
+    session.draftMedia = mediaNow()
     await refresh()
     state.loading = false
+  }
+
+  /** Read the stored draft under what was changed meanwhile; false when it could not be. */
+  let reading: Promise<boolean> | null = null
+  function readDraft(): Promise<boolean> {
+    const assetId = assetNow()
+    if (assetId == null) return Promise.resolve(true)
+    session.unread = true
+    return reading ||= api.fetchDraft(assetId).then(stored => {
+      if (disposed) return false
+      session.unread = false
+      session.draft = state.draft = mergeEdits(stored, state.draft)
+      settle('draft', null)
+      return true
+    }, error => {
+      settle('draft', "Couldn't load your earlier changes", error)
+      return false
+    }).finally(() => { reading = null })
   }
 
   function storeDraft() {
@@ -269,6 +270,13 @@ export function createProductionEditor(opts: EditorOptions) {
     if (state.saving) return
     const assetId = assetNow()
     if (assetId == null) return
+    if (session.unread) {
+      // One nobody has seen is not written over: it is read first, and what was changed goes on top.
+      if (disposed) return
+      const changed = hasEdits(state.draft)
+      void readDraft().then(ok => { if (ok) { void refresh(); if (changed) storeDraft() } })
+      return
+    }
     const draft = state.draft
     const request = hasEdits(draft) ? api.saveDraft(assetId, draft) : api.deleteDraft(assetId)
     void request.then(() => settle('draft', null), error => settle('draft', "Couldn't keep your changes", error))
@@ -331,7 +339,6 @@ export function createProductionEditor(opts: EditorOptions) {
     if (sameEdits(before, next)) return
     session.history = { ...record(session.history, before, next, { group: opts.group, valueOf }), base }
     commit(next, opts.typing)
-    if (editedDuringLoad) editedDuringLoad = change(editedDuringLoad)
     if (opts.reveal) reveal = opts.reveal
     if (opts.replay) replay = opts.replay
   }
@@ -527,10 +534,17 @@ export function createProductionEditor(opts: EditorOptions) {
     if (doc && it?.kind === 'clip') edit(adding.splitAtCuts(doc, it, cuts))
   }
 
-  function duplicate(id: string) {
-    const doc = state.timeline
-    const it = liveItem(id)
-    if (!doc || !it) return
+  /** The video as it is with every change so far: asked for when the last ones are not back yet, for only the program knows all they do. */
+  async function timelineNow(): Promise<Timeline | null> {
+    if (!state.updating) return state.timeline
+    const res = await api.fetchTimeline(mediaNow(), state.draft).catch(() => null)
+    return res?.ok ? res.timeline : state.timeline
+  }
+
+  async function duplicate(id: string) {
+    const doc = await timelineNow()
+    const it = allItems(doc).find(m => m.id === id)
+    if (disposed || !doc || !it) return
     const made = it.kind === 'text' || it.kind === 'graphic' ? adding.duplicateOver(doc, it)
       : it.kind === 'audio' ? adding.duplicateSound(doc, it)
       : rowsOf(doc).main.some(m => m.id === id) ? adding.duplicate(doc, it as VisualItem | CardItem) : null
@@ -539,19 +553,29 @@ export function createProductionEditor(opts: EditorOptions) {
 
   /** Copy what is selected; false when there is nothing to copy. */
   function copy(): boolean {
-    const main = rowsOf(state.timeline).main
-    const list = selectedItems.value.filter(i => i.track !== 'V2')
-    if (!list.length) return false
-    session.copied = [...list].sort((a, b) => (main.findIndex(m => m.id === a.id) - main.findIndex(m => m.id === b.id)) || a.start - b.start)
+    const ids = selectedItems.value.filter(i => i.track !== 'V2').map(i => i.id)
+    if (!ids.length) return false
+    const of = (doc: Timeline | null) => {
+      const main = rowsOf(doc).main
+      return allItems(doc).filter(i => ids.includes(i.id)).sort((a, b) => (main.findIndex(m => m.id === a.id) - main.findIndex(m => m.id === b.id)) || a.start - b.start)
+    }
+    session.copied = of(state.timeline)
+    session.copying = state.updating ? timelineNow().then(of) : null
     return true
   }
 
   /** Put what was copied in at the playhead. */
   function paste(): boolean {
-    const doc = state.timeline
-    if (!doc || !session.copied.length) return false
-    const made = adding.paste(doc, session.copied, shotAtPlayhead()?.id ?? null, frameFloor(state.t, doc.fps))
-    if (made.ids.length) editAndSelect(made.change, made.ids[0])
+    if (!state.timeline || !session.copied.length) return false
+    void (async () => {
+      const at = state.t
+      if (session.copying) session.copied = await session.copying
+      session.copying = null
+      const doc = state.timeline
+      if (disposed || !doc) return
+      const made = adding.paste(doc, session.copied, shotAtPlayhead()?.id ?? null, frameFloor(at, doc.fps))
+      if (made.ids.length) editAndSelect(made.change, made.ids[0])
+    })()
     return true
   }
 
@@ -717,41 +741,51 @@ export function createProductionEditor(opts: EditorOptions) {
     edit(adding.swapClip(state.timeline, it as VisualItem | AudioItem, mediaId), { reveal: id, replay: id })
   }
 
-  /** Downloads under way: what of the picture they were asked for no version has yet. */
-  const held = new Set<{ edits: Edits }>()
+  /** Downloads under way: what of the picture they were asked for no version has yet, and the version that has the rest. */
+  const held = new Set<{ now: Held }>()
 
-  /** Save the changes as the next version, or (`asNew`) as a video of its own, leaving this one as it was. The editor goes on over what was saved. */
-  async function saveVersion(note = '', asNew = false, submitted = state.draft): Promise<api.SavedVersion | null> {
+  /** Save the changes (or `only` some) as the next version, or (`asNew`) as a video of its own, leaving this one as it was. The editor goes on over what was saved. */
+  async function saveVersion(note = '', asNew = false, only?: Edits): Promise<api.SavedVersion | null> {
+    if (state.saving) return null
+    // The server lets go of the stored draft with a save: not of one nobody has seen.
+    if (session.unread && !await readDraft()) throw new Error('The stored draft could not be read')
+    const submitted = only ?? state.draft
     if (state.saving || !hasEdits(submitted)) return null
     if (draftTimer) { clearTimeout(draftTimer); draftTimer = null }
-    state.saving = true
+    state.saving = session.saving = true
     session.history = closeStep(session.history)
     try {
-      const from = sessionKey(assetNow(), mediaNow())
       const saved = await api.saveVersion(mediaNow(), { edits: submitted, note, chat_id: opts.chatId(), as_new_asset: asNew })
       // What was changed while it was saved is over the version saved, and so are the steps back.
-      for (const h of held) h.edits = rebaseEdits(h.edits, submitted, session.history.base)
-      session.draft = state.draft = rebaseEdits(state.draft, submitted, session.history.base)
+      for (const h of held) h.now = heldAfter(h.now, submitted, session.history.base, saved.media_id)
+      const later = rebaseEdits(state.draft, submitted, session.history.base)
+      if (disposed) {
+        // Another version was opened meanwhile, by an editor of its own: what is left waits for whoever comes back to this one.
+        if (hasEdits(later) && !hasEdits(session.draft || emptyEdits())) Object.assign(session, { draft: later, draftMedia: saved.media_id })
+        return saved
+      }
+      session.draft = state.draft = later
       session.history = rebaseHistory(session.history, submitted)
       session.draftMedia = saved.media_id
-      savedAs = { media: saved.media_id, asset: saved.asset_id }
       // The original is as it was: the new video has what was going on here.
-      if (asNew) moveSession(from, sessionKey(saved.asset_id, saved.media_id))
+      if (asNew) moveSession(sessionKey(assetNow(), mediaNow()), sessionKey(saved.asset_id, saved.media_id))
+      version = { media: saved.media_id, asset: saved.asset_id }
+      void refresh()
       return saved
     } finally {
-      state.saving = false
+      state.saving = session.saving = false
       // The server let go of the draft with the version; one that is left, or was not saved, is stored again.
-      if (hasEdits(state.draft)) scheduleDraftSave()
+      if (!disposed && hasEdits(state.draft)) scheduleDraftSave()
     }
   }
 
   /** The media that is what is on screen now, saved first where it is not; null when it could not be. */
   async function savedMedia(save: (edits: Edits) => Promise<unknown>): Promise<number | null> {
-    const h = reactive({ edits: state.draft })
+    const h = { now: { edits: state.draft, media: mediaNow() } }
     held.add(h)
     try {
-      while (hasEdits(h.edits)) if (!await save(h.edits)) return null
-      return mediaNow()
+      while (hasEdits(h.now.edits)) if (!await save(h.now.edits)) return null
+      return h.now.media
     } finally { held.delete(h) }
   }
 
@@ -900,7 +934,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
-    handNow, keyDrag, live, continues, savedMedia, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
+    handNow, keyDrag, live, mediaNow, savedMedia, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
     load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,

@@ -23,10 +23,16 @@ export interface EditorSession {
   /** The draft as last edited, and the media it is over: newer than the stored one while that is being saved. */
   draft: Edits | null
   draftMedia: number | null
+  /** The stored draft could not be read yet: until it is, nothing is written over it. */
+  unread: boolean
+  /** A version is being saved: what is stored as the draft goes into it. */
+  saving: boolean
   /** The offer to take a flat video apart was turned down. */
   flatSeen: boolean
   /** The parts last copied, as they were then. */
   copied: TimelineItem[]
+  /** While a change is on its way: those parts as the video will have them. */
+  copying: Promise<TimelineItem[]> | null
   /** The dope sheet is open under the tracks. */
   keyframes: boolean
   /** By track, what was silent before all of it was muted. */
@@ -48,7 +54,7 @@ export function sessionKey(assetId: number | null | undefined, mediaId: number):
 export function sessionFor(key: string): EditorSession {
   let s = sessions.get(key)
   if (!s) {
-    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, flatSeen: false, copied: [], keyframes: false, quietBefore: new Map() }) as EditorSession
+    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, unread: false, saving: false, flatSeen: false, copied: [], copying: null, keyframes: false, quietBefore: new Map() }) as EditorSession
     sessions.set(key, s)
   }
   return s

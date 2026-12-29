@@ -10,6 +10,8 @@ import { isVideo } from '../utils/mediaTypes'
 export function useProductionHero(
   revision: () => { media_id: number; file_format?: string; sidecars?: Array<Record<string, any>> } | null | undefined,
   assetId: () => number | null,
+  /** The media of every version there is. */
+  known: () => number[] = () => [],
 ) {
   // A plain clip plays as it always did until Edit is pressed on it.
   const plainVideo = computed(() => {
@@ -23,13 +25,20 @@ export function useProductionHero(
   const isNamed = computed(() => assetId() != null && (production.value || plainVideo.value))
   const canEdit = computed(() => plainVideo.value && !editingPlain.value)
   function startEditing() { if (session.value) session.value.editing = true }
-  const productionRef = ref<{ togglePlayback: () => void; savedMedia: () => Promise<number | null>; continues: (mediaId: number, assetId: number | null) => boolean } | null>(null)
+  const productionRef = ref<{ togglePlayback: () => void; savedMedia: () => Promise<number | null>; mediaNow: () => number; saving: () => Promise<unknown> | null } | null>(null)
   /** The place in the header for the editor's buttons. */
   const productionActions = ref<HTMLElement | null>(null)
   /** The media that is what is on screen as it is asked for, saved first where it is not; null when it could not be. */
   const savedMedia = async (): Promise<number | null> => await productionRef.value?.savedMedia() ?? null
   // The editor stays as it is, focus and all, when the version that comes into view is the one it saved; for any other a new one is built.
   const productionKey = ref(0)
-  watch(() => revision()?.media_id, id => { if (id == null || !productionRef.value?.continues(id, assetId())) productionKey.value++ })
+  watch(() => [revision()?.media_id, assetId(), known()] as const, async ([id, asset], [before, was, seen]) => {
+    const editor = productionRef.value
+    if (id === before || (id != null && editor?.mediaNow() === id)) return
+    // One nobody knew of, while a version is being saved, is most likely that one, heard of before the answer: which it is, the answer says.
+    const saving = id != null && asset === was && !seen.includes(id) && editor?.saving()
+    if (saving && (await saving || revision()?.media_id !== id)) return
+    productionKey.value++
+  })
   return { savedMedia, productionKey, production, productionRef, productionActions, canEdit, isNamed, startEditing }
 }

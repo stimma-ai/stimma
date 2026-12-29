@@ -394,8 +394,8 @@ function beside([x, y]: readonly number[], doc: Timeline): [number, number] {
  */
 export function duplicateOver(doc: Timeline, item: Effective, to?: { shot: string; twin?: boolean }): { id: string; change: Change } | null {
   const main = rowsOf(doc).main
-  // Over a shot, words come and go in the middle of a dissolve: in whole frames, as the server counts them.
-  const lap = (m: VisualItem | CardItem | undefined) => (m && (m.transition?.kind === 'dissolve' || m.transition?.kind === 'wipe') ? Math.round(m.transition.duration * doc.fps) : 0)
+  // Over a shot, words come and go in the middle of a dissolve: in whole frames, as the server counts them. In the oldest videos they stay all of it.
+  const lap = (m: VisualItem | CardItem | undefined) => (m && (doc.rules ?? 2) >= 2 && (m.transition?.kind === 'dissolve' || m.transition?.kind === 'wipe') ? Math.round(m.transition.duration * doc.fps) : 0)
   const home = Math.max(0, main.findLastIndex(m => m.start + Math.floor(lap(m) / 2) / doc.fps <= item.start + 1e-6))
   // The copy of a shot joins on with a cut.
   const span = (i: number) => [main[i].start + (to?.twin ? 0 : Math.floor(lap(main[i]) / 2) / doc.fps), main[i].start + main[i].duration - (to?.twin ? 0 : Math.ceil(lap(main[i + 1]) / 2) / doc.fps)]

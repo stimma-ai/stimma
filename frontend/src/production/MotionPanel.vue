@@ -17,7 +17,7 @@
         >{{ p.label }}</button>
       </div>
       <template v-if="enter">
-        <InspectorRow label="Takes" :value="enter.dur" :min="0.1" :max="3" :step="0.05" :format="formatSeconds" @update="setPreset('enter', enter.kind, { dur: round2($event) })" />
+        <InspectorRow label="Takes" :value="enter.dur" :min="0.1" :max="3" :step="0.05" :format="formatSeconds" @commit="gesture++" @update="setPreset('enter', enter.kind, { dur: round2($event) })" />
         <InspectorRow v-if="enter.kind === 'slide'" label="From">
           <SegmentedControl :model-value="enter.from || 'down'" :options="FROMS" aria-label="Comes in from" @update:model-value="setPreset('enter', 'slide', { from: $event as string })" />
         </InspectorRow>
@@ -38,7 +38,7 @@
         >{{ p.label }}</button>
       </div>
       <template v-if="exit">
-        <InspectorRow label="Takes" :value="exit.dur" :min="0.1" :max="3" :step="0.05" :format="formatSeconds" @update="setPreset('exit', exit.kind, { dur: round2($event) })" />
+        <InspectorRow label="Takes" :value="exit.dur" :min="0.1" :max="3" :step="0.05" :format="formatSeconds" @commit="gesture++" @update="setPreset('exit', exit.kind, { dur: round2($event) })" />
         <InspectorRow v-if="exit.kind === 'slide'" label="Toward">
           <SegmentedControl :model-value="exit.from || 'down'" :options="FROMS" aria-label="Goes out toward" @update:model-value="setPreset('exit', 'slide', { from: $event as string })" />
         </InspectorRow>
@@ -101,7 +101,7 @@ import { fetchBeats } from './api'
 import { setOverride, undoOverride } from './edits'
 import { useEditor } from './useProductionEditor'
 import type { Key } from './motion'
-import { EASES, REVEALS, addedKey, changedKey, listsForPreset, movedKeys, parseRef, refName, type KeyChange, type Preset } from './dopeSheet'
+import { EASES, REVEALS, addedKey, changedKey, listsForPreset, movedKeys, parseRef, refName, removedKeys, type KeyChange, type Preset } from './dopeSheet'
 
 const props = defineProps<{ item: TextItem }>()
 const editor = useEditor()
@@ -178,19 +178,25 @@ function write(change: (was: Record<string, any>, it: TextItem) => Record<string
 }
 
 function setPreset(side: 'enter' | 'exit', kind: string, extra: Record<string, unknown> = {}) {
-  write((was, it) => {
+  const drag = 'dur' in extra ? `${side}:${gesture}` : undefined
+  if (!drag || lengthDrag?.of !== drag) lengthDrag = drag ? { of: drag, from: new Map() } : null
+  const from = lengthDrag?.from
+  write((given, now) => {
+    if (from && !from.has(now.id)) from.set(now.id, { was: given, it: now })
+    const { was: began, it } = from?.get(now.id) || { was: given, it: now }
+    const was = JSON.parse(JSON.stringify(began))
     const same = (p: any) => (p?.kind === kind ? p : {})
     const before = (was[side] !== undefined ? was[side] : it.motion?.[side]) as Preset | null | undefined
     const after = kind === 'none' ? null : { ...same(it.motion?.[side]), ...same(was[side]), ...extra, kind } as Preset
     // What was chosen last is what is seen: keys of the hand at that end make room for it.
-    const lists = listsForPreset(it, was.keys || {}, (it.motion?.own || {}) as Record<string, Key[]>, side, before, after, fps.value, it.look_style?.tracking || 0)
+    const lists = listsForPreset(it, was.keys || {}, side, before, after, fps.value)
     if (Object.keys(lists).length) was.keys = { ...(was.keys || {}), ...lists }
     if (after && REVEALS.includes(kind)) was.by = kind
     if (side === 'enter') delete was.times
     was[side] = after
     return was
     // How long it takes is one step with the rest of that drag; another one picked is a step of its own.
-  }, 'dur' in extra ? side : undefined)
+  }, drag)
 }
 
 /** Keys belong to the part in the panel alone, whatever else is selected; those picked stay picked. */
@@ -208,6 +214,8 @@ function setKey(n: number, change: { t?: number; v?: number; e?: string }) {
 }
 /** Each value dragged, typed or stepped is one step to undo, until it is let go of. */
 let gesture = 0
+/** What a drag of the length of a way in or out began from: every step of it is worked out from there, so out and back is back. */
+let lengthDrag: { of: string; from: Map<string, { was: Record<string, any>; it: TextItem }> } | null = null
 
 /** A key let go of at the time of another takes its place. */
 function settleKey(n: number) {
@@ -221,9 +229,10 @@ function placeKey(n: number) {
 }
 
 function removeKey(n: number) {
+  if (!live.value) return
   const mine = (r: { id: string; prop: string }) => r.id === props.item.id && r.prop === prop.value
   const picks = editor.pickedKeys.value.filter(r => !mine(r) || r.i !== n).map(r => ({ ref: mine(r) && r.i > n ? { ...r, i: r.i - 1 } : r }))
-  editor.editKeys({ lists: { [props.item.id]: { [prop.value]: keys.value.filter((_, i) => i !== n) } }, picks: picks as KeyChange['picks'] }, { reveal: props.item.id })
+  editor.editKeys({ lists: removedKeys([live.value], [{ id: props.item.id, prop: prop.value, i: n }]).lists, picks: picks as KeyChange['picks'] }, { reveal: props.item.id })
 }
 
 /** A keyframe at the playhead, at the value the property has there now; the one that is there already is picked. */
@@ -248,13 +257,13 @@ async function onTheBeats() {
   const keys: Key[] = []
   for (const t of times) {
     const rel = Math.round((t - it.start) * 1e4) / 1e4
-    keys.push([rel, 1.08, 'snappy'], [Math.round((rel + 0.25) * 1e4) / 1e4, 1, 'smooth'])
+    keys.push([rel, 1.08, 'snappy', 'hand'], [Math.round((rel + 0.25) * 1e4) / 1e4, 1, 'smooth', 'hand'])
   }
   if (keys.length) editor.editKeys({ lists: { [props.item.id]: { scale: keys.slice(0, 400) } }, picks: [] })
 }
 
 function setBy(by: string) {
-  write(was => ({ ...was, by }), 'by')
+  write(was => ({ ...was, by }))
 }
 
 function reset() {

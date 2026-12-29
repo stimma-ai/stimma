@@ -650,5 +650,5 @@ onBeforeUnmount(() => {
   window.removeEventListener('keyup', onKeyup, true)
 })
 
-defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, continues: editor.continues })
+defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, mediaNow: editor.mediaNow, saving: () => saving })
 </script>
