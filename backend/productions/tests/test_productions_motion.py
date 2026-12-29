@@ -170,3 +170,16 @@ p.text("ty", "Typed out", over=b, style="title", enter={"kind": "typewriter", "d
             luma = np.array([0.299, 0.587, 0.114])
             diff = np.abs(got[k] @ luma - player(item, k) @ luma)
             assert diff.mean() < 1.5 and np.percentile(diff, 99.5) < 24, (item["id"], k, diff.mean(), np.percentile(diff, 99.5))
+
+
+async def test_every_keyframe_of_a_moved_property_taken_out_by_hand():
+    body = '''
+a = p.card("a", dur=3)
+t = p.text("t", "Tonight", over=a, style="title")
+p.move(t, scale=p.pulse(p.beats("music"), of=t))
+'''
+    tl = await run(body, {"overrides": {"t": {"motion": {"keys": {"scale": []}}}}})
+    assert items(tl)["t"]["motion"] is None or "scale" not in items(tl)["t"]["motion"]["keys"]
+    tl = await run('a = p.card("a", dur=3)\np.text("t", "Hi", over=a, enter="pop")',
+                   {"overrides": {"t": {"motion": {"keys": {"scale": [], "opacity": []}}}}})
+    assert items(tl)["t"]["motion"] is None

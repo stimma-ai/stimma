@@ -181,3 +181,68 @@ async def test_a_drawing_of_ones_own_is_drawn_at_its_rate(store, tmp_path):
     assert first[..., 1].max() > 200 and (last[..., 3] > 128).sum() > 2 * (first[..., 3] > 128).sum()
     with pytest.raises(ProductionProgramError, match="doodla program"):
         await run('a = p.card("a", dur=1)\np.drawing("d", "print(1)", over=a)')
+
+
+async def test_captions_go_with_their_voice_when_shots_move():
+    slots = dict(VOICE)
+    body = '''
+a = p.card("a", dur=3)
+b = p.card("b", dur=5)
+line = p.audio("vo", "line", at=b.start)
+p.captions("cap", line)
+'''
+    for edits in ({"order": ["b", "a"]}, {"overrides": {"a": {"dur_delta": -1.5}}}, {"overrides": {"vo": {"shift": 0.5}}},
+                  {"overrides": {"a": {"hidden": True}}}):
+        it = items(await run_program(program_source=program(body), slots=slots, edits=edits))
+        assert (it["cap"]["start"], it["cap"]["duration"]) == (it["vo"]["start"], it["vo"]["duration"]), edits
+
+
+async def test_graphics_wipe_and_reveal_like_words(store):
+    tl = await run('''
+a = p.card("a", dur=2)
+p.template("who", "lower_third", over=a, name="Maya Okafor", role="Head of Design")
+p.shape("bar", "rect", box=(0.1, 0.1, 0.5, 0.1), over=a, enter="wipe")
+p.counter("n", 5, 5, over=a, enter="words")
+''')
+    frames.plan_timeline(tl)
+    it = items(tl)
+    for id in ("who-bar", "bar"):
+        fr = it[id]["frames"]
+        assert len(set(fr["full"])) > 5, id  # it comes out over frames
+        store.wait([fr["full"][1], fr["full"][-1]], timeout=60)
+        early = np.asarray(Image.open(store.store.path(fr["full"][1])).convert("RGBA"))[..., 3]
+        late = np.asarray(Image.open(store.store.path(fr["full"][-1])).convert("RGBA"))[..., 3]
+        assert (early > 128).sum() < 0.5 * (late > 128).sum(), id
+
+
+async def test_a_counter_counts_whatever_else_moves_it():
+    body = 'a = p.card("a", dur=3)\np.counter("n", 0, 100, over=a, enter="pop")'
+    for edits in (None, {"overrides": {"n": {"motion": {"enter": {"kind": "fade"}}}}},
+                  {"overrides": {"n": {"motion": {"keys": {"rotation": [[0, 5, "linear"]]}}}}}):
+        m = items(await run(body, edits))["n"]["motion"]
+        assert m["keys"]["progress"][0][1] == 0.0 and m["keys"]["progress"][-1][1] == 1.0, edits
+
+
+def test_logos_keep_their_groups_places_and_colors():
+    from productions import graphics
+
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+           '<g transform="translate(50 0)" fill="#00FF00"><rect x="0" y="0" width="50" height="50"/>'
+           '<g transform="scale(0.5)" style="fill:#0000FF"><rect x="0" y="100" width="100" height="100"/></g></g></svg>')
+    box, paths = graphics._svg_paths(svg)
+    assert box == [0.0, 0.0, 100.0, 100.0] and [p[1] for p in paths] == ["#00FF00", "#0000FF"]
+    assert paths[0][4] == [1.0, 0.0, 0.0, 1.0, 50.0, 0.0] and paths[1][4] == [0.5, 0.0, 0.0, 0.5, 50.0, 0.0]
+
+
+async def test_a_logo_is_drawn_where_its_groups_put_it(store):
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+           '<g transform="translate(50 0)" fill="#00FF00"><rect x="0" y="0" width="50" height="50"/></g></svg>')
+    tl = await run(f'a = p.card("a", dur=1)\np.icon("logo", svg={svg!r}, box=(0.0, 0.0, 0.5, 0.5 * 640 / 360), over=a)')
+    frames.plan_timeline(tl)
+    fr = items(tl)["logo"]["frames"]
+    store.wait(fr["full"], timeout=60)
+    im = np.asarray(Image.open(store.store.path(fr["full"][0])).convert("RGBA")).astype(int)
+    r = fr["rect"]
+    # The logo fills 320x320 at the top left of the frame; its square is the top right quarter of that, green.
+    at = lambda x, y: im[y - r["y"], x - r["x"]]
+    assert at(240, 80)[1] > 200 and at(240, 80)[0] < 60 and at(80, 80)[3] < 20

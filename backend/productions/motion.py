@@ -125,6 +125,8 @@ def check(motion, what, *, base_tracking=0, fill_color="#FFFFFF"):
     if unknown:
         raise MotionError(f"{what} motion has no {', '.join(sorted(unknown))}")
     for prop, keys in (motion.get("keys") or {}).items():
+        if isinstance(keys, (list, tuple)) and not keys:
+            continue  # no keyframes left: the property stays as drawn
         out["keys"][prop] = check_keys(prop, keys, what)
     by = motion.get("by")
     if by is not None:

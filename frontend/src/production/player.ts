@@ -614,18 +614,24 @@ export class Player {
       if (it.kind === 'clip' && L.media instanceof HTMLVideoElement) this.sync(L.media, it, tv)
     }
 
-    for (const it of this.texts) {
+    for (const [n, it] of this.texts.entries()) {
       const end = it.start + it.duration
       if (tv < it.start - lead || tv >= end) continue
       const L = it.frames ? this.drawnLayer(it, tv) : this.textLayer(it)
       if (!L) continue
       want.add(L.key)
+      // Stacked in timeline order, as the export lays them, however recently a layer was made.
+      const z = String(n + 1)
+      if (L.el.style.zIndex !== z) L.el.style.zIndex = z
       let o = tv >= it.start && !preview ? 1 : 0
       if (o && it.fade_in && it.fade_in > 0) o = Math.min(o, clamp((tv - it.start) / it.fade_in, 0, 1))
       if (o && it.fade_out && it.fade_out > 0) o = Math.min(o, clamp((end - tv) / it.fade_out, 0, 1))
       const shift = this.textShift.get(it.id)
-      let transform = shift ? `translate(${pct(shift[0])}, ${pct(shift[1])})` : ''
       const fr = it.frames
+      // A drag's shift is a fraction of the frame; a drawn layer is only its rect, so it is scaled to that.
+      const sx = fr && this.doc ? this.doc.width / fr.rect.w : 1
+      const sy = fr && this.doc ? this.doc.height / fr.rect.h : 1
+      let transform = shift ? `translate(${pct(shift[0] * sx)}, ${pct(shift[1] * sy)})` : ''
       if (fr?.moves && this.doc) {
         // Keyframed position, turn, size and opacity: the exporter moves the same frame with the same numbers.
         const m = movedAt(it.motion, Math.max(0, tv - it.start), it.duration, this.doc.width, this.doc.height)

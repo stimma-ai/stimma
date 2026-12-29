@@ -329,6 +329,17 @@ test('graphics of every kind in the editor, and their settings', { timeout: 1800
     await page.waitForTimeout(300)
     if (SHOTS) await page.getByTestId('production-viewer').screenshot({ path: join(SHOTS, `graphics-${card}-${at}.png`) })
   }
+  // Stacked in timeline order, as the export lays them: the panel under the arrow under the circle.
+  await page.locator('[data-item="explain"]').click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+ArrowRight')
+  await page.keyboard.press('Shift+ArrowRight')
+  await page.waitForTimeout(300)
+  const order = await page.evaluate(keys => {
+    const imgs = [...document.querySelectorAll('[data-testid="production-viewer"] img')]
+    return keys.map(k => { const img = imgs.find(i => i.src.includes(k)); return img ? Number(img.parentElement.style.zIndex) : null })
+  }, ['panel', 'point', 'ring'].map(id => doc.tracks.find(tr => tr.id === 'text').items.find(i => i.id === id).frames.full.at(-1)))
+  assert.ok(order.every(z => z != null) && order[0] < order[1] && order[1] < order[2], JSON.stringify(order))
   // A template's parts are ordinary items, each changed on its own.
   await page.locator('[data-item="q-quote"]').click()
   await expect(page.getByTestId('production-part-of')).toHaveText('Part of the quote card')

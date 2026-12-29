@@ -840,8 +840,60 @@ def _partial(pts, p: float):
     return np.vstack([pts[:k], end])
 
 
+_SVG_NAMED = {"black": "#000000", "white": "#FFFFFF", "red": "#FF0000", "green": "#008000", "blue": "#0000FF",
+              "yellow": "#FFFF00", "orange": "#FFA500", "gray": "#808080", "grey": "#808080", "purple": "#800080"}
+
+
+def _svg_matrix(text: str | None):
+    """An SVG transform attribute as [a, b, c, d, e, f] (x' = a x + c y + e, y' = b x + d y + f)."""
+    import re
+
+    m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    for name, args in re.findall(r"(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)", text or ""):
+        v = [float(x) for x in re.split(r"[\s,]+", args.strip()) if x]
+        if name == "matrix" and len(v) == 6:
+            t = v
+        elif name == "translate":
+            t = [1, 0, 0, 1, v[0], v[1] if len(v) > 1 else 0.0]
+        elif name == "scale":
+            t = [v[0], 0, 0, v[1] if len(v) > 1 else v[0], 0, 0]
+        elif name == "rotate":
+            a = math.radians(v[0])
+            cx, cy = (v[1], v[2]) if len(v) == 3 else (0.0, 0.0)
+            ca, sa = math.cos(a), math.sin(a)
+            t = [ca, sa, -sa, ca, cx - ca * cx + sa * cy, cy - sa * cx - ca * cy]
+        elif name == "skewX":
+            t = [1, 0, math.tan(math.radians(v[0])), 1, 0, 0]
+        elif name == "skewY":
+            t = [1, math.tan(math.radians(v[0])), 0, 1, 0, 0]
+        else:
+            continue
+        m = _svg_mul(m, t)
+    return m
+
+
+def _svg_mul(m, t):
+    """m then t applied after it, as SVG nests them: the parent's m, the child's t."""
+    a, b, c, d, e, f = m
+    A, B, C, D, E, F = t
+    return [a * A + c * B, b * A + d * B, a * C + c * D, b * C + d * D, a * E + c * F + e, b * E + d * F + f]
+
+
+def _svg_color(v):
+    if not v or v in ("none", "currentColor", "inherit"):
+        return v
+    v = _SVG_NAMED.get(v.strip().lower(), v.strip())
+    try:
+        return looks.color(v, "svg color")
+    except looks.StyleError:
+        return None
+
+
 def _svg_paths(svg: str):
-    """(viewBox, [(path data, fill, stroke, stroke width)]) from the text of a simple SVG file."""
+    """(viewBox, [(path data, fill, stroke, stroke width, matrix)]) from the text of an SVG file.
+
+    Groups pass their transforms, fills and strokes down (as attributes or in style=); shapes become paths.
+    """
     import xml.etree.ElementTree as ET
 
     root = ET.fromstring(svg)
@@ -851,8 +903,22 @@ def _svg_paths(svg: str):
     else:
         box = [0.0, 0.0, float(str(root.get("width", "24")).rstrip("px")), float(str(root.get("height", "24")).rstrip("px"))]
     out = []
-    for node in root.iter():
+
+    def attrs(node, inherited):
+        got = dict(inherited)
+        style = {k.strip(): v.strip() for k, _, v in (p.partition(":") for p in (node.get("style") or "").split(";")) if v}
+        for key in ("fill", "stroke", "stroke-width"):
+            v = style.get(key, node.get(key))
+            if v is not None:
+                got[key] = v
+        return got
+
+    def walk(node, matrix, inherited):
         tag = node.tag.split("}")[-1]
+        if tag in ("defs", "clipPath", "mask", "title", "desc", "style", "metadata"):
+            return
+        here = attrs(node, inherited)
+        m = _svg_mul(matrix, _svg_matrix(node.get("transform"))) if node.get("transform") else matrix
         d = None
         if tag == "path":
             d = node.get("d")
@@ -864,7 +930,7 @@ def _svg_paths(svg: str):
             cx, cy = float(node.get("cx", 0)), float(node.get("cy", 0))
             rx = float(node.get("r", node.get("rx", 0)))
             ry = float(node.get("r", node.get("ry", 0)))
-            d = (f"M{cx - rx} {cy} A{rx} {ry} 0 1 0 {cx + rx} {cy} A{rx} {ry} 0 1 0 {cx - rx} {cy} Z")
+            d = f"M{cx - rx} {cy} A{rx} {ry} 0 1 0 {cx + rx} {cy} A{rx} {ry} 0 1 0 {cx - rx} {cy} Z"
         elif tag in ("polygon", "polyline"):
             nums = [float(v) for v in node.get("points", "").replace(",", " ").split()]
             pts = list(zip(nums[::2], nums[1::2]))
@@ -873,7 +939,11 @@ def _svg_paths(svg: str):
         elif tag == "line":
             d = f"M{node.get('x1', 0)} {node.get('y1', 0)} L{node.get('x2', 0)} {node.get('y2', 0)}"
         if d:
-            out.append((d, node.get("fill"), node.get("stroke"), node.get("stroke-width")))
+            out.append((d, _svg_color(here.get("fill")), _svg_color(here.get("stroke")), here.get("stroke-width"), m))
+        for child in node:
+            walk(child, m, here)
+
+    walk(root, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], {})
     return box, out
 
 
@@ -886,34 +956,41 @@ def _draw_icon(g, el: dict, W: int, H: int, progress_draw: float):
         box, paths = _svg_paths(el["svg"])
         lines = False
     else:
-        box, paths = [0.0, 0.0, 24.0, 24.0], [(elements.ICON_PATHS[el["name"]], None, None, None)]
+        box, paths = [0.0, 0.0, 24.0, 24.0], [(elements.ICON_PATHS[el["name"]], None, None, None, None)]
         lines = el["name"] in elements.ICON_LINES
     s = min(bw / box[2], bh / box[3])
     ox = bx + (bw - box[2] * s) / 2 - box[0] * s
     oy = by + (bh - box[3] * s) / 2 - box[1] * s
-    for d, fill, stroke, sw in paths:
-        path = dd.Path(d).transform(s, 0, 0, s, ox, oy)
-        g.push()
-        if lines or (fill == "none" and stroke):
+    for d, fill, stroke, sw, m in paths:
+        path = dd.Path(d)
+        if m is not None:
+            path = path.transform(*m)
+        path = path.transform(s, 0, 0, s, ox, oy)
+        scale_sw = s * (math.hypot(m[0], m[1]) if m is not None else 1.0)
+        # A logo keeps its own colors; what it leaves uncolored takes the element's color (black is SVG's own default).
+        own_fill = fill if (el.get("svg") and fill and fill.startswith("#")) else None
+        own_stroke = stroke if (el.get("svg") and stroke and stroke.startswith("#")) else None
+        filled = not lines and fill != "none"
+        stroked = lines or bool(stroke and stroke != "none")
+        if filled:
+            g.push()
+            g.no_stroke()
+            g.fill(own_fill or color)
+            if progress_draw < 1:
+                g.opacity(progress_draw)
+            g.draw_path(path)
+            g.pop()
+        if stroked:
+            g.push()
             g.no_fill()
-            g.stroke(color)
-            g.stroke_weight(float(sw or 2.2) * s)
+            g.stroke(own_stroke or color)
+            g.stroke_weight(float(sw or (2.2 if lines else 1.0)) * scale_sw)
             g.stroke_join("round")
             if progress_draw < 1:
                 L = path.length()
                 g.stroke_dash(L * progress_draw + 1e-3, L + 1)
-        else:
-            g.no_stroke()
-            # A logo keeps its own colors; parts it leaves uncolored take the element's color.
-            own = fill if (el.get("svg") and fill and fill != "none" and fill.startswith("#")) else None
-            try:
-                g.fill(looks.color(own, "fill") if own else color)
-            except looks.StyleError:
-                g.fill(color)
-            if progress_draw < 1:
-                g.opacity(progress_draw)
-        g.draw_path(path)
-        g.pop()
+            g.draw_path(path)
+            g.pop()
 
 
 def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int) -> None:
@@ -1119,7 +1196,9 @@ def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int
             _draw_highlights(words, ly, st)
             alpha = 1.0 if t != "lower_third" else max(0.0, min(1.0, (drawn - 0.3) / 0.5))
             if alpha > 0:
-                _draw_letters(words, ly, st, alpha=alpha)
+                # Words come out letter by letter or word by word as text does; a wipe is done below.
+                text_anim = anim if anim.get("by") in ("letters", "words", "typewriter") else None
+                _draw_letters(words, ly, st, alpha=alpha, anim=text_anim)
         st0 = looks.resolved(texts[0][1]["style"]) if texts else None
         if st0 and st0.get("shadow"):
             s = st0["shadow"]
@@ -1150,6 +1229,17 @@ def draw_element(spec: dict, lay: dict, scale: float, path: Path, W: int, H: int
     if glow_src is not None:
         _place(c, glow_src)
     _place(c, body)
+    worded = t in ("lower_third", "counter", "captions")
+    reveal = float(anim.get("reveal", 1.0))
+    if reveal < 1.0 and (anim.get("by") == "wipe" or not worded):
+        # Wiped on from the left (graphics without words come out this way whatever the kind).
+        main = lay["words"]
+        pad = S * 0.02
+        cut = main["x"] - pad + reveal * (main["w"] + 2 * pad) - rect["x"]
+        c.erase()
+        c.no_stroke()
+        c.rect(cut, -10, rect["w"] - cut + 20, rect["h"] + 20)
+        c.no_erase()
     blur = float(anim.get("blur", 0.0))
     if blur > 0:
         c.blur(radius=blur * S * 0.1, edges="transparent")

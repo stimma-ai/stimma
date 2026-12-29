@@ -1502,8 +1502,9 @@ class Production:
             # The size of its words, in output pixels, against the short side.
             d["font_size"] = int(round(_bmin(self._w, self._h) * {"lower_third": 0.06, "counter": 0.12, "captions": 0.062}[type_] * mult))
         motion_style = style or {"tracking": 0}
-        if type_ == "counter" and enter is None and motion is None and not (ov.get("motion") or {}):
-            motion = {"progress": [(0.0, 0.0, "linear"), (_bmin(1.5, (ef - sf) / self._F * 0.8), 1.0, "out")]}
+        if type_ == "counter" and not (isinstance(motion, dict) and "progress" in motion):
+            # It counts unless told how: a way in or keyframes changed by hand go on top of that.
+            motion = {**(motion or {}), "progress": [(0.0, 0.0, "linear"), (_bmin(1.5, (ef - sf) / self._F * 0.8), 1.0, "out")]}
         if type_ == "arrow" and enter is None and motion is None:
             enter = {"kind": "draw", "dur": 0.6}
         d["motion"] = self._item_motion(id, ov, enter, exit, motion, motion_style, self._sec(sf), edited)
@@ -1573,8 +1574,12 @@ class Production:
                           mode=mode, accent=accent, at=place)
         when.setdefault("at", start)
         when.setdefault("dur", dur)
-        return self._graphic(id, "captions", settings, look=look or "bold_condensed", font=font, color=color,
+        item = self._graphic(id, "captions", settings, look=look or "bold_condensed", font=font, color=color,
                              text_style=style, label=label or "Captions", **when)
+        # They go with the voice: wherever the line ends up once the shots are laid out, with any hand nudge kept.
+        d, a = item._d, line._d
+        d["_voice"] = (a["id"], d["_sf"] - a["_sf"], d["_nf"] - a["_nf"])
+        return item
 
     def template(self, id, name, /, *, over=None, at=None, dur=None, **params):
         """A title, lower third, quote, chapter or end card, made of parts you (and the person) can change.
@@ -1909,6 +1914,19 @@ class Production:
             if a["_sf"] + a["_nf"] >= end - 1:
                 a["_fades"] = (a["_fades"][0], _bmax(a["_fades"][1], f / self._F))
                 a["fade_out"] = _r(_bmin(a["_fades"][1], a["duration"]))
+
+    def _follow_voices(self):
+        """Captions start and end with the voice line they show, where it ended up."""
+        lines = {a["id"]: a for a in self._items["audio"]}
+        for d in self._items["text"]:
+            voice = d.get("_voice")
+            a = lines.get(voice[0]) if voice else None
+            if a is None:
+                continue
+            sf = _bmax(0, a["_sf"] + voice[1])
+            nf = _bmax(1, a["_nf"] + voice[2])
+            d["_sf"], d["_nf"] = sf, nf
+            d["start"], d["duration"] = self._sec(sf), self._sec(nf)
 
     def _time_text(self):
         """Give words the time on screen they were given by hand, within the video."""
@@ -2355,6 +2373,7 @@ class Production:
         hand = [m["id"] for m in seq] != natural
         self._pieces()
         self._ending()
+        self._follow_voices()
         self._time_layers()
         self._time_text()
         self._text_fades()
