@@ -29,8 +29,10 @@ import sys
 
 try:
     from productions import looks as _looks
+    from productions import motion as _motion
 except ImportError:  # the worker imports this file as a top-level module
     import looks as _looks
+    import motion as _motion
 
 VIDEO_TRACKS = ("V2", "V1")
 TRACK_ORDER = ("text", "V2", "V1", "audio")
@@ -63,7 +65,7 @@ DEFAULT_FONT = "LiberationSans-Bold"
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
                  "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot", "adjust", "move",
-                 "place", "opacity", "from_delta", "to_delta", "style", "align")
+                 "place", "opacity", "from_delta", "to_delta", "style", "align", "motion")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
                   "trim_take", "freeze", "speed", "hidden", "slot", "adjust", "move"},
@@ -77,9 +79,9 @@ _APPLIES = {
     "layer_still": {"crop", "frame", "hidden", "adjust", "place", "opacity",
                    "from_delta", "to_delta", "slot"},
     "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font",
-                  "style", "align"},
+                  "style", "align", "motion"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
-                "color", "font", "style", "align"},
+                "color", "font", "style", "align", "motion"},
     "audio": {"in_delta", "out_delta", "gain_db", "mute", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck", "on",
               "slot"},
 }
@@ -1167,7 +1169,7 @@ class Production:
     def text(self, id, text, *, over=None, at=None, dur=None, style="caption", size=None, color=None,
              align=None, position=None, font=None, fade=None, look=None, label=None, weight=None, italic=None,
              caps=None, tracking=None, line_height=None, wrap=None, fill=None, stroke=None, shadow=None, box=None,
-             glow=None, long_shadow=None, knockout=None, emphasis=None):
+             glow=None, long_shadow=None, knockout=None, emphasis=None, enter=None, exit=None, motion=None):
         """Text above everything, across `over` (an item or a list of items) or at `at` for `dur`."""
         line = _caller_line()
         ov = self._claim(id, line)
@@ -1188,7 +1190,8 @@ class Production:
         new_font = font is not None and font in _looks.FONTS and font not in (self._fonts or ())
         hand_new = ov.get("style") is not None or (ov.get("look") is not None and ov["look"] not in TEXT_LOOKS) \
             or (isinstance(ov.get("font"), str) and ov["font"] in _looks.FONTS)
-        drawn = (self._rules >= 6 or bool(given) or new_font or hand_new
+        moving = enter is not None or exit is not None or motion is not None or ov.get("motion") is not None
+        drawn = (self._rules >= 6 or bool(given) or new_font or hand_new or moving
                  or (look is not None and look not in TEXT_LOOKS))
         if not drawn:
             look = look or "shadow"
@@ -1313,6 +1316,7 @@ class Production:
         if drawn:
             d["draw"] = "doodla"
             d["look_style"] = drawn_style
+            d["motion"] = self._item_motion(id, ov, enter, exit, motion, drawn_style, self._sec(sf), edited)
         else:
             if self._rules >= 3 and look == "shadow" and _is_dark(color):
                 d["lit"] = True  # a dark shadow under dark words only smears them
@@ -1321,6 +1325,161 @@ class Production:
         self._items["text"].append(d)
         self._decl.append(d)
         return Item(d)
+
+    def _item_motion(self, id, ov, enter, exit, motion, style, start, edited):
+        """How a drawn item moves, in layers: enter and exit presets written out as keyframes, the program's
+        own keyframes over them, then what was changed by hand (another preset, or keyframes of a property).
+        """
+        what = f"'{id}'"
+        own, by = {}, None
+        try:
+            if motion is not None:
+                if not isinstance(motion, dict):
+                    raise ProgramError(f"{what}: motion must be a dict of keyframes by property, like "
+                                       f"{{\"scale\": [(0, 0.8), (0.4, 1.0, \"overshoot\")]}}")
+                by = motion.get("by")
+                for prop, ks in motion.items():
+                    if prop != "by":
+                        own[prop] = _motion.check_keys(prop, ks, what)
+            presets = {"enter": self._preset_of(what, "enter", enter, style, start),
+                       "exit": self._preset_of(what, "exit", exit, style, start)}
+        except _motion.MotionError as exc:
+            raise ProgramError(str(exc)) from None
+        hand = ov.get("motion")
+        hand_keys = {}
+        if hand is not None:
+            try:
+                if not isinstance(hand, dict) or set(hand) - {"enter", "exit", "keys", "by"}:
+                    raise _motion.MotionError("not a motion")
+                for side in ("enter", "exit"):
+                    if side in hand:
+                        presets[side] = self._preset_of(what, side, hand[side] or None, style, start)
+                for prop, ks in (hand.get("keys") or {}).items():
+                    hand_keys[prop] = _motion.check_keys(prop, ks, what) if ks else []
+                if hand.get("by") is not None:
+                    by = hand["by"]
+                edited.append("motion")
+            except (_motion.MotionError, ProgramError):
+                self._warnings.append(f"{what}: the hand-set motion is not usable and was set aside")
+        return self._built_motion(what, presets, own, hand_keys, by)
+
+    def _preset_of(self, what, side, spec, style, start):
+        """(keys, by, given, times) of one preset, or None."""
+        if spec is None or spec is False:
+            return None
+        follow = None
+        if isinstance(spec, dict) and "follow" in spec:
+            spec = dict(spec)
+            follow = spec.pop("follow")
+        keys, by, given = _motion.preset(side, spec, what, base_tracking=style["tracking"])
+        times = None
+        if follow is not None:
+            if side != "enter" or given["kind"] not in ("words", "letters"):
+                raise ProgramError(f"{what}: follow= goes with enter=\"words\", to bring each word in as it is said")
+            times = [_r(t - start, 4) for _, t, _ in self.word_times(follow)]
+            keys.pop("reveal", None)
+            by = "words"
+        return keys, by, given, times
+
+    def _built_motion(self, what, presets, own, hand_keys, by):
+        out = {"keys": {}}
+        times = None
+        for side in ("enter", "exit"):
+            got = presets.get(side)
+            if not got:
+                continue
+            keys, pby, given, ptimes = got
+            for prop, ks in keys.items():
+                out["keys"][prop] = (out["keys"].get(prop) or []) + ks
+            if pby:
+                out["by"] = pby
+            if ptimes is not None:
+                times = ptimes
+            out[side] = given
+        out["keys"].update(own)
+        for prop, ks in hand_keys.items():
+            if ks:
+                out["keys"][prop] = ks
+            else:
+                out["keys"].pop(prop, None)
+        if by is not None:
+            out["by"] = by
+        if times is not None:
+            out["times"] = times
+        if not out["keys"] and not times:
+            return None
+        try:
+            checked = _motion.check(out, what)
+        except _motion.MotionError as exc:
+            raise ProgramError(str(exc)) from None
+        checked["own"] = own
+        return checked
+
+    def word_times(self, voice):
+        """(word, start, end) in the video's seconds for each word a voice says, spread over its speech by length."""
+        if not isinstance(voice, Item):
+            raise ProgramError(f"word_times needs a voice line (what p.audio returned), got {voice!r}")
+        d = voice._d
+        take = self.take(d["slot"]) if d.get("slot") else None
+        said = take.said if take is not None else None
+        if not said:
+            raise ProgramError(f"'{d['id']}' is not a voice made from words, so its words' times are not known")
+        start, dur = float(d["start"]), float(d["duration"])
+        src_in = float(d.get("src_in") or 0.0)
+        heard = take.heard or (src_in, src_in + dur)
+        a = _bmax(start, start + heard[0] - src_in)
+        b = _bmin(start + dur, start + heard[1] - src_in)
+        if b <= a:
+            a, b = start, start + dur
+        words = said.split()
+        weights = [len(w.strip(".,!?;:")) + 1.5 for w in words]
+        total = sum(weights) or 1.0
+        out, t = [], a
+        for w, k in zip(words, weights):
+            step = (b - a) * k / total
+            out.append((w, _r(t, 4), _r(t + step, 4)))
+            t += step
+        return out
+
+    def move(self, item, *, by=None, **keys):
+        """Add keyframes to a drawn item after it was declared: p.move(title, scale=p.pulse(beats, of=title))."""
+        if not isinstance(item, Item) or item._d.get("draw") != "doodla":
+            raise ProgramError("move needs words drawn the new way (what p.text returned)")
+        d = item._d
+        what = f"'{d['id']}'"
+        m = d.get("motion") or {"keys": {}}
+        hand = d["ov"].get("motion") if isinstance(d["ov"].get("motion"), dict) else {}
+        hand_keys = (hand or {}).get("keys") or {}
+        try:
+            for prop, ks in keys.items():
+                checked = _motion.check_keys(prop, ks, what)
+                m["keys"][prop] = checked if prop not in hand_keys else m["keys"].get(prop, [])
+                m.setdefault("own", {})[prop] = checked
+            if by is not None:
+                m["by"] = by
+            own = m.pop("own", {})
+            m = _motion.check(m, what)
+            m["own"] = own
+        except _motion.MotionError as exc:
+            raise ProgramError(str(exc)) from None
+        d["motion"] = m
+        return item
+
+    def pulse(self, times, *, of, amount=1.08, length=0.25, prop="scale"):
+        """Keyframes that kick `prop` of item `of` up by `amount` at each of `times` (video seconds), e.g. on the beats."""
+        if not isinstance(of, Item):
+            raise ProgramError("pulse needs of= the item it moves (what p.text returned)")
+        start = float(of._d["start"])
+        end = start + float(of._d["duration"])
+        rest = _motion.DEFAULTS.get(prop, 0.0)
+        keys = []
+        for t in sorted(float(x) for x in times):
+            if t < start or t >= end:
+                continue
+            rel = t - start
+            keys += [[_r(rel, 4), rest * amount if prop == "scale" else rest + amount, "snappy"],
+                     [_r(rel + length, 4), rest, "smooth"]]
+        return keys[: _motion.MAX_KEYS]
 
     def _text_look(self, id, ov, look, given, align, edited):
         """(look, style, align) of words drawn the new way: the look, the program's settings, then the hand's."""

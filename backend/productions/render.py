@@ -454,23 +454,30 @@ def _drawn(g: _Graph, cur: str, item: dict, frame_path, start: float, dur: float
     fr = item["frames"]
     rect = fr["rect"]
     keys = [k for k in fr.get("full") or []]
-    if len(keys) != 1:
-        raise ProductionRenderError(f"'{item['id']}' has {len(keys)} frames; only still words are drawn so far")
-    path = Path(frame_path(keys[0]))
-    if not path.is_file():
-        raise ProductionRenderError(f"the frames for '{item['id']}' are missing")
     F = g.fps
-    idx = g.add_input(["-i", str(path)])
-    count = max(1, math.ceil(dur * F - 1e-6)) + 1
+    seq = item.get("_sequence")
     t, timed = g.label("drw"), g.label("at")
+    if seq:
+        # One picture per frame, already moved and changed as the player shows it.
+        rect = seq["rect"]
+        idx = g.add_input(["-framerate", _f(F), "-start_number", "0", "-i", str(seq["pattern"])])
+        head = f"[{idx}:v]format=yuva444p,setpts=N/({_f(F)}*TB),trim=end={_f(dur)}"
+    else:
+        if len(keys) != 1:
+            raise ProductionRenderError(f"'{item['id']}' changes over time but has no frames laid out for export")
+        path = Path(frame_path(keys[0]))
+        if not path.is_file():
+            raise ProductionRenderError(f"the frames for '{item['id']}' are missing")
+        idx = g.add_input(["-i", str(path)])
+        count = max(1, math.ceil(dur * F - 1e-6)) + 1
+        head = f"[{idx}:v]format=yuva444p,loop=loop={count - 1}:size=1:start=0,setpts=N/({_f(F)}*TB),trim=end={_f(dur)}"
     fades = ""
     fi, fo = float(item.get("fade_in") or 0.0), float(item.get("fade_out") or 0.0)
     if fi > EPS:
         fades += f",fade=t=in:st=0:d={_f(fi)}:alpha=1"
     if fo > EPS:
         fades += f",fade=t=out:st={_f(max(0.0, dur - fo))}:d={_f(fo)}:alpha=1"
-    g.chains.append(f"[{idx}:v]format=yuva444p,loop=loop={count - 1}:size=1:start=0,"
-                    f"setpts=N/({_f(F)}*TB),trim=end={_f(dur)}{fades}[{t}]")
+    g.chains.append(f"{head}{fades}[{t}]")
     g.chains.append(f"[{t}]setpts=PTS+{_f(start)}/TB[{timed}]")
     return _overlay(g, cur, timed, int(rect["x"]), int(rect["y"]), start, start + dur)
 
@@ -656,8 +663,20 @@ async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_
         if any(i.get("draw") == "doodla" and not i.get("frames") for i in texts):
             await asyncio.to_thread(frames.plan_timeline, timeline)
         await asyncio.to_thread(frames.ensure_full, timeline)
+
+        def sequences():
+            W, H, F = int(timeline["width"]), int(timeline["height"]), float(timeline["fps"])
+            for it in texts:
+                if it.get("frames"):
+                    seq = frames.sequence(it, W, H, F)
+                    if seq:
+                        it["_sequence"] = seq
+
+        await asyncio.to_thread(sequences)
     channels = await _sound_channels(timeline, media_paths)
     g = build_graph(timeline, media_paths=media_paths, text_dir=text_dir, channels=channels)
+    for it in texts:
+        it.pop("_sequence", None)
     graph = ";\n".join(g.chains)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)

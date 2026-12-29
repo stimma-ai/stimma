@@ -26,7 +26,9 @@ import hashlib
 import heapq
 import itertools
 import json
+import math
 import os
+import shutil
 import threading
 import time
 from collections import OrderedDict
@@ -34,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from productions import graphics
+from productions import graphics, looks, motion
 
 LOW_LONG_EDGE = 960
 NEAR = 4.0                      # seconds around the playhead drawn before the rest
@@ -175,31 +177,118 @@ def text_spec(item: dict) -> dict:
 
 
 def _graphics_spec(spec: dict) -> dict:
-    return {"text": spec["text"], "style": spec["style"], "font_size": spec["font_size"], "align": spec["align"],
-            "kind": spec["text_kind"], "position": spec["position"]}
+    out = {"text": spec["text"], "style": spec["style"], "font_size": spec["font_size"], "align": spec["align"],
+           "kind": spec["text_kind"], "position": spec["position"]}
+    if spec.get("anim"):
+        out["anim"] = spec["anim"]
+    return out
 
 
-def plan_item(item: dict, width: int, height: int) -> list[Job]:
+def _frame_spec(base: dict, vals: dict, units: list | None) -> dict:
+    """The spec of one frame: the item's, with the values that change over time at that frame."""
+    if not vals and units is None:
+        return base
+    style = dict(base["style"])
+    if "tracking" in vals:
+        style["tracking"] = int(round(vals["tracking"]))
+    if "color" in vals and vals["color"] != looks.first_color(base["style"]["fill"]):
+        style["fill"] = vals["color"]
+    anim = {}
+    if vals.get("blur", 0.0) > 0:
+        anim["blur"] = vals["blur"]
+    if vals.get("draw", 1.0) < 1.0:
+        anim["draw"] = vals["draw"]
+    by = vals.get("by")
+    if units is not None and any(u < 1.0 for u in units):
+        anim["by"] = by or "words"
+        anim["units"] = units
+    elif by and vals.get("reveal", 1.0) < 1.0:
+        anim["by"] = by
+        anim["reveal"] = vals["reveal"]
+    out = dict(base, style=style)
+    if anim:
+        out["anim"] = anim
+    return out
+
+
+def _union(rects: list[dict], grow: float, width: int, height: int) -> dict:
+    x0 = math.floor(max(0.0, min(r["x"] for r in rects) - grow))
+    y0 = math.floor(max(0.0, min(r["y"] for r in rects) - grow))
+    x1 = math.ceil(min(float(width), max(r["x"] + r["w"] for r in rects) + grow))
+    y1 = math.ceil(min(float(height), max(r["y"] + r["h"] for r in rects) + grow))
+    return {"x": x0, "y": y0, "w": max(1, x1 - x0), "h": max(1, y1 - y0)}
+
+
+def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Job]:
     """Lay out one drawn item, set what the player and exporter read on it, and return its frames' jobs.
 
-    Sets ``item["frames"]``: ``rect`` (where the frames go, in output pixels), ``full`` and ``low``
+    Sets ``item["frames"]``: ``rect`` (where every frame goes, in output pixels), ``full`` and ``low``
     (a key per frame), and ``at`` (when each frame starts, in seconds from the item's start).
-    Also sets ``item["image"]["bbox"]`` and ``item["position"]`` to where the words landed.
+    An item whose drawing does not change over time is one frame. Also sets ``item["image"]["bbox"]``
+    and ``item["position"]`` to where the words landed.
     """
-    spec = text_spec(item)
-    lay = _layout(_graphics_spec(spec), width, height)
-    rect = lay["rect"]
-    words = lay["words"]
-    low = low_scale(width, height)
+    base = text_spec(item)
+    gbase = _graphics_spec(base)
+    lay0 = _layout(gbase, width, height)
     start, dur = float(item.get("start") or 0.0), float(item.get("duration") or 0.0)
-    full_key = frame_key(spec, rect, 1.0)
-    jobs = [Job(full_key, spec, lay, 1.0, False, [(start, start + dur)])]
-    low_key = None
-    if low is not None:
-        low_key = frame_key(spec, rect, low)
-        jobs.insert(0, Job(low_key, spec, lay, low, True, [(start, start + dur)]))
-    item["frames"] = {"rect": dict(rect), "full": [full_key], "low": [low_key] if low_key else None, "at": [0.0],
-                      "low_scale": low}
+    m = item.get("motion") or None
+    changing = motion.draws(m)
+    times = (m or {}).get("times")
+    spans: list[tuple[int, dict, list | None]] = []  # (first frame, values, units)
+    if changing or times:
+        n = max(1, round(dur * fps))
+        defaults = {"tracking": float(base["style"]["tracking"]), "color": looks.first_color(base["style"]["fill"])}
+        by = (m or {}).get("by")
+        count = graphics.unit_count(gbase, lay0, "words") if times else 0
+        typing_units = graphics.unit_count(gbase, lay0, "letters") if by == "typewriter" else 0
+        last = None
+        for k in range(n):
+            t = k / fps
+            vals = motion.values(m, t, dur, changing, defaults)
+            vals = {p: v for p, v in vals.items() if v != defaults.get(p, motion.DEFAULTS.get(p))}
+            if by and "reveal" in vals:
+                vals["by"] = by
+                if by == "typewriter":
+                    # Typing shows whole letters: frames between two letters are the same frame.
+                    letters = typing_units or 1
+                    vals["reveal"] = round(round(vals["reveal"] * letters) / letters, 4)
+                    if vals["reveal"] >= 1.0:
+                        del vals["reveal"], vals["by"]
+            units = [round(motion.timed_progress(t, times, i), 3) for i in range(count)] if times else None
+            if units is not None and all(u >= 1.0 for u in units):
+                units = None
+            sig = (tuple(sorted(vals.items())), tuple(units) if units else None)
+            if sig != last:
+                spans.append((k, vals, units))
+                last = sig
+    else:
+        spans.append((0, {}, None))
+    specs = [_frame_spec(base, vals, units) for _, vals, units in spans]
+    lays = [_layout(_graphics_spec(sp), width, height) for sp in specs]
+    size = float(base["font_size"])
+    grow = 0.0
+    for sp in specs:
+        a = sp.get("anim") or {}
+        grow = max(grow, a.get("blur", 0.0) * size * 3, 0.3 * size if (a.get("by") in ("letters", "words")) else 0.0)
+    rect = _union([ly["rect"] for ly in lays], grow, width, height) if (len(lays) > 1 or grow) else lays[0]["rect"]
+    low = low_scale(width, height)
+    jobs: list[Job] = []
+    full_keys, low_keys, at = [], [], []
+    for n_, ((k, _, _), sp, ly) in enumerate(zip(spans, specs, lays)):
+        ly = dict(ly, rect=rect)
+        t0 = start + k / fps
+        t1 = start + (spans[n_ + 1][0] / fps if n_ + 1 < len(spans) else dur)
+        fk = frame_key(sp, rect, 1.0)
+        full_keys.append(fk)
+        at.append(round(k / fps, 6))
+        if low is not None:
+            lk = frame_key(sp, rect, low)
+            low_keys.append(lk)
+            jobs.append(Job(lk, sp, ly, low, True, [(t0, t1)]))
+        jobs.append(Job(fk, sp, ly, 1.0, False, [(t0, t1)]))
+    words = lay0["words"]
+    item["frames"] = {"rect": dict(rect), "full": full_keys, "low": low_keys or None, "at": at, "low_scale": low,
+                      "moves": motion.moves(m)}
     item["image"] = {"key": None, "width": width, "height": height,
                      "bbox": {k: round(float(words[k]), 2) for k in ("x", "y", "w", "h")}}
     item["position"] = [round((words["x"] + words["w"] / 2) / width, 4), round((words["y"] + words["h"] / 2) / height, 4)]
@@ -213,7 +302,7 @@ def plan_timeline(timeline: dict) -> list[Job]:
     for track in timeline.get("tracks") or []:
         for item in track.get("items") or []:
             if item.get("kind") == "text" and item.get("draw") == "doodla":
-                jobs += plan_item(item, width, height)
+                jobs += plan_item(item, width, height, float(timeline.get("fps") or 24.0))
     if jobs:
         timeline["frames_token"] = renderer().register(jobs)
     return jobs
@@ -451,3 +540,146 @@ def ensure_full(timeline: dict, timeout: float = 600.0) -> None:
             r.wait([k for k in missing if not r.store.has(k)], timeout)
     for k in keys:
         r.store.touch(k)
+
+
+# ---- export of elements that move or change ------------------------------------------------------
+
+def transform_at(item: dict, t: float, width: int, height: int) -> dict:
+    """What the compositor does to a drawn item `t` seconds into it: shift (pixels), rotation, scale, opacity."""
+    m = item.get("motion") or None
+    dur = float(item.get("duration") or 0.0)
+    v = motion.values(m, t, dur, motion.MOVED)
+    return {"dx": v["x"] * width, "dy": v["y"] * height, "rotation": v["rotation"], "scale": v["scale"],
+            "opacity": max(0.0, min(1.0, v["opacity"]))}
+
+
+def origin_of(item: dict) -> tuple[float, float]:
+    """The point an item turns and grows about: the middle of its words, in output pixels."""
+    b = (item.get("image") or {}).get("bbox") or item["frames"]["rect"]
+    return float(b["x"]) + float(b["w"]) / 2, float(b["y"]) + float(b["h"]) / 2
+
+
+def _corners(rect: dict, tr: dict, o: tuple[float, float]) -> list[tuple[float, float]]:
+    th = math.radians(tr["rotation"])
+    c, s = math.cos(th) * tr["scale"], math.sin(th) * tr["scale"]
+    out = []
+    for x, y in ((rect["x"], rect["y"]), (rect["x"] + rect["w"], rect["y"]), (rect["x"], rect["y"] + rect["h"]),
+                 (rect["x"] + rect["w"], rect["y"] + rect["h"])):
+        px, py = x - o[0], y - o[1]
+        out.append((o[0] + tr["dx"] + c * px - s * py, o[1] + tr["dy"] + s * px + c * py))
+    return out
+
+
+def composite(src: Path, rect: dict, out_rect: dict, tr: dict, o: tuple[float, float], path: Path) -> None:
+    """A frame moved the way the player moves it (CSS: translate, rotate, scale about `o`), into `out_rect`."""
+    from PIL import Image
+
+    im = Image.open(src).convert("RGBA")
+    if im.size != (rect["w"], rect["h"]):
+        im = im.resize((rect["w"], rect["h"]), Image.BICUBIC)
+    pm = im.convert("RGBa")
+    th = math.radians(tr["rotation"])
+    sc = max(1e-6, tr["scale"])
+    c, s = math.cos(th) / sc, math.sin(th) / sc
+    # Output pixel (u, v) of out_rect -> frame point q -> source point p = o + M^-1 (q - o - T) -> rect pixel.
+    ox, oy = o
+    qx0, qy0 = out_rect["x"] - ox - tr["dx"], out_rect["y"] - oy - tr["dy"]
+    a, b = c, s
+    d, e = -s, c
+    cx = c * qx0 + s * qy0 + ox - rect["x"]
+    cy = -s * qx0 + c * qy0 + oy - rect["y"]
+    moved = pm.transform((out_rect["w"], out_rect["h"]), Image.AFFINE, (a, b, cx, d, e, cy), resample=Image.BICUBIC)
+    moved = moved.convert("RGBA")
+    if tr["opacity"] < 1.0:
+        alpha = moved.getchannel("A").point(lambda v: int(round(v * tr["opacity"])))
+        moved.putalpha(alpha)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.png")
+    moved.save(tmp, format="PNG", compress_level=1)
+    os.replace(tmp, path)
+
+
+def _frame_at(fr: dict, dt: float) -> int:
+    at = fr["at"]
+    lo, hi = 0, len(at) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if at[mid] <= dt + 1e-6:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def sequence(item: dict, width: int, height: int, fps: float) -> dict | None:
+    """For an item that moves or changes: a numbered run of pictures, one per frame, and where it goes.
+
+    Returns None for an item that is one still frame (the exporter loops that one). Sets nothing on
+    the item. Frames must be drawn already (``ensure_full``).
+    """
+    fr = item.get("frames") or {}
+    if not fr or (len(fr.get("full") or []) <= 1 and not fr.get("moves")):
+        return None
+    store = renderer().store
+    dur = float(item.get("duration") or 0.0)
+    n = max(1, round(dur * fps))
+    rect = fr["rect"]
+    o = origin_of(item)
+    trs = [transform_at(item, k / fps, width, height) if fr.get("moves") else None for k in range(n)]
+    if fr.get("moves"):
+        pts = [p for tr in trs for p in _corners(rect, tr, o)]
+        x0 = math.floor(max(0.0, min(p[0] for p in pts)))
+        y0 = math.floor(max(0.0, min(p[1] for p in pts)))
+        x1 = math.ceil(min(float(width), max(p[0] for p in pts)))
+        y1 = math.ceil(min(float(height), max(p[1] for p in pts)))
+        out_rect = {"x": x0, "y": y0, "w": max(2, x1 - x0), "h": max(2, y1 - y0)}
+    else:
+        out_rect = dict(rect)
+    files = []
+    blank = None
+    for k in range(n):
+        key = fr["full"][_frame_at(fr, k / fps)]
+        if trs[k] is None:
+            files.append(store.path(key))
+            continue
+        tr = trs[k]
+        ident = abs(tr["dx"]) < 1e-6 and abs(tr["dy"]) < 1e-6 and abs(tr["rotation"]) < 1e-6 and abs(tr["scale"] - 1) < 1e-6 \
+            and tr["opacity"] >= 1.0 and out_rect == rect
+        if ident:
+            files.append(store.path(key))
+            continue
+        tr_r = {k2: round(v, 4) for k2, v in tr.items()}
+        if tr_r["opacity"] <= 0 or tr_r["scale"] <= 0:
+            if blank is None:
+                blank = store.path(_digest({"blank": out_rect}))
+                if not blank.is_file():
+                    from PIL import Image
+
+                    blank.parent.mkdir(parents=True, exist_ok=True)
+                    Image.new("RGBA", (out_rect["w"], out_rect["h"]), (0, 0, 0, 0)).save(blank)
+            files.append(blank)
+            continue
+        ck = _digest({"v": graphics.ENGINE_VERSION, "src": key, "tr": tr_r, "rect": rect, "out": out_rect, "o": [round(o[0], 3), round(o[1], 3)]})
+        cp = store.path(ck)
+        if not cp.is_file():
+            composite(store.path(key), rect, out_rect, tr_r, o, cp)
+        files.append(cp)
+    # A numbered run of pictures, one per frame, read at the video's rate: exactly one picture per frame.
+    names = "\n".join(f.name for f in files)
+    folder = store.root / "seq" / hashlib.sha256(f"{out_rect}|{names}".encode()).hexdigest()[:32]
+    done = folder / ".done"
+    if not done.is_file():
+        tmp = folder.with_name(f".{folder.name}.{os.getpid()}.{threading.get_ident()}")
+        tmp.mkdir(parents=True, exist_ok=True)
+        for k, f in enumerate(files):
+            dst = tmp / f"{k:06d}.png"
+            try:
+                os.link(f, dst)
+            except OSError:
+                shutil.copyfile(f, dst)
+        (tmp / ".done").write_text(str(n), encoding="utf-8")
+        try:
+            os.replace(tmp, folder)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)  # another thread made the same one
+    return {"pattern": str(folder / "%06d.png"), "rect": out_rect, "frames": n}

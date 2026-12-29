@@ -24,7 +24,8 @@ const scratch = mkdtempSync(join(tmpdir(), 'production-graphics-'))
 const PROGRAM = `@production(width=1280, height=720, fps=24, background="#101014")
 def build(p):
     a = p.card("night", dur=2.5, color="#1B1430")
-    p.text("title", "Night market", over=a, style="title", look="neon", size=110)
+    p.text("title", "Night market", over=a, style="title", look="neon", size=110, enter="pop",
+           exit={"kind": "slide", "from": "right"}, motion={"rotation": [(0, -8), (0.8, 0)]})
     b = p.card("maya", dur=2.5, color="#2E4A3A", transition=("dissolve", 0.4))
     p.text("name", "Maya Okafor · Head of Design", over=b, look="lower_third")
     c = p.card("quiet", dur=2.5, color="#EFE7DA", transition=("dissolve", 0.4))
@@ -32,16 +33,18 @@ def build(p):
            emphasis=[{"words": "quiet part", "fill": "#B5401F", "italic": False, "weight": 700}])
     d = p.card("move", dur=2.5, color="#141414", transition=("dissolve", 0.4))
     p.text("kinetic", "Make it move", over=d, style="title", look="bold_condensed", size=150,
-           emphasis=[{"words": "move", "highlight": "#FF4D2E"}])
+           emphasis=[{"words": "move", "highlight": "#FF4D2E"}], enter="words")
     e = p.card("sale", dur=2.5, color="#1F3B73", transition=("dissolve", 0.4))
     p.text("poster", "Fresh every night", over=e, style="title", look="poster", fill={"gradient": "sunset"}, size=120)
     f = p.card("cap", dur=2.5, color="#3A3F47", transition=("dissolve", 0.4))
     p.text("caption", "Every stall has a story", over=f, look="pill")
 `
+const FRAMES = [3, 6, 9, 24, 50, 56]
 const python = `
-import asyncio, json, os, sys
+import asyncio, json, os, subprocess, sys, tempfile
 from pathlib import Path
 from productions.runner import run_program
+from productions.render import render_timeline
 from productions import frames, graphics, looks
 
 async def main():
@@ -51,16 +54,25 @@ async def main():
     r.wait(list(dict.fromkeys(j.key for j in jobs)), 120)
     names = frames.cache_dir() / 'names.png'
     graphics.font_names(names)
+    # The exported file's frames at the times the test looks at, to hold the player to.
+    import copy
+    out = frames.cache_dir() / 'out.mp4'
+    await render_timeline(copy.deepcopy(tl), media_paths={}, text_dir=Path(tempfile.mkdtemp()), out_path=out)
+    shots = {}
+    for k in json.loads(os.environ['FRAMES']):
+        png = frames.cache_dir() / f'export-{k}.png'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(out), '-vf', f'select=eq(n\\,{k})', '-frames:v', '1', str(png)], check=True)
+        shots[k] = str(png)
     catalog = {"fonts": looks.font_catalog(), "looks": [{"id": k, "name": looks.LOOK_NAMES[k]} for k in looks.LOOKS],
                "gradients": looks.GRADIENTS, "weights": {str(k): v for k, v in looks.WEIGHT_NAMES.items()}}
-    print(json.dumps({"timeline": tl, "frames": str(r.store.root), "names": str(names), "catalog": catalog}))
+    print(json.dumps({"timeline": tl, "frames": str(r.store.root), "names": str(names), "catalog": catalog, "exported": shots}))
 
 asyncio.run(main())
 `
 let fixture
 try {
   fixture = JSON.parse(execFileSync('uv', ['run', '--no-sync', 'python', '-c', python], {
-    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM }, encoding: 'utf8', timeout: 180_000,
+    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM, FRAMES: JSON.stringify(FRAMES) }, encoding: 'utf8', timeout: 180_000,
   }))
 } catch (error) { rmSync(scratch, { recursive: true, force: true }); throw error }
 test.after(() => rmSync(scratch, { recursive: true, force: true }))
@@ -139,8 +151,7 @@ async function drawnAt(page, id) {
   return page.evaluate(({ id }) => {
     const viewer = document.querySelector('[data-testid="production-viewer"]')
     const imgs = [...viewer.querySelectorAll('img')].filter(img => img.src.includes('/api/productions/frame/'))
-    const stage = viewer.querySelector('[style*="isolation"]') || viewer
-    const sb = stage.getBoundingClientRect()
+    const sb = viewer.getBoundingClientRect()
     return imgs.map(img => {
       const b = img.getBoundingClientRect()
       const key = img.src.match(/frame\/([0-9a-f]{32})/)[1]
@@ -152,14 +163,15 @@ async function drawnAt(page, id) {
 test('drawn words wait without stalling, then show the frames the export uses', { timeout: 120000 }, async t => {
   const { page, calls, gate } = await boot(t)
   // Nothing drawn yet: the editor plays on, the item shows how far along its frames are.
-  await expect(page.locator('[data-item="title"] [data-drawing]')).toBeVisible()
-  assert.deepEqual(await drawnAt(page, 'title'), [])
+  await page.locator('[data-item="maya"]').click()
+  await expect(page.locator('[data-item="name"] [data-drawing]')).toBeVisible()
+  assert.deepEqual(await drawnAt(page, 'name'), [])
   await expect.poll(() => calls.status.length).toBeGreaterThan(1)
   gate.open = true
   await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 15000 })
-  await expect.poll(async () => (await drawnAt(page, 'title')).length).toBe(1)
-  const shown = (await drawnAt(page, 'title'))[0]
-  const title = item('title')
+  await expect.poll(async () => (await drawnAt(page, 'name')).length).toBe(1)
+  const shown = (await drawnAt(page, 'name'))[0]
+  const title = item('name')
   // The full-size frame, where the frame's rect says, the same pixels the export overlays.
   assert.equal(shown.key, title.frames.full[0])
   const r = title.frames.rect
@@ -187,6 +199,18 @@ test('each look in the editor, and its settings in the panel', { timeout: 180000
   await expect(look.locator('[data-font="Inter"]')).toBeVisible()
   await expect(look.locator('[data-part="Glow"]')).toBeVisible()
   if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'editor-panel.png') })
+  // How it moves: its way in and out, and its keyframes.
+  const moving = page.getByTestId('production-motion')
+  await expect(moving.locator('[data-enter="pop"]')).toHaveAttribute('aria-pressed', 'true')
+  await expect(moving.locator('[data-exit="slide"]')).toHaveAttribute('aria-pressed', 'true')
+  await moving.locator('[data-prop="rotation"]').click()
+  await expect(moving.locator('[data-key]')).toHaveCount(2)
+  if (SHOTS) {
+    await moving.scrollIntoViewIfNeeded()
+    await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'editor-motion.png') })
+  }
+  await moving.locator('[data-enter="words"]').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.motion?.enter?.kind).toBe('words')
   await look.locator('[data-look="pill"]').click()
   await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.look).toBe('pill')
   await look.getByRole('button', { name: 'Display', exact: true }).click()
@@ -197,3 +221,56 @@ test('each look in the editor, and its settings in the panel', { timeout: 180000
   await look.getByRole('button', { name: 'Set a word apart' }).click()
   await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.style?.emphasis?.[0]?.words).toBe('Night')
 })
+
+/** Mean brightness difference (0..255) between what the player shows and a picture, at the player's size. */
+async function differenceFrom(page, png) {
+  const shot = await page.getByTestId('production-viewer').screenshot()
+  const stageBox = await page.evaluate(() => {
+    const b = document.querySelector('[data-testid="production-viewer"]').getBoundingClientRect()
+    return { x: 0, y: 0, w: b.width, h: b.height, dpr: window.devicePixelRatio }
+  })
+  return page.evaluate(async ({ a, b, box }) => {
+    const load = async b64 => createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob())
+    const [shotImg, want] = await Promise.all([load(a), load(b)])
+    const w = Math.round(box.w * box.dpr)
+    const h = Math.round(box.h * box.dpr)
+    const grab = (img, sx, sy, sw, sh) => {
+      const c = new OffscreenCanvas(w, h)
+      const g = c.getContext('2d')
+      g.drawImage(img, sx, sy, sw, sh, 0, 0, w, h)
+      return g.getImageData(0, 0, w, h).data
+    }
+    const p = grab(shotImg, box.x * box.dpr, box.y * box.dpr, w, h)
+    const q = grab(want, 0, 0, want.width, want.height)
+    let sum = 0
+    for (let i = 0; i < p.length; i += 4) {
+      const l1 = 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2]
+      const l2 = 0.299 * q[i] + 0.587 * q[i + 1] + 0.114 * q[i + 2]
+      sum += Math.abs(l1 - l2)
+    }
+    return sum / (p.length / 4)
+  }, { a: shot.toString('base64'), b: readFileSync(png).toString('base64'), box: stageBox })
+}
+
+test('a moving title in the player is the exported frame', { timeout: 180000 }, async t => {
+  const { page } = await boot(t, { held: false })
+  await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 15000 })
+  // A shot selected, not the words: their outline would be drawn over them.
+  await page.locator('[data-item="night"]').click()
+  for (const k of FRAMES) {
+    await page.keyboard.press('Home')
+    for (let i = 0; i < k; i++) await page.keyboard.press('ArrowRight')
+    await expect.poll(async () => (await page.getByTestId('production-time').innerText()).split('/')[0].trim()).toBe(clock(k / 24))
+    await page.waitForTimeout(250)
+    const d = await differenceFrom(page, fixture.exported[k])
+    if (SHOTS && k === 6) await page.getByTestId('production-viewer').screenshot({ path: join(SHOTS, 'moving-title-player.png') })
+    t.diagnostic(`frame ${k}: ${d.toFixed(2)}`)
+    assert.ok(d < 4, `frame ${k}: the player differs from the file by ${d.toFixed(2)} on average`)
+  }
+})
+
+function clock(t) {
+  const m = Math.floor(t / 60)
+  const s = t - m * 60
+  return `${m}:${s.toFixed(2).padStart(5, '0')}`
+}

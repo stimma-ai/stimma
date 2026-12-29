@@ -289,35 +289,136 @@ def _paint(c, p, box: tuple[float, float, float, float], alpha: float = 1.0):
     return c.linear_gradient(x0, y0, x1, y1, colors)
 
 
-def _draw_letters(g, lay: dict, style: dict, *, fill=True, stroke=True, emphasis=True):
+def _units(lay: dict, by: str) -> list[tuple]:
+    """The pieces words come out in, in reading order: (line, run, offset in the run, text)."""
+    out = []
+    for li, ln in enumerate(lay["lines"]):
+        for ri, run in enumerate(ln["runs"]):
+            text = run["text"]
+            if by == "words":
+                i = 0
+                for part in text.split(" "):
+                    if part:
+                        out.append((li, ri, i, part))
+                    i += len(part) + 1
+            else:
+                for i, ch in enumerate(text):
+                    if not ch.isspace():
+                        out.append((li, ri, i, ch))
+    return out
+
+
+def unit_count(spec: dict, lay: dict, by: str) -> int:
+    return len(_units(lay, by))
+
+
+def _progress(anim: dict | None, n: int, i: int) -> float:
+    if not anim:
+        return 1.0
+    units = anim.get("units")
+    if units is not None:
+        return float(units[i]) if i < len(units) else 1.0
+    from productions.motion import unit_progress
+
+    return unit_progress(float(anim.get("reveal", 1.0)), n, i, anim.get("by") or "letters")
+
+
+def _draw_letters(g, lay: dict, style: dict, *, fill=True, stroke=True, emphasis=True, anim=None, alpha=1.0):
     size = lay["size"]
     words = lay["words"]
     block = (words["x"], words["y"], words["w"], words["h"])
     st = style.get("stroke") if stroke else None
+    tracking = style["tracking"]
+    by = (anim or {}).get("by")
+    unit_mode = by in ("letters", "words", "typewriter") and (
+        (anim or {}).get("units") is not None or float((anim or {}).get("reveal", 1.0)) < 1.0)
+    pieces = []  # (text, x, baseline, run, line, alpha, rise)
+    if unit_mode:
+        units = _units(lay, "words" if by == "words" else "letters")
+        n = len(units)
+        for i, (li, ri, off, text) in enumerate(units):
+            ln = lay["lines"][li]
+            run = ln["runs"][ri]
+            x = ln["x"] + sum(r["width"] for r in ln["runs"][:ri])
+            if off:
+                x += _advance(run["text"][:off], run["font"], run["weight"], run["italic"], size, tracking)
+            u = _progress(anim, n, i)
+            if u <= 0:
+                continue
+            rise = 0.0 if by == "typewriter" else (1 - u) * 0.28 * size
+            pieces.append((text, x, ln["baseline"] + rise, run, ln, u if by != "typewriter" else 1.0))
+    else:
+        for ln in lay["lines"]:
+            x = ln["x"]
+            for run in ln["runs"]:
+                piece = run["text"]
+                if piece.strip():
+                    pieces.append((piece.rstrip(" ") if run is ln["runs"][-1] else piece, x, ln["baseline"], run, ln, 1.0))
+                x += run["width"]
+    for text, x, baseline, run, ln, u in pieces:
+        e = style["emphasis"][run["emphasis"]] if run["emphasis"] is not None else None
+        font = _font(run["font"], run["weight"], run["italic"])
+        paint = (e.get("fill") if e and emphasis else None) or style["fill"]
+        g.push()
+        if u * alpha < 1.0:
+            g.opacity(max(0.0, u * alpha))
+        g.text_font(font, size)
+        if fill:
+            g.fill(_paint(g, paint, block if not (e and e.get("fill")) else (x, ln["top"], run["width"], lay["leading"])))
+        else:
+            g.no_fill()
+        if st and st["width"] > 0:
+            g.stroke(_paint(g, st["paint"], block))
+            g.stroke_weight(st["width"] * size * (2 if st["behind"] else 1))
+            g.stroke_join("round")
+        else:
+            g.no_stroke()
+        g.text(text, x, baseline, tracking=tracking, stroke_behind=bool(st and st["behind"]))
+        g.pop()
+
+
+def _draw_outlines(g, lay: dict, style: dict, progress: float):
+    """The letters' outlines drawing themselves on, `progress` of their whole length."""
+    dd = _dd()
+    size = lay["size"]
+    st = style.get("stroke")
+    # In the letters' own color: an outline's color is often chosen to stand apart from them, not to read alone.
+    color = looks.first_color(style["fill"])
+    contours = []
     for ln in lay["lines"]:
         x = ln["x"]
         for run in ln["runs"]:
-            piece = run["text"]
-            e = style["emphasis"][run["emphasis"]] if run["emphasis"] is not None else None
-            if piece.strip():
-                font = _font(run["font"], run["weight"], run["italic"])
-                paint = (e.get("fill") if e and emphasis else None) or style["fill"]
-                g.push()
-                g.text_font(font, size)
-                if fill:
-                    g.fill(_paint(g, paint, block if not (e and e.get("fill")) else (x, ln["top"], run["width"], lay["leading"])))
-                else:
-                    g.no_fill()
-                if st and st["width"] > 0:
-                    g.stroke(_paint(g, st["paint"], block))
-                    g.stroke_weight(st["width"] * size * (2 if st["behind"] else 1))
-                    g.stroke_join("round")
-                else:
-                    g.no_stroke()
-                g.text(piece.rstrip(" ") if run is ln["runs"][-1] else piece, x, ln["baseline"], tracking=style["tracking"],
-                       stroke_behind=bool(st and st["behind"]))
-                g.pop()
+            if run["text"].strip():
+                r = dd.text_paths(run["text"].rstrip(" "), x, ln["baseline"], font=_font(run["font"], run["weight"], run["italic"]),
+                                  font_size=size, tracking=style["tracking"])
+                for gl in r["glyphs"]:
+                    contours += [c for c in gl["contours"] if len(c) > 1]
             x += run["width"]
+    lengths = [float(((c[1:] - c[:-1]) ** 2).sum(axis=1).__pow__(0.5).sum()) for c in contours]
+    left = sum(lengths) * max(0.0, min(1.0, progress))
+    g.push()
+    g.no_fill()
+    g.stroke(color)
+    g.stroke_weight(max(1.0, size * 0.035))
+    g.stroke_join("round")
+    for c, length in zip(contours, lengths):
+        if left <= 0:
+            break
+        g.begin_shape()
+        walked = 0.0
+        g.vertex(float(c[0][0]), float(c[0][1]))
+        for a, b in zip(c[:-1], c[1:]):
+            step = float(((b - a) ** 2).sum() ** 0.5)
+            if walked + step > left:
+                f = (left - walked) / step if step else 0
+                g.vertex(float(a[0] + (b[0] - a[0]) * f), float(a[1] + (b[1] - a[1]) * f))
+                walked = left
+                break
+            g.vertex(float(b[0]), float(b[1]))
+            walked += step
+        g.end_shape()
+        left -= length
+    g.pop()
 
 
 def _draw_highlights(g, lay: dict, style: dict):
@@ -382,16 +483,32 @@ def draw(spec: dict, lay: dict, scale: float, path: Path) -> None:
         g.translate(-rect["x"], -rect["y"])
         return g
 
+    anim = spec.get("anim") or {}
+    drawing = float(anim.get("draw", 1.0))
     body = surface()
     if style.get("box"):
         _draw_boxes(body, lay, style)
     _draw_highlights(body, lay, style)
     if style.get("knockout") and style.get("box"):
         body.erase()
-        _draw_letters(body, lay, style, stroke=False, emphasis=False)
+        _draw_letters(body, lay, style, stroke=False, emphasis=False, anim=anim)
         body.no_erase()
+    elif drawing < 1.0:
+        # Outlines first; the letters fill in over the last part.
+        fill_in = max(0.0, (drawing - 0.6) / 0.4)
+        if fill_in > 0:
+            _draw_letters(body, lay, style, anim=anim, alpha=fill_in)
+        _draw_outlines(body, lay, style, drawing / 0.85)
     else:
-        _draw_letters(body, lay, style)
+        _draw_letters(body, lay, style, anim=anim)
+    if anim.get("by") == "wipe" and float(anim.get("reveal", 1.0)) < 1.0:
+        words = lay["words"]
+        px = _box_pad(style, size)[0] + size * 0.1
+        cut = words["x"] - px + float(anim["reveal"]) * (words["w"] + 2 * px)
+        body.erase()
+        body.no_stroke()
+        body.rect(cut, rect["y"] - 10, rect["w"] + rect["x"] - cut + 20, rect["h"] + 20)
+        body.no_erase()
 
     if style.get("long_shadow"):
         ls = style["long_shadow"]
@@ -404,11 +521,14 @@ def draw(spec: dict, lay: dict, scale: float, path: Path) -> None:
     if style.get("glow"):
         gl = style["glow"]
         light = surface()
-        _draw_letters(light, lay, style, stroke=False)
+        _draw_letters(light, lay, style, stroke=False, anim=anim)
         light.neon(color=gl["color"], width=max(1.0, size * 0.035), glow=gl["size"] * size, strength=gl["strength"],
                    tube=False, fill=0.0, effect_only=True)
         _place(c, light)
     _place(c, body)
+    blur = float(anim.get("blur", 0.0))
+    if blur > 0:
+        c.blur(radius=blur * size, edges="transparent")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.png")

@@ -11,6 +11,7 @@
 // screen at its source time, sought in the middle of that frame.
 import type { AudioItem, CardItem, Rect, TextItem, Timeline, TimelineItem, VisualItem } from './types'
 import { frameIndex, pickFrame } from './frameFeed'
+import { movedAt } from './motion'
 import { adjustFilter, clamp, dbToGain, frameFloor, gainAt, gainPoints, layerRect, movedView, rowsOf, seekTarget, sourceTime, takeFps, transitionOf } from './timeline'
 
 export interface PlayerSources {
@@ -621,9 +622,21 @@ export class Player {
       let o = tv >= it.start && !preview ? 1 : 0
       if (o && it.fade_in && it.fade_in > 0) o = Math.min(o, clamp((tv - it.start) / it.fade_in, 0, 1))
       if (o && it.fade_out && it.fade_out > 0) o = Math.min(o, clamp((end - tv) / it.fade_out, 0, 1))
-      L.el.style.opacity = String(o)
       const shift = this.textShift.get(it.id)
-      L.el.style.transform = shift ? `translate(${pct(shift[0])}, ${pct(shift[1])})` : ''
+      let transform = shift ? `translate(${pct(shift[0])}, ${pct(shift[1])})` : ''
+      const fr = it.frames
+      if (fr?.moves && this.doc) {
+        // Keyframed position, turn, size and opacity: the exporter moves the same frame with the same numbers.
+        const m = movedAt(it.motion, Math.max(0, tv - it.start), it.duration, this.doc.width, this.doc.height)
+        const b = it.image?.bbox || fr.rect
+        const ox = ((b.x + b.w / 2 - fr.rect.x) / fr.rect.w) * 100
+        const oy = ((b.y + b.h / 2 - fr.rect.y) / fr.rect.h) * 100
+        L.el.style.transformOrigin = `${ox}% ${oy}%`
+        transform += ` translate(${(m.dx / fr.rect.w) * 100}%, ${(m.dy / fr.rect.h) * 100}%) rotate(${m.rotation}deg) scale(${m.scale})`
+        o *= m.opacity
+      }
+      L.el.style.opacity = String(o)
+      L.el.style.transform = transform.trim()
     }
 
     // An item's old take keeps its picture until the new one has a frame.
