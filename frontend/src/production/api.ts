@@ -105,3 +105,31 @@ export function textImageUrl(key: string): string {
 export function framesUrl(mediaId: number, count: number, height: number): string {
   return `${base()}/media/${mediaId}/frames?${pictureParams({ count: String(count), height: String(height) })}`
 }
+
+/** One frame of a drawn element (words, shapes): a PNG the size of its rect. */
+export function frameUrl(key: string): string {
+  return `${base()}/frame/${key}.png?${pictureParams()}`
+}
+
+export interface FramesStatus { known: boolean; ready?: string[]; next?: number; total?: number; failed?: string[] }
+
+/** Which frames are drawn since the first `since`; tells the server where the playhead is. */
+export async function fetchFramesStatus(token: string, t: number, since: number, exact: boolean): Promise<FramesStatus> {
+  const { data } = await axios.post(`${base()}/frames/status`, { token, t, since, exact })
+  return data as FramesStatus
+}
+
+export interface FontInfo { family: string; role: string; role_name: string; weights: [number, number]; italic: boolean }
+export interface FontCatalog { fonts: FontInfo[]; looks: { id: string; name: string }[]; gradients: Record<string, string[]>; weights: Record<string, string> }
+
+let catalog: Promise<FontCatalog> | null = null
+/** The fonts by role, the looks and the gradients words can have (fetched once). */
+export function fetchFontCatalog(): Promise<FontCatalog> {
+  catalog ||= axios.get(`${base()}/fonts`).then(r => r.data as FontCatalog).catch((e) => { catalog = null; throw e })
+  return catalog
+}
+
+/** Each font's name set in itself, one 48-pixel row per font in the catalog's order. */
+export function fontNamesUrl(): string {
+  return `${base()}/fonts/names.png?${pictureParams()}`
+}

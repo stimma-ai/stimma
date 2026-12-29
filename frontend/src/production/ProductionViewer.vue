@@ -88,6 +88,7 @@ onMounted(() => {
     file: (id: number) => getMediaFileUrl(id),
     poster: (id: number) => getThumbnailUrl(id, 512, { mode: 'fit' }),
     text: textImageUrl,
+    frames: editor.frames,
   }, {
     onTime: (t) => {
       if (Math.abs(t - shown) > 0.004) { shown = t; editor.state.t = t }

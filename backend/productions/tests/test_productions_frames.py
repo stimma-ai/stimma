@@ -221,7 +221,7 @@ async def test_dip_fades_out_and_back_in_and_text_fades_with_its_shot(media, tmp
     body = (
         "    a = p.shot('a', 'white', src=(0, 1.0))\n"
         "    b = p.shot('b', 'white', src=(0, 1.0), transition=('dip', 0.5, '#000000'))\n"
-        "    p.text('t', 'IIIIIIII', over=b, style='title', size=40, color='#FF0000')\n"
+        "    p.text('t', 'IIIIIIII', over=b, style='title', size=40, color='#FF0000', shadow=False, weight=900)\n"
     )
     tl, frames = await _render(media, tmp_path, body)
     t = _items(tl)["t"]

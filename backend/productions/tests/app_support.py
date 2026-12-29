@@ -76,7 +76,9 @@ async def fake_render_timeline(timeline, *, media_paths, text_dir, out_path, tim
     for item in (it for track in timeline.get("tracks") or [] for it in track.get("items") or []):
         if isinstance(item.get("media_id"), int):
             assert Path(media_paths[item["media_id"]]).is_file()
-        if item.get("kind") == "text":
+        if item.get("kind") == "text" and item.get("draw") == "doodla":
+            assert item["frames"]["full"]  # planned; the real renderer draws what is missing
+        elif item.get("kind") == "text":
             assert (Path(text_dir) / f"{item['image']['key']}.png").is_file()
     duration = max(float(timeline.get("duration") or 1.0), 0.2)
     w, h, fps = int(timeline["width"]), int(timeline["height"]), timeline.get("fps") or 24

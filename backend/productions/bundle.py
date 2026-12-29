@@ -663,9 +663,11 @@ def frames_cache_dir() -> Path:
 
 
 async def fill_text_images(timeline: dict[str, Any]) -> None:
-    from productions import text
+    """Words drawn the old way get their picture now; drawn ones get their frames planned (drawn behind)."""
+    from productions import frames, text
 
     await asyncio.to_thread(text.ensure_text_images, timeline, text_cache_dir())
+    await asyncio.to_thread(frames.plan_timeline, timeline)
 
 
 def safe_program_name(filename: str | None) -> str:

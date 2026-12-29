@@ -449,14 +449,42 @@ def _track(timeline: dict, track_id: str) -> list[dict]:
     return []
 
 
+def _drawn(g: _Graph, cur: str, item: dict, frame_path, start: float, dur: float) -> str:
+    """A drawn element: its frames, each the size of its rect, laid over the picture at the rect."""
+    fr = item["frames"]
+    rect = fr["rect"]
+    keys = [k for k in fr.get("full") or []]
+    if len(keys) != 1:
+        raise ProductionRenderError(f"'{item['id']}' has {len(keys)} frames; only still words are drawn so far")
+    path = Path(frame_path(keys[0]))
+    if not path.is_file():
+        raise ProductionRenderError(f"the frames for '{item['id']}' are missing")
+    F = g.fps
+    idx = g.add_input(["-i", str(path)])
+    count = max(1, math.ceil(dur * F - 1e-6)) + 1
+    t, timed = g.label("drw"), g.label("at")
+    fades = ""
+    fi, fo = float(item.get("fade_in") or 0.0), float(item.get("fade_out") or 0.0)
+    if fi > EPS:
+        fades += f",fade=t=in:st=0:d={_f(fi)}:alpha=1"
+    if fo > EPS:
+        fades += f",fade=t=out:st={_f(max(0.0, dur - fo))}:d={_f(fo)}:alpha=1"
+    g.chains.append(f"[{idx}:v]format=yuva444p,loop=loop={count - 1}:size=1:start=0,"
+                    f"setpts=N/({_f(F)}*TB),trim=end={_f(dur)}{fades}[{t}]")
+    g.chains.append(f"[{t}]setpts=PTS+{_f(start)}/TB[{timed}]")
+    return _overlay(g, cur, timed, int(rect["x"]), int(rect["y"]), start, start + dur)
+
+
 def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
-                channels: dict[str, int] | None = None) -> _Graph:
+                channels: dict[str, int] | None = None, frame_path=None) -> _Graph:
     """The ffmpeg inputs and filter graph for a timeline (pure; nothing runs).
 
     `channels` maps a source path to its number of sound channels (0: no sound stream).
     """
     W, H = int(timeline["width"]), int(timeline["height"])
     F = float(timeline["fps"])
+    if frame_path is None:
+        from productions.frames import frame_path
     if W < 2 or H < 2 or W % 2 or H % 2:
         raise ProductionRenderError(f"the frame size must be even, got {W}x{H}")
     if not 0 < F <= 240:
@@ -558,6 +586,9 @@ def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
         start, dur = float(item["start"]), float(item["duration"])
         if dur < half_frame or start >= D:
             continue
+        if item.get("frames"):
+            cur = _drawn(g, cur, item, frame_path, start, dur)
+            continue
         image = item.get("image") or {}
         key = image.get("key")
         if not key:
@@ -613,11 +644,18 @@ async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_
     if not ffmpeg:
         raise ProductionRenderError("ffmpeg is not installed")
     texts = [i for i in _track(timeline, "text") if float(i.get("duration") or 0) > 0]
-    if any(not (i.get("image") or {}).get("key") or not (Path(text_dir) / f"{i['image']['key']}.png").is_file()
+    if any(i.get("draw") != "doodla" and (not (i.get("image") or {}).get("key")
+                                          or not (Path(text_dir) / f"{i['image']['key']}.png").is_file())
            for i in texts):
         from productions.text import ensure_text_images
 
         ensure_text_images(timeline, Path(text_dir))
+    if any(i.get("draw") == "doodla" for i in texts):
+        from productions import frames
+
+        if any(i.get("draw") == "doodla" and not i.get("frames") for i in texts):
+            await asyncio.to_thread(frames.plan_timeline, timeline)
+        await asyncio.to_thread(frames.ensure_full, timeline)
     channels = await _sound_channels(timeline, media_paths)
     g = build_graph(timeline, media_paths=media_paths, text_dir=text_dir, channels=channels)
     graph = ";\n".join(g.chains)

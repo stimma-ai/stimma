@@ -230,6 +230,14 @@
                 @pointerdown.stop.prevent="onVolumeDown($event, it as AudioItem, lane.height)"
                 @click.stop
               ><i class="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 rounded-full bg-accent-on/80" /><em v-if="volumeDrag?.id === it.id" class="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded bg-matte px-1 font-mono text-[10px] not-italic text-content">{{ formatDb(volumeDrag.db) }}</em></span>
+              <!-- Its frames are still being drawn: how far along. -->
+              <i
+                v-if="editor.frames.progress[it.id] != null"
+                class="pointer-events-none absolute bottom-0 left-0 h-0.5 bg-accent transition-[width] duration-150"
+                :style="{ width: `${Math.max(4, editor.frames.progress[it.id] * 100)}%` }"
+                title="Getting ready to play"
+                data-drawing
+              />
               <span class="relative flex h-full items-center gap-1.5 px-2 text-[11px] font-medium">
                 <span class="truncate">{{ label(it) }}</span>
                 <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />

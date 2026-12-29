@@ -271,6 +271,61 @@ async def text_picture(key: str):
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
+class FramesStatusRequest(BaseModel):
+    token: str
+    t: float = 0.0
+    since: int = 0
+    # The playhead was put here by hand (a scrub or a click): its frames are drawn before anything else.
+    exact: bool = False
+
+
+@router.get("/frame/{key}.png")
+async def drawn_frame(key: str):
+    """One frame of a drawn element (words, shapes, ...): a PNG the size of the element's rect."""
+    from productions import frames
+
+    if not frames.is_key(key):
+        raise HTTPException(status_code=404, detail="Not found")
+    path = frames.frame_path(key)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Not drawn yet")
+    frames.renderer().store.touch(key)
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+
+@router.post("/frames/status")
+async def drawn_frames_status(body: FramesStatusRequest):
+    """Which of a timeline's frames are drawn, after the first `since`; also says where the playhead is."""
+    from productions import frames
+
+    r = frames.renderer()
+    known = r.focus(body.token, body.t, exact=body.exact)
+    status = r.status(body.token, body.since) if known else None
+    if status is None:
+        return {"known": False}
+    return {"known": True, **status}
+
+
+@router.get("/fonts")
+async def video_fonts():
+    """The fonts words can be set in, by role, and the named looks to start from."""
+    from productions import looks
+
+    return {"fonts": looks.font_catalog(), "looks": [{"id": k, "name": looks.LOOK_NAMES[k]} for k in looks.LOOKS],
+            "gradients": looks.GRADIENTS, "weights": looks.WEIGHT_NAMES}
+
+
+@router.get("/fonts/names.png")
+async def video_font_names():
+    """Each font's name set in itself, one row each in the order of ``/fonts``: for the font menu."""
+    from productions import frames, graphics
+
+    path = frames.cache_dir() / f"font-names-{graphics.ENGINE_VERSION}-{graphics.FONT_NAMES_ROW}.png"
+    if not path.is_file():
+        await asyncio.to_thread(graphics.font_names, path)
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=86400"})
+
+
 @router.post("/media/{media_id}/edit")
 async def edit_video(media_id: int, body: Optional[EditRequest] = None,
                      session: AsyncSession = Depends(get_db_session)):

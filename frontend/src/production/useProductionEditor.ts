@@ -13,6 +13,7 @@ import { sessionFor, sessionKey } from './session'
 import * as api from './api'
 import * as adding from './adding'
 import type { Player } from './player'
+import { FrameFeed } from './frameFeed'
 
 const DRAFT_SAVE_DELAY = 500
 
@@ -49,6 +50,9 @@ export function createProductionEditor(opts: EditorOptions) {
     volume: 1,
   })
   const player = shallowRef<Player | null>(null)
+  /** The frames of drawn words and graphics, as the server finishes them. */
+  const frames = new FrameFeed(() => state.t, () => { void refresh() })
+  frames.setTimeline(state.timeline)
   /** The take under the pointer, and where its small picture is. */
   const peek = shallowRef<{ take: Take; at: DOMRect } | null>(null)
   function peekAt(take: Take | null, e?: PointerEvent) {
@@ -123,6 +127,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function accept(doc: Timeline) {
     state.timeline = doc
+    frames.setTimeline(doc)
     if (state.picked.length) {
       const left = state.picked.filter(id => allItems(doc).some(i => i.id === id))
       state.picked = left.length > 1 ? left : []
@@ -615,6 +620,7 @@ export function createProductionEditor(opts: EditorOptions) {
     // Changes still waiting to be stored are stored now.
     if (draftTimer) storeDraft()
     disposed = true
+    frames.dispose()
     stopShuttle()
     player.value?.destroy()
     player.value = null
@@ -657,6 +663,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function seek(t: number) {
     player.value?.seek(t)
+    if (!player.value?.playing) frames.focus(t)
     if (!player.value?.playing) state.t = Math.max(0, Math.min(t, state.timeline?.duration || 0))
   }
 
@@ -749,7 +756,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   return {
-    state, session, player, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
+    state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,

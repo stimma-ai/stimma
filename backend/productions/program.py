@@ -27,6 +27,11 @@ run, so it must stay light. Nothing here touches files, the network or the app.
 import math
 import sys
 
+try:
+    from productions import looks as _looks
+except ImportError:  # the worker imports this file as a top-level module
+    import looks as _looks
+
 VIDEO_TRACKS = ("V2", "V1")
 TRACK_ORDER = ("text", "V2", "V1", "audio")
 TRANSITION_KINDS = ("cut", "dissolve", "wipe", "dip")
@@ -58,7 +63,7 @@ DEFAULT_FONT = "LiberationSans-Bold"
 OVERRIDE_KEYS = ("in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "text", "gain_db",
                  "volume_db", "mute", "trim_take", "freeze", "speed", "hidden", "size", "position", "fade",
                  "fade_in", "fade_out", "shift", "look", "color", "font", "duck", "on", "slot", "adjust", "move",
-                 "place", "opacity", "from_delta", "to_delta")
+                 "place", "opacity", "from_delta", "to_delta", "style", "align")
 _APPLIES = {
     "shot_clip": {"in_delta", "out_delta", "dur_delta", "crop", "frame", "transition", "volume_db", "mute",
                   "trim_take", "freeze", "speed", "hidden", "slot", "adjust", "move"},
@@ -71,9 +76,10 @@ _APPLIES = {
                    "from_delta", "to_delta", "slot"},
     "layer_still": {"crop", "frame", "hidden", "adjust", "place", "opacity",
                    "from_delta", "to_delta", "slot"},
-    "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font"},
+    "text_over": {"text", "size", "position", "fade", "hidden", "in_delta", "out_delta", "look", "color", "font",
+                  "style", "align"},
     "text_at": {"text", "dur_delta", "size", "position", "fade", "hidden", "shift", "in_delta", "out_delta", "look",
-                "color", "font"},
+                "color", "font", "style", "align"},
     "audio": {"in_delta", "out_delta", "gain_db", "mute", "trim_take", "fade_in", "fade_out", "hidden", "shift", "duck", "on",
               "slot"},
 }
@@ -96,7 +102,8 @@ _KIND_NAMES = {
 #   4  a shot that ends at a set time keeps that end when its speed is changed, and shows more or less of its clip;
 #      one that makes up for a longer shot before it keeps half a second instead of being squeezed to a flash
 #   5  a see-through picture on top stays see-through while it wipes in
-RULES = 5
+#   6  words are drawn with the full set of fonts and looks (before, only words given a new look, font or style were)
+RULES = 6
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
 # The hand edit of the video as a whole, kept beside the knobs: seconds it fades to black at its end.
@@ -1157,8 +1164,10 @@ class Production:
         self._decl.append(d)
         return Item(d)
 
-    def text(self, id, text, *, over=None, at=None, dur=None, style="caption", size=None, color="#FFFFFF",
-             align="center", position=None, font=None, fade=None, look="shadow", label=None):
+    def text(self, id, text, *, over=None, at=None, dur=None, style="caption", size=None, color=None,
+             align=None, position=None, font=None, fade=None, look=None, label=None, weight=None, italic=None,
+             caps=None, tracking=None, line_height=None, wrap=None, fill=None, stroke=None, shadow=None, box=None,
+             glow=None, long_shadow=None, knockout=None, emphasis=None):
         """Text above everything, across `over` (an item or a list of items) or at `at` for `dur`."""
         line = _caller_line()
         ov = self._claim(id, line)
@@ -1166,11 +1175,33 @@ class Production:
             raise ProgramError(f"'{id}': text must be a string, got {text!r}")
         if style not in TEXT_STYLES:
             raise ProgramError(f"'{id}': style {style!r} is unknown; use one of: {', '.join(TEXT_STYLES)}")
-        if align not in TEXT_ALIGNS:
+        if align is not None and align not in TEXT_ALIGNS:
             raise ProgramError(f"'{id}': align {align!r} is unknown; use one of: {', '.join(TEXT_ALIGNS)}")
-        if look not in TEXT_LOOKS:
-            raise ProgramError(f"'{id}': look {look!r} is unknown; use one of: {', '.join(TEXT_LOOKS)}")
-        color = _color(color, f"'{id}' color")
+        if look is not None and _looks.look_name(look) is None:
+            raise ProgramError(f"'{id}': look {look!r} is unknown; use one of: {', '.join(_looks.LOOKS)}")
+        given = {k: v for k, v in (("weight", weight), ("italic", italic), ("caps", caps), ("tracking", tracking),
+                                   ("line_height", line_height), ("wrap", wrap), ("fill", fill), ("stroke", stroke),
+                                   ("shadow", shadow), ("box", box), ("glow", glow), ("long_shadow", long_shadow),
+                                   ("knockout", knockout), ("emphasis", emphasis)) if v is not None}
+        # Words are drawn the new way under the latest rules, and under older ones as soon as they ask for
+        # something only the new way draws, so a finished video's words never change by themselves.
+        new_font = font is not None and font in _looks.FONTS and font not in (self._fonts or ())
+        hand_new = ov.get("style") is not None or (ov.get("look") is not None and ov["look"] not in TEXT_LOOKS) \
+            or (isinstance(ov.get("font"), str) and ov["font"] in _looks.FONTS)
+        drawn = (self._rules >= 6 or bool(given) or new_font or hand_new
+                 or (look is not None and look not in TEXT_LOOKS))
+        if not drawn:
+            look = look or "shadow"
+            color = _color(color if color is not None else "#FFFFFF", f"'{id}' color")
+            if font is None:
+                font = DEFAULT_FONT
+            elif self._fonts is not None and font not in self._fonts:
+                raise ProgramError(f"'{id}': there is no font {font!r}; fonts: {', '.join(self._fonts)}")
+        else:
+            if color is not None:
+                given.setdefault("fill", _color(color, f"'{id}' color"))
+            if font is not None:
+                given["font"] = font
         if size is None:
             px = _bmax(8, int(round(STYLE_SIZES[style] * self.height)))
         else:
@@ -1181,10 +1212,6 @@ class Production:
             position = [_r(_num(position[0], f"'{id}' position x"), 4), _r(_num(position[1], f"'{id}' position y"), 4)]
         if fade is not None:
             fade = _num(fade, f"'{id}' fade", minimum=0.0, maximum=10.0)
-        if font is None:
-            font = DEFAULT_FONT
-        elif self._fonts is not None and font not in self._fonts:
-            raise ProgramError(f"'{id}': there is no font {font!r}; fonts: {', '.join(self._fonts)}")
         edited = []
         if over is not None:
             if at is not None or dur is not None:
@@ -1242,24 +1269,37 @@ class Production:
             else:
                 fade = _bmin(_bmax(float(ov["fade"]), 0.0), TEXT_FADE_MAX)
                 edited.append("fade")
-        if ov.get("look") is not None:
-            if ov["look"] in TEXT_LOOKS:
-                look = ov["look"]
-                edited.append("look")
+        if ov.get("align") is not None:
+            if ov["align"] in TEXT_ALIGNS:
+                align = ov["align"]
+                edited.append("align")
             else:
-                self._warnings.append(f"'{id}': the hand-set look is unknown and was set aside")
-        if ov.get("color") is not None:
-            try:
-                color = _color(ov["color"], f"'{id}' color")
-                edited.append("color")
-            except ProgramError:
-                self._warnings.append(f"'{id}': the hand-set color is not a color and was set aside")
-        if ov.get("font") is not None:
-            if isinstance(ov["font"], str) and (self._fonts is None or ov["font"] in self._fonts):
-                font = ov["font"]
-                edited.append("font")
-            else:
-                self._warnings.append(f"'{id}': the hand-set font is unknown and was set aside")
+                self._warnings.append(f"'{id}': the hand-set alignment is unknown and was set aside")
+        drawn_style = None
+        if drawn:
+            look, drawn_style, align = self._text_look(id, ov, look, given, align, edited)
+            color = _looks.first_color(drawn_style["fill"])
+            font = drawn_style["font"]
+        else:
+            align = align or "center"
+            if ov.get("look") is not None:
+                if ov["look"] in TEXT_LOOKS:
+                    look = ov["look"]
+                    edited.append("look")
+                else:
+                    self._warnings.append(f"'{id}': the hand-set look is unknown and was set aside")
+            if ov.get("color") is not None:
+                try:
+                    color = _color(ov["color"], f"'{id}' color")
+                    edited.append("color")
+                except ProgramError:
+                    self._warnings.append(f"'{id}': the hand-set color is not a color and was set aside")
+            if ov.get("font") is not None:
+                if isinstance(ov["font"], str) and (self._fonts is None or ov["font"] in self._fonts):
+                    font = ov["font"]
+                    edited.append("font")
+                else:
+                    self._warnings.append(f"'{id}': the hand-set font is unknown and was set aside")
         if ef - sf < 1:
             self._warnings.append(f"'{id}' is shown for less than a frame")
         # Words keep their size against the frame's short side.
@@ -1270,13 +1310,53 @@ class Production:
              "placed": position, "look": look, "font": font, "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)), "over": over_ids,
              "fade_in": 0.0, "fade_out": 0.0, "_fade": fade, "_at": at, "_sf": sf, "_nf": _bmax(0, ef - sf),
              "edited": edited, "base": base, "line": line, "ov": ov}
-        if self._rules >= 3 and look == "shadow" and _is_dark(color):
-            d["lit"] = True  # a dark shadow under dark words only smears them
-        if self._rules >= 3:
-            d["even"] = True
+        if drawn:
+            d["draw"] = "doodla"
+            d["look_style"] = drawn_style
+        else:
+            if self._rules >= 3 and look == "shadow" and _is_dark(color):
+                d["lit"] = True  # a dark shadow under dark words only smears them
+            if self._rules >= 3:
+                d["even"] = True
         self._items["text"].append(d)
         self._decl.append(d)
         return Item(d)
+
+    def _text_look(self, id, ov, look, given, align, edited):
+        """(look, style, align) of words drawn the new way: the look, the program's settings, then the hand's."""
+        what = f"'{id}'"
+        name = _looks.look_name(look) or _looks.DEFAULT_LOOK
+        if ov.get("look") is not None:
+            if _looks.look_name(ov["look"]):
+                name = _looks.look_name(ov["look"])
+                edited.append("look")
+            else:
+                self._warnings.append(f"{what}: the hand-set look is unknown and was set aside")
+        hand = {}
+        if ov.get("color") is not None:
+            try:
+                hand["fill"] = _color(ov["color"], f"{what} color")
+            except ProgramError:
+                self._warnings.append(f"{what}: the hand-set color is not a color and was set aside")
+        if ov.get("font") is not None:
+            hand["font"] = ov["font"]
+        if isinstance(ov.get("style"), dict):
+            hand.update(ov["style"])
+        elif ov.get("style") is not None:
+            self._warnings.append(f"{what}: the hand-set style is not a set of settings and was set aside")
+        # A look picked by hand starts over from that look: what the program set is put aside.
+        if "look" in edited:
+            given = {}
+        try:
+            style, warnings = _looks.style_of(name, given, hand, what=what)
+        except _looks.StyleError as exc:
+            raise ProgramError(str(exc)) from None
+        self._warnings.extend(warnings)
+        if hand and len(warnings) < len(hand):
+            edited.append("style")
+        if align is None:
+            align = _looks.LOOK_ALIGN.get(name, "center")
+        return name, style, align
 
     def audio(self, id, slot, *, at, src=None, gain_db=0.0, fade_in=0.0, fade_out=0.0, envelope=(), label=None, level=None):
         """A stretch of sound placed at `at` on the timeline.

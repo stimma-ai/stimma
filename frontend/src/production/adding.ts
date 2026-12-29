@@ -4,7 +4,7 @@
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride, undoOverride } from './edits.ts'
 import { MIN_LENGTH, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
-import type { AddedItem, AudioItem, CardItem, Edits, Override, Place, Rect, SoundPlace, TextItem, Timeline, TimelineItem, VisualItem } from './types'
+import type { AddedItem, AudioItem, CardItem, Edits, Override, Place, Rect, SoundPlace, TextItem, TextStyle, Timeline, TimelineItem, VisualItem } from './types'
 
 /** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
 export function splitSoundTime(doc: Timeline | null | undefined, item: AudioItem, t: number): number | null {
@@ -298,12 +298,20 @@ const placeOf = (t: TextItem) => t.placed ?? null
 const samePlace = (a: [number, number] | null, b: [number, number] | null) => (!a || !b ? a === b : Math.abs(a[0] - b[0]) < 0.004 && Math.abs(a[1] - b[1]) < 0.004)
 
 /** What makes words drawn at `basePx` look like `like`: only what differs from `now`. */
-function lookOf(like: TextItem, basePx: number, now: { look: string; color: string; font: string; size: number; place: [number, number] | null }): Override {
+function lookOf(like: TextItem, basePx: number, now: { look: string; color: string; font: string; size: number; place: [number, number] | null; style?: TextStyle | null }): Override {
   const want = looks(like)
   const ov: Override = {}
-  if (want.look !== now.look) ov.look = want.look
-  if (want.color !== now.color) ov.color = want.color
-  if (want.font !== now.font) ov.font = want.font
+  if (like.look_style) {
+    // Drawn words: the whole style, which says everything their look, color and font did.
+    if (JSON.stringify(like.look_style) !== JSON.stringify(now.style ?? null)) {
+      ov.look = want.look
+      ov.style = like.look_style
+    }
+  } else {
+    if (want.look !== now.look) ov.look = want.look
+    if (want.color !== now.color) ov.color = want.color
+    if (want.font !== now.font) ov.font = want.font
+  }
   const size = like.font_size && basePx ? Math.round((like.font_size / basePx) * 100) / 100 : now.size
   if (Math.abs(size - now.size) > 0.02) ov.size = size
   if (!samePlace(placeOf(like), now.place)) ov.position = placeOf(like)
@@ -322,7 +330,7 @@ export function unlikeTexts(doc: Timeline | null | undefined, like: TextItem): T
 }
 function toLook(t: TextItem, like: TextItem): Override {
   const size = t.size || 1
-  const ov = lookOf(like, (t.font_size || 0) / size, { ...looks(t), size, place: placeOf(t) })
+  const ov = lookOf(like, (t.font_size || 0) / size, { ...looks(t), size, place: placeOf(t), style: t.look_style })
   if (!samePlace(madeAt(t), madeAt(like))) { delete ov.size; delete ov.position }
   return ov
 }
