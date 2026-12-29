@@ -13,6 +13,7 @@ import '../../src/style.css'
 const width = ref(1100)
 const height = ref(700)
 const generation = ref(0)
+const assetId = ref(1)
 const referred: unknown[] = []
 const saved: unknown[] = []
 const showAfter = ref(80)
@@ -28,6 +29,8 @@ const refs = useFlowReferences(1)
   shown: () => viewed.value.media_id,
   message: () => formatReferencesForMessage(refs.items.value),
   remount: () => { generation.value++ },
+  // A version comes into view by itself: the chat heard of it before the editor did.
+  show: (id: number, mediaId: number) => { revisions.value = [...revisions.value, revision(id, mediaId)]; viewed.value = revisions.value.at(-1)! },
 }
 useMarkers().init()
 void loadProductionsPreference().then(() => createApp({
@@ -37,7 +40,7 @@ void loadProductionsPreference().then(() => createApp({
       h(ArtifactStage, {
         key: generation.value,
         active: true, chatId: 1, projectId: null,
-        asset: { id: 1, title: 'Night market', current_revision_id: viewed.value.id }, revisions: revisions.value,
+        asset: { id: assetId.value, title: 'Night market', current_revision_id: viewed.value.id }, revisions: revisions.value,
         viewedRevision: viewed.value, viewedRevisionId: viewed.value.id, latestRevisionId: viewed.value.id, onNewest: true, loading: false,
         onReferItem: (r: any) => { referred.push(r); refs.add(r) },
         onControlsSaved: (r: any) => {
@@ -45,7 +48,8 @@ void loadProductionsPreference().then(() => createApp({
           const next = revision(r.revision_id, r.media_id)
           // The chat fetches the version before it shows it.
           setTimeout(() => {
-            revisions.value = [...revisions.value, next]
+            assetId.value = r.asset_id
+            revisions.value = [...revisions.value.filter(x => x.media_id !== next.media_id), next]
             viewed.value = next
           }, showAfter.value)
         },

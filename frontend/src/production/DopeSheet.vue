@@ -20,7 +20,7 @@
       v-for="row in rows"
       :key="row.key"
       class="relative flex-none rounded-md"
-      :class="row.kind === 'item' ? 'bg-overlay-light' : 'bg-overlay-subtle'"
+      :class="[row.kind === 'item' ? 'bg-overlay-light' : 'bg-overlay-subtle', waits(row) ? 'opacity-50 transition-opacity delay-200' : '']"
       :style="{ height: ROW + 'px' }"
       :data-sheet-row="row.key"
       @pointerdown="onRowDown($event)"
@@ -140,6 +140,8 @@ function onWheel(e: WheelEvent) {
   e.stopPropagation()
 }
 
+/** Its keys are on their way: those shown are not to be taken hold of. */
+const waits = (row: Row) => !!row.item.pending?.some(p => !row.prop || p === row.prop)
 const picked = computed(() => new Set(editor.pickedKeys.value.map(refName)))
 const pickNames = (names: Iterable<string>) => editor.pickKeys([...names].map(n => ({ ref: parseRef(n) })))
 
@@ -236,6 +238,7 @@ function nearest(clientX: number, pressed: Mark, row: Row): Mark {
 
 function onKeyDown(e: PointerEvent, pressed: Mark, row: Row) {
   if (e.button !== 0) return
+  if (waits(row)) return e.preventDefault()
   const m = nearest(e.clientX, pressed, row)
   e.preventDefault()
   const el = scroller()
@@ -311,7 +314,9 @@ function onKeyDown(e: PointerEvent, pressed: Mark, row: Row) {
     // A plain click picks just this one and takes the playhead to it; again, the next one drawn in the same place.
     if (!more && !swiped) {
       const stack = alone ? stackOf(keysOf(m.item, refs[0]?.prop), m.names[0]) : []
-      pickNames(stack.length > 1 ? [stack[(stack.findIndex(k => k.name === m.names[0]) + 1) % stack.length].name] : m.names)
+      const names = stack.length > 1 ? [stack[(stack.findIndex(k => k.name === m.names[0]) + 1) % stack.length].name] : m.names
+      pickNames(names)
+      if (names.length === 1) state.pressed = parseRef(names[0])
       seekInside(m.item, m.at)
     }
   }

@@ -121,6 +121,7 @@ import TextPart from './TextPart.vue'
 import TypedField from './TypedField.vue'
 import type { GraphicItem } from './types'
 import { setOverride } from './edits'
+import { settingsOf } from './effective'
 import { useEditor } from './useProductionEditor'
 import { CALLOUTS, CAPTION_MODES, ICONS, LINE_ENDS, SHAPES, isWorded } from './elements'
 
@@ -153,11 +154,11 @@ function set(change: Record<string, unknown>, typing = false) {
 }
 
 function setProp(name: string, value: unknown, typing = false) {
-  const now = editor.handNow(editor.state.draft, props.item.id, 'element')?.props as Record<string, unknown> | undefined
-  set({ props: { ...(el.value.props || {}), ...(now || {}), [name]: value } }, typing)
+  set({ props: { ...(el.value.props || {}), [name]: value } }, typing)
 }
 
 function flip() {
-  set({ start: el.value.end, end: el.value.start })
+  const { start, end } = settingsOf(props.item)
+  set({ start: end, end: start })
 }
 </script>

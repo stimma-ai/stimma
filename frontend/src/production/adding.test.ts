@@ -352,33 +352,36 @@ test('a template removed in a saved version is put back after it is opened again
 })
 
 const arrow = (over = {}) => ({
-  id: 'point', kind: 'graphic', track: 'text', label: 'Arrow', start: 2, duration: 3, size: 1, position: [0.5, 0.5], placed: null, base: { element: 'arrow', fade: null },
+  id: 'point', kind: 'graphic', track: 'text', label: 'Arrow', start: 2, duration: 3, size: 1, position: [0.5, 0.5], placed: null, base: { element: 'arrow', fade: null, center: [0.5, 0.5] },
   element: { type: 'arrow', start: [0.4, 0.6], end: [0.6, 0.4], bend: 0.3, color: '#FF0000' }, motion: null, ...over,
 }) as any
 
-test('a copy of words or a graphic is as long as they are, over the next shot or where they were', () => {
+test('a copy goes over the next shot when all of it fits there, else at its own time beside what it was made from', () => {
   const d = doc([clip({ id: 'a', start: 0, duration: 2 }), clip({ id: 'b', start: 2, duration: 1 }), clip({ id: 'c', start: 3, duration: 5, transition: { kind: 'dissolve', duration: 0.5 } } as any)])
-  const place = (it: any) => { const { id, change } = duplicateOver(d, it)!; const e = change(emptyEdits()); return [e.added![id]!.over, e.overrides[id]?.in_delta, e.overrides[id]?.out_delta] }
-  // From the start of the next shot, on past its end when they are longer: words over it would end in the middle of the dissolve, at 2.75.
-  assert.deepEqual(place(words({ start: 0.5, duration: 1.5 })), ['b', undefined, 0.75])
-  assert.deepEqual(place(arrow({ start: 0.5, duration: 0.5 })), ['b', undefined, -0.25])
-  // Words of a shot that starts in a dissolve are that shot's; in the last one the copy lies where they do.
-  assert.deepEqual(place(words({ start: 3.25, duration: 2 })), ['c', undefined, -2.75])
-  assert.deepEqual(place(arrow({ start: 4, duration: 1 })), ['c', 0.75, -3])
+  const place = (it: any) => { const { id, change } = duplicateOver(d, it)!; const e = change(emptyEdits()); const o = e.overrides[id] || {}; return [e.added![id]!.over, o.in_delta, o.out_delta, o.position] }
+  // Words over b end in the middle of the dissolve, at 2.75: there is room for 0.75 s.
+  assert.deepEqual(place(arrow({ start: 0.5, duration: 0.5 })), ['b', undefined, -0.25, undefined])
+  assert.deepEqual(place(arrow({ start: 0.5, duration: 0.75 })), ['b', undefined, undefined, undefined])
+  assert.deepEqual(place(arrow({ start: 0.5, duration: 1.5 })), ['a', 0.5, undefined, [0.528125, 0.55]])
+  // On past the end of its shot, as the original.
+  assert.deepEqual(place(words({ start: 0.5, duration: 4 })).slice(0, 3), ['a', 0.5, 2.5])
+  // Words of a shot that starts in a dissolve are that shot's. Near the edge a copy is put the other way.
+  assert.deepEqual(place(words({ start: 3.25, duration: 2, placed: [0.94, 0.93] })), ['c', undefined, -2.75, [0.911875, 0.88]])
+  assert.deepEqual(place(arrow({ start: 4, duration: 1, placed: [0.3, 0.3] })), ['c', 0.75, -3, [0.328125, 0.35]])
 })
 
 test('a copied graphic has its settings, and what was done to it by hand done to it too', () => {
-  const d = doc([clip()])
+  const d = doc([clip(), clip({ id: 'end', start: 5 })])
   const made = (it: any) => { const { id, change } = duplicateOver(d, it)!; const e = change(emptyEdits()); return [e.added![id], e.overrides[id]] as any }
   const [plain, how] = made(arrow())
-  assert.deepEqual(plain, { kind: 'graphic', type: 'arrow', label: 'Arrow', over: 'stalls', settings: { start: [0.4, 0.6], end: [0.6, 0.4], bend: 0.3, color: '#FF0000' } })
+  assert.deepEqual(plain, { kind: 'graphic', type: 'arrow', label: 'Arrow', over: 'end', settings: { start: [0.4, 0.6], end: [0.6, 0.4], bend: 0.3, color: '#FF0000' } })
   // One that does not move says so: a new arrow draws itself on.
   assert.deepEqual(how, { motion: { enter: null, exit: null, keys: {} } })
   // Twice the size, its middle put at (0.3, 0.3): the server makes that of the settings from before.
   const [grown, by] = made(arrow({ size: 2, placed: [0.3, 0.3], element: { ...arrow().element, start: [0.1, 0.5], end: [0.5, 0.1] } }))
   assert.deepEqual([grown.settings.start, grown.settings.end], [[0.4, 0.6], [0.6, 0.4]])
   assert.deepEqual([by.size, by.position], [2, [0.3, 0.3]])
-  assert.equal(made(arrow({ base: { fade: 0.4 } }))[0].fade, 0.4)
+  assert.equal(made(arrow({ base: { fade: 0.4, center: [0.5, 0.5] } }))[0].fade, 0.4)
   // Captions belong to their voice.
   const captions = arrow({ element: { type: 'captions', words: ['Hi'], times: [0] } })
   assert.equal(canDuplicate(captions), false)

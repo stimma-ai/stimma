@@ -1328,7 +1328,7 @@ class Production:
         hand_keys = {}
         if hand is not None:
             try:
-                if not isinstance(hand, dict) or set(hand) - {"enter", "exit", "keys", "by"}:
+                if not isinstance(hand, dict) or set(hand) - {"enter", "exit", "keys", "by", "times"}:
                     raise _motion.MotionError("not a motion")
                 for side in ("enter", "exit"):
                     if side in hand:
@@ -1337,6 +1337,11 @@ class Production:
                     hand_keys[prop] = _motion.check_keys(prop, ks, what) if ks else []
                 if hand.get("by") is not None:
                     by = hand["by"]
+                times = _motion.check({"times": hand.get("times")}, what).get("times")
+                if times and presets.get("enter"):
+                    # A copy of words that came in as a voice said them: at the same moments, without the voice.
+                    keys, _by, given, _times = presets["enter"]
+                    presets["enter"] = ({p: k for p, k in keys.items() if p != "reveal"}, "words", given, times)
                 edited.append("motion")
             except (_motion.MotionError, ProgramError):
                 self._warnings.append(f"{what}: the hand-set motion is not usable and was set aside")
@@ -1467,7 +1472,7 @@ class Production:
              "element": el, "draw": "doodla", "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)),
              "over": over_ids, "fade_in": 0.0, "fade_out": 0.0, "size": mult, "position": base_center,
              "placed": position, "_fade": fade, "_at": at, "_sf": sf, "_nf": _bmax(0, ef - sf), "edited": edited,
-             "base": {"element": type_, "fade": given_fade}, "line": line, "ov": ov}
+             "base": {"element": type_, "fade": given_fade, "center": base_center}, "line": line, "ov": ov}
         if style is not None:
             d["look_style"] = style
             d["look"] = look_

@@ -98,7 +98,7 @@ test('taking keys out, easing them and adding one', () => {
   // At the very end, the key counted from the end is the one there.
   assert.deepEqual(addedKey(it, 'opacity', 4, 24).picks[0].ref, ref('opacity', 3))
   // A property with no keys starts from how it is drawn.
-  assert.deepEqual(addedKey(it, 'rotation', 1, 24).lists.title.rotation, [[1, 0, 'smooth']])
+  assert.deepEqual(addedKey(it, 'rotation', 1, 24).lists.title.rotation, [[1, 0, 'smooth', 'hand']])
   assert.equal(valueNow({ ...it, look_style: { fill: '#000000' }, motion: { keys: { color: [[0, '#000000', 'linear'], [1, '#FFFFFF', 'linear']] } } }, 'color', 0.5), '#808080')
 })
 
@@ -216,32 +216,32 @@ test('one key changed leaves the rest of its list, and holds what the program ta
 test('ways in and out write the keys the program writes', () => {
   // From backend/productions/motion.py preset(..., base_tracking=20).
   const want: Array<[string, any, Record<string, unknown>]> = [
-    ['enter', {'kind': 'fade'}, {'opacity': [[0.0, 0.0, 'linear'], [0.5, 1.0, 'out']]}],
-    ['enter', {'kind': 'slide'}, {'opacity': [[0.0, 0.0, 'linear'], [0.5, 1.0, 'out']], 'y': [[0.0, 0.06, 'linear'], [0.5, 0.0, 'out']]}],
-    ['enter', {'kind': 'slide', 'from': 'left', 'dur': 0.7}, {'opacity': [[0.0, 0.0, 'linear'], [0.7, 1.0, 'out']], 'x': [[0.0, -0.06, 'linear'], [0.7, 0.0, 'out']]}],
-    ['enter', {'kind': 'slide', 'from': 'up', 'dur': 0.7}, {'opacity': [[0.0, 0.0, 'linear'], [0.7, 1.0, 'out']], 'y': [[0.0, -0.06, 'linear'], [0.7, 0.0, 'out']]}],
-    ['enter', {'kind': 'pop'}, {'opacity': [[0.0, 0.0, 'linear'], [0.5, 1.0, 'out']], 'scale': [[0.0, 0.6, 'linear'], [0.5, 1.0, 'overshoot']]}],
-    ['enter', {'kind': 'blur'}, {'opacity': [[0.0, 0.0, 'linear'], [0.5, 1.0, 'out']], 'blur': [[0.0, 0.35, 'linear'], [0.5, 0.0, 'out']]}],
-    ['enter', {'kind': 'spread'}, {'opacity': [[0.0, 0.0, 'linear'], [0.5, 1.0, 'out']], 'tracking': [[0.0, 420.0, 'linear'], [0.5, 20.0, 'out']]}],
-    ['enter', {'kind': 'wipe'}, {'reveal': [[0.0, 0.0, 'linear'], [0.5, 1.0, 'out']]}],
-    ['enter', {'kind': 'typewriter'}, {'reveal': [[0.0, 0.0, 'linear'], [1.0, 1.0, 'linear']]}],
-    ['enter', {'kind': 'words'}, {'reveal': [[0.0, 0.0, 'linear'], [0.9, 1.0, 'out']]}],
-    ['enter', {'kind': 'letters'}, {'reveal': [[0.0, 0.0, 'linear'], [0.8, 1.0, 'out']]}],
-    ['enter', {'kind': 'draw'}, {'draw': [[0.0, 0.0, 'linear'], [1.2, 1.0, 'smooth']]}],
-    ['exit', {'kind': 'fade'}, {'opacity': [[-0.5, 1.0, 'linear'], [-0.0001, 0.0, 'in']]}],
-    ['exit', {'kind': 'slide'}, {'opacity': [[-0.5, 1.0, 'linear'], [-0.0001, 0.0, 'in']], 'y': [[-0.5, 0.0, 'linear'], [-0.0001, -0.06, 'in']]}],
-    ['exit', {'kind': 'slide', 'from': 'left', 'dur': 0.7}, {'opacity': [[-0.7, 1.0, 'linear'], [-0.0001, 0.0, 'in']], 'x': [[-0.7, 0.0, 'linear'], [-0.0001, 0.06, 'in']]}],
-    ['exit', {'kind': 'slide', 'from': 'up', 'dur': 0.7}, {'opacity': [[-0.7, 1.0, 'linear'], [-0.0001, 0.0, 'in']], 'y': [[-0.7, 0.0, 'linear'], [-0.0001, 0.06, 'in']]}],
-    ['exit', {'kind': 'pop'}, {'opacity': [[-0.5, 1.0, 'linear'], [-0.0001, 0.0, 'out']], 'scale': [[-0.5, 1.0, 'linear'], [-0.0001, 0.6, 'anticipate']]}],
-    ['exit', {'kind': 'blur'}, {'opacity': [[-0.5, 1.0, 'linear'], [-0.0001, 0.0, 'out']], 'blur': [[-0.5, 0.0, 'linear'], [-0.0001, 0.35, 'in']]}],
-    ['exit', {'kind': 'spread'}, {'opacity': [[-0.5, 1.0, 'linear'], [-0.0001, 0.0, 'out']], 'tracking': [[-0.5, 20.0, 'linear'], [-0.0001, 420.0, 'in']]}],
-    ['exit', {'kind': 'wipe'}, {'reveal': [[-0.5, 1.0, 'linear'], [-0.0001, 0.0, 'in']]}],
-    ['exit', {'kind': 'fade', 'dur': 0.4, 'delay': 0.2, 'ease': 'smooth'}, {'opacity': [[-0.6, 1.0, 'linear'], [-0.2, 0.0, 'smooth']]}],
+    ['enter', {'kind': 'fade'}, {'opacity': [[0.0, 0.0, 'linear', 'enter'], [0.5, 1.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'slide'}, {'opacity': [[0.0, 0.0, 'linear', 'enter'], [0.5, 1.0, 'out', 'enter']], 'y': [[0.0, 0.06, 'linear', 'enter'], [0.5, 0.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'slide', 'from': 'left', 'dur': 0.7}, {'opacity': [[0.0, 0.0, 'linear', 'enter'], [0.7, 1.0, 'out', 'enter']], 'x': [[0.0, -0.06, 'linear', 'enter'], [0.7, 0.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'slide', 'from': 'up', 'dur': 0.7}, {'opacity': [[0.0, 0.0, 'linear', 'enter'], [0.7, 1.0, 'out', 'enter']], 'y': [[0.0, -0.06, 'linear', 'enter'], [0.7, 0.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'pop'}, {'opacity': [[0.0, 0.0, 'linear', 'enter'], [0.5, 1.0, 'out', 'enter']], 'scale': [[0.0, 0.6, 'linear', 'enter'], [0.5, 1.0, 'overshoot', 'enter']]}],
+    ['enter', {'kind': 'blur'}, {'opacity': [[0.0, 0.0, 'linear', 'enter'], [0.5, 1.0, 'out', 'enter']], 'blur': [[0.0, 0.35, 'linear', 'enter'], [0.5, 0.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'spread'}, {'opacity': [[0.0, 0.0, 'linear', 'enter'], [0.5, 1.0, 'out', 'enter']], 'tracking': [[0.0, 420.0, 'linear', 'enter'], [0.5, 20.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'wipe'}, {'reveal': [[0.0, 0.0, 'linear', 'enter'], [0.5, 1.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'typewriter'}, {'reveal': [[0.0, 0.0, 'linear', 'enter'], [1.0, 1.0, 'linear', 'enter']]}],
+    ['enter', {'kind': 'words'}, {'reveal': [[0.0, 0.0, 'linear', 'enter'], [0.9, 1.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'letters'}, {'reveal': [[0.0, 0.0, 'linear', 'enter'], [0.8, 1.0, 'out', 'enter']]}],
+    ['enter', {'kind': 'draw'}, {'draw': [[0.0, 0.0, 'linear', 'enter'], [1.2, 1.0, 'smooth', 'enter']]}],
+    ['exit', {'kind': 'fade'}, {'opacity': [[-0.5, 1.0, 'linear', 'exit'], [-0.0001, 0.0, 'in', 'exit']]}],
+    ['exit', {'kind': 'slide'}, {'opacity': [[-0.5, 1.0, 'linear', 'exit'], [-0.0001, 0.0, 'in', 'exit']], 'y': [[-0.5, 0.0, 'linear', 'exit'], [-0.0001, -0.06, 'in', 'exit']]}],
+    ['exit', {'kind': 'slide', 'from': 'left', 'dur': 0.7}, {'opacity': [[-0.7, 1.0, 'linear', 'exit'], [-0.0001, 0.0, 'in', 'exit']], 'x': [[-0.7, 0.0, 'linear', 'exit'], [-0.0001, 0.06, 'in', 'exit']]}],
+    ['exit', {'kind': 'slide', 'from': 'up', 'dur': 0.7}, {'opacity': [[-0.7, 1.0, 'linear', 'exit'], [-0.0001, 0.0, 'in', 'exit']], 'y': [[-0.7, 0.0, 'linear', 'exit'], [-0.0001, 0.06, 'in', 'exit']]}],
+    ['exit', {'kind': 'pop'}, {'opacity': [[-0.5, 1.0, 'linear', 'exit'], [-0.0001, 0.0, 'out', 'exit']], 'scale': [[-0.5, 1.0, 'linear', 'exit'], [-0.0001, 0.6, 'anticipate', 'exit']]}],
+    ['exit', {'kind': 'blur'}, {'opacity': [[-0.5, 1.0, 'linear', 'exit'], [-0.0001, 0.0, 'out', 'exit']], 'blur': [[-0.5, 0.0, 'linear', 'exit'], [-0.0001, 0.35, 'in', 'exit']]}],
+    ['exit', {'kind': 'spread'}, {'opacity': [[-0.5, 1.0, 'linear', 'exit'], [-0.0001, 0.0, 'out', 'exit']], 'tracking': [[-0.5, 20.0, 'linear', 'exit'], [-0.0001, 420.0, 'in', 'exit']]}],
+    ['exit', {'kind': 'wipe'}, {'reveal': [[-0.5, 1.0, 'linear', 'exit'], [-0.0001, 0.0, 'in', 'exit']]}],
+    ['exit', {'kind': 'fade', 'dur': 0.4, 'delay': 0.2, 'ease': 'smooth'}, {'opacity': [[-0.6, 1.0, 'linear', 'exit'], [-0.2, 0.0, 'smooth', 'exit']]}],
   ]
   for (const [side, spec, keys] of want) assert.deepEqual(presetKeys(side as 'enter' | 'exit', spec, 20), keys, `${side} ${JSON.stringify(spec)}`)
 })
 
-test('a way in or out chosen after keys were moved by hand takes their place at its end', () => {
+test('in a list from before keys were marked, a way in or out chosen takes its place at its end', () => {
   const it = title()
   const pop = { kind: 'pop', dur: 0.5 }
   const fade = { kind: 'fade', dur: 0.5 }
@@ -249,20 +249,20 @@ test('a way in or out chosen after keys were moved by hand takes their place at 
   const hand = { opacity: [[0, 0, 'linear'], [1.2, 1, 'out'], [2, 0.5, 'smooth'], [-0.5, 1, 'linear'], [-0.0001, 0, 'in']] as Key[] }
   const kept = [[2, 0.5, 'smooth'], [-0.5, 1, 'linear'], [-0.0001, 0, 'in']]
   // None: its keys go, the rest stays. A list nobody wrote follows by itself.
-  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, null), { opacity: kept })
+  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, null, 24), { opacity: kept })
   // Another: its keys are there instead.
-  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, fade), { opacity: [[0, 0, 'linear'], [0.5, 1, 'out'], ...kept] })
+  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, fade, 24), { opacity: [[0, 0, 'linear', 'enter'], [0.5, 1, 'out', 'enter'], ...kept] })
   // The same, longer.
-  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, { kind: 'pop', dur: 1 }).opacity.slice(0, 2), [[0, 0, 'linear'], [1, 1, 'out']])
+  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, { kind: 'pop', dur: 1 }, 24).opacity.slice(0, 2), [[0, 0, 'linear', 'enter'], [1, 1, 'out', 'enter']])
   // At the other end: moved earlier and its value changed, it is still the way out's.
   const out = { opacity: [[0, 0, 'linear'], [0.5, 1, 'out'], [-1.5, 0.9, 'linear'], [-0.0001, 0, 'in']] as Key[] }
-  assert.deepEqual(listsForPreset(it, out, {}, 'exit', fade, null), { opacity: [[0, 0, 'linear'], [0.5, 1, 'out']] })
+  assert.deepEqual(listsForPreset(it, out, {}, 'exit', fade, null, 24), { opacity: [[0, 0, 'linear'], [0.5, 1, 'out']] })
   // Nothing left: an empty list, so that nothing of the way in shows.
-  assert.deepEqual(listsForPreset(it, { scale: [[0.3, 0.6, 'linear'], [0.9, 1, 'overshoot']] }, {}, 'enter', pop, null), { scale: [] })
+  assert.deepEqual(listsForPreset(it, { scale: [[0.3, 0.6, 'linear'], [0.9, 1, 'overshoot']] }, {}, 'enter', pop, null, 24), { scale: [] })
   // What the program itself wrote at that end makes room too.
-  assert.deepEqual(listsForPreset(it, {}, { opacity: [[0, 1, 'linear'], [0.4, 0.2, 'smooth'], [3, 1, 'smooth']] }, 'enter', null, fade), { opacity: [[0, 0, 'linear'], [0.5, 1, 'out'], [3, 1, 'smooth']] })
+  assert.deepEqual(listsForPreset(it, {}, { opacity: [[0, 1, 'linear'], [0.4, 0.2, 'smooth'], [3, 1, 'smooth']] }, 'enter', null, fade, 24), { opacity: [[0, 0, 'linear', 'enter'], [0.5, 1, 'out', 'enter'], [3, 1, 'smooth']] })
   // A way in's own key taken out by hand: a key of the hand's far behind is not mistaken for it.
-  assert.deepEqual(listsForPreset(it, { opacity: [[0, 0, 'linear'], [2, 0.5, 'smooth']] }, {}, 'enter', pop, null), { opacity: [[2, 0.5, 'smooth']] })
+  assert.deepEqual(listsForPreset(it, { opacity: [[0, 0, 'linear'], [2, 0.5, 'smooth']] }, {}, 'enter', pop, null, 24), { opacity: [[2, 0.5, 'smooth']] })
 })
 
 test('a copy moves the same way: its ways in and out, and the lists of the program and the hand', () => {
@@ -271,4 +271,39 @@ test('a copy moves the same way: its ways in and out, and the lists of the progr
   assert.deepEqual(motionForCopy(it), { enter: { kind: 'pop', dur: 0.5 }, exit: { kind: 'fade', dur: 0.5 },
     keys: { rotation: [[0, -8, 'smooth']], scale: [[0, 0.6, 'linear'], [0.5, 1, 'overshoot']], blur: [] } })
   assert.equal(motionForCopy({ ...it, motion: null }), null)
+  // Words that came in as a voice said them keep their moments.
+  assert.deepEqual((motionForCopy({ ...it, motion: { ...it.motion!, times: [0, 0.4] } }) as any).times, [0, 0.4])
+})
+
+test('a way in or out replaces exactly the keys the one before it wrote', () => {
+  // A pop with its keys marked, as the program sends them, changed by hand every way there is.
+  const it = title()
+  const pop = { kind: 'pop', dur: 0.5 }
+  it.motion!.keys = { scale: presetKeys('enter', pop).scale, opacity: [...presetKeys('enter', pop).opacity, ...presetKeys('exit', { kind: 'fade' }).opacity] }
+  const live = (keys: Record<string, Key[]>) => ({ ...it, motion: { ...it.motion!, keys: { ...it.motion!.keys, ...keys } } })
+  // Moved, valued and eased anew, both of them, with one of the hand's own in between and one behind.
+  let scale = movedKeys([it], [ref('scale', 0), ref('scale', 1)], 0.3, 24).lists.title.scale
+  for (const [i, v, e] of [[0, 0.2, 'smooth'], [1, 1.4, 'smooth']] as const) scale = changedKey(live({ scale }), 'scale', i, { v, e }).lists.title.scale
+  scale = easedKeys([live({ scale })], [ref('scale', 1)], 'in').lists.title.scale
+  scale = addedKey(live({ scale }), 'scale', 0.55, 24).lists.title.scale
+  scale = addedKey(live({ scale }), 'scale', 3, 24).lists.title.scale
+  assert.deepEqual(scale.map(k => [k[0], k[3]]), [[0.3, 'enter'], [0.55, 'hand'], [0.8, 'enter'], [3, 'hand']])
+  const mine = scale.filter(k => k[3] === 'hand')
+  assert.deepEqual(listsForPreset(it, { scale }, {}, 'enter', pop, null, 24), { scale: mine })
+  assert.deepEqual(listsForPreset(it, { scale }, {}, 'enter', pop, { kind: 'pop', dur: 1 }, 24).scale, [...presetKeys('enter', { kind: 'pop', dur: 1 }).scale, ...mine])
+  // The other end's stay, and one of the hand's at the very moment of a new one makes room.
+  const opacity = [...it.motion!.keys.opacity, [0.5, 0.3, 'smooth', 'hand'] as Key]
+  assert.deepEqual(listsForPreset(it, { opacity }, {}, 'enter', pop, { kind: 'fade' }, 24).opacity.map(k => k[3]), ['enter', 'enter', 'exit', 'exit'])
+  // Its keys all taken out by hand: there is nothing to replace, and what is there is the hand's.
+  assert.deepEqual(listsForPreset(it, { scale: mine }, {}, 'enter', pop, null, 24), { scale: mine })
+  // Written to the draft, they keep their marks.
+  const e = applyLists(emptyEdits(), () => null, { title: { scale } })
+  assert.deepEqual((e.overrides.title.motion as any).keys.scale, scale)
+  // A key added to a list from before there were marks has none either.
+  assert.equal(addedKey({ ...it, motion: { keys: { scale: [[0, 1, 'linear']] } } } as Animated, 'scale', 1, 24).lists.title.scale[1].length, 3)
+})
+
+test('two moved keys less than half a frame apart land as one', () => {
+  const it = { ...title(), motion: { keys: { scale: [[1, 1, 'out'], [1.015, 2, 'in'], [1.1, 3, 'in']] } } } as Animated
+  assert.deepEqual(movedKeys([it], [ref('scale', 0), ref('scale', 1), ref('scale', 2)], 0.5, 24).lists.title.scale, [[1.515, 2, 'in'], [1.6, 3, 'in']])
 })

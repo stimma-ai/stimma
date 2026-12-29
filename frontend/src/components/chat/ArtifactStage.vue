@@ -176,7 +176,7 @@
           class="flex-1 min-h-0 !bg-transparent"
           @select-cell="onGridCellSelect"
         />
-        <ProductionStage v-else-if="production && active !== false" ref="productionRef" :key="'production-' + viewedRevision.media_id" :media-id="viewedRevision.media_id" :asset-id="asset?.id ?? null" :chat-id="chatId ?? null" :title="asset?.title" :actions-target="productionActions" :agent-working="agentWorking" @chat="$emit('close')" @saved="$emit('controls-saved', $event)" @refer="$emit('refer-item', $event)" />
+        <ProductionStage v-else-if="production && active !== false" ref="productionRef" :key="'production-' + productionKey" :media-id="viewedRevision.media_id" :asset-id="asset?.id ?? null" :chat-id="chatId ?? null" :title="asset?.title" :actions-target="productionActions" :agent-working="agentWorking" @chat="$emit('close')" @saved="$emit('controls-saved', $event)" @refer="$emit('refer-item', $event)" />
         <div
           v-else
           class="relative flex-1 min-h-0 rounded-media overflow-hidden"
@@ -361,7 +361,7 @@ const emit = defineEmits<{
   'controls-saved': [result: Record<string, unknown>]
   'refer-item': [reference: Record<string, unknown>]
 }>()
-const { savedMedia: savedVideo, production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null)
+const { savedMedia: savedVideo, productionKey, production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null)
 
 const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem, getImageTierUrl } = useMediaApi()
 // The viewed version carries the program's props in its sidecars.
