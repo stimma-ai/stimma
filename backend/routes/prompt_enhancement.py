@@ -868,8 +868,11 @@ def _protected_text_guidance(
         bullets.append("- [Bracketed text]: keep the brackets and their contents exactly as written.")
     if not literal and re.search(r"\{[^{}]+\}", prompt):
         bullets.append("- {a|b|c} and {{name}} wildcards: keep the braces and structure intact.")
-    if not literal and any(line.lstrip().startswith("#") for line in prompt.splitlines()):
+    if any(line.lstrip().startswith("#") for line in prompt.splitlines()):
+        # The guides read a # line as a note; in a literal prompt it is a heading or a hashtag.
         bullets.append(
+            "- Lines starting with '#' are part of this request (a heading, for example), not notes: "
+            "keep what they say in your output." if literal else
             "- Lines starting with '#' are notes to you — follow them, but never include them in your output."
         )
 

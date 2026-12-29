@@ -164,6 +164,14 @@ class TestAsWrittenByDefault:
             assert out.params["prompt"] == text + " [soft light]"
 
 
+def test_the_rewriter_is_told_an_agents_marks_are_text():
+    from routes.prompt_enhancement import _protected_text_guidance
+    typed, literal = (_protected_text_guidance(MARKED, literal=x) for x in (False, True))
+    assert "are notes to you" in typed and "wildcards" in typed
+    assert "part of this request" in literal and "notes to you" not in literal and "wildcards" not in literal
+    assert "keep the brackets" in typed and "keep the brackets" in literal
+
+
 class TestSameAcrossReleaseBranches:
     """Without vary, nothing an agent, MCP client or flow sends depends on the release
     branch: no prepared program, same prompt."""
@@ -334,7 +342,7 @@ class TestVary:
         monkeypatch.setattr(gen, "prompt_enhance_context", lambda *a, **k: {
             "model": "m", "mode": mode, "program_supported": False, "schema_props": {}, "enhance": {}})
         with pytest.raises(PromptHandlingError) as e:
-            await _vary()
+            await _direct("hello <friend> {{nobody}}", vary=True)
         assert str(e.value) == ph.CANT_VARY and not prose_model
 
     def test_which_tools_offer_vary(self, monkeypatch):

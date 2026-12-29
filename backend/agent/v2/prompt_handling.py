@@ -293,6 +293,11 @@ async def prepare_prompt(
     format_label = native_prompt_format(tool_id, task_type)
     structured = _structured(ctx["mode"], prompt)
 
+    # Structured formats, edits and audio: their prompt can't be drawn from. A speech
+    # tool's prompt is the script itself, so nothing stands in for it.
+    if request.vary and not ctx["program_supported"]:
+        raise PromptHandlingError(CANT_VARY)
+
     # vary, and a prompt as a person typed it, are where the syntax counts, and nothing
     # fills a {{name}} that isn't saved.
     if (request.vary or request.typed) and not structured:
@@ -301,7 +306,7 @@ async def prepare_prompt(
             raise _unknown_name_error(missing[0])
 
     if request.vary:
-        return await _vary(job_params, prompt, ctx=ctx, format_model=format_label is not None,
+        return await _vary(job_params, prompt, format_model=format_label is not None,
                            tool_id=tool_id, task_type=task_type, request=request, project_id=project_id)
 
     enhance = request.enhance
@@ -365,14 +370,9 @@ async def _enhance(job_params: Dict[str, Any], prompt: str, *, ctx: Dict[str, An
     return PreparedPrompt(enhanced, note=note)
 
 
-async def _vary(job_params: Dict[str, Any], prompt: str, *, ctx: Dict[str, Any], format_model: bool,
+async def _vary(job_params: Dict[str, Any], prompt: str, *, format_model: bool,
                 tool_id: str, task_type: Optional[str], request: PromptRequest,
                 project_id: Optional[int]) -> PreparedPrompt:
-    # Structured formats, edits and audio: their prompt can't be drawn from. A speech
-    # tool's prompt is the script itself, so nothing stands in for it.
-    if not ctx["program_supported"]:
-        raise PromptHandlingError(CANT_VARY)
-
     from fastapi import HTTPException
     from prompt_programs.choices import UnknownChoiceError
     from routes.generation import _apply_generation_prompt_pipeline
