@@ -436,7 +436,7 @@ function undoSpeed() {
 }
 
 function setFrame(change: Framing) {
-  editAll((e, i) => setOverride(e, i.id, 'frame', { ...((i as VisualItem).ov?.frame || {}), ...change }),
+  editAll((e, i) => setOverride(e, i.id, 'frame', { ...(editor.handNow(e, i.id, 'frame') || {}), ...change }),
     { group: `frame:${Object.keys(change).join()}`, fits: i => i.kind === 'clip' || i.kind === 'still' })
 }
 
@@ -444,7 +444,7 @@ const move = computed(() => ({ kind: 'none' as Move['kind'], amount: MOVE_AMOUNT
 function setMove(change: Partial<Move>) {
   editAll((e, i) => {
     const now = (i as VisualItem).move
-    const next: Move = { kind: 'none', ...now, ...change }
+    const next: Move = { kind: 'none', ...now, ...(editor.handNow(e, i.id, 'move') || {}), ...change }
     return setOverride(e, i.id, 'move', next.kind === 'none' ? { kind: 'none' } : next)
   }, { group: 'amount' in change ? 'move' : undefined, fits: i => i.track === 'V1' && isPictureItem(i) })
 }
@@ -470,7 +470,7 @@ const adjust = computed<Adjust>(() => (it.value as VisualItem | null)?.adjust ||
 const withAdjust = (e: Edits, i: TimelineItem, now: Adjust) =>
   setOverride(e, i.id, 'adjust', Object.fromEntries(Object.entries(now).filter(([, v]) => v)) as Adjust)
 function setAdjust(key: keyof Adjust, value: number) {
-  editAll((e, i) => withAdjust(e, i, { ...(i as VisualItem).adjust, [key]: round2(value) }), { group: `adjust:${key}`, fits: isPictureItem })
+  editAll((e, i) => withAdjust(e, i, { ...(editor.handNow(e, i.id, 'adjust') ?? (i as VisualItem).adjust), [key]: round2(value) }), { group: `adjust:${key}`, fits: isPictureItem })
 }
 const sameAdjust = (a?: Adjust | null, b?: Adjust | null) => ADJUSTMENTS.every(({ key }) => (a?.[key] || 0) === (b?.[key] || 0))
 const colorsDiffer = computed(() => main.value.some(m => isPictureItem(m) && !sameAdjust(m.adjust, adjust.value)))

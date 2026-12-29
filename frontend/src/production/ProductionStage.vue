@@ -65,8 +65,8 @@
           <TimelineToolbar
             :can-zoom-in="stripRef?.canZoomIn ?? false"
             :can-zoom-out="stripRef?.canZoomOut ?? false"
-            :narrow="box.width < 460"
-            :wide="box.width >= 700"
+            :narrow="box.width < (isCoarsePointer ? 640 : 460)"
+            :wide="box.width >= (isCoarsePointer ? 1000 : 920)"
             @add="openAdd"
             @swap="swapSelected"
             @zoom="stripRef?.zoomBy($event)"
@@ -132,10 +132,10 @@ import { tabOf, tabsFor, type PanelTab } from './panelTabs'
 import { panelChoice, rememberPanel } from './panelChoice'
 import { sessionFor, sessionKey, videoEditorOnScreen } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
-import { discardOrphans } from './edits'
+import { discardOrphans, hasEdits } from './edits'
 import { canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
-import type { AudioItem, PanelGroup, TimelineItem } from './types'
+import type { AudioItem, Edits, PanelGroup, TimelineItem } from './types'
 import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
 import { ADDABLE, TEMPLATE_NAMES, TEMPLATES } from './elements'
 
@@ -156,7 +156,7 @@ const emit = defineEmits<{
   /** Back to the conversation. */
   chat: []
 }>()
-const { isCompact } = useViewport()
+const { isCompact, isCoarsePointer } = useViewport()
 
 const editor = createProductionEditor({
   mediaId: () => props.mediaId,
@@ -166,7 +166,14 @@ const editor = createProductionEditor({
 provideEditor(editor)
 const state = editor.state
 const session = editor.session
-onMounted(() => { void editor.load() })
+onMounted(async () => {
+  await editor.load()
+  // Asked for while the last version was on its way into view.
+  if (!rootRef.value) return
+  const next = session.next
+  session.next = null
+  if (next && editor.dirty.value) void (next === 'done' ? done() : save(next === 'new'))
+})
 // After the fields in it are gone: they hand over what was still being typed.
 onUnmounted(() => editor.dispose())
 
@@ -503,26 +510,42 @@ let saving: Promise<SavedVersion | null> | null = null
 /** The version just saved, until the view moves on to it. */
 let kept: number | null = null
 function save(asNew = false): Promise<SavedVersion | null> {
-  if (saving) return saving
-  saving = saveNow(asNew).finally(() => { saving = null })
+  return saving || startSave(asNew)
+}
+function startSave(asNew = false, edits?: Edits): Promise<SavedVersion | null> {
+  if (kept != null) {
+    // What was changed since is over a version this editor does not have: the next one saves it.
+    session.next = asNew ? 'new' : 'version'
+    return Promise.resolve(null)
+  }
+  saving = saveNow(asNew, edits).finally(() => { saving = null })
   return saving
 }
 /** What was changed is kept as a version, and the video plays. */
 async function done() {
+  if (kept != null && editor.dirty.value) { session.next = 'done'; return }
   if (editor.dirty.value && !await save()) return
   // Something was changed while it was saved: not done yet.
   if (!editor.dirty.value) setEditing(false)
 }
-/** Everything on screen as a file: null when it could not be saved. */
-async function savedMedia(): Promise<number | null> {
+/** What is on screen now, for a file of it: what of it no version has yet, kept up to date as versions are saved. */
+function hold(): { edits: Edits } {
+  session.held.push({ edits: state.draft })
+  return session.held[session.held.length - 1]
+}
+function letGo(held: { edits: Edits }) {
+  session.held = session.held.filter(h => h !== held)
+}
+/** The next version toward what was held; null when it could not be saved. */
+async function savedMedia(held: { edits: Edits }): Promise<number | null> {
   if (saving) return (await saving)?.media_id ?? null
   // What was changed since is the next editor's to save.
   if (kept != null) return kept
-  return editor.dirty.value ? (await save())?.media_id ?? null : props.mediaId
+  return hasEdits(held.edits) ? (await startSave(false, held.edits))?.media_id ?? null : props.mediaId
 }
-async function saveNow(asNew: boolean): Promise<SavedVersion | null> {
+async function saveNow(asNew: boolean, edits?: Edits): Promise<SavedVersion | null> {
   try {
-    const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew)
+    const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew, edits)
     if (!saved) return null
     if (asNew) sessionFor(sessionKey(saved.asset_id, saved.media_id)).editing = true
     addToast(asNew ? 'Saved as a new video. The original is as it was.' : `Saved version ${saved.revision_number}`, 'success')
@@ -563,6 +586,8 @@ function ours(e: KeyboardEvent): boolean {
 function onKeydown(e: KeyboardEvent) {
   if (e.repeat && e.key === deleteHeld) { e.preventDefault(); e.stopPropagation(); return }
   if (e.key === deleteHeld) deleteHeld = null
+  // A drag under way is what Escape stops first.
+  if (e.key === 'Escape' && editor.keyDrag.cancel) { consumeEscape(e); editor.keyDrag.cancel(); return }
   // Escape lets go of a field or a popover, and never of the editor: Done does that.
   if (e.key === 'Escape' && session.editing && !e.defaultPrevented && !hasEscapeLayer()) {
     const field = (e.target as HTMLElement | null)?.closest?.<HTMLElement>(FIELD)
@@ -651,5 +676,5 @@ onBeforeUnmount(() => {
   window.removeEventListener('keyup', onKeyup, true)
 })
 
-defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, dirty: () => editor.dirty.value })
+defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, hold, letGo })
 </script>

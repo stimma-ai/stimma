@@ -33,7 +33,7 @@
         data-testid="production-keyframes"
         @click="toggleKeyframes"
       >
-        <svg viewBox="0 0 16 16" class="h-icon-inline w-icon-inline" aria-hidden="true"><path d="M8 2.5 13.5 8 8 13.5 2.5 8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" /></svg><span :class="narrow ? 'sr-only' : ''">Keyframes</span>
+        <svg viewBox="0 0 16 16" class="h-icon-inline w-icon-inline" aria-hidden="true"><path d="M8 2.5 13.5 8 8 13.5 2.5 8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" /></svg><span :class="wide ? '' : 'sr-only'">Keyframes</span>
       </Button>
       <IconButton title="Zoom out" aria-label="Zoom out" :disabled="!canZoomOut" @click="emit('zoom', 1 / 1.6)">
         <MagnifyingGlassMinusIcon class="h-icon-nav w-icon-nav" />

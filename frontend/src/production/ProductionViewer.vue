@@ -353,7 +353,7 @@ function onDown(e: PointerEvent) {
       placeLayer(layer.item.id, movedLayer(layer.rect, dx, dy))
     } else if (pic) {
       const box = movedBox(pic, dx, dy)
-      const frame = { ...(pic.item.ov?.frame || {}) }
+      const frame = { ...(editor.handNow(editor.state.draft, pic.item.id, 'frame') || {}) }
       if (pic.sx) frame.x = slackPosition(box.x, pic.area.x, pic.area.w, box.w)
       if (pic.sy) frame.y = slackPosition(box.y, pic.area.y, pic.area.h, box.h)
       editor.edit(e2 => setOverride(e2, pic.item.id, 'frame', frame))

@@ -453,7 +453,8 @@ export class Player {
   private drawnLayer(it: TextItem, t: number): Layer | null {
     const fr = it.frames
     if (!fr || !this.doc) return null
-    const key = `drawn|${it.id}|${fr.rect.x},${fr.rect.y},${fr.rect.w},${fr.rect.h}`
+    // Other words are another layer: until their picture is there, the old ones stay just as they were.
+    const key = `drawn|${it.id}|${it.text ?? ''}|${fr.rect.x},${fr.rect.y},${fr.rect.w},${fr.rect.h}`
     let L = this.layers.get(key)
     if (!L) {
       const el = this.div('position:absolute;opacity:0')

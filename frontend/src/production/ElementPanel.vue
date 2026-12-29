@@ -49,9 +49,9 @@
 
     <template v-else-if="el.type === 'lower_third'">
       <label class="block space-y-1"><span class="text-xs text-content-secondary">Name</span>
-        <input :class="INPUT" :value="el.name" aria-label="Name" @change="set({ name: ($event.target as HTMLInputElement).value })"></label>
+        <TypedField :class="INPUT" :of="item.id" :value="el.name" aria-label="Name" @update="set({ name: $event }, true)" /></label>
       <label class="block space-y-1"><span class="text-xs text-content-secondary">What they do</span>
-        <input :class="INPUT" :value="el.role" aria-label="What they do" @change="set({ role: ($event.target as HTMLInputElement).value })"></label>
+        <TypedField :class="INPUT" :of="item.id" :value="el.role" aria-label="What they do" @update="set({ role: $event }, true)" /></label>
       <InspectorRow label="Accent"><PaintPicker small :paint="el.accent" aria-label="Accent color" @update="set({ accent: $event })" /></InspectorRow>
       <InspectorRow label="Panel"><PaintPicker small :paint="el.panel ?? '#111114'" aria-label="Panel color" @update="set({ panel: $event })" /></InspectorRow>
       <InspectorRow label="No panel"><Toggle :model-value="el.panel == null" label="No panel" @update:model-value="set({ panel: $event ? false : '#111114' })" /></InspectorRow>
@@ -72,9 +72,9 @@
       <InspectorRow label="To" :slider="false" :value="el.end" :min="-1e9" :max="1e9" :step="1" :format="num" @update="set({ end: $event })" />
       <InspectorRow label="Decimals" :value="el.decimals" :min="0" :max="4" :step="1" :format="v => String(Math.round(v))" @update="set({ decimals: Math.round($event) })" />
       <label class="block space-y-1"><span class="text-xs text-content-secondary">Before the number</span>
-        <input :class="INPUT" :value="el.prefix" aria-label="Before the number" @change="set({ prefix: ($event.target as HTMLInputElement).value })"></label>
+        <TypedField :class="INPUT" :of="item.id" :value="el.prefix" aria-label="Before the number" @update="set({ prefix: $event }, true)" /></label>
       <label class="block space-y-1"><span class="text-xs text-content-secondary">After the number</span>
-        <input :class="INPUT" :value="el.suffix" aria-label="After the number" @change="set({ suffix: ($event.target as HTMLInputElement).value })"></label>
+        <TypedField :class="INPUT" :of="item.id" :value="el.suffix" aria-label="After the number" @update="set({ suffix: $event }, true)" /></label>
     </template>
 
     <template v-else-if="el.type === 'progress'">
@@ -97,7 +97,7 @@
         <InspectorRow v-if="typeof v === 'number'" :label="String(k)" :slider="false" :value="v" :min="-1e6" :max="1e6" :step="Number.isInteger(v) ? 1 : 0.01" :format="num" @update="setProp(String(k), $event)" />
         <InspectorRow v-else-if="typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v)" :label="String(k)"><PaintPicker small :paint="v" :aria-label="String(k)" @update="setProp(String(k), $event)" /></InspectorRow>
         <label v-else-if="typeof v === 'string'" class="block space-y-1"><span class="text-xs text-content-secondary">{{ k }}</span>
-          <input :class="INPUT" :value="v" :aria-label="String(k)" @change="setProp(String(k), ($event.target as HTMLInputElement).value)"></label>
+          <TypedField :class="INPUT" :of="item.id" :value="v" :aria-label="String(k)" @update="setProp(String(k), $event, true)" /></label>
       </template>
     </template>
 
@@ -118,7 +118,8 @@ import Button from '../components/ui/Button.vue'
 import InspectorRow from './InspectorRow.vue'
 import PaintPicker from './PaintPicker.vue'
 import TextPart from './TextPart.vue'
-import type { GraphicItem, Override } from './types'
+import TypedField from './TypedField.vue'
+import type { GraphicItem } from './types'
 import { setOverride } from './edits'
 import { useEditor } from './useProductionEditor'
 import { CALLOUTS, CAPTION_MODES, ICONS, LINE_ENDS, SHAPES, isWorded } from './elements'
@@ -140,20 +141,20 @@ const num = (v: number) => (Math.abs(v) >= 1000 ? v.toLocaleString('en-US') : St
 
 const PARTS = new Set(['stroke', 'glow', 'shadow'])
 /** Change some settings of every selected graphic of this kind, over what was changed by hand before. */
-function set(change: Record<string, unknown>) {
+function set(change: Record<string, unknown>, typing = false) {
   const all = editor.selectedItems.value.filter(i => i.kind === 'graphic' && (i as GraphicItem).element.type === el.value.type).map(i => i.id)
   editor.edit(e => all.reduce((next, id) => {
-    const it = editor.selectedItems.value.find(i => i.id === id)
-    const before = { ...((it?.ov as Override | undefined)?.element || {}) } as Record<string, any>
+    const before = { ...(editor.handNow(next, id, 'element') || {}) } as Record<string, any>
     for (const [k, v] of Object.entries(change)) {
       before[k] = PARTS.has(k) && v && typeof v === 'object' ? { ...(before[k] && typeof before[k] === 'object' ? before[k] : {}), ...v } : v
     }
     return setOverride(next, id, 'element', before)
-  }, e), { group: `${all.join()}:element:${Object.keys(change).join()}`, reveal: all.length > 1 ? null : props.item.id })
+  }, e), { group: `${all.join()}:element:${Object.keys(change).join()}`, reveal: all.length > 1 ? null : props.item.id, typing })
 }
 
-function setProp(name: string, value: unknown) {
-  set({ props: { ...(el.value.props || {}), [name]: value } })
+function setProp(name: string, value: unknown, typing = false) {
+  const now = editor.handNow(editor.state.draft, props.item.id, 'element')?.props as Record<string, unknown> | undefined
+  set({ props: { ...(el.value.props || {}), ...(now || {}), [name]: value } }, typing)
 }
 
 function flip() {

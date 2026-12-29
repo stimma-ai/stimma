@@ -235,6 +235,8 @@ export interface Motion {
   by?: 'letters' | 'words' | 'typewriter' | 'wipe'
   /** Each word's own time to come out (words following a voice). */
   times?: number[]
+  /** The lists the program wrote itself, over what its ways in and out write. */
+  own?: Record<string, Array<[number, number | string, string]>>
   /** The presets the keyframes were written from, as given. */
   enter?: { kind: string; dur: number; from?: string; delay?: number; ease?: string } | null
   exit?: { kind: string; dur: number; from?: string; delay?: number; ease?: string } | null

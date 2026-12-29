@@ -45,9 +45,9 @@ export function parseRef(name: string): KeyRef {
 export interface SheetKey extends KeyRef {
   name: string
   at: number
-  /** Past the item's end (it was made shorter): drawn at the end, where it can be taken hold of. */
+  /** Outside the item (it was made shorter): drawn at its edge, where it can be taken hold of. */
   past: boolean
-  /** Where it really is, when it is past the end; else `at`. */
+  /** Where it really is, when it is outside; else `at`. */
   real: number
   value: number | string
   ease: string
@@ -56,11 +56,15 @@ export interface SheetKey extends KeyRef {
 const r4 = (v: number) => Math.round(v * 1e4) / 1e4
 const listOf = (it: Animated, prop: string) => ((it.motion?.keys?.[prop] || []) as Key[])
 
-/** One moment: a key held to the end from its end sits 0.0001 s before it, and both are the end. */
-const sameTime = (a: number, b: number) => Math.abs(a - b) < 1.5e-4
+/** One place on the sheet: a key held to the end from its end sits 0.0001 s before it, and both are the end. */
+const samePlace = (a: number, b: number) => Math.abs(a - b) < 1.5e-4
+/** One moment of the video: no more than half a frame apart. */
+const sameTime = (a: number, b: number, fps: number) => Math.abs(a - b) <= 0.5 / (fps > 0 ? fps : 24) + 1e-6
 
 /** Seconds into the item: a key before the end counts back from it. */
-export const keyTime = (t: number, dur: number) => (t >= 0 ? t : Math.max(0, dur + t))
+export const keyTime = (t: number, dur: number) => Math.max(0, realTime(t, dur))
+/** Where a key really is, even when its item got so short that this is outside it. */
+export const realTime = (t: number, dur: number) => (t >= 0 ? t : dur + t)
 
 /** The properties of an item that have keys, in row order. */
 export function keyedProps(it: Animated): string[] {
@@ -74,7 +78,7 @@ export function keysOf(it: Animated, prop?: string): SheetKey[] {
   for (const p of prop ? [prop] : keyedProps(it)) {
     listOf(it, p).forEach((k, i) => {
       const ref = { id: it.id, prop: p, i }
-      out.push({ ...ref, name: refName(ref), at: it.start + shownTime(k[0], it.duration), past: keyTime(k[0], it.duration) > it.duration + 1e-4, real: it.start + keyTime(k[0], it.duration), value: k[1], ease: k[2] })
+      out.push({ ...ref, name: refName(ref), at: it.start + shownTime(k[0], it.duration), past: Math.abs(realTime(k[0], it.duration) - shownTime(k[0], it.duration)) > 1e-4, real: it.start + realTime(k[0], it.duration), value: k[1], ease: k[2] })
     })
   }
   return out
@@ -83,7 +87,7 @@ export function keysOf(it: Animated, prop?: string): SheetKey[] {
 /** The keys of one property drawn in the same place as this one, in time order: after the end, several share it. */
 export function stackOf(keys: readonly SheetKey[], name: string): SheetKey[] {
   const k = keys.find(x => x.name === name)
-  return k ? keys.filter(x => sameTime(x.at, k.at)).sort((a, b) => a.real - b.real || a.i - b.i) : []
+  return k ? keys.filter(x => samePlace(x.at, k.at)).sort((a, b) => a.real - b.real || a.i - b.i) : []
 }
 
 /** The summary row's marks: the item's keys gathered by the moment they are at. */
@@ -110,10 +114,10 @@ function group(refs: readonly KeyRef[]) {
   return out
 }
 
-/** Where a key is drawn and moved from, seconds into its item: one past the item's end is held at its end. */
+/** Where a key is drawn, seconds into its item: one outside the item is held at its edge. */
 export const shownTime = (t: number, dur: number) => Math.min(dur, keyTime(t, dur))
 
-/** How far the keys can go together, earlier (negative) and later, without leaving their items. */
+/** How far the keys can go together, earlier (negative) and later, without one in its item leaving it. */
 export function moveRange(items: readonly Animated[], refs: readonly KeyRef[]): [number, number] {
   let lo = -Infinity
   let hi = Infinity
@@ -121,11 +125,19 @@ export function moveRange(items: readonly Animated[], refs: readonly KeyRef[]): 
     const it = items.find(i => i.id === r.id)
     const k = it && listOf(it, r.prop)[r.i]
     if (!it || !k) continue
-    const at = shownTime(k[0], it.duration)
-    lo = Math.max(lo, -at)
-    hi = Math.min(hi, it.duration - at)
+    const at = realTime(k[0], it.duration)
+    // One outside only comes in, and goes no further than the other edge.
+    if (at >= 0) lo = Math.max(lo, -at)
+    if (at <= it.duration) hi = Math.min(hi, it.duration - at)
   }
   return [lo === -Infinity ? 0 : lo, hi === Infinity ? 0 : hi]
+}
+
+/** How far the keys really go when the one taken hold of is dragged `dt` from where it is drawn: one outside its item comes in from its edge. */
+export function reach(grabbed: { at: number; real: number }, dt: number): number {
+  const off = grabbed.real - grabbed.at
+  if (Math.abs(off) < 1e-4) return dt
+  return Math.abs(dt) < 1e-6 || Math.sign(dt) === Math.sign(off) ? 0 : dt - off
 }
 
 /** What a change writes, and the keys picked after it with what each will hold. */
@@ -135,43 +147,54 @@ export interface PickedKey { ref: KeyRef; key: Key }
 const copy = (k: readonly [number, number | string, string]): Key => [k[0], k[1], k[2]]
 
 /**
- * The keys `dt` seconds later (earlier when negative), kept inside their items; a key counted from
- * the end still is. A key that lands on the moment of a key of its property that stayed takes its place;
- * of several that land together (they were past the end), the last one stays.
+ * The keys `dt` seconds later (earlier when negative), as far apart as they were, where they really are;
+ * a key counted from the end still is. One that lands on the moment of a key of its property that stayed
+ * takes its place.
  */
-export function movedKeys(items: readonly Animated[], refs: readonly KeyRef[], dt: number): KeyChange {
+export function movedKeys(items: readonly Animated[], refs: readonly KeyRef[], dt: number, fps: number): KeyChange {
   const [lo, hi] = moveRange(items, refs)
   const d = Math.min(hi, Math.max(lo, dt))
   const out: KeyChange = { lists: {}, picks: [] }
   for (const [id, props] of group(refs)) {
     const it = items.find(i => i.id === id)
     if (!it) continue
+    const dur = it.duration
     out.lists[id] = {}
     for (const [prop, picked] of props) {
       const list = listOf(it, prop)
       const moved = new Map<number, Key>()
-      const inTime = [...picked].filter(i => list[i]).sort((a, b) => keyTime(list[a][0], it.duration) - keyTime(list[b][0], it.duration) || a - b)
+      const inTime = [...picked].filter(i => list[i]).sort((a, b) => realTime(list[a][0], dur) - realTime(list[b][0], dur) || a - b)
       for (const i of inTime) {
         const k = list[i]
-        const at = Math.min(it.duration, Math.max(0, shownTime(k[0], it.duration) + d))
+        const at = realTime(k[0], dur) + d
         // Counted from the end, it stays so: a longer item keeps it at the same distance from its end.
-        const key: Key = [k[0] >= 0 ? r4(at) : Math.min(-0.0001, r4(at - it.duration)), k[1], k[2]]
-        for (const [j, other] of moved) if (sameTime(keyTime(other[0], it.duration), keyTime(key[0], it.duration))) moved.delete(j)
+        const key: Key = [k[0] >= 0 ? r4(Math.max(0, at)) : Math.min(-0.0001, r4(at - dur)), k[1], k[2]]
+        // Two that were at one moment already are one, the last.
+        for (const [j, other] of moved) if (samePlace(realTime(other[0], dur), realTime(key[0], dur))) moved.delete(j)
         moved.set(i, key)
       }
-      const landed = [...moved.values()].map(k => keyTime(k[0], it.duration))
+      const landed = [...moved.values()].map(k => realTime(k[0], dur))
       const next: Key[] = []
       list.forEach((k, i) => {
         const m = moved.get(i)
         if (m) {
           out.picks.push({ ref: { id, prop, i: next.length }, key: m })
           next.push(m)
-        } else if (!picked.has(i) && !landed.some(at => sameTime(at, keyTime(k[0], it.duration)))) next.push(copy(k))
+        } else if (!picked.has(i) && !landed.some(at => sameTime(at, realTime(k[0], dur), fps))) next.push(copy(k))
       })
       out.lists[id][prop] = next
     }
   }
   return out
+}
+
+/** One key's time (as stored), value or ease changed; the rest of its list as it is. */
+export function changedKey(it: Animated, prop: string, i: number, change: { t?: number; v?: number | string; e?: string }): KeyChange {
+  const list = listOf(it, prop).map(copy)
+  const k = list[i]
+  if (!k) return { lists: {}, picks: [] }
+  list[i] = [change.t != null ? r4(change.t) : k[0], change.v != null ? storable(prop, change.v) : k[1], change.e ?? k[2]]
+  return { lists: { [it.id]: { [prop]: list } }, picks: [{ ref: { id: it.id, prop, i }, key: list[i] }] }
 }
 
 export function removedKeys(items: readonly Animated[], refs: readonly KeyRef[]): KeyChange {
@@ -254,14 +277,18 @@ export function storable(prop: string, v: number | string): number | string {
   return r4(Math.min(hi, Math.max(lo, Number.isFinite(n) ? n : 0)))
 }
 
-/** A key added at `rel` seconds into the item, at the value the property has there, at the end of its list. */
-export function addedKey(it: Animated, prop: string, rel: number): KeyChange {
+/** A key added at `rel` seconds into the item, at the value the property has there; where there is one already, that one picked. */
+export function addedKey(it: Animated, prop: string, rel: number, fps: number): KeyChange {
   const t = r4(Math.max(0, Math.min(it.duration, rel)))
   const list = listOf(it, prop).map(copy)
-  // One key at a moment: there already, nothing to add.
-  if (list.some(k => sameTime(keyTime(k[0], it.duration), t))) return { lists: {}, picks: [] }
+  const off = (k: Key) => Math.abs(realTime(k[0], it.duration) - t)
+  const near = list.map((k, i) => ({ k, i })).filter(({ k }) => sameTime(realTime(k[0], it.duration), t, fps)).sort((a, b) => off(a.k) - off(b.k))[0]
+  if (near) return { lists: {}, picks: [{ ref: { id: it.id, prop, i: near.i }, key: near.k }] }
   const key: Key = [t, storable(prop, valueNow(it, prop, t)), 'smooth']
-  return { lists: { [it.id]: { [prop]: [...list, key] } }, picks: [{ ref: { id: it.id, prop, i: list.length }, key }] }
+  const later = list.findIndex(k => realTime(k[0], it.duration) > t)
+  const i = later < 0 ? list.length : later
+  list.splice(i, 0, key)
+  return { lists: { [it.id]: { [prop]: list } }, picks: [{ ref: { id: it.id, prop, i }, key }] }
 }
 
 /** Two changes to different properties, as one. */
@@ -320,16 +347,97 @@ export function withLists(was: Motion | Record<string, any> | null | undefined, 
   return base
 }
 
-/** The draft with `lists` written over each item's hand motion. */
-export function applyLists(e: Edits, items: readonly Animated[], lists: KeyLists): Edits {
+/** The draft with `lists` written over each item's motion by hand, which `hand` gives as it is now. */
+export function applyLists(e: Edits, hand: (id: string) => Motion | null | undefined, lists: KeyLists): Edits {
   let next = e
   for (const [id, props] of Object.entries(lists)) {
-    if (!Object.keys(props).length) continue
-    const it = items.find(i => i.id === id)
-    // What is in the draft is newest; else what came saved with the item.
-    const draft = e.overrides[id]?.motion
-    const was = draft !== undefined ? draft : (it?.ov?.motion ?? null)
-    next = setOverride(next, id, 'motion', withLists(was, props) as any)
+    if (Object.keys(props).length) next = setOverride(next, id, 'motion', withLists(hand(id), props) as any)
   }
   return next
+}
+
+/** How an item moves, as motion by hand for a copy of it: its ways in and out, and the lists the program or the hand wrote. */
+export function motionForCopy(it: Animated): Override['motion'] | null {
+  const m = it.motion
+  if (!m) return null
+  const keys: Record<string, Key[]> = {}
+  for (const p of new Set([...Object.keys(m.own || {}), ...Object.keys(it.ov?.motion?.keys || {})])) keys[p] = ((m.keys[p] || []) as Key[]).map(copy)
+  return { enter: m.enter ?? null, exit: m.exit ?? null, ...(m.by ? { by: m.by } : {}), keys }
+}
+
+// ---- ways in and out over keys of the hand ------------------------------------------------
+
+export interface Preset { kind: string; dur?: number; from?: string; delay?: number; ease?: string }
+type Side = 'enter' | 'exit'
+/** The ways in that bring words out bit by bit: each says how itself. */
+export const REVEALS = ['wipe', 'typewriter', 'words', 'letters']
+
+/** Seconds a way in or out takes when nobody says. */
+export const presetLength = (kind: string) => ({ typewriter: 1, words: 0.9, letters: 0.8, draw: 1.2 } as Record<string, number>)[kind] ?? 0.5
+
+/** The keyframes a way in or out writes, by property, first and last (backend/productions/motion.py preset). */
+export function presetKeys(side: Side, spec: Preset | null | undefined, tracking = 0): Record<string, [Key, Key]> {
+  if (!spec) return {}
+  const enter = side === 'enter'
+  const dur = spec.dur ?? presetLength(spec.kind)
+  const delay = spec.delay || 0
+  const a = r4(enter ? delay : -(dur + delay))
+  const b = r4(enter ? delay + dur : delay ? -delay : -0.0001)
+  const e = spec.ease || (enter ? 'out' : 'in')
+  const ramp = (hidden: number, shown: number, how = e): [Key, Key] => (enter ? [[a, hidden, 'linear'], [b, shown, how]] : [[a, shown, 'linear'], [b, hidden, how]])
+  const [dx, dy] = ({ up: [0, -0.06], down: [0, 0.06], left: [-0.06, 0], right: [0.06, 0] } as Record<string, number[]>)[spec.from || 'down'] || [0, 0.06]
+  const s = enter ? 1 : -1
+  switch (spec.kind) {
+    case 'fade': return { opacity: ramp(0, 1) }
+    case 'slide': return { opacity: ramp(0, 1, enter ? 'out' : 'in'), ...(dx ? { x: ramp(s * dx, 0) } : {}), ...(dy ? { y: ramp(s * dy, 0) } : {}) }
+    case 'pop': return { opacity: ramp(0, 1, 'out'), scale: ramp(0.6, 1, enter ? 'overshoot' : 'anticipate') }
+    case 'blur': return { opacity: ramp(0, 1, 'out'), blur: ramp(0.35, 0) }
+    case 'spread': return { opacity: ramp(0, 1, 'out'), tracking: ramp(tracking + 400, tracking) }
+    case 'draw': return { draw: ramp(0, 1, 'smooth') }
+    default: return REVEALS.includes(spec.kind) ? { reveal: ramp(0, 1, spec.kind === 'typewriter' ? 'linear' : e) } : {}
+  }
+}
+
+/** Which key of a list is the one a way in or out wrote, though its time, value or ease was changed since; -1 when it is gone. */
+function written(list: readonly Key[], key: Key, taken: ReadonlySet<number>, side: Side): number {
+  const same = (k: Key, n: number) => (n === 0 ? Math.abs(k[0] - key[0]) < 1e-3 : n === 1 ? k[1] === key[1] : k[2] === key[2])
+  const free = list.map((_, i) => i).filter(i => !taken.has(i) && (list[i][0] < 0) === (side === 'exit'))
+  // Keys of the hand's own are smooth: one that is not came with the way in or out.
+  for (const what of [[0, 1, 2], [1, 2], [0], ...(key[2] === 'smooth' ? [] : [[2]])]) {
+    const i = free.find(j => what.every(n => same(list[j], n)))
+    if (i != null) return i
+  }
+  return -1
+}
+
+/**
+ * The lists of the hand when a way in or out is chosen after them: at that end of the item the keys of
+ * the way before it and what lies among them make room for the new one's; the rest stays. Only lists the
+ * hand or the program wrote are given: the others follow the way in or out by themselves.
+ */
+export function listsForPreset(it: Animated, hand: Record<string, Key[]>, own: Record<string, Key[]>, side: Side, before: Preset | null | undefined, after: Preset | null, tracking = 0): Record<string, Key[]> {
+  const was = presetKeys(side, before, tracking)
+  const now = presetKeys(side, after, tracking)
+  const out: Record<string, Key[]> = {}
+  for (const prop of new Set([...Object.keys(was), ...Object.keys(now)])) {
+    const list = (hand[prop] ?? own[prop])?.map(copy).sort((a, b) => realTime(a[0], it.duration) - realTime(b[0], it.duration))
+    if (!list) continue
+    const mine = new Set<number>()
+    for (const k of was[prop] || []) {
+      const i = written(list, k, mine, side)
+      if (i >= 0) mine.add(i)
+    }
+    // How far into the item this end reaches: as far as the old keys went, or the new ones do.
+    const times = [...[...mine].map(i => list[i][0]), ...(now[prop] || []).map(k => k[0])].map(t => realTime(t, it.duration))
+    if (!times.length) continue
+    const edge = side === 'enter' ? Math.max(...times) : Math.min(...times)
+    const rest = list.filter((k, i) => {
+      if (mine.has(i)) return false
+      // The other end's keys are the other end's, however short the item is.
+      if (side === 'enter') return k[0] < 0 || k[0] > edge + 1e-3
+      return k[0] >= 0 && k[0] < edge - 1e-3
+    })
+    out[prop] = side === 'enter' ? [...(now[prop] || []).map(copy), ...rest] : [...rest, ...(now[prop] || []).map(copy)]
+  }
+  return out
 }

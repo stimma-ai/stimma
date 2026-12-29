@@ -5,7 +5,10 @@ import { productionsEnabled } from './useExperimentalProductions'
 import { isProductionRevision } from './detect'
 import { hasEdits } from './edits'
 import { sessionFor, sessionKey } from './session'
+import type { Edits } from './types'
 import { isVideo } from '../utils/mediaTypes'
+
+type Held = { edits: Edits }
 
 export function useProductionHero(
   revision: () => { media_id: number; file_format?: string; sidecars?: Array<Record<string, any>> } | null | undefined,
@@ -23,7 +26,7 @@ export function useProductionHero(
   const isNamed = computed(() => assetId() != null && (production.value || plainVideo.value))
   const canEdit = computed(() => plainVideo.value && !editingPlain.value)
   function startEditing() { if (session.value) session.value.editing = true }
-  const productionRef = ref<{ togglePlayback: () => void; savedMedia: () => Promise<number | null>; dirty: () => boolean } | null>(null)
+  const productionRef = ref<{ togglePlayback: () => void; savedMedia: (held: Held) => Promise<number | null>; hold: () => Held; letGo: (held: Held) => void } | null>(null)
   /** The place in the header for the editor's buttons. */
   const productionActions = ref<HTMLElement | null>(null)
   /** Once the version with this media is the one on screen, or something else is after a few seconds. */
@@ -36,15 +39,20 @@ export function useProductionHero(
     })
   }
 
-  /** The media that is all of what is on screen, saved first where it is not; null when it could not be. */
+  /** The media that is what is on screen as it is asked for, saved first where it is not; null when it could not be. */
   async function savedMedia(): Promise<number | null> {
     const asset = assetId()
-    for (;;) {
-      const id = await productionRef.value?.savedMedia() ?? null
-      // A saved version is shown by an editor of its own, which has what was changed while it was saved.
-      if (id != null) await shown(id)
-      if (id == null || assetId() !== asset || !productionRef.value?.dirty()) return id
-    }
+    const first = productionRef.value
+    if (!first) return null
+    const held = first.hold()
+    try {
+      for (;;) {
+        const id = await productionRef.value?.savedMedia(held) ?? null
+        if (id == null || assetId() !== asset || !hasEdits(held.edits)) return id
+        // Something was changed while that one was saved. Its version is shown by an editor of its own, which saves the rest.
+        await shown(id)
+      }
+    } finally { first.letGo(held) }
   }
   return { savedMedia, production, productionRef, productionActions, canEdit, isNamed, startEditing }
 }

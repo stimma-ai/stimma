@@ -5,8 +5,8 @@
 // playhead, the selection and the steps live in the video's session, so they
 // outlast this editor.
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
-import type { AudioItem, CardItem, Edits, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
-import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
+import type { AudioItem, CardItem, Edits, Motion, Override, OverrideKey, Take, Timeline, TimelineItem, VisualItem } from './types'
+import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, pathKey, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
 import { allItems, frameFloor, holdsTime, isBed, isLayer, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, valueInEffect, type Side } from './timeline'
 import { emptyHistory, record, redoStep, rebaseHistory, undoStep } from './history'
 import { sessionFor, sessionKey } from './session'
@@ -15,10 +15,12 @@ import * as adding from './adding'
 import type { Player } from './player'
 import { FrameFeed } from './frameFeed'
 import { textLead } from './timeline'
-import { applyLists, keySig, parseRef, refName, remapPicks, removedKeys, type Animated, type KeyChange, type KeyRef } from './dopeSheet'
+import { applyLists, keySig, parseRef, refName, presetLength, remapPicks, removedKeys, type Animated, type KeyChange, type KeyRef } from './dopeSheet'
 import type { Key } from './motion'
 
 const DRAFT_SAVE_DELAY = 500
+/** While words are typed the picture waits for a pause this long; the draft does not. */
+const TYPING_DELAY = 300
 
 export interface EditorOptions {
   mediaId: () => number
@@ -99,7 +101,15 @@ export function createProductionEditor(opts: EditorOptions) {
   let inFlight = false
   let again = false
   let disposed = false
+  /** Set while typing holds the next refresh back. */
+  let typingTimer: ReturnType<typeof setTimeout> | null = null
+  function refreshSoon() {
+    if (typingTimer) clearTimeout(typingTimer)
+    state.updating = true
+    typingTimer = setTimeout(() => { void refresh() }, TYPING_DELAY)
+  }
   async function refresh(): Promise<void> {
+    if (typingTimer) { clearTimeout(typingTimer); typingTimer = null }
     if (inFlight) { again = true; return }
     inFlight = true
     state.updating = true
@@ -108,10 +118,11 @@ export function createProductionEditor(opts: EditorOptions) {
         again = false
         const sent = state.draft
         try {
-          const res = await api.fetchTimeline(opts.mediaId(), sent)
+          const res = await api.fetchTimeline(savedAs ?? opts.mediaId(), sent)
           if (disposed) return
           state.failure = null
-          if (again) continue
+          // Something was changed since: a picture of part of the changes is never shown.
+          if (again || typingTimer) continue
           if (res.ok) {
             state.error = null
             accept(res.timeline)
@@ -120,13 +131,13 @@ export function createProductionEditor(opts: EditorOptions) {
           }
         } catch (error: any) {
           if (disposed) return
-          if (again) continue
+          if (again || typingTimer) continue
           state.failure = error?.response?.data?.detail || "Couldn't update the video"
         }
       } while (again)
     } finally {
       inFlight = false
-      state.updating = false
+      state.updating = typingTimer != null
     }
   }
 
@@ -256,13 +267,24 @@ export function createProductionEditor(opts: EditorOptions) {
   /** The value in effect for one stored path, as the timeline shows it (null: the program's). */
   const valueOf = (p: EditPath): unknown => valueInEffect(state.timeline, p)
 
+  /** One item's value by hand right now, in draft `e`: the timeline may not have the last changes yet. */
+  function handNow<K extends OverrideKey>(e: Edits, id: string, key: K): Override[K] | null {
+    const drafted = e.overrides[id]?.[key]
+    if (drafted !== undefined) return drafted
+    // Taken out of the draft again, it is what it was before; the timeline still shows the change.
+    const path: EditPath = ['o', id, key]
+    const base = session.history.base
+    return (state.updating && pathKey(path) in base ? base[pathKey(path)] : valueOf(path)) as Override[K] | null
+  }
+
   /**
    * Apply one hand edit: instant locally, then the timeline, then the stored
    * draft. Changes with the same `group` in quick succession are one undo
    * step; `reveal` brings the playhead into that item once the timeline is back, and
-   * `replay` plays on from its start if the video is playing then.
+   * `replay` plays on from its start if the video is playing then. `typing` lets
+   * the timeline wait for a pause; the draft has the change at once all the same.
    */
-  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null; replay?: string | null } = {}) {
+  function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null; replay?: string | null; typing?: boolean } = {}) {
     const before = state.draft
     const wanted = adding.rehomed(state.timeline, before, change(before))
     if (sameEdits(before, wanted)) return
@@ -271,18 +293,19 @@ export function createProductionEditor(opts: EditorOptions) {
     const next = tidyEdits(wanted, base)
     if (sameEdits(before, next)) return
     session.history = { ...record(session.history, before, next, { group: opts.group, valueOf }), base }
-    commit(next)
+    commit(next, opts.typing)
     if (editedDuringLoad) editedDuringLoad = change(editedDuringLoad)
     if (opts.reveal) reveal = opts.reveal
     if (opts.replay) replay = opts.replay
   }
 
-  function commit(next: Edits) {
+  function commit(next: Edits, typing = false) {
     state.draft = next
     session.draft = next
     // Between a save and the new version coming into view, changes are to the new one.
     session.draftMedia = savedAs ?? opts.mediaId()
-    void refresh()
+    if (typing) refreshSoon()
+    else void refresh()
     scheduleDraftSave()
   }
 
@@ -307,22 +330,31 @@ export function createProductionEditor(opts: EditorOptions) {
 
   // ---- the dope sheet's keyframes -------------------------------------------------------
 
-  /** The words and graphics, with the keyframes the draft sets by hand already in place (as the program will put them). */
+  /** The words and graphics, with what the draft says and how it moves them already in place (as the program will put them). */
   const animated = computed<Array<TimelineItem & Animated>>(() => items.value.filter(i => i.kind === 'text' || i.kind === 'graphic').map(it => {
-    const hand = state.draft.overrides[it.id]?.motion as { keys?: Record<string, Key[]> } | null | undefined
-    if (!hand?.keys) return it as TimelineItem & Animated
-    const keys = { ...(it.motion?.keys || {}) }
-    for (const [p, l] of Object.entries(hand.keys)) {
+    const text = handNow(state.draft, it.id, 'text')
+    const now = (typeof text === 'string' && it.kind === 'text' ? { ...it, text } : it) as TimelineItem & Animated
+    const hand = handNow(state.draft, it.id, 'motion') as Partial<Motion> | null
+    if (!hand) return now
+    const keys = { ...(now.motion?.keys || {}) }
+    for (const [p, l] of Object.entries(hand.keys || {})) {
       if (l?.length) keys[p] = l
       else delete keys[p]
     }
-    return { ...it, motion: { ...(it.motion || {}), keys } } as TimelineItem & Animated
+    const motion: Motion = { ...(now.motion || {}), ...(hand.by ? { by: hand.by } : {}), keys }
+    for (const side of ['enter', 'exit'] as const) {
+      const way = hand[side]
+      if (way !== undefined) motion[side] = way && { ...way, dur: way.dur ?? presetLength(way.kind) }
+    }
+    return { ...now, ov: { ...(now.ov || {}), motion: hand as Motion }, motion }
   }))
-  /** What the dope sheet shows: the selected words and graphics, a few at most. */
+  /** What the dope sheet shows: every selected part that can have keyframes. */
   const sheetItems = computed(() => {
-    const ids = selectedItems.value.map(i => i.id)
-    return animated.value.filter(i => ids.includes(i.id)).slice(0, 4)
+    const ids = new Set(selectedItems.value.map(i => i.id))
+    return animated.value.filter(i => ids.has(i.id))
   })
+  /** What stops the drag of keyframes under way, and puts them back. */
+  const keyDrag = { cancel: null as (() => void) | null }
 
   /** What each picked key held when it was picked, to find it again when its list changes. */
   let pickSigs = new Map<string, string>()
@@ -351,10 +383,8 @@ export function createProductionEditor(opts: EditorOptions) {
   })
 
   /** A change to keyframe lists, written by hand as one step, and the keys picked after it. */
-  function editKeys(change: KeyChange) {
-    if (!Object.keys(change.lists).length) return
-    const all = animated.value
-    edit(e => applyLists(e, all, change.lists))
+  function editKeys(change: KeyChange, opts: { group?: string; reveal?: string | null } = {}) {
+    if (Object.keys(change.lists).length) edit(e => applyLists(e, id => handNow(e, id, 'motion'), change.lists), opts)
     pickKeys(change.picks)
   }
 
@@ -478,7 +508,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   function duplicate(id: string) {
     const doc = state.timeline
-    const it = allItems(doc).find(m => m.id === id)
+    const it = animated.value.find(m => m.id === id) || allItems(doc).find(m => m.id === id)
     if (!doc || !it) return
     const made = it.kind === 'text' ? adding.duplicateText(doc, it)
       : it.kind === 'audio' ? adding.duplicateSound(doc, it)
@@ -489,7 +519,7 @@ export function createProductionEditor(opts: EditorOptions) {
   /** Copy what is selected; false when there is nothing to copy. */
   function copy(): boolean {
     const main = rowsOf(state.timeline).main
-    const list = selectedItems.value.filter(i => i.track !== 'V2')
+    const list = selectedItems.value.filter(i => i.track !== 'V2').map(i => animated.value.find(a => a.id === i.id) || i)
     if (!list.length) return false
     session.copied = [...list].sort((a, b) => (main.findIndex(m => m.id === a.id) - main.findIndex(m => m.id === b.id)) || a.start - b.start)
     return true
@@ -667,15 +697,22 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   /** Save the changes as the next version, or (`asNew`) as a video of its own, leaving this one as it was. */
-  async function saveVersion(note = '', asNew = false): Promise<api.SavedVersion | null> {
-    if (state.saving || !hasEdits(state.draft)) return null
+  async function saveVersion(note = '', asNew = false, submitted = state.draft): Promise<api.SavedVersion | null> {
+    if (state.saving || !hasEdits(submitted)) return null
     if (draftTimer) { clearTimeout(draftTimer); draftTimer = null }
-    const submitted = state.draft
+    // The next editor starts out with this one's picture: not one from before the last keys.
+    if (typingTimer) void refresh()
     state.saving = true
     try {
       const saved = await api.saveVersion(opts.mediaId(), { edits: submitted, note, chat_id: opts.chatId(), as_new_asset: asNew })
+      const later = rebaseEdits(state.draft, submitted, session.history.base)
+      for (const h of session.held) h.edits = rebaseEdits(h.edits, submitted, session.history.base)
       if (asNew) {
-        // The changes left with the new video.
+        // The changes left with the new video, those made while it was saved too.
+        if (hasEdits(later)) {
+          Object.assign(sessionFor(sessionKey(saved.asset_id, saved.media_id)), { draft: later, draftMedia: saved.media_id })
+          await api.saveDraft(saved.asset_id, later).catch(() => {})
+        }
         state.draft = emptyEdits()
         session.draft = state.draft
         session.history = emptyHistory()
@@ -683,7 +720,6 @@ export function createProductionEditor(opts: EditorOptions) {
         return saved
       }
       // The server cleared the draft. Edits made while it rendered belong to the new version.
-      const later = rebaseEdits(state.draft, submitted, session.history.base)
       state.draft = later
       session.history = rebaseHistory(session.history, submitted)
       session.draft = later
@@ -700,6 +736,7 @@ export function createProductionEditor(opts: EditorOptions) {
   function dispose() {
     // Changes still waiting to be stored are stored now.
     if (draftTimer) storeDraft()
+    if (typingTimer) clearTimeout(typingTimer)
     disposed = true
     frames.dispose()
     stopShuttle()
@@ -839,7 +876,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
-    animated, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
+    handNow, keyDrag, animated, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
     load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,

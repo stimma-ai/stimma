@@ -29,6 +29,10 @@ export interface EditorSession {
   copied: TimelineItem[]
   /** A version just saved, with the timeline it was saved from: on screen while its own loads. */
   handoff: { media: number; timeline: Timeline } | null
+  /** Downloads on their way: what of the picture they were asked for is not in a saved version yet. */
+  held: Array<{ edits: Edits }>
+  /** Asked for between a save and its version coming into view: the next editor does it. */
+  next: 'version' | 'new' | 'done' | null
   /** The dope sheet is open under the tracks. */
   keyframes: boolean
   /** By track, what was silent before all of it was muted. */
@@ -47,7 +51,7 @@ export function sessionKey(assetId: number | null | undefined, mediaId: number):
 export function sessionFor(key: string): EditorSession {
   let s = sessions.get(key)
   if (!s) {
-    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, flatSeen: false, copied: [], handoff: null, keyframes: false, quietBefore: new Map() }) as EditorSession
+    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, flatSeen: false, copied: [], handoff: null, held: [], next: null, keyframes: false, quietBefore: new Map() }) as EditorSession
     sessions.set(key, s)
   }
   return s
