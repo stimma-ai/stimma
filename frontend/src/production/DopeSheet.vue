@@ -1,7 +1,7 @@
 <template>
   <div
     ref="rootRef"
-    class="relative flex flex-none flex-col gap-px overflow-y-auto overflow-x-hidden overscroll-contain [scrollbar-width:none]"
+    class="relative flex flex-none flex-col gap-px overflow-y-auto overflow-x-hidden overscroll-y-contain [scrollbar-width:none]"
     :style="{ maxHeight: maxHeight + 'px' }"
     data-testid="production-dope-sheet"
     @scroll="emit('scrolled', ($event.target as HTMLElement).scrollTop)"
@@ -39,7 +39,7 @@
         v-for="m in marksOf(row)"
         :key="m.key"
         type="button"
-        class="group absolute top-1/2 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 touch-none items-center justify-center focus-visible:outline-none coarse:h-7 coarse:w-7"
+        class="group absolute top-1/2 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 touch-pan-y items-center justify-center focus-visible:outline-none coarse:h-7 coarse:w-7"
         :class="dragging && m.picked === 'all' ? 'cursor-grabbing' : 'cursor-grab'"
         :style="{ left: m.left + 'px', zIndex: m.picked === 'none' ? 1 : 2 }"
         :title="m.title"
@@ -95,7 +95,7 @@ import type { TimelineItem } from './types'
 import { formatClock, itemLabel } from './timeline'
 import { useEditor } from './useProductionEditor'
 import {
-  ADDABLE, EASES, PROP_LABELS, addedKey, easedKeys, joined, keyedProps, keysOf, moments, moveRange, movedKeys, parseRef, refName, snapDt,
+  ADDABLE, EASES, PROP_LABELS, addedKey, easedKeys, joined, keyedProps, keysOf, moments, moveRange, movedKeys, parseRef, refName, snapDt, stackOf,
   type Animated, type KeyChange, type SheetKey,
 } from './dopeSheet'
 
@@ -156,7 +156,7 @@ function marksOf(row: Row): Mark[] {
   if (row.kind === 'prop') {
     return keysOf(it, row.prop).map(k => {
       const at = shownAt(k)
-      const title = `${row.label} at ${formatClock(at, true)}: ${shown(k.prop, k.value)}${k.past ? ' (after the end)' : ''}`
+      const title = `${row.label} at ${formatClock(k.past && at === k.at ? k.real : at, true)}: ${shown(k.prop, k.value)}${k.past ? ' (after the end)' : ''}`
       return { key: k.name, at, left: props.x(at), names: [k.name], picked: pickedOf([k.name]), title, item: it, past: k.past }
     })
   }
@@ -219,6 +219,7 @@ function onKeyDown(e: PointerEvent, m: Mark) {
   if (!el) return
   const more = e.shiftKey || e.ctrlKey || e.metaKey
   const had = m.picked === 'all'
+  const alone = had && m.names.length === 1 && picked.value.size === 1
   show(m.item)
   const now = new Set(picked.value)
   if (more) {
@@ -238,16 +239,21 @@ function onKeyDown(e: PointerEvent, m: Mark) {
   const target = e.currentTarget as HTMLElement
   const x0 = e.clientX + el.scrollLeft
   capture(target, e.pointerId)
-  // A finger held still on a key opens its menu.
+  // A finger held still on a key opens its menu; one that goes up or down scrolls the rows.
   let held = false
+  let swiped = false
   const hold = e.pointerType === 'touch' ? setTimeout(() => {
     held = true
     done(true)
+    // Lifting it would click what the menu put under it.
+    target.addEventListener('touchend', ev => ev.preventDefault(), { once: true })
     openMenuAt(e.clientX, e.clientY, m)
   }, HOLD_MS) : null
   const move = (ev: PointerEvent) => {
     const dx = ev.clientX + el.scrollLeft - x0
-    if (!dragging.value && Math.abs(dx) < (ev.pointerType === 'touch' ? 6 : 3)) return
+    const slack = ev.pointerType === 'touch' ? 6 : 3
+    if (hold && !dragging.value && Math.abs(ev.clientY - e.clientY) >= slack) { swiped = true; clearTimeout(hold) }
+    if (!dragging.value && Math.abs(dx) < slack) return
     if (hold) clearTimeout(hold)
     if (held) return
     if (!dragging.value) { dragging.value = true; editor.player.value?.pause() }
@@ -273,9 +279,10 @@ function onKeyDown(e: PointerEvent, m: Mark) {
       if (Math.abs(dt) > 1e-6) editor.editKeys(movedKeys(all, refs, dt))
       return
     }
-    // A plain click picks just this one and takes the playhead to it.
-    if (!more) {
-      pickNames(m.names)
+    // A plain click picks just this one and takes the playhead to it; again, the next one drawn in the same place.
+    if (!more && !swiped) {
+      const stack = alone ? stackOf(keysOf(m.item, refs[0]?.prop), m.names[0]) : []
+      pickNames(stack.length > 1 ? [stack[(stack.findIndex(k => k.name === m.names[0]) + 1) % stack.length].name] : m.names)
       seekInside(m.item, m.at)
     }
   }
@@ -299,7 +306,14 @@ const readout = computed(() => {
 // A box over empty space picks the keys inside it; a click there lets go of them and moves the playhead.
 const box = shallowRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null)
 
-function localPoint(e: PointerEvent) {
+/** The part of the sheet on screen: the strip cuts it off at the sides, its own room above and below. */
+function visible() {
+  const rows = rootRef.value!.getBoundingClientRect()
+  const strip = scroller()?.getBoundingClientRect() || rows
+  return { left: Math.max(rows.left, strip.left), right: Math.min(rows.right, strip.right), top: rows.top, bottom: rows.bottom }
+}
+
+function localPoint(e: { clientX: number; clientY: number }) {
   const el = rootRef.value!
   const r = el.getBoundingClientRect()
   return { x: e.clientX - r.left, y: e.clientY - r.top + el.scrollTop }
@@ -321,12 +335,15 @@ function onRowDown(e: PointerEvent) {
   // On a touch screen a drag here scrolls the strip; a tap moves the playhead.
   if (!touch) capture(target, e.pointerId)
   const move = (ev: PointerEvent) => {
-    const p = localPoint(ev)
+    // Out of the part on screen, the box stops at its edge.
+    const v = visible()
+    const clientX = Math.min(v.right, Math.max(v.left, ev.clientX))
+    const p = localPoint({ clientX, clientY: Math.min(v.bottom, Math.max(v.top, ev.clientY)) })
     if (!moved && Math.hypot(p.x - start.x, p.y - start.y) < 4) return
     moved = true
     if (touch) return
     box.value = { x0: start.x, y0: start.y, x1: p.x, y1: p.y }
-    pickNames(new Set([...keep, ...inBox(t0, props.timeAt(ev.clientX), start.y, p.y)]))
+    pickNames(new Set([...keep, ...inBox(t0, props.timeAt(clientX), start.y, p.y)]))
   }
   const finish = (ev: PointerEvent, cancelled: boolean) => {
     target.removeEventListener('pointermove', move)
@@ -344,9 +361,11 @@ function onRowDown(e: PointerEvent) {
   target.addEventListener('pointercancel', cancel)
 }
 
-/** The names of the keys between two times on the rows between two heights. */
+/** The names of the keys on screen between two times on the rows between two heights. */
 function inBox(ta: number, tb: number, ya: number, yb: number): string[] {
-  const [a, b] = ta <= tb ? [ta, tb] : [tb, ta]
+  const v = visible()
+  const a = Math.max(Math.min(ta, tb), props.timeAt(v.left))
+  const b = Math.min(Math.max(ta, tb), props.timeAt(v.right))
   const [top, bottom] = ya <= yb ? [ya, yb] : [yb, ya]
   const root = rootRef.value!.getBoundingClientRect()
   const scrolled = rootRef.value!.scrollTop
@@ -355,6 +374,9 @@ function inBox(ta: number, tb: number, ya: number, yb: number): string[] {
     const el = rootRef.value!.querySelector(`[data-sheet-row="${CSS.escape(row.key)}"]`) as HTMLElement | null
     if (!el) continue
     const r = el.getBoundingClientRect()
+    // A row whose keys are scrolled out of sight is not in the box.
+    const middle = (r.top + r.bottom) / 2
+    if (middle < v.top || middle > v.bottom) continue
     if (r.bottom - root.top + scrolled < top || r.top - root.top + scrolled > bottom) continue
     for (const k of keysOf(row.item, row.prop)) if (k.at >= a - 1e-6 && k.at <= b + 1e-6) out.push(k.name)
   }

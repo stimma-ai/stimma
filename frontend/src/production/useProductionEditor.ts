@@ -342,9 +342,9 @@ export function createProductionEditor(opts: EditorOptions) {
     return !!k && keySig(k) === pickSigs.get(refName(r))
   }))
   // A list reordered or changed elsewhere (the Motion panel, undo) keeps the picks on their keys; picks on items no longer shown go.
-  watch(sheetItems, all => {
+  watch(sheetItems, (all, before) => {
     if (!state.keys.length) return
-    const now = remapPicks(all, state.keys.map(n => ({ ref: parseRef(n), sig: pickSigs.get(n) || '' })))
+    const now = remapPicks(all, before, state.keys.map(n => ({ ref: parseRef(n), sig: pickSigs.get(n) || '' })))
     if (now.length === state.keys.length && now.every((p, i) => refName(p.ref) === state.keys[i])) return
     pickSigs = new Map(now.map(p => [refName(p.ref), p.sig]))
     state.keys = [...pickSigs.keys()]
