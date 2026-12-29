@@ -544,6 +544,10 @@ async function saveNow(asNew: boolean): Promise<SavedVersion | null> {
 const pointerInside = ref(false)
 const FIELD = 'input:not([type="range"]),textarea,select,[contenteditable]:not([contenteditable="false"])'
 let spaceTaken = false
+/** The key held down since it took keyframes out: until it is let go, it does nothing else. */
+let deleteHeld: string | null = null
+/** The dope sheet is there to be seen, with rows in it. */
+const sheetShown = computed(() => session.editing && session.keyframes && panel.value !== 'below' && !cramped.value && editor.sheetItems.value.length > 0)
 
 function ours(e: KeyboardEvent): boolean {
   const root = rootRef.value
@@ -557,6 +561,8 @@ function ours(e: KeyboardEvent): boolean {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (e.repeat && e.key === deleteHeld) { e.preventDefault(); e.stopPropagation(); return }
+  if (e.key === deleteHeld) deleteHeld = null
   // Escape lets go of a field or a popover, and never of the editor: Done does that.
   if (e.key === 'Escape' && session.editing && !e.defaultPrevented && !hasEscapeLayer()) {
     const field = (e.target as HTMLElement | null)?.closest?.<HTMLElement>(FIELD)
@@ -613,8 +619,8 @@ function onKeydown(e: KeyboardEvent) {
     case 'l': take(); editor.play(); break
     case 'Delete':
     case 'Backspace': {
-      // With the dope sheet open on words or graphics, Delete is for their keys: held down, it never takes the item.
-      if (session.keyframes && editor.sheetItems.value.length) { take(); editor.removeKeys(); break }
+      // With the dope sheet in view, Delete is for its keys, and never takes the item.
+      if (sheetShown.value) { take(); deleteHeld = key; editor.removeKeys(); break }
       if (!state.selected) return
       take(); editor.removeSelected(); break
     }
@@ -628,6 +634,7 @@ function onKeydown(e: KeyboardEvent) {
 
 // A focused button would also click on Space's release.
 function onKeyup(e: KeyboardEvent) {
+  if (e.key === deleteHeld) deleteHeld = null
   if (e.key === ' ' && spaceTaken) {
     spaceTaken = false
     e.preventDefault()

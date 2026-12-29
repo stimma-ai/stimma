@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  addedKey, applyLists, easedKeys, keySig, keysInBox, keysOf, moments, moveRange, movedKeys, parseRef, refName, remapPicks, removedKeys, snapDt, storable, valueNow,
+  addedKey, applyLists, easedKeys, keySig, keysInBox, keysOf, moments, moveRange, movedKeys, parseRef, refName, remapPicks, removedKeys, snapDt, stackOf, storable, valueNow,
   type Animated,
 } from './dopeSheet.ts'
 import { valueAt, type Key } from './motion.ts'
@@ -131,14 +131,18 @@ test('picks stay on their keys when a list is reordered, and go when they cannot
   const pick = (i: number) => ({ ref: ref('opacity', i), sig: keySig(it.motion!.keys.opacity[i] as Key) })
   // The Motion panel sorts the list when it adds a key: the same keys at new places.
   const sorted = { ...it, motion: { keys: { ...it.motion!.keys, opacity: [[0, 0, 'linear'], [0.25, 0.5, 'smooth'], [0.5, 1, 'out'], [-0.5, 1, 'linear'], [-0.0001, 0, 'in']] } } } as Animated
-  assert.deepEqual(remapPicks([sorted], [pick(1), pick(3)]).map(p => p.ref.i), [2, 4])
+  assert.deepEqual(remapPicks([sorted], [it], [pick(1), pick(3)]).map(p => p.ref.i), [2, 4])
   // Two keys alike: which one it was can't be told, so it is let go.
   const twins = { ...it, motion: { keys: { opacity: [[0.5, 1, 'out'], [0, 0, 'linear'], [0.5, 1, 'out']] } } } as Animated
-  assert.deepEqual(remapPicks([twins], [pick(1)]), [])
+  assert.deepEqual(remapPicks([twins], [it], [pick(1)]), [])
   // Still where it was: it stays.
-  assert.deepEqual(remapPicks([twins], [{ ref: ref('opacity', 2), sig: keySig([0.5, 1, 'out']) }]).map(p => p.ref.i), [2])
+  assert.deepEqual(remapPicks([twins], [twins], [{ ref: ref('opacity', 2), sig: keySig([0.5, 1, 'out']) }]).map(p => p.ref.i), [2])
+  // Another key just like it took the old place: it can't be told which was picked.
+  const one = { ...it, motion: { keys: { opacity: [[0, 0, 'linear'], [0.5, 1, 'out']] } } } as Animated
+  const doubled = { ...it, motion: { keys: { opacity: [[0, 0, 'linear'], [0.5, 1, 'out'], [0.5, 1, 'out']] } } } as Animated
+  assert.deepEqual(remapPicks([doubled], [one], [pick(1)]), [])
   // Its item gone: gone.
-  assert.deepEqual(remapPicks([], [pick(1)]), [])
+  assert.deepEqual(remapPicks([], [it], [pick(1)]), [])
 })
 
 test('a key added on an overshoot holds a value the program takes, and colors are written as it takes them', () => {
@@ -159,4 +163,28 @@ test('a key past the end of an item made shorter is drawn and moved from its end
   assert.deepEqual(moveRange([it], [ref('rotation', 1)]), [-1, 0])
   // Dragged 0.1 s earlier: it lands 0.1 s before the end, where the drag showed it.
   assert.deepEqual(movedKeys([it], [ref('rotation', 1)], -0.1).lists.title.rotation[1], [0.9, 0, 'overshoot'])
+})
+
+test('keys past the end moved together land as one, never two at a moment', () => {
+  const it = { ...title(), duration: 1, motion: { keys: { rotation: [[3, 5, 'out'], [0, -8, 'linear'], [2, 0, 'overshoot']] } } } as Animated
+  const { lists, picks } = movedKeys([it], [ref('rotation', 0), ref('rotation', 2)], -0.1)
+  // The last in time stays, as it is what held after them.
+  assert.deepEqual(lists.title.rotation, [[0.9, 5, 'out'], [0, -8, 'linear']])
+  assert.deepEqual(picks.map(p => p.ref.i), [0])
+  // A key counted from the end (0.0001 s before it) and one at the end are at one moment.
+  const end = { ...title(), motion: { keys: { opacity: [[3, 1, 'out'], [-0.0001, 0, 'in']] } } } as Animated
+  assert.deepEqual(movedKeys([end], [ref('opacity', 0)], 1).lists.title.opacity, [[4, 1, 'out']])
+})
+
+test('the keys drawn in one place, in time order, with where each really is', () => {
+  const it = { ...title(), duration: 1, motion: { keys: { rotation: [[3, 5, 'out'], [0, -8, 'linear'], [2, 0, 'overshoot']] } } } as Animated
+  assert.deepEqual(stackOf(keysOf(it, 'rotation'), refName(ref('rotation', 0))).map(k => [k.i, k.at, k.real]), [[2, 3, 4], [0, 3, 5]])
+  assert.deepEqual(stackOf(keysOf(it, 'rotation'), refName(ref('rotation', 1))).map(k => k.i), [1])
+})
+
+test('a color sampled on an overshoot stays a color', () => {
+  const it = { ...title(), motion: { keys: { color: [[0, '#FFFFFF', 'linear'], [1, '#000000', 'overshoot']] } } } as Animated
+  assert.equal(addedKey(it, 'color', 0.8).lists.title.color[2][1], '#000000')
+  const up = { ...title(), motion: { keys: { color: [[0, '#000000', 'linear'], [1, '#FFFFFF', 'overshoot']] } } } as Animated
+  assert.equal(valueNow(up, 'color', 0.8), '#FFFFFF')
 })

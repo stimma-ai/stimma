@@ -110,14 +110,14 @@ async function open(page, width, height) {
   await expect(page.locator('[data-item="title"]')).toBeVisible()
 }
 
-async function boot(t, { width = 1180, height = 760, touch = false } = {}) {
+async function boot(t, { width = 1180, height = 760, touch = false, edits = null } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const context = await browser.newContext({ viewport: { width: width + 40, height: height + 40 }, colorScheme: 'dark', hasTouch: touch })
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
   const calls = { timeline: [], puts: [], delay: 0 }
-  const saved = { edits: null }
+  const saved = { edits }
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   t.after(() => assert.deepEqual(errors, []))
@@ -338,18 +338,18 @@ test('the dope sheet at a phone width, keys dragged by touch', { timeout: 120000
 })
 
 /** A finger on an element: down, then (optionally) moved, then up after `holdMs`. */
-async function touch(page, selector, { dx = 0, holdMs = 0, up = true } = {}) {
-  await page.evaluate(async ({ selector, dx, holdMs, up }) => {
+async function touch(page, selector, { dx = 0, dy = 0, holdMs = 0, up = true } = {}) {
+  await page.evaluate(async ({ selector, dx, dy, holdMs, up }) => {
     const el = document.querySelector(selector)
     const b = el.getBoundingClientRect()
     const x = b.x + b.width / 2
     const y = b.y + b.height / 2
-    const ev = (type, cx) => el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 9, pointerType: 'touch', isPrimary: true, button: type === 'pointermove' ? -1 : 0, buttons: type === 'pointerup' ? 0 : 1, clientX: cx, clientY: y }))
+    const ev = (type, cx, cy = y) => el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 9, pointerType: 'touch', isPrimary: true, button: type === 'pointermove' ? -1 : 0, buttons: type === 'pointerup' ? 0 : 1, clientX: cx, clientY: cy }))
     ev('pointerdown', x)
-    for (let i = 1; i <= (dx ? 6 : 0); i++) ev('pointermove', x + (dx * i) / 6)
+    for (let i = 1; i <= (dx || dy ? 6 : 0); i++) ev('pointermove', x + (dx * i) / 6, y + (dy * i) / 6)
     if (holdMs) await new Promise(resolve => setTimeout(resolve, holdMs))
-    if (up) ev('pointerup', x + dx)
-  }, { selector, dx, holdMs, up })
+    if (up) ev('pointerup', x + dx, y + dy)
+  }, { selector, dx, dy, holdMs, up })
 }
 
 test('held Delete, long-press, picks that follow their keys, and the panel on the picked key', { timeout: 120000 }, async t => {
@@ -439,6 +439,158 @@ test('held Delete, long-press, picks that follow their keys, and the panel on th
   await page.keyboard.press('Delete')
   await page.waitForTimeout(300)
   assert.deepEqual(lastKeys(calls, 'x', 'name'), nameX)
+})
+
+/** A real finger (the browser's own scrolling and pointercancel included): down on a point, along `path`, held, up. */
+async function finger(page, from, path, { holdMs = 0 } = {}) {
+  const cdp = await page.context().newCDPSession(page)
+  const send = (type, p) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [{ x: p.x, y: p.y }] : [] })
+  await send('touchStart', from)
+  let at = from
+  for (const { dx = 0, dy = 0 } of path) {
+    for (let i = 1; i <= 8; i++) { await send('touchMove', { x: at.x + (dx * i) / 8, y: at.y + (dy * i) / 8 }); await page.waitForTimeout(16) }
+    at = { x: at.x + dx, y: at.y + dy }
+  }
+  if (holdMs) await page.waitForTimeout(holdMs)
+  await send('touchEnd')
+  await cdp.detach()
+}
+const hiddenIn = calls => Object.entries(calls.timeline.at(-1)?.overrides || {}).filter(([, o]) => o.hidden).map(([id]) => id)
+const pickedNames = page => page.locator('[data-sheet-row*=":"] [data-key][aria-pressed="true"]').evaluateAll(els => els.map(e => e.dataset.key))
+async function openSheet(page) {
+  await page.locator('[data-item="title"]').click()
+  await page.getByTestId('production-keyframes').click()
+  await settled(page, KEY('opacity', 1))
+}
+
+test('Delete is for keys only while the sheet is in view, and a held one stays with it', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t, { width: 400 })
+  await openSheet(page)
+  await page.locator(KEY('opacity', 3)).click()
+  await page.keyboard.down('Delete')
+  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(3)
+  await page.locator(KEY('opacity', 1)).click()
+  // Still held while the properties take the timeline's place: nothing more goes.
+  await page.getByTestId('production-panel-open').click()
+  await expect(page.getByTestId('production-dope-sheet')).toHaveCount(0)
+  for (let i = 0; i < 3; i++) await page.keyboard.down('Delete')
+  await page.waitForTimeout(300)
+  assert.deepEqual(hiddenIn(calls), [])
+  assert.equal(lastKeys(calls, 'opacity').length, 3)
+  await page.keyboard.up('Delete')
+  // Pressed anew with no sheet in view, it takes the item, not a key nobody sees.
+  await page.keyboard.press('Delete')
+  await expect.poll(() => hiddenIn(calls)).toEqual(['title'])
+  assert.equal(lastKeys(calls, 'opacity').length, 3)
+})
+
+test('fingers on the sheet: swipes scroll, a sideways drag moves a key, taps step through keys past the end', { timeout: 120000 }, async t => {
+  // Two turns after the title's end, as when it was made shorter.
+  const edits = { overrides: { title: { motion: { keys: { rotation: [[0, -8, 'linear'], [5, 3, 'smooth'], [6, 0, 'smooth']] } } } }, takes: {}, params: {} }
+  const { page, calls } = await boot(t, { width: 400, touch: true, edits })
+  await openSheet(page)
+  const menu = page.locator('[data-escape-layer]')
+  // Up or down from a key and held there: no menu, nothing moved.
+  const before = calls.timeline.length
+  await finger(page, await centerOf(page, KEY('scale', 1)), [{ dy: -30 }], { holdMs: 800 })
+  await touch(page, KEY('scale', 1), { dy: -20, holdMs: 700 })
+  await expect(menu).toHaveCount(0)
+  assert.equal(calls.timeline.length, before)
+  // Held still, there is.
+  await finger(page, await centerOf(page, KEY('scale', 1)), [], { holdMs: 800 })
+  // It stays when the finger lifts, and nothing in it is chosen by that.
+  await page.waitForTimeout(200)
+  await expect(menu.getByText('Snappy', { exact: true })).toBeVisible()
+  assert.equal(calls.timeline.length, before)
+  await page.touchscreen.tap(...Object.values(await centerOf(page, '[data-escape-layer] >> text="Snappy"')))
+  await expect.poll(() => lastKeys(calls, 'scale')?.[1][2]).toBe('snappy')
+  await expect(menu).toHaveCount(0)
+  // Sideways moves the key.
+  await finger(page, await centerOf(page, KEY('scale', 1)), [{ dx: 40 }])
+  await expect.poll(() => lastKeys(calls, 'scale')?.[1][0] > 0.6).toBe(true)
+
+  // The two past the end sit in one place: each tap takes the next, and its name says where it really is.
+  const end = await centerOf(page, KEY('rotation', 1))
+  const other = await centerOf(page, KEY('rotation', 2))
+  assert.ok(Math.abs(end.x - other.x) < 0.1)
+  await page.touchscreen.tap(end.x, end.y)
+  const first = await pickedNames(page)
+  assert.equal(first.length, 1)
+  await page.touchscreen.tap(end.x, end.y)
+  const second = await pickedNames(page)
+  assert.deepEqual([...first, ...second].sort(), ['title|rotation|1', 'title|rotation|2'])
+  await page.touchscreen.tap(end.x, end.y)
+  assert.deepEqual(await pickedNames(page), first)
+  await expect(page.locator(KEY('rotation', 1))).toHaveAttribute('title', /0:05\.00.*after the end/)
+  await expect(page.locator(KEY('rotation', 2))).toHaveAttribute('title', /0:06\.00.*after the end/)
+
+  // Zoomed in, a sideways swipe over the rows moves along the video, as it does over the tracks.
+  for (let i = 0; i < 3; i++) await page.getByRole('button', { name: 'Zoom in' }).click()
+  const strip = page.getByTestId('production-strip')
+  await strip.evaluate(el => { el.scrollLeft = 0 })
+  const b = await strip.boundingBox()
+  const row = await page.locator('[data-sheet-row="title:rotation"]').boundingBox()
+  // (Away from the keys: the browser gives a touch to a button within a finger's width.)
+  await finger(page, { x: b.x + 100, y: row.y + row.height / 2 }, [{ dx: -80 }])
+  await expect.poll(() => strip.evaluate(el => el.scrollLeft)).toBeGreaterThan(40)
+})
+
+test('the panel follows each pick and builds on a drag that is not back yet', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t, { height: 520 })
+  await openSheet(page)
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  await settled(page, KEY('opacity', 1))
+  const motion = page.getByTestId('production-motion')
+  const on = prop => expect(motion.locator(`[data-prop="${prop}"]`)).toHaveAttribute('aria-pressed', 'true')
+  await page.locator(KEY('opacity', 1)).click()
+  await on('opacity')
+  await motion.locator('[data-prop="rotation"]').click()
+  await on('rotation')
+  await page.locator(KEY('opacity', 2)).click()
+  await on('opacity')
+
+  // Another way in, and its length, chosen before the video is back from a drag: all three hold.
+  await page.locator(KEY('rotation', 1)).click()
+  calls.delay = 1500
+  const from = lastKeys(calls, 'rotation')
+  assert.equal(from, undefined)
+  await drag(page, await centerOf(page, KEY('rotation', 1)), 60)
+  await expect(motion.locator('[data-key="1"]')).not.toContainText('1.50 s')
+  await motion.locator('[data-enter="fade"]').click()
+  await motion.locator('[data-exit="none"]').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.motion?.exit, { timeout: 8000 }).toBe(null)
+  const hand = calls.timeline.at(-1).overrides.title.motion
+  assert.equal(hand.enter.kind, 'fade')
+  assert.ok(hand.keys.rotation[1][0] > 1.55, JSON.stringify(hand))
+  calls.delay = 0
+  await page.waitForTimeout(1700)
+})
+
+test('a box takes only the rows in view', { timeout: 120000 }, async t => {
+  const keys = Object.fromEntries([['x', 0.1], ['y', 0.1], ['blur', 0.2], ['tracking', 20]].map(([p, v]) => [p, [[0.5, 0, 'linear'], [1, v, 'smooth']]]))
+  const { page, calls } = await boot(t, { height: 520, edits: { overrides: { title: { motion: { keys } } }, takes: {}, params: {} } })
+  const sheet = page.getByTestId('production-dope-sheet')
+  await openSheet(page)
+  const room = await sheet.evaluate(el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom } })
+  const rows = await sheet.locator('[data-sheet-row*=":"]').evaluateAll((els, room) => els.map(e => { const r = e.getBoundingClientRect(); return { prop: e.dataset.sheetRow.split(':')[1], seen: (r.top + r.bottom) / 2 <= room.bottom } }), room)
+  const unseen = rows.filter(r => !r.seen).map(r => r.prop)
+  assert.ok(unseen.length > 0, JSON.stringify(rows))
+  // From the first property's row, pulled far below the sheet.
+  const op = await page.locator('[data-sheet-row="title:opacity"]').boundingBox()
+  const strip = await page.getByTestId('production-strip').boundingBox()
+  await page.mouse.move(strip.x + strip.width - 4, op.y + 3)
+  await page.mouse.down()
+  await page.mouse.move(strip.x + 40, room.bottom + 30, { steps: 4 })
+  await page.mouse.move(strip.x - 20, room.bottom + 60, { steps: 4 })
+  const drawn = await page.getByTestId('production-dope-box').boundingBox()
+  assert.ok(drawn.y + drawn.height <= room.bottom + 1 && drawn.x >= strip.x - 1, JSON.stringify({ drawn, room, strip }))
+  await page.mouse.up()
+  const took = new Set((await pickedNames(page)).map(n => n.split('|')[1]))
+  assert.deepEqual([...took].sort(), rows.filter(r => r.seen).map(r => r.prop).sort())
+  await sheet.hover()
+  await page.keyboard.press('Delete')
+  await expect.poll(() => lastKeys(calls, 'opacity')).toEqual([])
+  for (const p of unseen) assert.equal(lastKeys(calls, p).length, 2)
 })
 
 const title0 = () => program.tracks.find(tr => tr.id === 'text').items.find(i => i.id === 'title')

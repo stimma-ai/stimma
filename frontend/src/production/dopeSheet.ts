@@ -47,12 +47,17 @@ export interface SheetKey extends KeyRef {
   at: number
   /** Past the item's end (it was made shorter): drawn at the end, where it can be taken hold of. */
   past: boolean
+  /** Where it really is, when it is past the end; else `at`. */
+  real: number
   value: number | string
   ease: string
 }
 
 const r4 = (v: number) => Math.round(v * 1e4) / 1e4
 const listOf = (it: Animated, prop: string) => ((it.motion?.keys?.[prop] || []) as Key[])
+
+/** One moment: a key held to the end from its end sits 0.0001 s before it, and both are the end. */
+const sameTime = (a: number, b: number) => Math.abs(a - b) < 1.5e-4
 
 /** Seconds into the item: a key before the end counts back from it. */
 export const keyTime = (t: number, dur: number) => (t >= 0 ? t : Math.max(0, dur + t))
@@ -69,10 +74,16 @@ export function keysOf(it: Animated, prop?: string): SheetKey[] {
   for (const p of prop ? [prop] : keyedProps(it)) {
     listOf(it, p).forEach((k, i) => {
       const ref = { id: it.id, prop: p, i }
-      out.push({ ...ref, name: refName(ref), at: it.start + shownTime(k[0], it.duration), past: keyTime(k[0], it.duration) > it.duration + 1e-4, value: k[1], ease: k[2] })
+      out.push({ ...ref, name: refName(ref), at: it.start + shownTime(k[0], it.duration), past: keyTime(k[0], it.duration) > it.duration + 1e-4, real: it.start + keyTime(k[0], it.duration), value: k[1], ease: k[2] })
     })
   }
   return out
+}
+
+/** The keys of one property drawn in the same place as this one, in time order: after the end, several share it. */
+export function stackOf(keys: readonly SheetKey[], name: string): SheetKey[] {
+  const k = keys.find(x => x.name === name)
+  return k ? keys.filter(x => sameTime(x.at, k.at)).sort((a, b) => a.real - b.real || a.i - b.i) : []
 }
 
 /** The summary row's marks: the item's keys gathered by the moment they are at. */
@@ -125,7 +136,8 @@ const copy = (k: readonly [number, number | string, string]): Key => [k[0], k[1]
 
 /**
  * The keys `dt` seconds later (earlier when negative), kept inside their items; a key counted from
- * the end still is. A key that lands on the moment of a key of its property that stayed takes its place.
+ * the end still is. A key that lands on the moment of a key of its property that stayed takes its place;
+ * of several that land together (they were past the end), the last one stays.
  */
 export function movedKeys(items: readonly Animated[], refs: readonly KeyRef[], dt: number): KeyChange {
   const [lo, hi] = moveRange(items, refs)
@@ -138,12 +150,14 @@ export function movedKeys(items: readonly Animated[], refs: readonly KeyRef[], d
     for (const [prop, picked] of props) {
       const list = listOf(it, prop)
       const moved = new Map<number, Key>()
-      for (const i of picked) {
+      const inTime = [...picked].filter(i => list[i]).sort((a, b) => keyTime(list[a][0], it.duration) - keyTime(list[b][0], it.duration) || a - b)
+      for (const i of inTime) {
         const k = list[i]
-        if (!k) continue
         const at = Math.min(it.duration, Math.max(0, shownTime(k[0], it.duration) + d))
         // Counted from the end, it stays so: a longer item keeps it at the same distance from its end.
-        moved.set(i, [k[0] >= 0 ? r4(at) : Math.min(-0.0001, r4(at - it.duration)), k[1], k[2]])
+        const key: Key = [k[0] >= 0 ? r4(at) : Math.min(-0.0001, r4(at - it.duration)), k[1], k[2]]
+        for (const [j, other] of moved) if (sameTime(keyTime(other[0], it.duration), keyTime(key[0], it.duration))) moved.delete(j)
+        moved.set(i, key)
       }
       const landed = [...moved.values()].map(k => keyTime(k[0], it.duration))
       const next: Key[] = []
@@ -152,7 +166,7 @@ export function movedKeys(items: readonly Animated[], refs: readonly KeyRef[], d
         if (m) {
           out.picks.push({ ref: { id, prop, i: next.length }, key: m })
           next.push(m)
-        } else if (!landed.some(at => Math.abs(at - keyTime(k[0], it.duration)) < 1e-4)) next.push(copy(k))
+        } else if (!picked.has(i) && !landed.some(at => sameTime(at, keyTime(k[0], it.duration)))) next.push(copy(k))
       })
       out.lists[id][prop] = next
     }
@@ -201,7 +215,9 @@ function mix(a: number | string, b: number | string, p: number): number | string
     const ch = (s: string, i: number) => parseInt(String(s).slice(1 + i * 2, 3 + i * 2), 16) || 0
     const sa = String(a)
     const sb = String(b)
-    return `#${[0, 1, 2].map(i => Math.round(ch(sa, i) + (ch(sb, i) - ch(sa, i)) * p).toString(16).padStart(2, '0')).join('').toUpperCase()}`
+    // An ease that overshoots goes past the two colors, not past what a channel holds.
+    const at = (i: number) => Math.min(255, Math.max(0, Math.round(ch(sa, i) + (ch(sb, i) - ch(sa, i)) * p)))
+    return `#${[0, 1, 2].map(i => at(i).toString(16).padStart(2, '0')).join('').toUpperCase()}`
   }
   return a + (b - a) * p
 }
@@ -243,7 +259,7 @@ export function addedKey(it: Animated, prop: string, rel: number): KeyChange {
   const t = r4(Math.max(0, Math.min(it.duration, rel)))
   const list = listOf(it, prop).map(copy)
   // One key at a moment: there already, nothing to add.
-  if (list.some(k => Math.abs(keyTime(k[0], it.duration) - t) < 1e-4)) return { lists: {}, picks: [] }
+  if (list.some(k => sameTime(keyTime(k[0], it.duration), t))) return { lists: {}, picks: [] }
   const key: Key = [t, storable(prop, valueNow(it, prop, t)), 'smooth']
   return { lists: { [it.id]: { [prop]: [...list, key] } }, picks: [{ ref: { id: it.id, prop, i: list.length }, key }] }
 }
@@ -259,16 +275,18 @@ export function joined(a: KeyChange, b: KeyChange): KeyChange {
 export const keySig = (k: readonly [number, number | string, string]) => JSON.stringify([r4(Number(k[0])), typeof k[1] === 'number' ? r4(k[1]) : String(k[1]).toUpperCase(), k[2]])
 
 /**
- * The picks again over new lists: each stays on the key it was on, found by what it holds when the
- * lists were reordered; a key that can't be told apart from another, or is gone, is let go.
+ * The picks again over new lists: a list as it was `before` keeps its picks; in one that changed, each is
+ * found by what its key holds, and a key that can't be told apart from another, or is gone, is let go.
  */
-export function remapPicks(items: readonly Animated[], picks: ReadonlyArray<{ ref: KeyRef; sig: string }>): Array<{ ref: KeyRef; sig: string }> {
+export function remapPicks(items: readonly Animated[], before: readonly Animated[], picks: ReadonlyArray<{ ref: KeyRef; sig: string }>): Array<{ ref: KeyRef; sig: string }> {
   const out: Array<{ ref: KeyRef; sig: string }> = []
   for (const p of picks) {
     const it = items.find(i => i.id === p.ref.id)
     if (!it) continue
     const list = listOf(it, p.ref.prop)
-    if (list[p.ref.i] && keySig(list[p.ref.i]) === p.sig) { out.push(p); continue }
+    const old = before.find(i => i.id === p.ref.id)
+    const same = !!old && listOf(old, p.ref.prop).map(keySig).join() === list.map(keySig).join()
+    if (same && list[p.ref.i] && keySig(list[p.ref.i]) === p.sig) { out.push(p); continue }
     const at = list.map((k, i) => (keySig(k) === p.sig ? i : -1)).filter(i => i >= 0)
     if (at.length === 1) out.push({ ref: { ...p.ref, i: at[0] }, sig: p.sig })
   }

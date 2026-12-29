@@ -101,7 +101,7 @@ import { fetchBeats } from './api'
 import { setOverride, undoOverride } from './edits'
 import { useEditor } from './useProductionEditor'
 import { DEFAULTS, valueAt, type Key } from './motion'
-import { EASES } from './dopeSheet'
+import { EASES, parseRef, refName, storable } from './dopeSheet'
 
 const props = defineProps<{ item: TextItem }>()
 const editor = useEditor()
@@ -132,7 +132,8 @@ const PROPS = [
 ] as const
 type PropId = typeof PROPS[number]['id']
 
-const motion = computed<Motion | null>(() => props.item.motion || null)
+// With the keys the draft gives it, as the dope sheet has them.
+const motion = computed<Motion | null>(() => editor.animated.value.find(i => i.id === props.item.id)?.motion || null)
 const enter = computed(() => motion.value?.enter || null)
 const exit = computed(() => motion.value?.exit || null)
 const enterKind = computed(() => enter.value?.kind || 'none')
@@ -142,7 +143,12 @@ const changed = computed(() => itemChanges(props.item).some(c => c.name === 'mot
 const prop = ref<PropId>('opacity')
 // A key picked on the dope sheet shows here, among its property's keys.
 const pickedHere = computed(() => new Set(editor.pickedKeys.value.filter(r => r.id === props.item.id && r.prop === prop.value).map(r => r.i)))
-watch(() => editor.pickedKeys.value.find(r => r.id === props.item.id)?.prop, p => { if (p && PROPS.some(x => x.id === p)) prop.value = p as PropId }, { immediate: true })
+// The names of the picked keys, so another key of the same property counts as a new pick.
+watch(() => editor.pickedKeys.value.filter(r => r.id === props.item.id).map(refName).join('\n'), (now, was) => {
+  const old = (was || '').split('\n')
+  const p = now.split('\n').filter(n => n && !old.includes(n)).map(n => parseRef(n).prop).find(p => PROPS.some(x => x.id === p))
+  if (p) prop.value = p as PropId
+}, { immediate: true })
 const meta = computed(() => PROPS.find(p => p.id === prop.value)!)
 const keysOf = (p: string) => (motion.value?.keys?.[p] || []) as Key[]
 const keys = computed(() => keysOf(prop.value))
@@ -160,15 +166,17 @@ function write(change: (was: Record<string, any>, it: TextItem) => Record<string
   const all = ids()
   editor.edit(e => all.reduce((next, id) => {
     const it = editor.selectedItems.value.find(i => i.id === id) as TextItem
-    const was = ((it?.ov as Override | undefined)?.motion || {}) as Record<string, any>
+    // What is in the draft is newest: the video may not be back from the last change yet.
+    const draft = next.overrides[id]?.motion
+    const was = ((draft !== undefined ? draft : (it?.ov as Override | undefined)?.motion) || {}) as Record<string, any>
     return setOverride(next, id, 'motion', change(JSON.parse(JSON.stringify(was)), it) as any)
   }, e), { group: `${all.join()}:motion:${group}`, reveal: all.length > 1 ? null : props.item.id })
 }
 
 function setPreset(side: 'enter' | 'exit', kind: string, extra: Record<string, unknown> = {}) {
   write(was => {
-    const before = (side === 'enter' ? enter.value : exit.value) || {}
-    was[side] = kind === 'none' ? null : { ...(before && (before as any).kind === kind ? before : {}), ...extra, kind }
+    const same = (p: any) => (p?.kind === kind ? p : {})
+    was[side] = kind === 'none' ? null : { ...same(side === 'enter' ? enter.value : exit.value), ...same(was[side]), ...extra, kind }
     return was
   }, side)
 }
@@ -198,7 +206,7 @@ function addKey() {
   const t = Math.round(Math.max(0, Math.min(props.item.duration, rel.value)) * 1e4) / 1e4
   const base = prop.value === 'tracking' ? (props.item.look_style?.tracking ?? 0) : DEFAULTS[prop.value] ?? 0
   const now = valueAt(keys.value, t, props.item.duration, base)
-  const list = [...keys.value.map(k => [...k] as Key), [t, Math.round(now * 1e4) / 1e4, 'smooth'] as Key].sort((a, b) => a[0] - b[0])
+  const list = [...keys.value.map(k => [...k] as Key), [t, storable(prop.value, now), 'smooth'] as Key].sort((a, b) => a[0] - b[0])
   setKeys(list)
 }
 
