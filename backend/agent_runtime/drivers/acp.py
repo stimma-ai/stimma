@@ -157,6 +157,10 @@ CANCEL_SECONDS = 10.0
 # AcpSession.close). agy answers in milliseconds; a backend shutdown closes every chat at once within a few
 # seconds in all.
 CLOSE_CANCEL_SECONDS = 1.0
+# After resuming a conversation agy may have taken up on its own (cut off by a restart), the prompt waits
+# until agy has sent nothing for this long since the cancel, but no longer than the limit.
+RESUME_QUIET_SECONDS = 1.0
+RESUME_QUIET_LIMIT_SECONDS = 8.0
 REQUEST_SECONDS = 60.0
 # Removing a conversation runs agy. A closing session waits up to REMOVE_SECONDS; the
 # removals left over at startup or by a chat deletion run in the background, a few at a time.
@@ -802,6 +806,7 @@ class AcpSession:
         self._stderr: list[str] = []
         self._turn_open = False
         self._turn_started = 0.0
+        self._last_update = 0.0  # when agy last sent this session an update
         self._cancel_requested = False
         self._closing_turn: Optional[asyncio.Event] = None  # set when agy answers the cancel sent at close
         self._context: Optional[int] = None
@@ -969,6 +974,14 @@ class AcpSession:
                 self.setup = await self.client.request("session/resume", {"sessionId": self.spec.resume,
                                                                            **self._session_fields()})
                 self.session_id, self.resumed = self.spec.resume, True
+                # A conversation cut off mid-turn (Stimma restarted) is taken up again by agy on its own,
+                # with a tool list frozen before Stimma's tools attached, and our prompt then collides
+                # with it. One cancel first leaves agy idle, so the prompt opens a clean turn of its own.
+                # agy ignores it when nothing is running. The prompt waits until agy has gone quiet: a
+                # trajectory still winding down would otherwise stream into the turn the prompt opens.
+                self._last_update = time.monotonic()
+                await self.client.notify("session/cancel", {"sessionId": self.session_id})
+                await self._quiet_after_resume()
                 return
             except AcpError as exc:
                 if exc.code == -32000:
@@ -978,6 +991,17 @@ class AcpSession:
         self.session_id, self.resumed, self.forked = str(self.setup.get("sessionId") or ""), False, False
         if not self.session_id:
             raise NotReady(harness_error("no session id", "The Antigravity CLI didn't start a session. Try again."))
+
+    async def _quiet_after_resume(self) -> None:
+        """Until agy sends nothing for :data:`RESUME_QUIET_SECONDS` (at most :data:`RESUME_QUIET_LIMIT_SECONDS`)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + RESUME_QUIET_LIMIT_SECONDS
+        while loop.time() < deadline:
+            idle = time.monotonic() - self._last_update
+            if idle >= RESUME_QUIET_SECONDS:
+                return
+            await asyncio.sleep(RESUME_QUIET_SECONDS - idle)
+        log.info("agy kept sending updates after the resume's cancel; prompting anyway")
 
     async def _ensure_mode(self) -> None:
         """Put the session in agy's ask-first mode; refuse it when agy won't."""
@@ -1309,6 +1333,7 @@ class AcpSession:
     def _notification(self, method: str, params: dict) -> None:
         if method != "session/update" or params.get("sessionId") != self.session_id:
             return
+        self._last_update = time.monotonic()
         update = params.get("update") or {}
         kind = update.get("sessionUpdate")
         if kind == "current_mode_update":

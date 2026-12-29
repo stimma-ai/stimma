@@ -39,6 +39,12 @@ ends.
   run_code moves to the background, anything else gets
   :data:`ORPHAN_LIMIT_SECONDS` and is then stopped (``call_stalled`` card),
   and the chat is told once it settles. Nothing stays "running" for good.
+- A restart picks the work up (:mod:`.resume`): each turn holds a durable mark
+  until it ends on its own, and from the moment the backend starts to stop
+  (the stop signal, before uvicorn cancels the tool calls in flight) a turn
+  cut off is neither failed nor held. At the next start, every chat whose
+  mark is still open, or whose background work was lost, gets a ``<restart>``
+  notice and a turn; the resumed chats start a few at a time.
 """
 from __future__ import annotations
 
@@ -89,6 +95,13 @@ RESTART_FORCE_WAIT_SECONDS = 4.0
 # A launch that declares one of these runs on its own key, not on the connection's sign-in.
 OWN_KEY_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 STOP_MARKER_TEXT = "The user interrupted the current operation."
+# Set once the backend begins to shut down: turns cut off from here on aren't failures (nothing is
+# held, no error card); their turn marks stay open so the next start picks the work up.
+_shutting_down = False
+
+
+def shutting_down() -> bool:
+    return _shutting_down
 
 
 class QueueItemNotFound(Exception):
@@ -187,7 +200,7 @@ class ChatActor:
         return self.turn is not None
 
     def signal(self) -> None:
-        if self.ended:
+        if self.ended or _shutting_down:
             return
         self.wake.set()
         if self.task is None or self.task.done():
@@ -941,6 +954,8 @@ class ChatActor:
                 await inputs.hold(session, self.chat_id, exclude_followups=exclude_followups)
                 if mark_stopped:
                     await inputs.drop_agent_inputs(session, self.chat_id)
+                    from . import resume
+                    await resume.stop_mark(session, self.chat_id)
                 await session.commit()
                 for item in not_run:
                     await session.refresh(item)
@@ -1141,7 +1156,12 @@ class ChatActor:
                 finally:
                     self.turn = None
                     self.turn_done.set()
+                if _shutting_down:
+                    return  # the turn's mark stays open: the next start picks it up
                 self._after_outcome(turn)
+                if self._retry is None:
+                    # Ended on its own (done, paused on the user, stopped, or failed past its retries).
+                    await self._close_mark()
                 if turn is not None and turn.delegated:
                     try:
                         await chat_tasks.turn_over(self, turn)
@@ -1153,6 +1173,22 @@ class ChatActor:
                         await scoped.turn_over(self, turn)
                     except Exception:  # noqa: BLE001 - the owner's bookkeeping never kills the actor
                         log.exception("a scoped chat's turn couldn't be reported", chat=self.chat_id)
+
+    async def _open_mark(self) -> None:
+        from . import resume
+        try:
+            async with _db(self.profile_id).async_session_maker() as session:
+                await resume.open_mark(session, self.chat_id)
+        except Exception:  # noqa: BLE001 - a missing mark only costs the resume after a restart
+            log.exception("couldn't mark the turn as under way", chat=self.chat_id)
+
+    async def _close_mark(self) -> None:
+        from . import resume
+        try:
+            async with _db(self.profile_id).async_session_maker() as session:
+                await resume.close_mark(session, self.chat_id)
+        except Exception:  # noqa: BLE001 - an open mark only means one extra resume after a restart
+            log.exception("couldn't mark the turn as over", chat=self.chat_id)
 
     def _schedule_idle_close(self) -> None:
         if self.session is None:
@@ -1167,7 +1203,7 @@ class ChatActor:
             await self.close()
 
     async def _next_batch(self) -> list:
-        if self._restarting:
+        if self._restarting or _shutting_down:
             return []
         async with _db(self.profile_id).async_session_maker() as session:
             fresh = await inputs.queued(session, self.chat_id)
@@ -1182,6 +1218,9 @@ class ChatActor:
             answers_ = [i for i in non_followups if i.kind == "answer"]
             users = [i for i in non_followups if i.kind in ("user", "steer", "owner")]
             continuations = [i for i in non_followups if i.kind == "continuation"]
+            # A timer is the agent's own plan to keep going: a failure's hold doesn't silence it (a Stop
+            # ends the chat's timers, and one firing after a Stop in this process still waits).
+            wakes = [] if self.stopped else [i for i in non_followups if i.kind == "wake"]
             if pause is not None:
                 if answers_:
                     self.stopped = False
@@ -1193,7 +1232,7 @@ class ChatActor:
                 return []
             if held_turn or self.stopped:
                 # A Stop or a failed start holds inputs until the next message, answer or retry.
-                if not users and not answers_ and not continuations:
+                if not users and not answers_ and not continuations and not wakes:
                     return []
                 self.stopped = False
                 return _owner_apart(_in_order(held_turn + non_followups))
@@ -1241,6 +1280,8 @@ class ChatActor:
         if turn is not None:
             turn.failed = True
             turn.error = error
+        if _shutting_down:
+            return  # cut off by the shutdown, not failed: the next start picks it up
         async with _db(self.profile_id).async_session_maker() as session:
             if turn is not None:
                 await inputs.hold(session, self.chat_id, [*turn.input_ids, *turn.sent_steers.values()],
@@ -1357,6 +1398,13 @@ class ChatActor:
                     await errors.write(session, ws, self.chat_id, error, source_item_id=turn.source_item_id)
                     await ws.broadcast("agent_stopped", {"chat_id": self.chat_id, "reason": "error", "error": error.message})
                     return
+            if chat.scope_kind is None:
+                async with self._queue_lock:
+                    # Under Stop's lock: a Stop either came first (this turn never opens the mark and
+                    # never clears the Stop) or comes after, recording itself on the open mark.
+                    if turn.stopped:
+                        return
+                    await self._open_mark()
             owner_seed = None
             if chat.scope_kind is not None:
                 from sqlalchemy import func, select
@@ -1389,11 +1437,15 @@ class ChatActor:
                     raise
                 return  # Stop canceled the start; Stop writes its own marker and agent_stopped
             except ToolsNotConnected as exc:
+                if shutting_down():
+                    return  # going down: the next start picks the turn up
                 await self._hold(session, batch)
                 await self._end_with_error(errors.tools_not_connected(str(exc)), session=session)
                 await self.close()
                 return
             except _NotReady as exc:
+                if shutting_down():
+                    return
                 await self._hold(session, batch)
                 await self._end_with_error(exc.error, session=session)
                 return
@@ -1787,6 +1839,13 @@ class ChatActor:
             return
         # A delegated task the harness gave up on (or never saw finish) doesn't run on past its turn.
         await ledger.end_own_loops(self.key)
+        if _shutting_down:
+            # Nothing is settled or requeued: what was running is lost with the process, and the
+            # next start tells the agent so. What the turn wrote, and its session, are kept.
+            async with _db(self.profile_id).async_session_maker() as session:
+                await turn.projection.finish(session)
+                await self._save_session(session)
+            return
         if not turn.stopped and not turn.paused:
             # Calls the harness gave up on without a cancel (Claude's idle timeout) are settled.
             # After a failed turn the retry carries their results, so nothing else is told.
@@ -2173,7 +2232,14 @@ class ActorRegistry:
             del self._actors[key]
             admission.forget(key)
 
+    def begin_shutdown(self) -> None:
+        """From here on no turn starts, and turns cut off are left for the next start to pick up."""
+        global _shutting_down
+        _shutting_down = True
+
     async def shutdown(self) -> None:
+        # The backend calls :meth:`begin_shutdown` first (at the stop signal); tests use this alone to drop
+        # every actor between cases.
         # All at once: each harness may take a moment to stop its turn cleanly, and the app gives the
         # backend only a few seconds to quit.
         await asyncio.gather(*(actor.close() for actor in list(self._actors.values())), return_exceptions=True)
@@ -2208,35 +2274,93 @@ async def settle_at_startup(*, queue=None) -> list[tuple[str, int]]:
                 from .scoped import settle_at_startup as settle_scoped
                 await settle_scoped(session)
             async with db.async_session_maker() as session:
+                # Settling, telling and resuming are one commit: a crash in between never settles a
+                # loss without its notice (the next start finds the jobs still running and tries again).
                 try:
-                    await _mark_unanswered(session)
-                except Exception:  # noqa: BLE001 - a missing card never blocks recovery
-                    await session.rollback()
-                    log.exception("couldn't mark messages a restart left unanswered")
-                # Settling and telling are one commit: a crash in between never settles a loss
-                # without its notice (the next start finds the jobs still running and tries again).
-                lost = await settle_lost_jobs(session, profile_id, commit=False)
-                unknown = await intents.reconcile(session, commit=False)
-                try:
-                    await _tell_lost(session, lost, unknown)
-                except Exception:  # noqa: BLE001 - as above; the jobs are still settled
+                    resumed = await _settle_and_resume(session, profile_id)
+                except Exception:  # noqa: BLE001 - a missing notice never blocks recovery
                     await session.rollback()
                     log.exception("couldn't tell chats what a restart lost")
+                    resumed = set()
                     await settle_lost_jobs(session, profile_id)
                     await intents.reconcile(session)
+                _resumed_at_startup.update((profile_id, chat_id) for chat_id in resumed)
                 await inputs.requeue_all_sent(session)
                 await chat_tasks.settle_at_startup(session)
                 pending += [(profile_id, chat_id) for chat_id in await inputs.chats_with_queued(session)]
     return pending
 
 
-async def _mark_unanswered(session) -> None:
-    """A turn the last process ended mid-way gets a card, so the chat doesn't just sit there.
+# Chats the last startup gave a turn to pick their work up; :func:`recover` starts them a few at a time.
+_resumed_at_startup: set[tuple[str, int]] = set()
+
+
+async def _settle_and_resume(session, profile_id: str) -> set[int]:
+    """What the last process left, settled in this one transaction (the caller commits on success).
+
+    Every chat that was working (its turn's mark is open, or work it started
+    was lost) gets a ``<restart>`` notice and a turn to pick the work up
+    (:mod:`.resume`). A chat that isn't resumed (it waits on the user, or kept
+    restarting mid-turn) gets the old treatment: a card on the turn that was
+    cut, and what was lost told with its next message. Returns the resumed chats.
+    """
+    from . import resume
+    from .ledger import settle_lost_jobs
+
+    unanswered = await _unanswered(session)  # before anything below adds to the chats
+    lost = await settle_lost_jobs(session, profile_id, commit=False)
+    unknown = await intents.reconcile(session, commit=False)
+    told = await _lost_by_chat(session, lost, unknown)
+    marks = await resume.open_marks(session)
+    resumed, gave_up = await resume.choose(session, set(told))
+    for chat_id, item_id in unanswered.items():
+        if chat_id not in resumed:
+            errors.add(session, chat_id, errors.restart_interrupted(), source_item_id=item_id)
+    for chat_id in gave_up - set(unanswered):
+        errors.add(session, chat_id, errors.restart_interrupted())
+    for chat_id in gave_up:
+        # What its last turn was sent (an earlier restart's notice among it) waits for the user's next
+        # message; requeued, it would start the very turn this chat isn't given.
+        await inputs.hold(session, chat_id)
+    # A restart's notice that never got through is folded into this restart's own. A chat given up
+    # on keeps its notice held with the rest, for the user's next message.
+    earlier = await resume.drop_stale_notices(session, resumed)
+    from .chats import add_notification
+    for chat_id in sorted(resumed):
+        entry = told.get(chat_id) or {}
+        before = earlier.get(chat_id) or {}
+        # What an earlier restart lost was settled then; its notice is the only record. Its generations
+        # are told again as they stand now, once each.
+        lost_parts = [*before.get("parts", []), *(entry.get("parts") or [])]
+        job_ids = [*before.get("job_ids", []), *(entry.get("job_ids") or [])]
+        unknown_now = [*(entry.get("unknown") or []), *await resume.intents_by_id(session, before.get("intent_ids", []))]
+        text = await resume.notice_text(session, chat_id, cut=chat_id in marks or bool(before.get("cut")),
+                                        parts=lost_parts, job_ids=job_ids, unknown=unknown_now)
+        item, row = resume.add_resume(session, chat_id, text, cut=chat_id in marks or bool(before.get("cut")),
+                                      parts=lost_parts, job_ids=job_ids,
+                                      intent_ids=sorted({i.id for i in unknown_now}))
+        await session.flush()
+        row.source_item_id = item.id
+        log.info("resuming a chat the restart cut off", chat=chat_id, cut=chat_id in marks,
+                 lost_jobs=len(entry.get("job_ids") or []))
+    for chat_id, entry in told.items():
+        if chat_id in resumed:
+            continue
+        # The chat shows a line built from the task, never the text, which is for the model.
+        item, row = add_notification(session, chat_id, {"text": _held_text(entry),
+                                                        "task": entry["task"] or {"state": "interrupted"}})
+        row.state = "held"
+        await session.flush()
+        row.source_item_id = item.id
+    await session.commit()
+    return resumed
+
+
+async def _unanswered(session) -> dict[int, int]:
+    """Turns the last process ended mid-way, by chat: the item to hang a card on.
 
     Found by what it left last: a message the model had taken in, or a call
-    with no result (unless the chat waits on the user). The turn is gone; a
-    harness that took the message in may have recorded it, so it isn't sent
-    again on its own.
+    with no result (unless the chat waits on the user).
     """
     from database import ChatItem, RuntimeInput, RuntimeJob
     from sqlalchemy import func, select
@@ -2255,32 +2379,27 @@ async def _mark_unanswered(session) -> None:
     for chat_id, item_id in calls:
         if await admission.open_pause(session, chat_id) is None:
             rows.append((chat_id, item_id))
-    for chat_id, item_id in dict(rows).items():
-        errors.add(session, chat_id, errors.restart_interrupted(), source_item_id=item_id)
-    if rows:
-        await session.commit()
+    return dict(rows)
 
 
-async def _tell_lost(session, lost_job_ids: list[int], unknown: list) -> None:
-    """What a restart lost, told once: a notification per chat, shown now and sent with its next message.
+async def _lost_by_chat(session, lost_job_ids: list[int], unknown: list) -> dict[int, dict]:
+    """What a restart lost, by chat: the notice's parts, the task its line is built from, and the jobs.
 
     A background run's own notification will never come; a call that was
     running has no result; a generation that was running may or may not
-    have finished (and been charged). Each chat gets one notice, held, so it
-    goes out with the next message instead of starting a turn by itself.
+    have finished (and been charged).
     """
     from database import RuntimeJob
     from sqlalchemy import select
 
     from agent.v2 import background as bg
 
-    from .chats import add_notification
-
     jobs = (await session.execute(select(RuntimeJob).where(RuntimeJob.id.in_(lost_job_ids)))).scalars().all() \
         if lost_job_ids else []
     chats: dict[int, dict] = {}
     for job in jobs:
-        entry = chats.setdefault(job.chat_id, {"parts": [], "task": None})
+        entry = chats.setdefault(job.chat_id, {"parts": [], "task": None, "job_ids": [], "unknown": []})
+        entry["job_ids"].append(job.id)
         if job.bg_id:
             try:
                 label = str((json.loads(job.args_json or "{}") or {}).get("label") or "").strip()
@@ -2297,13 +2416,28 @@ async def _tell_lost(session, lost_job_ids: list[int], unknown: list) -> None:
     for intent in unknown:
         by_chat.setdefault(intent.chat_id, []).append(intent)
     for chat_id, found in by_chat.items():
-        entry = chats.setdefault(chat_id, {"parts": [], "task": None})
-        entry["parts"].append(f"<task-notification>\n{intents.describe_unknown(found)}\n</task-notification>")
+        entry = chats.setdefault(chat_id, {"parts": [], "task": None, "job_ids": [], "unknown": []})
+        entry["unknown"] = found
         entry["task"] = {**(entry["task"] or {"state": "interrupted"}), "generations": len(found)}
+    return chats
+
+
+def _held_text(entry: dict) -> str:
+    parts = list(entry["parts"])
+    if entry.get("unknown"):
+        parts.append(f"<task-notification>\n{intents.describe_unknown(entry['unknown'])}\n</task-notification>")
+    return "\n".join(parts)
+
+
+async def _tell_lost(session, lost_job_ids: list[int], unknown: list) -> None:
+    """What a restart lost, told once to each chat with its next message (held: it starts no turn)."""
+    from .chats import add_notification
+
+    chats = await _lost_by_chat(session, lost_job_ids, unknown)
     for chat_id, entry in chats.items():
         # The chat shows a line built from the task, never the text, which is for the model.
         task = entry["task"] or {"state": "interrupted"}
-        item, row = add_notification(session, chat_id, {"text": "\n".join(entry["parts"]), "task": task})
+        item, row = add_notification(session, chat_id, {"text": _held_text(entry), "task": task})
         row.state = "held"
         await session.flush()
         row.source_item_id = item.id
@@ -2350,5 +2484,14 @@ async def recover(*, serving=None, pending: Optional[list[tuple[str, int]]] = No
     while not await serving():
         log.warning("Stimma's tools aren't reachable yet; queued chats wait for them")
         await asyncio.sleep(SERVING_RETRY_SECONDS)
+    from .resume import RESUME_AT_ONCE, RESUME_STAGGER_SECONDS
+    resumed = [key for key in pending if key in _resumed_at_startup]
     for profile_id, chat_id in pending:
+        if (profile_id, chat_id) not in _resumed_at_startup:
+            actors.get(profile_id, chat_id).signal()
+    # The chats picked up after the restart start a few at a time, not every harness at once.
+    for index, (profile_id, chat_id) in enumerate(resumed):
+        if index and index % RESUME_AT_ONCE == 0:
+            await asyncio.sleep(RESUME_STAGGER_SECONDS)
+        _resumed_at_startup.discard((profile_id, chat_id))
         actors.get(profile_id, chat_id).signal()

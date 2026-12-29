@@ -81,8 +81,12 @@ async def continue_chat(chat_id: int, text: Optional[str] = None, profile_id: Op
     signal(chat_id, profile_id)
 
 
-def add_notification(session, chat_id: int, note: dict):
-    """A notification or timer message and its input, in the caller's transaction. Returns the item."""
+def add_notification(session, chat_id: int, note: dict, *, kind: str = "notification"):
+    """A notification or timer message and its input, in the caller's transaction. Returns the item.
+
+    ``kind="wake"`` for a timer: the agent's own plan to keep going, which starts a turn even while a
+    failure holds the chat's inputs.
+    """
     from database import ChatItem
 
     item = ChatItem(chat_id=chat_id, item_type="user_message", message_text=note["text"],
@@ -90,7 +94,7 @@ def add_notification(session, chat_id: int, note: dict):
     session.add(item)
     task = note.get("task") or {}
     uid = f"note-{task.get('id') or 'x'}-{uuid.uuid4().hex[:12]}"
-    row = inputs.new(chat_id, "notification", uid, {"text": note["text"]})
+    row = inputs.new(chat_id, kind, uid, {"text": note["text"]})
     session.add(row)
     return item, row
 

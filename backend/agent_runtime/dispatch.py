@@ -486,6 +486,11 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
                         # result already committed with its item stands.
                         from database import RuntimeJob
 
+                        from .actor import shutting_down
+                        if shutting_down():
+                            # Lost with the process, not stopped: left running, the next start
+                            # settles it as interrupted and tells the chat it was cut off.
+                            raise
                         async with db.async_session_maker() as fresh:
                             row = await fresh.get(RuntimeJob, job_id)
                             if row is not None and row.receipt is None:

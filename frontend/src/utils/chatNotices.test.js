@@ -16,6 +16,7 @@ test('each way work ends has its line', () => {
   assert.equal(line({ state: 'interrupted', generations: 1 }), 'A generation was interrupted by a restart')
   assert.equal(line({ state: 'interrupted', generations: 3 }), '3 generations were interrupted by a restart')
   assert.equal(line({ state: 'interrupted' }), 'Work was interrupted by a restart')
+  assert.equal(line({ state: 'interrupted', resumed: true, cut: true }), 'Stimma restarted. Picking up where it left off')
   assert.equal(line({ state: 'stopped' }), 'Background work was stopped')
 })
 

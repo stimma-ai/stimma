@@ -977,9 +977,9 @@ async def test_s28_outside_start_runs_on_the_actor_and_survives_takeover(client,
     await events.wait(lambda: "Second done." in replies(events, local_chat), 30)
 
 
-async def test_s35_unknown_generation_outcomes_reach_the_model_and_are_not_resubmitted(client, db_session, local_chat,
-                                                                                       events, fake):
-    from agent_runtime.actor import settle_at_startup
+async def test_s35_unknown_generation_outcomes_pick_the_work_up_and_are_not_resubmitted(client, db_session, local_chat,
+                                                                                          events, fake):
+    from agent_runtime.actor import recover, settle_at_startup
     from database import RuntimeIntent
 
     # Submitted when the process died; the queue no longer has the job.
@@ -987,14 +987,19 @@ async def test_s35_unknown_generation_outcomes_reach_the_model_and_are_not_resub
         session.add(RuntimeIntent(chat_id=local_chat, intent_id="gen-lost-1", generation_job_id=4242,
                                   state="submitted"))
         await session.commit()
-    await settle_at_startup()
-    fake.script(Reply(text="I'll ask before retrying."), Reply(text="Anything else?"))
-    await send(client, local_chat, "did my render finish?")
+    fake.script(Reply(text="I'll look for it before running it again."))
+    pending = await settle_at_startup()
+
+    async def serving():
+        return True
+    await recover(serving=serving, pending=pending)
     await turn_ends(events, local_chat)
     request = fake.main_requests()[-1]
-    assert "generation jobs 4242" in request.raw and "ask before retrying" in request.raw
+    assert "<restart>" in request.raw and "generation jobs 4242" in request.raw
+    assert "run again only what's missing" in request.raw
     assert not await jobs(db_session, local_chat)
     # Told once: the notice is history from here on, not news on every turn.
+    fake.script(Reply(text="Anything else?"))
     await send(client, local_chat, "ok")
     await turn_ends(events, local_chat, count=2)
     assert fake.main_requests()[-1].raw.count("generation jobs 4242") == 1

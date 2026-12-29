@@ -22,7 +22,9 @@ dismisses the open pause (the card resolves as not answered) and starts the
 next turn; notifications and wakes wait until the pause is resolved. Stop
 leaves accepted but unconsumed inputs held (they are shown and go out with
 the next turn); timer wakes are unchanged by Stop (timers end on their own
-through the Stop route).
+through the Stop route). A timer's firing is a ``wake``: the agent's own plan
+to keep going, it starts a turn even while a failure holds inputs (they go
+out with it), so a long unattended run never goes deaf after one bad turn.
 """
 from __future__ import annotations
 

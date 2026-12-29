@@ -79,6 +79,8 @@ def _line(item, calls: dict[str, str]) -> Optional[str]:
     except (TypeError, ValueError):
         meta = {}
     if item.item_type == "user_message":
+        if (meta.get("background_task") or {}).get("superseded"):
+            return None  # a restart notice the next one replaced
         if meta.get("stop_event"):
             return "[The user stopped the turn here.]"
         if meta.get("agent_notice"):

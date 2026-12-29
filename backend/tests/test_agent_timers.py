@@ -45,9 +45,10 @@ def fire(monkeypatch, db_session):
     from agent_runtime import chats as runtime_chats
     real_add = runtime_chats.add_notification
 
-    def add_notification(session, chat_id, note):
+    def add_notification(session, chat_id, note, *, kind="notification"):
+        assert kind == "wake", "a timer's firing is a wake: it starts a turn even through a failure's hold"
         notes.append((chat_id, note))
-        return real_add(session, chat_id, note)
+        return real_add(session, chat_id, note, kind=kind)
 
     monkeypatch.setattr(runtime_chats, "add_notification", add_notification)
     record_turn_starts(monkeypatch, signaled.append)

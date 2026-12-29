@@ -675,6 +675,29 @@ class RuntimePause(Base):
         self.answer = None
 
 
+class RuntimeTurnMark(Base):
+    """A chat whose turn is under way, kept until the turn ends on its own.
+
+    Written when a turn starts and closed (``closed_at``) when it ends, unless
+    the process is going down or the turn failed with a retry still pending.
+    One still open at startup is a turn the last process cut off: the chat
+    gets a turn of its own to pick the work up. ``resumes`` counts restarts in
+    a row that found it open, so a chat that keeps taking the server down
+    isn't resumed forever.
+    """
+    __tablename__ = "runtime_turn_marks"
+
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey('chats.id', ondelete='CASCADE'), nullable=False, unique=True)
+    opened_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    closed_at = Column(DateTime, nullable=True)
+    resumes = Column(Integer, nullable=False, default=0)
+    stopped_at = Column(DateTime, nullable=True)  # the user stopped the chat; cleared by its next turn
+    deleted_at = Column(DateTime, nullable=True, index=True)
+
+    __table_args__ = ({'sqlite_autoincrement': True},)
+
+
 class RuntimeInput(Base):
     """One input for a chat's actor: a message, steer, answer, notification or wake."""
     __tablename__ = "runtime_inputs"

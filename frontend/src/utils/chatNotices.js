@@ -9,6 +9,7 @@ export function backgroundNoticeText(metadata) {
   const label = task.label && task.label !== 'Running code' ? `: ${task.label}` : ''
   switch (task.state) {
     case 'interrupted':
+      if (task.resumed) return 'Stimma restarted. Picking up where it left off'
       if (task.id) return `Background work was interrupted by a restart${label}`
       if (task.generations === 1) return 'A generation was interrupted by a restart'
       if (task.generations > 1) return `${task.generations} generations were interrupted by a restart`

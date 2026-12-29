@@ -1500,6 +1500,13 @@ async def lifespan(app: FastAPI):
 
     # === SHUTDOWN ===
     log.info("shutdown begin")
+    try:
+        # Before anything is stopped: a turn cut off from here on is left for the next start to pick
+        # up, never recorded as a failure (a killed command's result must not end it as one).
+        from agent_runtime.actor import actors as runtime_actors
+        runtime_actors.begin_shutdown()
+    except Exception:
+        pass
     from agent.v2.tools.bash import stop_running_commands
     stop_running_commands()
     try:

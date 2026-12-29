@@ -2772,3 +2772,191 @@ async def test_notices_to_the_agent_are_never_a_chats_preview(db_session, metada
         await session.commit()
         assert (await build_chat_previews(session, [await session.get(Chat, chat_id)]))[0].last_message == "draw a fox"
         assert (await get_chat_preview(chat_id, session))["last_message"] == "draw a fox"
+
+
+# -- picking the work up after a restart ------------------------------------------------------------
+
+
+async def test_a_timer_starts_a_turn_through_a_failures_hold(db_session):
+    """The overnight bug: a restart left a held input, and every timer firing after it went unheard."""
+    from agent_runtime.actor import ChatActor
+
+    chat_id = await _chat(db_session, "Held, then the timer fires")
+    held = await _input(db_session, chat_id, "notification", "note-lost", {"text": "lost"}, state="held")
+    note = await _input(db_session, chat_id, "notification", "note-bg-1", {"text": "bg done"}, state="queued")
+    actor = ChatActor("default", chat_id)  # a new process
+    assert await actor._next_batch() == [], "a plain notification still waits for the next message"
+    wake = await _input(db_session, chat_id, "wake", "note-timer-1", {"text": "<timer>"}, state="queued")
+    assert sorted(r.id for r in await actor._next_batch()) == sorted([held, note, wake])
+    actor.stopped = True  # the user pressed Stop in this process
+    assert await actor._next_batch() == [], "after a Stop, a timer waits too"
+
+
+async def test_a_turn_cut_off_by_a_restart_is_picked_up_with_a_notice(db_session):
+    from agent_runtime import resume
+    from agent_runtime.actor import _resumed_at_startup, settle_at_startup
+    from database import RuntimeInput, RuntimeTurnMark
+
+    chat_id = await _chat(db_session, "Cut off mid-turn")
+    user = await _user_input(db_session, chat_id, "render all night")
+    async with db_session() as session:
+        await resume.open_mark(session, chat_id)
+        row = await session.get(RuntimeInput, user)
+        row.state = "consumed"  # the model had taken it in
+        job = RuntimeJob(chat_id=chat_id, tool_name="run_code", args_hash="h", intent_id="i-cut",
+                         tool_use_id="toolu_cut", state="running")
+        session.add(job)
+        session.add(ChatItem(chat_id=chat_id, item_type="tool_call", tool_call_id="toolu_cut", tool_name="run_code"))
+        await session.commit()
+    pending = await settle_at_startup()
+    assert ("default", chat_id) in pending and ("default", chat_id) in _resumed_at_startup
+    _resumed_at_startup.discard(("default", chat_id))
+    async with db_session() as session:
+        rows = (await session.execute(select(RuntimeInput).where(
+            RuntimeInput.chat_id == chat_id, RuntimeInput.state == "queued"))).scalars().all()
+        assert [r.kind for r in rows] == ["continuation"]
+        text = json.loads(rows[0].payload)["text"]
+        assert "<restart>" in text and "middle of a turn" in text and "toolu_cut" in text
+        notice = await session.get(ChatItem, rows[0].source_item_id)
+        assert json.loads(notice.item_metadata)["background_task"] == {"state": "interrupted", "resumed": True,
+                                                                       "cut": True}
+        errors = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
+        assert errors == [], "no 'try again' card: the chat is picking the work up"
+        mark = (await session.execute(select(RuntimeTurnMark).where(RuntimeTurnMark.chat_id == chat_id))).scalar_one()
+        assert mark.closed_at is None and mark.resumes == 1
+
+
+async def test_a_stopped_chat_is_not_picked_up_even_with_work_left_running(db_session):
+    """Stop during a retry's backoff leaves the mark open, and Stop's Keep generating leaves work running."""
+    from agent_runtime import resume
+    from agent_runtime.actor import _resumed_at_startup, settle_at_startup
+    from database import RuntimeInput
+
+    chat_id = await _chat(db_session, "Stopped")
+    async with db_session() as session:
+        await resume.open_mark(session, chat_id)
+        session.add(RuntimeJob(chat_id=chat_id, tool_name="run_code", args_hash="h", intent_id="i-stop",
+                               tool_use_id="toolu_stop", bg_id="bg-1", state="detached"))
+        await resume.stop_mark(session, chat_id)
+        await session.commit()
+    await settle_at_startup()
+    assert ("default", chat_id) not in _resumed_at_startup
+    async with db_session() as session:
+        rows = (await session.execute(select(RuntimeInput).where(RuntimeInput.chat_id == chat_id))).scalars().all()
+        assert [(r.kind, r.state) for r in rows] == [("notification", "held")], "told with the next message"
+        await resume.open_mark(session, chat_id)
+        assert not await resume._stopped(session, chat_id), "the chat's next turn ends the Stop"
+
+
+async def test_a_restart_notice_that_never_got_through_is_carried_into_the_next(db_session):
+    from agent_runtime import resume
+    from agent_runtime.actor import _resumed_at_startup, settle_at_startup
+    from database import RuntimeInput
+
+    chat_id = await _chat(db_session, "Twice")
+    async with db_session() as session:
+        await resume.open_mark(session, chat_id)
+        session.add(RuntimeJob(chat_id=chat_id, tool_name="run_code", args_hash="h", intent_id="i-twice",
+                               tool_use_id="toolu_first", state="running"))
+        await session.commit()
+    await settle_at_startup()
+    await settle_at_startup()  # down again before the first notice was taken in
+    _resumed_at_startup.discard(("default", chat_id))
+    async with db_session() as session:
+        rows = (await session.execute(select(RuntimeInput).where(
+            RuntimeInput.chat_id == chat_id, RuntimeInput.state == "queued"))).scalars().all()
+        assert len(rows) == 1
+        text = json.loads(rows[0].payload)["text"]
+        assert "toolu_first" in text and text.count("<restart>") == 1
+
+
+async def test_a_carried_notice_tells_each_generation_as_it_stands_now(db_session):
+    """Queued at the first restart, running (and lost) at the second: told once, as unknown."""
+    from agent_runtime import resume
+    from agent_runtime.actor import _resumed_at_startup, settle_at_startup
+    from database import GenerationJob, RuntimeInput, RuntimeIntent
+
+    chat_id = await _chat(db_session, "Queued then lost")
+    async with db_session() as session:
+        await resume.open_mark(session, chat_id)
+        job = RuntimeJob(chat_id=chat_id, tool_name="call_tool", args_hash="h", intent_id="i-gen",
+                         tool_use_id="toolu_gen", state="running")
+        gen = GenerationJob(status="queued", generator_type="test", generator_name="test", model_name="m",
+                            parameters="{}", folder_path="out")
+        session.add_all([job, gen])
+        await session.flush()
+        session.add(RuntimeIntent(chat_id=chat_id, intent_id="gen-1", job_id=job.id, generation_job_id=gen.id,
+                                  state="submitted"))
+        await session.commit()
+        gen_id = gen.id
+    await settle_at_startup()
+    async with db_session() as session:
+        first = (await session.execute(select(RuntimeInput).where(
+            RuntimeInput.chat_id == chat_id, RuntimeInput.state == "queued"))).scalar_one()
+        assert "still waiting in the queue" in json.loads(first.payload)["text"]
+        await session.delete(await session.get(GenerationJob, gen_id))  # it ran, and the next restart lost it
+        await session.commit()
+    await settle_at_startup()
+    _resumed_at_startup.discard(("default", chat_id))
+    async with db_session() as session:
+        row = (await session.execute(select(RuntimeInput).where(
+            RuntimeInput.chat_id == chat_id, RuntimeInput.state == "queued"))).scalar_one()
+        text = json.loads(row.payload)["text"]
+        assert "still waiting in the queue" not in text
+        assert text.count(f"generation jobs {gen_id}") == 1 and "may have finished or not" in text
+        from agent_runtime import seeding
+        seed = [seeding._line(i, {}) for i in await seeding.history(session, chat_id)]
+        assert not any("still waiting in the queue" in (line or "") for line in seed), "the old notice isn't seeded"
+
+
+async def test_restarts_in_a_row_stop_picking_up_a_chat_that_never_finishes_its_turn(db_session):
+    from agent_runtime import resume
+    from agent_runtime.actor import _resumed_at_startup, settle_at_startup
+    from database import RuntimeInput, RuntimeTurnMark
+
+    chat_id = await _chat(db_session, "Crash loop")
+    async with db_session() as session:
+        await resume.open_mark(session, chat_id)
+        mark = (await session.execute(select(RuntimeTurnMark).where(RuntimeTurnMark.chat_id == chat_id))).scalar_one()
+        mark.resumes = resume.MAX_RESUMES
+        await session.commit()
+    await settle_at_startup()
+    assert ("default", chat_id) not in _resumed_at_startup
+    async with db_session() as session:
+        queued = (await session.execute(select(RuntimeInput).where(
+            RuntimeInput.chat_id == chat_id, RuntimeInput.state == "queued"))).scalars().all()
+        assert queued == []
+        cards = (await session.execute(select(ChatItem).where(
+            ChatItem.chat_id == chat_id, ChatItem.item_type == "error"))).scalars().all()
+        assert [json.loads(c.item_metadata).get("error_type") for c in cards] == ["restart_interrupted"]
+        mark = (await session.execute(select(RuntimeTurnMark).where(RuntimeTurnMark.chat_id == chat_id))).scalar_one()
+        assert mark.closed_at is not None
+
+
+async def test_a_chat_waiting_on_the_user_is_not_picked_up(db_session):
+    from agent_runtime import resume
+    from agent_runtime.actor import _resumed_at_startup, settle_at_startup
+
+    chat_id = await _chat(db_session, "Waiting on an answer")
+    async with db_session() as session:
+        await resume.open_mark(session, chat_id)
+        session.add(RuntimePause(chat_id=chat_id, kind="ask_user", tool_use_id="toolu_q", tool_name="ask_user",
+                                 args_hash="h", state="open", args_json="{}"))
+        await session.commit()
+    await settle_at_startup()
+    assert ("default", chat_id) not in _resumed_at_startup
+
+
+async def test_a_turn_that_ends_closes_its_mark(db_session):
+    from agent_runtime import resume
+    from database import RuntimeTurnMark
+
+    chat_id = await _chat(db_session, "Done on its own")
+    async with db_session() as session:
+        await resume.open_mark(session, chat_id)
+        await resume.close_mark(session, chat_id)
+        assert await resume.open_marks(session) == {} or chat_id not in await resume.open_marks(session)
+        await resume.open_mark(session, chat_id)
+        row = (await session.execute(select(RuntimeTurnMark).where(RuntimeTurnMark.chat_id == chat_id))).scalar_one()
+        assert row.closed_at is None and row.resumes == 0, "a new turn reopens the same row, count reset"

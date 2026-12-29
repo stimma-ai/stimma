@@ -300,6 +300,21 @@ if __name__ == "__main__":
     # NOTE: We pass the app object directly (not "main:app" string) because
     # PyInstaller bundles the app and string imports don't work.
     from core.loopback_host import LoopbackHostGuard
+    import uvicorn.main  # noqa: F401 - the module (the package's ``uvicorn.main`` attribute is the CLI)
+    uvicorn_main = sys.modules["uvicorn.main"]
+
+    class _Server(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            # First, before uvicorn cancels the in-flight requests (the chat agents' tool calls among
+            # them): turns cut off from here on are picked up by the next start, never failed.
+            try:
+                from agent_runtime.actor import actors
+                actors.begin_shutdown()
+            except Exception:  # noqa: BLE001 - the stop itself must go on
+                pass
+            super().handle_exit(sig, frame)
+
+    uvicorn_main.Server = _Server
     try:
         uvicorn.run(
             # Only the loopback listener checks Host; remote serving has its own gate.

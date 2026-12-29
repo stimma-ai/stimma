@@ -950,7 +950,10 @@ async def execute_call_tool(
                     status_checker=_status_checker,
                 )
     except asyncio.CancelledError:
-        await queue.cancel_job(job_id, profile_id=get_current_profile())
+        from agent_runtime.actor import shutting_down
+        if not shutting_down():
+            # Going down, the job stays queued: it runs after the restart, which tells the chat.
+            await queue.cancel_job(job_id, profile_id=get_current_profile())
         raise
     try:
         await runtime_intents.settle(intent_id)

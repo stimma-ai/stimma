@@ -8,7 +8,9 @@ message, which reaches the agent the way a background task's notification
 does: a running turn hears it at its next step, an idle chat gets a new turn.
 
 Timers live in the database (``agent_timers``) so a server restart doesn't
-lose them; one that came due while the server was down fires on startup.
+lose them; one that came due while the server was down fires on startup. A
+firing is a ``wake`` input: it starts a turn even when an earlier failure (or
+what a restart lost) holds the chat's other inputs.
 Stopping the agent from the UI ends the chat's timers, so Stop always means
 stop.
 """
@@ -307,7 +309,7 @@ async def fire_due_timers(profile_id: str) -> int:
             from agent_runtime import chats as runtime_chats
             if await runtime_chats.is_runtime_chat(session, chat):
                 # The firing, its message and the chat runtime's input commit together.
-                item, row = runtime_chats.add_notification(session, timer.chat_id, note)
+                item, row = runtime_chats.add_notification(session, timer.chat_id, note, kind="wake")
                 await session.flush()
                 row.source_item_id = item.id
                 runtime_items.append((timer.chat_id, item))
@@ -344,9 +346,19 @@ async def _deliver(profile_id, chat_id, note, ws_manager, deliver, claimed: floa
         log.error(f"Chat {chat_id}: timer delivery failed: {e}", exc_info=True)
 
 
-async def run_scheduler() -> None:
-    """Fire due timers for every profile, forever."""
+async def run_scheduler(*, serving=None) -> None:
+    """Fire due timers for every profile, forever.
+
+    The first pass waits until Stimma's tools are reachable (``serving``): a
+    timer that came due while the server was down would otherwise start a
+    turn whose harness can't attach them.
+    """
     from database_registry import get_database_registry
+    if serving is None:
+        from agent_runtime.mcp.endpoint import endpoint
+        serving = endpoint.wait_until_serving
+    while not await serving():
+        await asyncio.sleep(POLL_SECONDS)
     while True:
         try:
             for profile in get_database_registry().list_profiles():
