@@ -2,6 +2,8 @@
 // over it. Times are seconds. The player, the strip and the panels read only
 // this document; nothing here knows how it was made.
 
+import type { Key } from './motion'
+
 export interface Rect { x: number; y: number; w: number; h: number }
 
 export interface Transition {
@@ -234,13 +236,13 @@ export interface TextItem extends ItemBase {
 
 /** How a drawn element moves: keyframes by property ([t, value, ease]; t below zero counts from its end). */
 export interface Motion {
-  keys: Record<string, Array<[number, number | string, string]>>
+  keys: Record<string, Key[]>
   /** How words come out while `reveal` is under 1. */
   by?: 'letters' | 'words' | 'typewriter' | 'wipe'
   /** Each word's own time to come out (words following a voice). */
   times?: number[]
   /** The lists the program wrote itself, over what its ways in and out write. */
-  own?: Record<string, Array<[number, number | string, string]>>
+  own?: Record<string, Key[]>
   /** The presets the keyframes were written from, as given. */
   enter?: { kind: string; dur: number; from?: string; delay?: number; ease?: string } | null
   exit?: { kind: string; dur: number; from?: string; delay?: number; ease?: string } | null

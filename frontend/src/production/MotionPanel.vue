@@ -59,12 +59,12 @@
           @click="prop = p.id"
         >{{ p.label }}<span v-if="keysOf(p.id).length" class="ml-1 font-mono tabular-nums opacity-70">{{ keysOf(p.id).length }}</span></button>
       </div>
-      <div v-for="(k, n) in keys" :key="n" class="flex items-center gap-1.5 rounded-md" :class="pickedHere.has(n) ? 'bg-selection/15 ring-1 ring-selection/60' : ''" :data-key="n" :data-picked="pickedHere.has(n) || undefined">
+      <div v-for="(k, n) in keys" :key="n" :inert="pending || undefined" class="flex items-center gap-1.5 rounded-md transition-opacity delay-200" :class="[pending ? 'opacity-50' : '', pickedHere.has(n) ? 'bg-selection/15 ring-1 ring-selection/60' : '']" :data-key="n" :data-picked="pickedHere.has(n) || undefined">
         <span class="w-14 flex-none rounded-md bg-field px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-content-secondary [&>span]:block">
           <ScrubValue :model-value="k[0]" :min="-30" :max="30" :step="1 / 24" :format="formatKeyTime" label="When" @update:model-value="setKey(n, { t: $event })" @commit="settleKey(n)" />
         </span>
         <span class="min-w-0 flex-1 rounded-md bg-field px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-content [&>span]:block">
-          <ScrubValue :model-value="shownValue(k[1])" :min="meta.min" :max="meta.max" :step="meta.step" :format="meta.format" label="Value" @update:model-value="setKey(n, { v: storedValue($event) })" />
+          <ScrubValue :model-value="shownValue(k[1])" :min="meta.min" :max="meta.max" :step="meta.step" :format="meta.format" label="Value" @update:model-value="setKey(n, { v: storedValue($event) })" @commit="gesture++" />
         </span>
         <select
           class="h-7 flex-none rounded-md bg-field px-1 text-[11px] text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
@@ -133,8 +133,10 @@ const PROPS = [
 type PropId = typeof PROPS[number]['id']
 
 // With the keys the draft gives it, as the dope sheet has them.
-const live = computed(() => editor.animated.value.find(i => i.id === props.item.id) || null)
+const live = computed(() => editor.live.value.find(i => i.id === props.item.id) || null)
 const motion = computed<Motion | null>(() => live.value?.motion || null)
+/** The keys of a way in or out just picked are on their way: those shown are not to be changed. */
+const pending = computed(() => !!live.value?.pending?.includes(prop.value))
 const enter = computed(() => motion.value?.enter || null)
 const exit = computed(() => motion.value?.exit || null)
 const enterKind = computed(() => enter.value?.kind || 'none')
@@ -150,6 +152,8 @@ watch(() => editor.pickedKeys.value.filter(r => r.id === props.item.id).map(refN
   const p = now.split('\n').filter(n => n && !old.includes(n)).map(n => parseRef(n).prop).find(p => PROPS.some(x => x.id === p))
   if (p) prop.value = p as PropId
 }, { immediate: true })
+// A key pressed alone says it outright, picked already or not.
+watch(() => editor.state.pressed, k => { if (k?.id === props.item.id && PROPS.some(x => x.id === k.prop)) prop.value = k.prop as PropId })
 const meta = computed(() => PROPS.find(p => p.id === prop.value)!)
 const keysOf = (p: string) => (motion.value?.keys?.[p] || []) as Key[]
 const keys = computed(() => keysOf(prop.value))
@@ -164,13 +168,13 @@ const inside = computed(() => rel.value >= -1e-6 && rel.value <= props.item.dura
 function ids() { return editor.selectedItems.value.filter(i => i.kind === 'text' || i.kind === 'graphic').map(i => i.id) }
 
 /** Write the hand's motion of every selected text: `change` over what is changed by hand by now. */
-function write(change: (was: Record<string, any>, it: TextItem) => Record<string, any>, group: string) {
+function write(change: (was: Record<string, any>, it: TextItem) => Record<string, any>, group?: string) {
   const all = ids()
   editor.edit(e => all.reduce((next, id) => {
-    const it = editor.animated.value.find(i => i.id === id) as unknown as TextItem
+    const it = editor.live.value.find(i => i.id === id) as unknown as TextItem
     const was = (editor.handNow(next, id, 'motion') || {}) as Record<string, any>
     return setOverride(next, id, 'motion', change(JSON.parse(JSON.stringify(was)), it) as any)
-  }, e), { group: `${all.join()}:motion:${group}`, reveal: all.length > 1 ? null : props.item.id })
+  }, e), { group: group && `${all.join()}:motion:${group}`, reveal: all.length > 1 ? null : props.item.id })
 }
 
 function setPreset(side: 'enter' | 'exit', kind: string, extra: Record<string, unknown> = {}) {
@@ -179,30 +183,38 @@ function setPreset(side: 'enter' | 'exit', kind: string, extra: Record<string, u
     const before = (was[side] !== undefined ? was[side] : it.motion?.[side]) as Preset | null | undefined
     const after = kind === 'none' ? null : { ...same(it.motion?.[side]), ...same(was[side]), ...extra, kind } as Preset
     // What was chosen last is what is seen: keys of the hand at that end make room for it.
-    const lists = listsForPreset(it, was.keys || {}, (it.motion?.own || {}) as Record<string, Key[]>, side, before, after, it.look_style?.tracking || 0)
+    const lists = listsForPreset(it, was.keys || {}, (it.motion?.own || {}) as Record<string, Key[]>, side, before, after, fps.value, it.look_style?.tracking || 0)
     if (Object.keys(lists).length) was.keys = { ...(was.keys || {}), ...lists }
     if (after && REVEALS.includes(kind)) was.by = kind
+    if (side === 'enter') delete was.times
     was[side] = after
     return was
-  }, side)
+    // How long it takes is one step with the rest of that drag; another one picked is a step of its own.
+  }, 'dur' in extra ? side : undefined)
 }
 
 /** Keys belong to the part in the panel alone, whatever else is selected; those picked stay picked. */
-function changeKeys(change: KeyChange, group: string) {
+function changeKeys(change: KeyChange, group?: string) {
   const mine = (r: { id: string; prop: string }) => r.id === props.item.id && r.prop === prop.value
   const list = change.lists[props.item.id]?.[prop.value]
   const picks = list && list.length === keys.value.length
     ? editor.pickedKeys.value.map(ref => (mine(ref) ? { ref, key: list[ref.i] } : { ref }))
     : change.picks
-  editor.editKeys({ lists: change.lists, picks: picks as KeyChange['picks'] }, { group: `${props.item.id}:motion:${group}`, reveal: props.item.id })
+  editor.editKeys({ lists: change.lists, picks: picks as KeyChange['picks'] }, { group: group && `${props.item.id}:motion:${group}:${gesture}`, reveal: props.item.id })
 }
 
 function setKey(n: number, change: { t?: number; v?: number; e?: string }) {
-  if (live.value) changeKeys(changedKey(live.value, prop.value, n, change), `keys:${prop.value}:${n}`)
+  if (live.value) changeKeys(changedKey(live.value, prop.value, n, change), change.e == null ? `keys:${prop.value}:${n}` : undefined)
 }
+/** Each value dragged, typed or stepped is one step to undo, until it is let go of. */
+let gesture = 0
 
 /** A key let go of at the time of another takes its place. */
 function settleKey(n: number) {
+  if (live.value) placeKey(n)
+  gesture++
+}
+function placeKey(n: number) {
   if (!live.value) return
   const change = movedKeys([live.value], [{ id: props.item.id, prop: prop.value, i: n }], 0, fps.value)
   if (change.lists[props.item.id]?.[prop.value]?.length !== keys.value.length) changeKeys(change, `keys:${prop.value}:${n}`)

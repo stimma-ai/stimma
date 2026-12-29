@@ -144,7 +144,9 @@ export function reach(grabbed: { at: number; real: number }, dt: number): number
 export interface KeyChange { lists: KeyLists; picks: PickedKey[] }
 export interface PickedKey { ref: KeyRef; key: Key }
 
-const copy = (k: readonly [number, number | string, string]): Key => [k[0], k[1], k[2]]
+const copy = (k: Readonly<Key>): Key => [...k] as Key
+/** A key with another time, value or ease: where it came from stays with it. */
+const turned = (k: Readonly<Key>, t: number, v: number | string, e: string): Key => (k[3] ? [t, v, e, k[3]] : [t, v, e])
 
 /**
  * The keys `dt` seconds later (earlier when negative), as far apart as they were, where they really are;
@@ -168,9 +170,9 @@ export function movedKeys(items: readonly Animated[], refs: readonly KeyRef[], d
         const k = list[i]
         const at = realTime(k[0], dur) + d
         // Counted from the end, it stays so: a longer item keeps it at the same distance from its end.
-        const key: Key = [k[0] >= 0 ? r4(Math.max(0, at)) : Math.min(-0.0001, r4(at - dur)), k[1], k[2]]
+        const key = turned(k, k[0] >= 0 ? r4(Math.max(0, at)) : Math.min(-0.0001, r4(at - dur)), k[1], k[2])
         // Two that were at one moment already are one, the last.
-        for (const [j, other] of moved) if (samePlace(realTime(other[0], dur), realTime(key[0], dur))) moved.delete(j)
+        for (const [j, other] of moved) if (sameTime(realTime(other[0], dur), realTime(key[0], dur), fps)) moved.delete(j)
         moved.set(i, key)
       }
       const landed = [...moved.values()].map(k => realTime(k[0], dur))
@@ -193,7 +195,7 @@ export function changedKey(it: Animated, prop: string, i: number, change: { t?: 
   const list = listOf(it, prop).map(copy)
   const k = list[i]
   if (!k) return { lists: {}, picks: [] }
-  list[i] = [change.t != null ? r4(change.t) : k[0], change.v != null ? storable(prop, change.v) : k[1], change.e ?? k[2]]
+  list[i] = turned(k, change.t != null ? r4(change.t) : k[0], change.v != null ? storable(prop, change.v) : k[1], change.e ?? k[2])
   return { lists: { [it.id]: { [prop]: list } }, picks: [{ ref: { id: it.id, prop, i }, key: list[i] }] }
 }
 
@@ -217,7 +219,7 @@ export function easedKeys(items: readonly Animated[], refs: readonly KeyRef[], h
     for (const [prop, picked] of props) {
       out.lists[id][prop] = listOf(it, prop).map((k, i) => {
         if (!picked.has(i)) return copy(k)
-        const key: Key = [k[0], k[1], how]
+        const key = turned(k, k[0], k[1], how)
         out.picks.push({ ref: { id, prop, i }, key })
         return key
       })
@@ -284,7 +286,8 @@ export function addedKey(it: Animated, prop: string, rel: number, fps: number): 
   const off = (k: Key) => Math.abs(realTime(k[0], it.duration) - t)
   const near = list.map((k, i) => ({ k, i })).filter(({ k }) => sameTime(realTime(k[0], it.duration), t, fps)).sort((a, b) => off(a.k) - off(b.k))[0]
   if (near) return { lists: {}, picks: [{ ref: { id: it.id, prop, i: near.i }, key: near.k }] }
-  const key: Key = [t, storable(prop, valueNow(it, prop, t)), 'smooth']
+  // In a list from before keys said where they came from, one that did would make the others the hand's.
+  const key: Key = [t, storable(prop, valueNow(it, prop, t)), 'smooth', ...(!list.length || list.some(k => k[3]) ? ['hand' as const] : [])]
   const later = list.findIndex(k => realTime(k[0], it.duration) > t)
   const i = later < 0 ? list.length : later
   list.splice(i, 0, key)
@@ -299,7 +302,7 @@ export function joined(a: KeyChange, b: KeyChange): KeyChange {
 }
 
 /** How a key is told apart from the others of its list. */
-export const keySig = (k: readonly [number, number | string, string]) => JSON.stringify([r4(Number(k[0])), typeof k[1] === 'number' ? r4(k[1]) : String(k[1]).toUpperCase(), k[2]])
+export const keySig = (k: Readonly<Key>) => JSON.stringify([r4(Number(k[0])), typeof k[1] === 'number' ? r4(k[1]) : String(k[1]).toUpperCase(), k[2]])
 
 /**
  * The picks again over new lists: a list as it was `before` keeps its picks; in one that changed, each is
@@ -343,7 +346,7 @@ export function keysInBox(keys: readonly SheetKey[], from: number, to: number): 
 /** The hand's motion of an item with new lists for some properties; its ways in and out and the rest stay. */
 export function withLists(was: Motion | Record<string, any> | null | undefined, lists: Record<string, Key[]>): Record<string, any> {
   const base = was && typeof was === 'object' ? JSON.parse(JSON.stringify(was)) : {}
-  base.keys = { ...(base.keys || {}), ...Object.fromEntries(Object.entries(lists).map(([p, l]) => [p, l.map(k => [k[0], k[1], k[2]])])) }
+  base.keys = { ...(base.keys || {}), ...Object.fromEntries(Object.entries(lists).map(([p, l]) => [p, l.map(copy)])) }
   return base
 }
 
@@ -362,7 +365,7 @@ export function motionForCopy(it: Animated): Override['motion'] | null {
   if (!m) return null
   const keys: Record<string, Key[]> = {}
   for (const p of new Set([...Object.keys(m.own || {}), ...Object.keys(it.ov?.motion?.keys || {})])) keys[p] = ((m.keys[p] || []) as Key[]).map(copy)
-  return { enter: m.enter ?? null, exit: m.exit ?? null, ...(m.by ? { by: m.by } : {}), keys }
+  return { enter: m.enter ?? null, exit: m.exit ?? null, ...(m.by ? { by: m.by } : {}), ...(m.times ? { times: m.times } : {}), keys }
 }
 
 // ---- ways in and out over keys of the hand ------------------------------------------------
@@ -384,7 +387,7 @@ export function presetKeys(side: Side, spec: Preset | null | undefined, tracking
   const a = r4(enter ? delay : -(dur + delay))
   const b = r4(enter ? delay + dur : delay ? -delay : -0.0001)
   const e = spec.ease || (enter ? 'out' : 'in')
-  const ramp = (hidden: number, shown: number, how = e): [Key, Key] => (enter ? [[a, hidden, 'linear'], [b, shown, how]] : [[a, shown, 'linear'], [b, hidden, how]])
+  const ramp = (hidden: number, shown: number, how = e): [Key, Key] => (enter ? [[a, hidden, 'linear', side], [b, shown, how, side]] : [[a, shown, 'linear', side], [b, hidden, how, side]])
   const [dx, dy] = ({ up: [0, -0.06], down: [0, 0.06], left: [-0.06, 0], right: [0.06, 0] } as Record<string, number[]>)[spec.from || 'down'] || [0, 0.06]
   const s = enter ? 1 : -1
   switch (spec.kind) {
@@ -398,7 +401,7 @@ export function presetKeys(side: Side, spec: Preset | null | undefined, tracking
   }
 }
 
-/** Which key of a list is the one a way in or out wrote, though its time, value or ease was changed since; -1 when it is gone. */
+/** For lists without marks: which key is the one a way in or out wrote, though its time, value or ease was changed since; -1 when it is gone. */
 function written(list: readonly Key[], key: Key, taken: ReadonlySet<number>, side: Side): number {
   const same = (k: Key, n: number) => (n === 0 ? Math.abs(k[0] - key[0]) < 1e-3 : n === 1 ? k[1] === key[1] : k[2] === key[2])
   const free = list.map((_, i) => i).filter(i => !taken.has(i) && (list[i][0] < 0) === (side === 'exit'))
@@ -411,17 +414,24 @@ function written(list: readonly Key[], key: Key, taken: ReadonlySet<number>, sid
 }
 
 /**
- * The lists of the hand when a way in or out is chosen after them: at that end of the item the keys of
- * the way before it and what lies among them make room for the new one's; the rest stays. Only lists the
- * hand or the program wrote are given: the others follow the way in or out by themselves.
+ * The lists of the hand when a way in or out is chosen after them: exactly the keys of the way before it
+ * make room for the new one's. In a list from before keys said where they came from, and in one the
+ * program wrote, that is what lies at that end of the item. Only lists the hand or the program wrote are
+ * given: the others follow the way in or out by themselves.
  */
-export function listsForPreset(it: Animated, hand: Record<string, Key[]>, own: Record<string, Key[]>, side: Side, before: Preset | null | undefined, after: Preset | null, tracking = 0): Record<string, Key[]> {
+export function listsForPreset(it: Animated, hand: Record<string, Key[]>, own: Record<string, Key[]>, side: Side, before: Preset | null | undefined, after: Preset | null, fps: number, tracking = 0): Record<string, Key[]> {
   const was = presetKeys(side, before, tracking)
   const now = presetKeys(side, after, tracking)
   const out: Record<string, Key[]> = {}
   for (const prop of new Set([...Object.keys(was), ...Object.keys(now)])) {
     const list = (hand[prop] ?? own[prop])?.map(copy).sort((a, b) => realTime(a[0], it.duration) - realTime(b[0], it.duration))
     if (!list) continue
+    const put = (rest: Key[]) => { out[prop] = side === 'enter' ? [...(now[prop] || []).map(copy), ...rest] : [...rest, ...(now[prop] || []).map(copy)] }
+    if (list.some(k => k[3])) {
+      // One of the hand's at the very moment of a new one makes room too: the last thing chosen is what is seen.
+      put(list.filter(k => k[3] !== side && !(now[prop] || []).some(n => sameTime(realTime(n[0], it.duration), realTime(k[0], it.duration), fps))))
+      continue
+    }
     const mine = new Set<number>()
     for (const k of was[prop] || []) {
       const i = written(list, k, mine, side)
@@ -431,13 +441,12 @@ export function listsForPreset(it: Animated, hand: Record<string, Key[]>, own: R
     const times = [...[...mine].map(i => list[i][0]), ...(now[prop] || []).map(k => k[0])].map(t => realTime(t, it.duration))
     if (!times.length) continue
     const edge = side === 'enter' ? Math.max(...times) : Math.min(...times)
-    const rest = list.filter((k, i) => {
+    put(list.filter((k, i) => {
       if (mine.has(i)) return false
       // The other end's keys are the other end's, however short the item is.
       if (side === 'enter') return k[0] < 0 || k[0] > edge + 1e-3
       return k[0] >= 0 && k[0] < edge - 1e-3
-    })
-    out[prop] = side === 'enter' ? [...(now[prop] || []).map(copy), ...rest] : [...rest, ...(now[prop] || []).map(copy)]
+    }))
   }
   return out
 }

@@ -62,9 +62,9 @@ def test_a_color_stays_a_color_when_its_ease_overshoots():
 
 def test_presets_write_keyframes():
     keys, by, given = motion.preset("enter", {"kind": "slide", "from": "left", "dur": 0.4}, "t")
-    assert keys["x"] == [[0.0, -0.06, "linear"], [0.4, 0.0, "out"]] and keys["opacity"][0][1] == 0.0 and by is None
+    assert keys["x"] == [[0.0, -0.06, "linear", "enter"], [0.4, 0.0, "out", "enter"]] and keys["opacity"][0][1] == 0.0 and by is None
     keys, by, _ = motion.preset("exit", "fade", "t")
-    assert keys["opacity"] == [[-0.5, 1.0, "linear"], [-0.0001, 0.0, "in"]]
+    assert keys["opacity"] == [[-0.5, 1.0, "linear", "exit"], [-0.0001, 0.0, "in", "exit"]]
     keys, by, _ = motion.preset("enter", "words", "t")
     assert by == "words" and keys["reveal"][-1][1] == 1.0
     with pytest.raises(motion.MotionError, match="typewriter"):
@@ -197,3 +197,28 @@ p.move(t, scale=p.pulse(p.beats("music"), of=t))
     assert motion.values(m, 0.0, 3.0, motion.MOVED) == {"x": 0.0, "y": 0.0, "scale": 1.0, "rotation": 0.0, "opacity": 1.0}
     tl = await run('a = p.card("a", dur=3)\np.text("t", "Hi", over=a)', {"overrides": {"t": {"motion": {"keys": {"opacity": []}}}}})
     assert items(tl)["t"]["motion"] is None
+
+
+async def test_a_keyframe_keeps_where_it_came_from():
+    body = 'a = p.card("a", dur=3)\np.text("t", "Hi", over=a, enter="pop", exit="fade")'
+    keys = items(await run(body))["t"]["motion"]["keys"]
+    assert [k[3] for k in keys["opacity"]] == ["enter", "enter", "exit", "exit"]
+    # Changed by hand, one added, and a list from before there were marks.
+    hand = {"scale": [[0.2, 0.4, "smooth", "enter"], [0.5, 0.9, "smooth", "hand"], [1, 1, "in", "enter"]], "rotation": [[0, 5, "smooth"]]}
+    tl = await run(body, {"overrides": {"t": {"motion": {"keys": hand}}}})
+    assert items(tl)["t"]["motion"]["keys"]["scale"] == [[0.2, 0.4, "smooth", "enter"], [0.5, 0.9, "smooth", "hand"], [1.0, 1.0, "in", "enter"]]
+    assert items(tl)["t"]["motion"]["keys"]["rotation"] == [[0.0, 5.0, "smooth"]]
+    # The mark moves nothing, and draws nothing anew.
+    plain = {p: [k[:3] for k in ks] for p, ks in hand.items()}
+    assert motion.value(hand["scale"], 0.7, 3.0, 1.0) == motion.value(plain["scale"], 0.7, 3.0, 1.0)
+    bad = await run(body, {"overrides": {"t": {"motion": {"keys": {"scale": [[0, 1, "in", "someone"]]}}}}})
+    assert any("not usable" in w for w in bad["warnings"])
+
+
+async def test_words_by_hand_can_come_in_each_at_its_moment():
+    body = 'a = p.card("a", dur=3)\np.text("t", "Look here now", over=a)'
+    tl = await run(body, {"overrides": {"t": {"motion": {"enter": {"kind": "words", "dur": 0.9}, "times": [0.1, 0.6, 1.4]}}}})
+    m = items(tl)["t"]["motion"]
+    assert m["times"] == [0.1, 0.6, 1.4] and m["by"] == "words" and "reveal" not in m["keys"]
+    bad = await run(body, {"overrides": {"t": {"motion": {"enter": {"kind": "words"}, "times": ["soon"]}}}})
+    assert any("not usable" in w for w in bad["warnings"])

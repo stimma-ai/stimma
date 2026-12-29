@@ -4,6 +4,7 @@
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride, undoOverride } from './edits.ts'
 import { motionForCopy } from './dopeSheet.ts'
+import { middleOf, settingsOf, type Effective } from './effective.ts'
 import { MIN_LENGTH, allItems, frameFloor, isBed, isLayer, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
 import type { AddedItem, AudioItem, CardItem, Edits, GraphicItem, Override, Place, Rect, SoundPlace, TextItem, TextStyle, Timeline, TimelineItem, VisualItem } from './types'
 
@@ -380,42 +381,40 @@ export function restoreTemplate(doc: Timeline | null | undefined, id: string): C
 /** Whether a part can be copied: captions belong to the voice they follow, and a picture on top is put in again. */
 export const canDuplicate = (it: TimelineItem | null | undefined) => !!it && !isLayer(it) && !(it.kind === 'graphic' && it.element.type === 'captions')
 
-/** A graphic's settings as they were before it was moved and sized by hand, which a copy has done to it again. */
-function settingsOf(item: GraphicItem): Record<string, unknown> {
-  const { type: _, ...el } = item.element
-  const [bx, by] = item.position || [0.5, 0.5]
-  const [cx, cy] = item.placed || [bx, by]
-  const k = item.size || 1
-  const back = ([x, y]: number[]) => [r6(bx + (x - cx) / k), r6(by + (y - cy) / k)]
-  if (Array.isArray(el.box)) {
-    const [x, y, w, h] = el.box as number[]
-    el.box = [...back([x, y]), r6(w / k), r6(h / k)]
-  }
-  if (item.element.type === 'arrow') { el.start = back(el.start); el.end = back(el.end) }
-  if (Array.isArray(el.at)) el.at = back(el.at)
-  return el
+/** A little down and to the right, or the other way where that leaves the picture: a copy over what it was made from is seen beside it. */
+function beside([x, y]: readonly number[], doc: Timeline): [number, number] {
+  const d = 0.05 * Math.min(doc.width, doc.height)
+  const [dx, dy] = [d / doc.width, d / doc.height]
+  return [r6(x + dx > 0.95 ? x - dx : x + dx), r6(y + dy > 0.95 ? y - dy : y + dy)]
 }
 
-/** Words or a graphic again, as long as they are: over the next shot, else where they are; or over `to`, which may be the copy of their own shot. */
-export function duplicateOver(doc: Timeline, item: TextItem | GraphicItem, to?: { shot: string; twin?: boolean }): { id: string; change: Change } | null {
+/**
+ * Words or a graphic again, as long as they are: over the next shot when all of it fits there, else at its
+ * own time and a little beside it; or over `to`, which may be the copy of their own shot.
+ */
+export function duplicateOver(doc: Timeline, item: Effective, to?: { shot: string; twin?: boolean }): { id: string; change: Change } | null {
   const main = rowsOf(doc).main
   // Over a shot, words come and go in the middle of a dissolve: in whole frames, as the server counts them.
   const lap = (m: VisualItem | CardItem | undefined) => (m && (m.transition?.kind === 'dissolve' || m.transition?.kind === 'wipe') ? Math.round(m.transition.duration * doc.fps) : 0)
   const home = Math.max(0, main.findLastIndex(m => m.start + Math.floor(lap(m) / 2) / doc.fps <= item.start + 1e-6))
-  const n = to && !to.twin ? main.findIndex(m => m.id === to.shot) : to || home + 1 >= main.length ? home : home + 1
+  // The copy of a shot joins on with a cut.
+  const span = (i: number) => [main[i].start + (to?.twin ? 0 : Math.floor(lap(main[i]) / 2) / doc.fps), main[i].start + main[i].duration - (to?.twin ? 0 : Math.ceil(lap(main[i + 1]) / 2) / doc.fps)]
+  const fits = !to && home + 1 < main.length && span(home + 1)[1] - span(home + 1)[0] >= item.duration - 1e-3
+  const n = to && !to.twin ? main.findIndex(m => m.id === to.shot) : fits ? home + 1 : home
   const shot = main[n]
   if (!shot || !canDuplicate(item)) return null
-  // The copy of a shot joins on with a cut.
-  const from = shot.start + (to?.twin ? 0 : Math.floor(lap(shot) / 2) / doc.fps)
-  const until = shot.start + shot.duration - (to?.twin ? 0 : Math.ceil(lap(main[n + 1]) / 2) / doc.fps)
-  const start = to?.twin || (!to && n === home) ? item.start : from
+  const [from, until] = span(n)
+  const start = to?.twin || (!to && !fits) ? item.start : from
+  const middle = item.placed || (item.kind === 'graphic' ? middleOf(item) : item.position)
+  const place = !to && !fits && middle ? beside(middle, doc) : item.placed
 
   const base = (item.base || {}) as { size?: number; fade?: number | null }
   const motion = motionForCopy(item)
   const ov: Override = {
-    ...(item.look_style ? { look: item.look || 'plain', style: item.look_style } : {}),
+    // On a look just picked the program's settings are put aside, and only the hand's count.
+    ...(item.restyled ? { look: item.look, ...(item.ov?.style ? { style: item.ov.style } : {}) } : item.look_style ? { look: item.look || 'plain', style: item.look_style } : {}),
     ...(item.size && item.size !== 1 ? { size: item.size } : {}),
-    ...(item.placed ? { position: item.placed } : {}),
+    ...(place ? { position: place } : {}),
     ...(item.kind === 'text' && item.align ? { align: item.align as Override['align'] } : {}),
     ...(item.ov?.fade != null ? { fade: item.ov.fade } : {}),
     // An arrow that does not draw itself on says so: a new one would.
@@ -427,7 +426,8 @@ export function duplicateOver(doc: Timeline, item: TextItem | GraphicItem, to?: 
   const like = { over: to?.shot ?? shot.id, ...(base.fade != null ? { fade: base.fade } : {}) }
   if (item.kind === 'graphic') {
     const id = newId(item.element.type.replace('_', '-'))
-    return { id, change: e => withItem(e, id, { kind: 'graphic', type: item.element.type, settings: settingsOf(item), label: itemLabel(item), ...like }, ov) }
+    const { type, ...settings } = settingsOf(item)
+    return { id, change: e => withItem(e, id, { kind: 'graphic', type, settings, label: itemLabel(item), ...like }, ov) }
   }
   const style = item.style === 'title' || item.style === 'label' ? item.style : 'caption'
   const id = newId(style)

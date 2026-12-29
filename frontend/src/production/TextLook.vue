@@ -231,10 +231,8 @@ function setPart(name: PartName, change: Record<string, unknown>) {
   setStyle({ [name]: change } as any, `${ids().join()}:${name}:${Object.keys(change).join()}`)
 }
 
-/** The words set apart, with what the draft says of them. */
-const emphasisNow = () => (editor.handNow(editor.state.draft, props.item.id, 'style') as Partial<TextStyle> | null)?.emphasis || style.value.emphasis
 function setEmphasis(n: number, change: Partial<TextEmphasis>, typing = false) {
-  const list = emphasisNow().map(e => ({ ...e }))
+  const list = style.value.emphasis.map(e => ({ ...e }))
   const next = { ...list[n], ...change }
   for (const k of Object.keys(change) as (keyof TextEmphasis)[]) if (change[k] === undefined) delete next[k]
   if (!next.words?.trim()) list.splice(n, 1)
@@ -242,10 +240,10 @@ function setEmphasis(n: number, change: Partial<TextEmphasis>, typing = false) {
   setStyle({ emphasis: list }, undefined, typing)
 }
 function addEmphasis() {
-  setStyle({ emphasis: [...emphasisNow(), { words: firstWord.value, fill: '#FFD84D' }] })
+  setStyle({ emphasis: [...style.value.emphasis, { words: firstWord.value, fill: '#FFD84D' }] })
 }
 function removeEmphasis(n: number) {
-  setStyle({ emphasis: emphasisNow().filter((_, i) => i !== n) })
+  setStyle({ emphasis: style.value.emphasis.filter((_, i) => i !== n) })
 }
 
 function reset() {

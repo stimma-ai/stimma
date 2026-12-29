@@ -65,7 +65,7 @@
           <TimelineToolbar
             :can-zoom-in="stripRef?.canZoomIn ?? false"
             :can-zoom-out="stripRef?.canZoomOut ?? false"
-            :narrow="box.width < (isCoarsePointer ? 640 : 460)"
+            :narrow="box.width < (isCoarsePointer ? 640 : 500)"
             :wide="box.width >= (isCoarsePointer ? 1000 : 920)"
             @add="openAdd"
             @swap="swapSelected"
@@ -130,9 +130,9 @@ import TakePeek from './TakePeek.vue'
 import WholeVideo from './WholeVideo.vue'
 import { tabOf, tabsFor, type PanelTab } from './panelTabs'
 import { panelChoice, rememberPanel } from './panelChoice'
-import { sessionFor, sessionKey, videoEditorOnScreen } from './session'
+import { typedAway, videoEditorOnScreen } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
-import { discardOrphans, hasEdits } from './edits'
+import { discardOrphans } from './edits'
 import { canDuplicate, canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, Edits, PanelGroup, TimelineItem } from './types'
@@ -166,14 +166,7 @@ const editor = createProductionEditor({
 provideEditor(editor)
 const state = editor.state
 const session = editor.session
-onMounted(async () => {
-  await editor.load()
-  // Asked for while the last version was on its way into view.
-  if (!rootRef.value) return
-  const next = session.next
-  session.next = null
-  if (next && editor.dirty.value) void (next === 'done' ? done() : save(next === 'new'))
-})
+onMounted(() => { void editor.load() })
 // After the fields in it are gone: they hand over what was still being typed.
 onUnmounted(() => editor.dispose())
 
@@ -505,51 +498,27 @@ function openSaveMenu(e: MouseEvent) {
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
   saveMenu.value = { x: Math.max(8, r.right - 200), y: r.bottom + 4 }
 }
-/** The save on its way: a download waits for it. */
+/** The save on its way: another one, or a download, waits for it. */
 let saving: Promise<SavedVersion | null> | null = null
-/** The version just saved, until the view moves on to it. */
-let kept: number | null = null
-function save(asNew = false): Promise<SavedVersion | null> {
-  return saving || startSave(asNew)
-}
-function startSave(asNew = false, edits?: Edits): Promise<SavedVersion | null> {
-  if (kept != null) {
-    // What was changed since is over a version this editor does not have: the next one saves it.
-    session.next = asNew ? 'new' : 'version'
-    return Promise.resolve(null)
-  }
-  saving = saveNow(asNew, edits).finally(() => { saving = null })
-  return saving
+function save(asNew = false, edits?: Edits): Promise<SavedVersion | null> {
+  return saving ||= saveNow(asNew, edits).finally(() => { saving = null })
 }
 /** What was changed is kept as a version, and the video plays. */
 async function done() {
-  if (kept != null && editor.dirty.value) { session.next = 'done'; return }
   if (editor.dirty.value && !await save()) return
   // Something was changed while it was saved: not done yet.
   if (!editor.dirty.value) setEditing(false)
 }
-/** What is on screen now, for a file of it: what of it no version has yet, kept up to date as versions are saved. */
-function hold(): { edits: Edits } {
-  session.held.push({ edits: state.draft })
-  return session.held[session.held.length - 1]
-}
-function letGo(held: { edits: Edits }) {
-  session.held = session.held.filter(h => h !== held)
-}
-/** The next version toward what was held; null when it could not be saved. */
-async function savedMedia(held: { edits: Edits }): Promise<number | null> {
-  if (saving) return (await saving)?.media_id ?? null
-  // What was changed since is the next editor's to save.
-  if (kept != null) return kept
-  return hasEdits(held.edits) ? (await startSave(false, held.edits))?.media_id ?? null : props.mediaId
-}
+/** What is on screen as a file: the version it is saved in, null when it could not be saved. */
+const savedMedia = () => editor.savedMedia(async edits => {
+  if (saving) { await saving; return true }
+  return save(false, edits)
+})
 async function saveNow(asNew: boolean, edits?: Edits): Promise<SavedVersion | null> {
   try {
     const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew, edits)
     if (!saved) return null
-    if (asNew) sessionFor(sessionKey(saved.asset_id, saved.media_id)).editing = true
     addToast(asNew ? 'Saved as a new video. The original is as it was.' : `Saved version ${saved.revision_number}`, 'success')
-    if (!asNew) kept = saved.media_id
     emit('saved', saved)
     return saved
   } catch (error: any) {
@@ -576,7 +545,8 @@ function ours(e: KeyboardEvent): boolean {
   const root = rootRef.value
   if (!root || e.defaultPrevented || e.altKey || hasEscapeLayer()) return false
   const target = e.target as HTMLElement | null
-  if (target?.closest?.(FIELD)) return false
+  if (target?.closest?.(FIELD)) { typedAway.on = false; return false }
+  if (typedAway.on) return false
   const active = document.activeElement as HTMLElement | null
   if (active && root.contains(active)) return true
   // The pointer is over the editor and the focus is nowhere in particular, or around it.
@@ -667,14 +637,18 @@ function onKeyup(e: KeyboardEvent) {
   }
 }
 
+const pressed = () => { typedAway.on = false }
+onBeforeUnmount(() => { if ((document.activeElement as HTMLElement | null)?.closest?.(FIELD) && rootRef.value?.contains(document.activeElement)) typedAway.on = true })
 onMounted(() => {
+  window.addEventListener('pointerdown', pressed, true)
   window.addEventListener('keydown', onKeydown, true)
   window.addEventListener('keyup', onKeyup, true)
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('pointerdown', pressed, true)
   window.removeEventListener('keydown', onKeydown, true)
   window.removeEventListener('keyup', onKeyup, true)
 })
 
-defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, hold, letGo })
+defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, continues: editor.continues })
 </script>

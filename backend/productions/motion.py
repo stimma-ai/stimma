@@ -17,7 +17,8 @@ Two kinds of property:
   differ where these do.
 
 Presets (``enter=`` and ``exit=``) are written out as ordinary keyframes, which can then be
-changed like any other.
+changed like any other. A fourth value says where a keyframe came from ("enter", "exit", or "hand"
+for one the person added), so that another preset replaces exactly the keyframes of the one before.
 
 Pure on purpose: the program worker imports it on every run, and the editor mirrors it in
 ``frontend/src/production/motion.ts``. A change here that moves a pixel needs the same change there.
@@ -37,6 +38,7 @@ LIMITS = {"x": (-2.0, 2.0), "y": (-2.0, 2.0), "scale": (0.0, 20.0), "rotation": 
           "progress": (0.0, 1.0)}
 ENTER = ("fade", "slide", "pop", "blur", "spread", "wipe", "typewriter", "words", "letters", "draw")
 EXIT = ("fade", "slide", "pop", "blur", "spread", "wipe")
+MARKS = ("enter", "exit", "hand")
 DIRECTIONS = ("up", "down", "left", "right")
 MAX_KEYS = 400
 
@@ -94,7 +96,8 @@ def check_keys(prop, keys, what):
         raise MotionError(f"{what} {prop} must be a list of (seconds, value) or (seconds, value, ease)")
     out = []
     for k in keys:
-        if not isinstance(k, (list, tuple)) or len(k) not in (2, 3):
+        mark = [k[3]] if isinstance(k, (list, tuple)) and len(k) == 4 and k[3] in MARKS else []
+        if not isinstance(k, (list, tuple)) or len(k) - len(mark) not in (2, 3):
             raise MotionError(f"{what} {prop}: a keyframe is (seconds, value) or (seconds, value, ease), got {k!r}")
         t = round(_num(k[0], f"{what} {prop} time"), 4)
         if prop == "color":
@@ -105,10 +108,10 @@ def check_keys(prop, keys, what):
             if not lo <= v <= hi:
                 raise MotionError(f"{what} {prop} must be from {lo:g} to {hi:g}, got {v:g}")
             v = round(v, 4)
-        e = k[2] if len(k) == 3 else "smooth"
+        e = k[2] if len(k) > 2 else "smooth"
         if e not in EASES:
             raise MotionError(f"{what} {prop}: ease {e!r} is unknown; use one of: {', '.join(EASES)}")
-        out.append([t, v, e])
+        out.append([t, v, e, *mark])
     if len(out) > MAX_KEYS:
         raise MotionError(f"{what} {prop}: at most {MAX_KEYS} keyframes")
     return out
@@ -211,6 +214,9 @@ def preset(side, spec, what, *, base_tracking=0):
         by = kind
     elif kind == "draw":
         keys.update(ramp("draw", 0.0, 1.0, "smooth"))
+    for ks in keys.values():
+        for k in ks:
+            k.append(side)
     return keys, by, given
 
 

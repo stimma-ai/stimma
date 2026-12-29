@@ -21,7 +21,9 @@ export function ease(name: string, p: number): number {
   }
 }
 
-export type Key = [number, number | string, string]
+/** Where a keyframe came from: a way in or out, or the hand. Lists changed before there were marks have none. */
+export type KeyMark = 'enter' | 'exit' | 'hand'
+export type Key = [number, number | string, string, KeyMark?]
 
 /** A property's value `t` seconds into an element `dur` seconds long. */
 export function valueAt(keys: Key[] | undefined, t: number, dur: number, fallback: number): number {

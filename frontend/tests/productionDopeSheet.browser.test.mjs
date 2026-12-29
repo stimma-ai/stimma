@@ -297,7 +297,7 @@ test('keys on the dope sheet: drag, box, delete, add, ease, undo, reload, and th
   await goToFrame(page, 48)
   await page.locator('[data-add-key="title"]').click()
   await page.locator('[data-escape-layer]').getByText('Blur', { exact: true }).click()
-  await expect.poll(() => lastKeys(calls, 'blur')).toEqual([[2, 0, 'smooth']])
+  await expect.poll(() => lastKeys(calls, 'blur')).toEqual([[2, 0, 'smooth', 'hand']])
   await expect(sheet.locator('[data-sheet-row="title:blur"]')).toBeVisible()
   // A double-click on a row adds one there, at the value it has there.
   const rot = await page.locator('[data-sheet-row="title:rotation"]').boundingBox()
@@ -414,7 +414,7 @@ test('held Delete, long-press, picks that follow their keys, and the panel on th
   await drag(page, await centerOf(page, KEY('scale', 1)), pps * 0.5)
   await page.locator(KEY('scale', 1)).click({ button: 'right' })
   await menu.getByText('Snappy', { exact: true }).click()
-  await expect.poll(() => JSON.stringify(lastKeys(calls, 'scale')?.[1])).toBe(JSON.stringify([1, 1, 'snappy']))
+  await expect.poll(() => JSON.stringify(lastKeys(calls, 'scale')?.[1])).toBe(JSON.stringify([1, 1, 'snappy', 'enter']))
   calls.delay = 0
 
   // A key taken out in the Motion panel moves the ones after it up its list; the picked key is still the one Delete takes.
@@ -814,7 +814,7 @@ test('a way in or out chosen after a key was moved is what is seen', { timeout: 
   // None: nothing grows in, and the person's key stays.
   await motion.locator('[data-enter="none"]').click()
   await expect.poll(async () => (await motionOf(calls, 'title')).enter ?? null).toBe(null)
-  assert.deepEqual((await motionOf(calls, 'title')).keys.scale, [[2, 1.3, 'smooth']])
+  assert.deepEqual((await motionOf(calls, 'title')).keys.scale, [[2, 1.3, 'smooth', 'hand']])
   // One step back brings the way in and its moved key again.
   await page.getByTestId('production-undo').click()
   await expect.poll(async () => (await motionOf(calls, 'title')).enter?.kind).toBe('pop')
@@ -825,7 +825,7 @@ test('a way in or out chosen after a key was moved is what is seen', { timeout: 
   await motion.locator('[data-exit="none"]').click()
   await expect.poll(async () => (await motionOf(calls, 'title')).exit ?? null).toBe(null)
   const last = (await motionOf(calls, 'title')).keys.opacity
-  assert.deepEqual(last, [[0, 0, 'linear'], [0.5, 1, 'out']])
+  assert.deepEqual(last, [[0, 0, 'linear', 'enter'], [0.5, 1, 'out', 'enter']])
   // Another way out writes its own keys there.
   await motion.locator('[data-exit="pop"]').click()
   await expect.poll(async () => (await motionOf(calls, 'title')).keys.opacity.length).toBe(4)
@@ -876,20 +876,21 @@ def bar(p, t: float = 0.0, tint: str = "#FCA522"):
 """, box=(0.6, 0.02, 0.3, 0.1), moving=True, rate=12, over=a)
     p.template("q", "quote", over=a, quote="Cooked where people watch", by="Ana")
     p.text("words", "Look here", over=a, style="label", look="pill", align="left", position=(0.3, 0.6), fade=0.25, motion={"y": [(0, 0.1), (0.6, 0)]})
-    b = p.card("two", dur=1, color="#2E4A3A", transition=("dissolve", 0.5))
+    b = p.card("two", dur=3, color="#2E4A3A", transition=("dissolve", 0.5))
     c = p.card("three", dur=3, color="#3A2A40")
     line = p.audio("vo", "line", at=0)
     p.captions("caps", line)
+    p.text("said", "Look here now", over=a, position=(0.5, 0.2), enter={"kind": "words", "follow": line})
 `
 
 const elementOf = it => it.element ?? { text: it.text, style: it.style, align: it.align, position: it.placed, font_size: it.font_size }
 
 test('everything Duplicate is offered for is copied whole', { timeout: 180000 }, async t => {
-  const edits = { overrides: { arrow: { size: 1.5, position: [0.4, 0.4] }, who: { size: 0.8, position: [0.6, 0.5], element: { role: 'Chef' } }, 'q-marks': { size: 0.9 }, shape: { element: { sides: 5 } } }, takes: {}, params: {} }
+  const edits = { overrides: { arrow: { size: 1.5, position: [0.4, 0.4] }, who: { size: 0.8, position: [0.6, 0.5], element: { role: 'Chef' } }, 'q-marks': { size: 0.9 }, ring: { size: 1.4 }, shape: { element: { sides: 5 } } }, takes: {}, params: {} }
   const { page, calls } = await boot(t, { source: KINDS, edits, height: 900, first: 'shape' })
   const doc = async () => (await run(KINDS, calls.timeline.at(-1))).timeline
   const items = (await doc()).tracks.find(tr => tr.id === 'text').items.filter(i => i.id !== 'caps')
-  assert.equal(items.length, 14)
+  assert.equal(items.length, 15)
   for (const { id } of items) {
     await page.locator(`[data-item="${id}"]`).evaluate(el => el.click())
     await expect(page.locator(`[data-item="${id}"]`)).toHaveAttribute('aria-pressed', 'true')
@@ -906,6 +907,9 @@ test('everything Duplicate is offered for is copied whole', { timeout: 180000 },
     assert.deepEqual([copy.look, copy.look_style, copy.size, copy.placed], [was.look, was.look_style, was.size, was.placed], id)
     assert.deepEqual(copy.motion?.keys ?? {}, was.motion?.keys ?? {}, id)
     assert.deepEqual([copy.motion?.enter ?? null, copy.motion?.exit ?? null], [was.motion?.enter ?? null, was.motion?.exit ?? null], id)
+    // Words that came in as they were said come in at the same moments.
+    assert.deepEqual(copy.motion?.times, was.motion?.times, id)
+    if (id === 'said') assert.equal(was.motion.times.length, 3)
     assert.ok(Math.abs(copy.duration - was.duration) < 1e-4, `${id}: ${copy.duration} for ${was.duration}`)
     if (['shape', 'words'].includes(id)) assert.deepEqual([copy.fade_in, copy.fade_out], [was.fade_in, was.fade_out], id)
     // One step.
@@ -938,7 +942,7 @@ test('a graphic and trimmed words with motion are duplicated, saved and there ag
   await expect.poll(() => added().length).toBe(1)
   const words = added()[0]
   await expect(page.locator(`[data-item="${words}"]`)).toHaveAttribute('aria-pressed', 'true')
-  // The arrow, 4 s long: its copy goes on over the end of the next shot only as far as the video does.
+  // The arrow, 4 s long, does not fit over the next shot, of 3 s: its copy is where it is, a little beside it.
   await select('arrow')
   await page.getByRole('button', { name: 'Duplicate' }).click()
   await expect.poll(() => added().length).toBe(2)
@@ -965,8 +969,9 @@ test('a graphic and trimmed words with motion are duplicated, saved and there ag
   assert.equal(copy.motion.keys.scale[1][0], 1)
   assert.deepEqual([copy.text, copy.font_size, copy.look_style], [title.text, title.font_size, title.look_style])
   assert.ok(Math.abs(copy.duration - title.duration) < 1e-4 && title.duration < 2.5 && copy.start === 4, JSON.stringify([title.duration, copy.start, copy.duration]))
-  assert.deepEqual([first.element.start, second.element.start], [[0.32, 0.5], [0.63, 0.32]])
-  assert.deepEqual([first.duration, second.start, second.duration], [4, 4, 3])
+  assert.deepEqual(first.element.start, [0.32, 0.5])
+  assert.deepEqual(second.element.start.map(v => Math.round(v * 1e4) / 1e4), [0.6581, 0.37])
+  assert.deepEqual([first.start, first.duration, second.start, second.duration], [0, 4, 0, 4])
   assert.deepEqual(second.motion.keys, first.motion.keys)
   // On the sheet, and still each its own.
   await select(words)
@@ -977,4 +982,103 @@ test('a graphic and trimmed words with motion are duplicated, saved and there ag
   await expect.poll(() => lastKeys(calls, 'scale', words)?.length).toBe(1)
   assert.equal(calls.timeline.at(-1).overrides.title, undefined)
   if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'dope-sheet-duplicate.png') })
+})
+
+test('what was just typed is what is copied', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t, { source: KINDS, height: 900, first: 'shape' })
+  calls.delay = 400
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  const select = id => page.locator(`[data-item="${id}"]`).evaluate(el => el.click())
+  const added = () => calls.timeline.at(-1)?.added || {}
+  for (const [id, field, typed, read] of [
+    ['who', 'Name', 'Moonrise', it => it.element.name], ['count', 'Before the number', 'SEA ', it => it.element.prefix], ['words', 'Words', 'Over there', it => it.text],
+  ]) {
+    await select(id)
+    const box = page.getByRole('textbox', { name: field, exact: true })
+    await box.click()
+    await page.keyboard.press('Control+a')
+    await page.keyboard.type(typed)
+    // At once, by the keys: off the field, and copied.
+    const took = await page.evaluate(() => { const t = performance.now(); document.activeElement.blur(); return t })
+    await page.locator(`[data-item="${id}"]`).evaluate(el => el.click())
+    await page.keyboard.press('Control+c')
+    assert.ok(await page.evaluate(t => performance.now() - t, took) < 100)
+    await expect.poll(() => JSON.stringify(calls.timeline.at(-1)?.overrides?.[id] || {})).toContain(typed)
+    const before = Object.keys(added())
+    await select('three')
+    await page.getByTestId('production-stage').hover()
+    await page.keyboard.press('Control+v')
+    await expect.poll(() => Object.keys(added()).length).toBe(before.length + 1)
+    const copy = Object.keys(added()).find(i => !before.includes(i))
+    const now = (await run(KINDS, calls.timeline.at(-1))).timeline
+    assert.deepEqual([read(itemOf(now, copy)), read(itemOf(now, id))], [typed, typed], id)
+  }
+})
+
+test('None takes out exactly the way in, moved and eased anew as it was, and nothing of the person\'s', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t)
+  await openSheet(page)
+  const motion = await openMotion(page)
+  const pps = await page.evaluate(() => (document.querySelector('[data-key="title|scale|1"]').getBoundingClientRect().x - document.querySelector('[data-key="title|scale|0"]').getBoundingClientRect().x) / 0.5)
+  await drag(page, await centerOf(page, KEY('scale', 1)), pps * 0.7)
+  await drag(page, await centerOf(page, KEY('scale', 0)), pps * 0.3)
+  for (const i of [0, 1]) {
+    await page.locator(KEY('scale', i)).click()
+    await motion.locator('[data-picked="true"] select').selectOption('smooth')
+    await typeValue(page, motion.locator('[data-picked="true"]'), 'Value', i ? '140' : '20')
+  }
+  await expect.poll(() => lastKeys(calls, 'scale')?.map(k => k[1])).toEqual([0.2, 1.4])
+  // One of the person's own, inside the ramp.
+  await goToFrame(page, 18)
+  await page.locator('[data-add-key="title:scale"]').click()
+  await expect.poll(() => lastKeys(calls, 'scale')?.length).toBe(3)
+  const mine = lastKeys(calls, 'scale').find(k => k[3] === 'hand')
+  await motion.locator('[data-enter="none"]').click()
+  await expect.poll(async () => (await motionOf(calls, 'title')).enter ?? null).toBe(null)
+  assert.deepEqual((await motionOf(calls, 'title')).keys.scale, [mine])
+})
+
+test('each change of a key is a step of its own, and a key pressed alone is what the panel shows', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t)
+  await openSheet(page)
+  const motion = await openMotion(page)
+  await page.locator(KEY('scale', 1)).click()
+  const row = motion.locator('[data-picked="true"]')
+  // Quick, one after the other: a value, another, an ease, a time.
+  await typeValue(page, row, 'Value', '120')
+  await typeValue(page, row, 'Value', '150')
+  await row.locator('select').selectOption('linear')
+  await typeValue(page, row, 'When', '0.8')
+  const now = () => lastKeys(calls, 'scale')?.[1].slice(0, 3)
+  await expect.poll(now).toEqual([0.7917, 1.5, 'linear'])
+  for (const want of [[0.5, 1.5, 'linear'], [0.5, 1.5, 'overshoot'], [0.5, 1.2, 'overshoot'], undefined]) {
+    await page.getByTestId('production-undo').click()
+    await expect.poll(now).toEqual(want)
+  }
+  // A box over two properties, then one of its keys: the panel goes to that key's.
+  const [a, b] = [await centerOf(page, KEY('opacity', 1)), await centerOf(page, KEY('scale', 1))]
+  await drag(page, { x: a.x + 24, y: a.y - 6 }, -46, { dy: b.y - a.y + 12 })
+  assert.deepEqual((await pickedNames(page)).sort(), ['title|opacity|1', 'title|scale|1'])
+  for (const prop of ['scale', 'opacity', 'scale']) {
+    await page.locator(KEY(prop, 1)).click()
+    await expect(motion.locator(`[data-prop="${prop}"]`)).toHaveAttribute('aria-pressed', 'true')
+  }
+})
+
+test('keys of a way in just replaced are not to be had while the new ones are on their way', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t)
+  await openSheet(page)
+  const motion = await openMotion(page)
+  calls.delay = 1200
+  await motion.locator('[data-enter="fade"]').click()
+  const n = calls.timeline.length
+  await drag(page, await centerOf(page, KEY('scale', 1)), 60)
+  // Those of a list it has nothing to do with are.
+  await drag(page, await centerOf(page, KEY('rotation', 1)), 60)
+  await expect.poll(() => calls.timeline.length, { timeout: 6000 }).toBeGreaterThan(n)
+  await expect.poll(() => lastKeys(calls, 'rotation')?.length).toBe(2)
+  assert.equal(lastKeys(calls, 'scale'), undefined)
+  await expect(page.locator(KEY('scale', 1))).toHaveCount(0, { timeout: 6000 })
+  const now = await motionOf(calls, 'title')
+  assert.deepEqual([now.enter.kind, now.keys.scale], ['fade', undefined])
 })
