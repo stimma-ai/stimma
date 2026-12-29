@@ -112,6 +112,8 @@ watch(() => props.mediaId, async mediaId => {
     const { data } = await axios.get<SheetContent>(`${getApiBase()}/media/${mediaId}/content`)
     if (token !== loadToken) return
     const parsed = parseSheet(data.html || '', `[data-sheet-scope="${scope}"]`)
+    // A new version can reuse a tile's id for another picture.
+    if (sheet.content.value) sheet.clearSelection()
     css.value = parsed.css
     sheet.root.value = parsed.root
     sheet.content.value = data
@@ -210,9 +212,9 @@ watch(() => [...sheet.selected.value], async picked => {
 /** The pictures with a thumb up, or four stars and more. */
 const liked = sheet.liked
 const likedVideo = ref<number[]>([])
-watch(() => liked.value.join(), async key => {
+watch([() => liked.value.join(), () => sheet.content.value], async ([key, content]) => {
   const ids = await videoFrom(liked.value)
-  if (key === liked.value.join()) likedVideo.value = ids
+  if (key === liked.value.join() && content === sheet.content.value) likedVideo.value = ids
 }, { immediate: true })
 function makeVideo() {
   const ids = [...videoPicks.value]

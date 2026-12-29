@@ -58,8 +58,13 @@ test('new marks stay put while you look, clear when opened or on the next visit'
   await expect(dot('t3')).toBeVisible()
   assert.equal(await captionX('t2'), before, 'the caption does not move when the mark goes')
 
-  // A new version arriving while you look keeps the marks you haven't opened.
+  // A new version arriving while you look keeps the marks you haven't opened,
+  // and drops the selection, whose tile ids may now name other pictures.
+  const ring = id => page.locator(`[data-kid="${id}"] .ring-selection`)
+  await page.locator('[data-kid="t3"] [role="button"]').click({ modifiers: ['Control'] })
+  await expect(ring('t3')).toHaveCount(1)
   await page.evaluate(() => window.sheetTest.revise())
+  await expect(ring('t3')).toHaveCount(0)
   await expect(dot('t4')).toBeVisible()
   await expect(dot('t3')).toBeVisible()
   await expect(dot('t2')).toHaveCount(0)
