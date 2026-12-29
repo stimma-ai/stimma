@@ -57,13 +57,15 @@ const open = ref(!props.at.collapsed)
 const tiles = computed(() => Array.from(props.node?.querySelectorAll('stimma-media') || []))
 const mediaIds = computed(() => [...new Set(tiles.value.map(el => mediaIdOfRef(el.getAttribute('ref'))).filter((id): id is number => id != null))])
 // Folded work shows as the strip; seeing the strip is seeing what's new in it.
-const folderNew = computed(() => (open.value ? [] : tiles.value.filter(el => sheet.newIds.value.has(el.id))
-  .map(el => mediaIdOfRef(el.getAttribute('ref'))).filter((id): id is number => id != null)))
+const foldedIn = (ids: Set<string>) => (open.value ? [] : tiles.value.filter(el => ids.has(el.id))
+  .map(el => mediaIdOfRef(el.getAttribute('ref'))).filter((id): id is number => id != null))
+const folderNew = computed(() => foldedIn(sheet.newIds.value))
+const folderUnviewed = computed(() => foldedIn(sheet.unviewedIds.value))
 const strip = ref<HTMLElement | null>(null)
 let stopSeen: (() => void) | null = null
-watch([() => folderNew.value.length > 0, strip], ([fresh, el]) => {
+watch([() => folderUnviewed.value.length > 0, strip], ([fresh, el]) => {
   stopSeen?.()
-  stopSeen = fresh && el ? sheet.watchSeen(el, () => folderNew.value) : null
+  stopSeen = fresh && el ? sheet.watchSeen(el, () => folderUnviewed.value) : null
 }, { immediate: true })
 onBeforeUnmount(() => stopSeen?.())
 const commentCount = computed(() => (props.kid ? sheet.commentsFor(props.kid).length : 0))

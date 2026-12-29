@@ -138,7 +138,7 @@ function newTargets() {
   const box = scroller.value?.getBoundingClientRect()
   const out = { above: [] as HTMLElement[], below: [] as HTMLElement[], count: 0 }
   if (!box) return out
-  for (const id of sheet.newIds.value) {
+  for (const id of sheet.unviewedIds.value) {
     const el = scroller.value!.querySelector<HTMLElement>(`[data-kid="${CSS.escape(id)}"]`)
       ?? scroller.value!.querySelector<HTMLElement>(`[data-kid="${CSS.escape(sectionOf(id) || '')}"]`)
     if (!el) continue
@@ -177,7 +177,7 @@ function placeNewPill() {
     offscreenNew.value = count
   })
 }
-watch(() => sheet.newIds.value, () => nextTick(placeNewPill))
+watch(() => sheet.unviewedIds.value, () => nextTick(placeNewPill))
 watch(() => sheet.content.value, () => setTimeout(placeNewPill, 300))
 
 function jumpToNew() {

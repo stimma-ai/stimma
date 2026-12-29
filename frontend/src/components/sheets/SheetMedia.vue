@@ -82,7 +82,7 @@
       <!-- A picture a choice is asking about is picked here, where it is seen
            whole, with the browser's checkbox: a small mark in a hit area big
            enough for a finger. -->
-      <div v-if="picks.length || (isNew && !showFooter)" class="absolute left-0 top-0 z-chrome flex items-start">
+      <div v-if="picks.length || isNew" class="absolute left-0 top-0 z-chrome flex items-start">
         <button
           v-for="pick in picks"
           :key="`${pick.choiceId}:${pick.value}`"
@@ -105,7 +105,7 @@
           ><CheckIcon :class="small ? 'h-2.5 w-2.5' : 'h-3.5 w-3.5'" stroke-width="3" /></span>
         </button>
         <Transition leave-active-class="transition-opacity duration-700" leave-to-class="opacity-0">
-          <span v-if="isNew && !showFooter" class="ml-1.5 mt-1.5 h-2.5 w-2.5 rounded-full bg-accent ring-2 ring-base" title="New" />
+          <span v-if="isNew" class="ml-1.5 mt-1.5 h-2.5 w-2.5 rounded-full bg-accent ring-2 ring-base" title="New" />
         </Transition>
       </div>
       <!-- A small tile only shows what's been said; it is rated in the slideshow. -->
@@ -131,11 +131,7 @@
       ref="captionEl"
       class="flex flex-wrap items-start gap-x-1.5 pt-0.5 text-[12px] leading-snug text-content-secondary"
     >
-      <span v-if="at.caption || isNew" class="min-w-[50%] flex-1 break-words py-[3px]">
-        <Transition leave-active-class="transition-opacity duration-700" leave-to-class="opacity-0">
-          <span v-if="isNew" class="mb-px mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-accent align-middle" title="New" />
-        </Transition>{{ at.caption }}
-      </span>
+      <span v-if="at.caption" class="min-w-[50%] flex-1 break-words py-[3px]">{{ at.caption }}</span>
       <span v-if="!sheet.readonly.value" class="ml-auto flex max-w-full flex-none flex-wrap items-center justify-end">
         <SheetRate v-if="rating !== 'none'" :sheet="sheet" :anchor="anchor" :rating="rating" />
         <button
@@ -220,10 +216,12 @@ const checks = computed(() => sheet.checksFor(anchor.value))
 const review = computed(() => sheet.reviewOf(anchor.value))
 const showFooter = computed(() => !small.value && (!!props.at.caption || !sheet.readonly.value))
 
-// New until it has actually been on screen.
+// Seen once it has actually been on screen; the mark itself stays until the
+// picture is opened or the sheet is next visited.
 const pictureEl = ref<HTMLElement | null>(null)
+const unviewed = computed(() => sheet.unviewedIds.value.has(kid.value))
 let stopSeen: (() => void) | null = null
-watch([isNew, pictureEl], ([fresh, el]) => {
+watch([unviewed, pictureEl], ([fresh, el]) => {
   stopSeen?.()
   stopSeen = fresh && el && mediaId.value != null ? sheet.watchSeen(el, () => [mediaId.value!]) : null
 }, { immediate: true })
