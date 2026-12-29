@@ -220,7 +220,7 @@ const formatPercent = (v: number) => `${Math.round(v)}%`
 const formatTimes = (v: number) => `${v.toFixed(2).replace(/\.?0+$/, '')}×`
 const firstWord = computed(() => (props.item.text || '').split(/\s+/).find(w => w.length > 2) || '')
 
-function ids() { return editor.selectedItems.value.filter(i => i.kind === 'text').map(i => i.id) }
+function ids() { return editor.selectedItems.value.filter(i => (i.kind === 'text' || i.kind === 'graphic') && !!(i as any).look_style === !!props.item.look_style).map(i => i.id) }
 function one(id: string) { return editor.selectedItems.value.find(i => i.id === id) as TextItem | undefined }
 
 function set<K extends 'look' | 'font' | 'color'>(key: K, value: Override[K]) {

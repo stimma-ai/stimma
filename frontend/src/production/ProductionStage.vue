@@ -137,6 +137,7 @@ import { canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, PanelGroup, TimelineItem } from './types'
 import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
+import { ADDABLE } from './elements'
 
 const props = defineProps<{
   mediaId: number
@@ -448,6 +449,7 @@ const addActions = computed(() => [
   { id: 'layer', label: 'Picture on top…', action: () => pickClips('image', ids => editor.addLayer(ids[0]), true) },
   { id: 'title', label: 'Title', action: () => editor.addWords('title') },
   { id: 'caption', label: 'Caption', action: () => editor.addWords('caption') },
+  ...ADDABLE.map(g => ({ id: `graphic-${g.id}`, label: g.label, action: () => editor.addGraphic(g.type, g.settings, g.label) })),
   ...(editor.state.timeline?.end_fade ? [] : [{ id: 'end', label: 'Fade out at the end', action: () => { editor.setEndFade(1); editor.goTo(Math.max(0, (state.timeline?.duration || 0) - 1)) } }]),
   { id: 'ask-music', label: 'Ask for music', action: () => emit('refer', { ask: 'Make some music that fits this video and put it under it.' }) },
   { id: 'sound', label: 'Music or sound…', action: () => pickClips('audio', ids => editor.addSound(ids[0])) },

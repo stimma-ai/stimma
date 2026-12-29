@@ -39,6 +39,25 @@ def build(p):
     f = p.card("cap", dur=2.5, color="#3A3F47", transition=("dissolve", 0.4))
     p.text("caption", "Every stall has a story", over=f, look="pill")
 `
+// Graphics of every kind, over pictures, for the elements' test and screenshots.
+const ELEMENTS = `@production(width=1280, height=720, fps=24, background="#101014")
+def build(p):
+    a = p.card("explain", dur=3, color="#2B3A4A")
+    p.shape("panel", "rounded", box=(0.08, 0.12, 0.36, 0.3), fill={"gradient": "ocean"}, over=a, enter="pop")
+    p.arrow("point", (0.18, 0.82), (0.52, 0.52), bend=0.4, color="#FFFFFF", over=a)
+    p.callout("ring", "circle", box=(0.56, 0.42, 0.16, 0.24), over=a)
+    p.icon("ok", "check", box=(0.8, 0.14, 0.1, 0.18), color="#7CE0C3", over=a, enter="draw")
+    b = p.card("promo", dur=3, color="#1B1B22", transition=("dissolve", 0.4))
+    p.lower_third("who", "Maya Okafor", "Head of Design", over=b, enter={"kind": "wipe", "dur": 0.6})
+    p.counter("count", 0, 12500, prefix="$", place=(0.5, 0.38), over=b, look="bold_condensed")
+    p.progress_bar("bar", box=(0.2, 0.62, 0.6, 0.016), over=b, motion={"progress": [(0, 0), (2.5, 1, "linear")]})
+    c = p.card("words", dur=4, color="#3A2A40", transition=("dissolve", 0.4))
+    p.callout("spot", "spotlight", box=(0.3, 0.12, 0.4, 0.5), over=c)
+    line = p.audio("vo", "line", at=6)
+    p.captions("caps", line, mode="highlight")
+`
+const VOICE = { line: { kind: 'audio', takes: [{ id: 'v1', media_id: 9, media_hash: 'h9', label: 'Voice', marks: {}, duration: 4,
+  has_audio: true, said: 'Every stall has a story worth telling tonight', sound: { lufs: -18, from: 0.3, to: 3.8 } }] } }
 const FRAMES = [3, 6, 9, 24, 50, 56]
 const python = `
 import asyncio, json, os, subprocess, sys, tempfile
@@ -53,6 +72,9 @@ async def main():
     jobs = frames.plan_timeline(tl)
     r = frames.renderer()
     r.wait(list(dict.fromkeys(j.key for j in jobs)), 120)
+    el = await run_program(program_source=os.environ['ELEMENTS'], slots=json.loads(os.environ['VOICE']), edits=None)
+    ejobs = frames.plan_timeline(el)
+    r.wait(list(dict.fromkeys(j.key for j in ejobs)), 120)
     names = frames.cache_dir() / 'names.png'
     graphics.font_names(names)
     # The exported file's frames at the times the test looks at, to hold the player to.
@@ -69,14 +91,14 @@ async def main():
         shots[k] = str(png)
     catalog = {"fonts": looks.font_catalog(), "looks": [{"id": k, "name": looks.LOOK_NAMES[k]} for k in looks.LOOKS],
                "gradients": looks.GRADIENTS, "weights": {str(k): v for k, v in looks.WEIGHT_NAMES.items()}}
-    print(json.dumps({"timeline": tl, "frames": str(r.store.root), "names": str(names), "catalog": catalog, "exported": shots}))
+    print(json.dumps({"timeline": tl, "frames": str(r.store.root), "names": str(names), "catalog": catalog, "exported": shots, "elements": el}))
 
 asyncio.run(main())
 `
 let fixture
 try {
   fixture = JSON.parse(execFileSync('uv', ['run', '--no-sync', 'python', '-c', python], {
-    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM, FRAMES: JSON.stringify(FRAMES) }, encoding: 'utf8', timeout: 180_000,
+    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM, ELEMENTS, VOICE: JSON.stringify(VOICE), FRAMES: JSON.stringify(FRAMES) }, encoding: 'utf8', timeout: 180_000,
   }))
 } catch (error) { rmSync(scratch, { recursive: true, force: true }); throw error }
 test.after(() => rmSync(scratch, { recursive: true, force: true }))
@@ -91,10 +113,11 @@ const output = (Array.isArray(built) ? built : [built]).flatMap(result => result
 
 const timeline = fixture.timeline
 const textItems = timeline.tracks.find(t => t.id === 'text').items
-const allKeys = textItems.flatMap(it => [...(it.frames.low || []), ...it.frames.full])
+const keysOf = doc => doc.tracks.find(t => t.id === 'text').items.flatMap(it => [...(it.frames.low || []), ...it.frames.full])
 const framePath = key => join(fixture.frames, key.slice(0, 2), `${key}.png`)
 
-async function boot(t, { width = 1180, height = 760, held = true } = {}) {
+async function boot(t, { width = 1180, height = 760, held = true, doc = timeline } = {}) {
+  const allKeys = keysOf(doc)
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: width + 40, height: height + 40 }, colorScheme: 'dark' })
@@ -114,7 +137,7 @@ async function boot(t, { width = 1180, height = 760, held = true } = {}) {
     if (path.endsWith('/preferences/experimental_productions')) return route.fulfill({ json: { value: { enabled: true } } })
     if (/^\/api\/productions\/media\/\d+\/timeline$/.test(path)) {
       calls.timeline.push(request.postDataJSON().edits)
-      return route.fulfill({ json: { ok: true, timeline } })
+      return route.fulfill({ json: { ok: true, timeline: doc } })
     }
     if (path === '/api/productions/frames/status') {
       const body = request.postDataJSON()
@@ -144,7 +167,7 @@ async function boot(t, { width = 1180, height = 760, held = true } = {}) {
   }), { width, height })
   await expect(page.getByTestId('production-stage')).toBeVisible()
   await page.getByTestId('production-edit').click()
-  await expect(page.locator('[data-item="title"]')).toBeVisible()
+  await expect(page.locator(`[data-item="${doc.tracks.find(tr => tr.id === 'text').items[0].id}"]`)).toBeVisible()
   return { page, calls, gate }
 }
 
@@ -278,3 +301,35 @@ function clock(t) {
   const s = t - m * 60
   return `${m}:${s.toFixed(2).padStart(5, '0')}`
 }
+
+test('graphics of every kind in the editor, and their settings', { timeout: 180000 }, async t => {
+  const doc = fixture.elements
+  const { page, calls } = await boot(t, { held: false, doc })
+  await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 20000 })
+  const shots = [['explain', 2.0], ['promo', 5.4], ['words', 7.2], ['words', 9.4]]
+  for (const [card, at] of shots) {
+    await page.locator(`[data-item="${card}"]`).click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('ArrowRight')
+    for (let i = 0; i < Math.round(at); i++) await page.keyboard.press('Shift+ArrowRight')
+    await page.waitForTimeout(300)
+    if (SHOTS) await page.getByTestId('production-viewer').screenshot({ path: join(SHOTS, `graphics-${card}-${at}.png`) })
+  }
+  // Each graphic has its own settings in the panel, and moves like words do.
+  await page.locator('[data-item="point"]').click()
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  const panel = page.getByTestId('production-element')
+  await expect(panel).toHaveAttribute('data-type', 'arrow')
+  await expect(page.getByTestId('production-motion').locator('[data-enter="draw"]')).toHaveAttribute('aria-pressed', 'true')
+  if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'graphics-panel-arrow.png') })
+  await panel.getByRole('button', { name: 'Point the other way' }).click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.point?.element?.start).toEqual(doc.tracks.find(tr => tr.id === 'text').items.find(i => i.id === 'point').element.end)
+  await page.locator('[data-item="ring"]').click()
+  await expect(panel).toHaveAttribute('data-type', 'callout')
+  await panel.locator('[data-callout="bracket"]').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.ring?.element?.kind).toBe('bracket')
+  // The lower third's words have a look, like any text.
+  await page.locator('[data-item="who"]').click()
+  await expect(page.getByTestId('production-look')).toBeVisible()
+  if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'graphics-panel-lower-third.png') })
+})

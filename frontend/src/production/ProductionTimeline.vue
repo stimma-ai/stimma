@@ -535,7 +535,7 @@ function pick(it: TimelineItem | undefined, focus: 'transition' | null = null) {
     editor.seek(frameFloor(Math.min(it.start + tr.duration / 2, end - 0.02), fps.value))
   } else {
     // Land where the item is fully there: past its transition, or past a text's fade.
-    const lead = it.kind === 'text' ? textLead(it) : tr.duration
+    const lead = it.kind === 'text' || it.kind === 'graphic' ? textLead(it) : tr.duration
     if (t < it.start + lead || t >= end) {
       editor.player.value?.pause()
       editor.seek(frameFloor(Math.min(it.start + lead + 0.5 / fps.value, end - 0.5 / fps.value), fps.value))
@@ -749,7 +749,7 @@ function onSlideDown(e: PointerEvent, it: TimelineItem, side: Side | null = null
       if (near != null) { dt = near - edge; break }
     }
     const plan = !side ? planSlide(it, dt, doc.fps, doc.duration)
-      : it.kind === 'text' || isLayer(it) ? planTextTrim(it, side, dt, doc.fps, doc.duration) : planSoundTrim(it as AudioItem, side, dt, doc.fps)
+      : it.kind === 'text' || it.kind === 'graphic' || isLayer(it) ? planTextTrim(it, side, dt, doc.fps, doc.duration) : planSoundTrim(it as AudioItem, side, dt, doc.fps)
     const layout = previewLayout(doc, {})
     layout.at[it.id] = { start: plan.start, duration: plan.duration }
     drag.value = { kind: 'slide', id: it.id, plan, layout }

@@ -151,7 +151,7 @@ const round2 = (v: number) => Math.round(v * 100) / 100
 const rel = computed(() => editor.state.t - props.item.start)
 const inside = computed(() => rel.value >= -1e-6 && rel.value <= props.item.duration + 1e-6)
 
-function ids() { return editor.selectedItems.value.filter(i => i.kind === 'text').map(i => i.id) }
+function ids() { return editor.selectedItems.value.filter(i => i.kind === 'text' || i.kind === 'graphic').map(i => i.id) }
 
 /** Write the hand's motion of every selected text: `change` over what was already changed by hand. */
 function write(change: (was: Record<string, any>, it: TextItem) => Record<string, any>, group: string) {

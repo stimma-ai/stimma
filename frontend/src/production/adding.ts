@@ -354,6 +354,12 @@ export function addWords(doc: Timeline, over: string, style: 'title' | 'caption'
   return { id, change: e => withItem(e, id, { kind: 'text', style, over, text }, ov) }
 }
 
+/** A graphic over a shot, with the settings it starts out with. */
+export function addGraphic(over: string, type: string, settings: Record<string, unknown>, label?: string): { id: string; change: Change } {
+  const id = newId(type.replace('_', '-'))
+  return { id, change: e => withItem(e, id, { kind: 'graphic', type, settings, over, ...(label ? { label } : {}) }) }
+}
+
 /** The same words again: over the next shot, else over the same one. */
 export function duplicateText(doc: Timeline, item: TextItem, shot?: string): { id: string; change: Change } | null {
   const main = rowsOf(doc).main

@@ -161,7 +161,7 @@ def _layout(spec: dict, width: int, height: int) -> dict:
         if hit is not None:
             _layouts.move_to_end(key)
             return hit
-    lay = graphics.layout(spec, width, height)
+    lay = graphics.element_layout(spec, width, height) if spec.get("kind") == "graphic" else graphics.layout(spec, width, height)
     with _layouts_lock:
         _layouts[key] = lay
         while len(_layouts) > MAX_LAYOUTS:
@@ -176,7 +176,17 @@ def text_spec(item: dict) -> dict:
             "text_kind": item.get("style") or "caption", "position": item.get("placed")}
 
 
+def graphic_spec(item: dict, width: int, height: int) -> dict:
+    """What sets a graphic element's pixels."""
+    out = {"kind": "graphic", "element": item["element"], "style": item.get("look_style"),
+           "font_size": int(item.get("font_size") or 0), "frame": [int(width), int(height)],
+           "seed": item["id"] if item["element"].get("hand") else ""}
+    return out
+
+
 def _graphics_spec(spec: dict) -> dict:
+    if spec.get("kind") == "graphic":
+        return spec
     out = {"text": spec["text"], "style": spec["style"], "font_size": spec["font_size"], "align": spec["align"],
            "kind": spec["text_kind"], "position": spec["position"]}
     if spec.get("anim"):
@@ -188,6 +198,9 @@ def _frame_spec(base: dict, vals: dict, units: list | None) -> dict:
     """The spec of one frame: the item's, with the values that change over time at that frame."""
     if not vals and units is None:
         return base
+    if base.get("kind") == "graphic":
+        anim = {k: v for k, v in vals.items() if k in ("draw", "progress", "word", "blur", "counted")}
+        return dict(base, anim=anim) if anim else base
     style = dict(base["style"])
     if "tracking" in vals:
         style["tracking"] = int(round(vals["tracking"]))
@@ -227,20 +240,23 @@ def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Jo
     An item whose drawing does not change over time is one frame. Also sets ``item["image"]["bbox"]``
     and ``item["position"]`` to where the words landed.
     """
-    base = text_spec(item)
+    graphic = item.get("kind") == "graphic"
+    base = graphic_spec(item, width, height) if graphic else text_spec(item)
     gbase = _graphics_spec(base)
     lay0 = _layout(gbase, width, height)
     start, dur = float(item.get("start") or 0.0), float(item.get("duration") or 0.0)
     m = item.get("motion") or None
     changing = motion.draws(m)
     times = (m or {}).get("times")
+    word_times = item["element"]["times"] if graphic and item["element"]["type"] == "captions" else None
     spans: list[tuple[int, dict, list | None]] = []  # (first frame, values, units)
-    if changing or times:
+    if changing or times or word_times:
         n = max(1, round(dur * fps))
-        defaults = {"tracking": float(base["style"]["tracking"]), "color": looks.first_color(base["style"]["fill"])}
+        st = base.get("style") or {"tracking": 0, "fill": "#FFFFFF"}
+        defaults = {"tracking": float(st["tracking"]), "color": looks.first_color(st["fill"])}
         by = (m or {}).get("by")
-        count = graphics.unit_count(gbase, lay0, "words") if times else 0
-        typing_units = graphics.unit_count(gbase, lay0, "letters") if by == "typewriter" else 0
+        count = graphics.unit_count(gbase, lay0, "words") if times and not graphic else 0
+        typing_units = graphics.unit_count(gbase, lay0, "letters") if by == "typewriter" and not graphic else 0
         last = None
         for k in range(n):
             t = k / fps
@@ -254,7 +270,13 @@ def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Jo
                     vals["reveal"] = round(round(vals["reveal"] * letters) / letters, 4)
                     if vals["reveal"] >= 1.0:
                         del vals["reveal"], vals["by"]
-            units = [round(motion.timed_progress(t, times, i), 3) for i in range(count)] if times else None
+            if graphic and item["element"]["type"] == "counter" and "progress" in changing:
+                # A counter's frames are the numbers it shows, not every step between them.
+                vals["counted"] = graphics.counter_text(item["element"], vals.pop("progress", 1.0))
+            if word_times:
+                # The word being said: the last one whose time has come.
+                vals["word"] = max(0, sum(1 for w in word_times if w <= t + 1e-6) - 1)
+            units = [round(motion.timed_progress(t, times, i), 3) for i in range(count)] if times and not graphic else None
             if units is not None and all(u >= 1.0 for u in units):
                 units = None
             sig = (tuple(sorted(vals.items())), tuple(units) if units else None)
@@ -265,7 +287,7 @@ def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Jo
         spans.append((0, {}, None))
     specs = [_frame_spec(base, vals, units) for _, vals, units in spans]
     lays = [_layout(_graphics_spec(sp), width, height) for sp in specs]
-    size = float(base["font_size"])
+    size = float(base["font_size"] or 0) or float(min(width, height)) * 0.05
     grow = 0.0
     for sp in specs:
         a = sp.get("anim") or {}
@@ -287,6 +309,8 @@ def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Jo
             jobs.append(Job(lk, sp, ly, low, True, [(t0, t1)]))
         jobs.append(Job(fk, sp, ly, 1.0, False, [(t0, t1)]))
     words = lay0["words"]
+    if graphic:
+        words = lay0["words"]
     item["frames"] = {"rect": dict(rect), "full": full_keys, "low": low_keys or None, "at": at, "low_scale": low,
                       "moves": motion.moves(m)}
     item["image"] = {"key": None, "width": width, "height": height,
@@ -301,7 +325,7 @@ def plan_timeline(timeline: dict) -> list[Job]:
     jobs: list[Job] = []
     for track in timeline.get("tracks") or []:
         for item in track.get("items") or []:
-            if item.get("kind") == "text" and item.get("draw") == "doodla":
+            if item.get("kind") in ("text", "graphic") and item.get("draw") == "doodla":
                 jobs += plan_item(item, width, height, float(timeline.get("fps") or 24.0))
     if jobs:
         timeline["frames_token"] = renderer().register(jobs)
@@ -471,7 +495,11 @@ class Renderer:
             t0 = time.perf_counter()
             error = None
             try:
-                graphics.draw(_graphics_spec(job.spec), job.lay, job.scale, self.store.path(job.key))
+                if job.spec.get("kind") == "graphic":
+                    W, H = job.spec["frame"]
+                    graphics.draw_element(job.spec, job.lay, job.scale, self.store.path(job.key), W, H)
+                else:
+                    graphics.draw(_graphics_spec(job.spec), job.lay, job.scale, self.store.path(job.key))
             except Exception as exc:  # a frame that cannot be drawn is reported, never retried in a loop
                 error = f"{type(exc).__name__}: {exc}"
             ms = (time.perf_counter() - t0) * 1000

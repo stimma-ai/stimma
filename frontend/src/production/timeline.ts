@@ -1,6 +1,6 @@
 // Pure time math over a timeline document: formatting, lookups, trims and
 // gains. No DOM, no Vue, so it runs under the plain node test runner.
-import type { Adjust, AudioItem, CardItem, Move, Override, OverrideKey, Rect, TextItem, Timeline, TimelineItem, Transition, VisualItem } from './types'
+import type { Adjust, AudioItem, CardItem, GraphicItem, Move, Override, OverrideKey, Rect, TextItem, Timeline, TimelineItem, Transition, VisualItem } from './types'
 
 export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 export const dbToGain = (db: number) => Math.pow(10, db / 20)
@@ -356,7 +356,7 @@ export function previewLayout(doc: Timeline, change: { durations?: Record<string
     at[it.id] = within(it, it.over?.length ? it.over : it.follows ? [it.follows] : []) || { start: it.start, duration: it.duration }
   }
   for (const it of rows.text) {
-    const over = it.kind === 'text' ? it.over : undefined
+    const over = it.kind === 'text' || it.kind === 'graphic' ? it.over : undefined
     at[it.id] = (over?.length ? within(it, over) : carried(it)) || { start: it.start, duration: it.duration }
   }
   for (const it of rows.audio) at[it.id] = carried(it) || { start: it.start, duration: it.duration }
@@ -499,7 +499,7 @@ export const layerRect = (item: VisualItem): Rect | null => item.box || item.are
 
 /** Sounds, words and pictures on top: what can be slid along the video, and pulled at either end. */
 export function canSlide(item: TimelineItem): boolean {
-  return item.kind === 'audio' || item.kind === 'text' || isLayer(item)
+  return item.kind === 'audio' || item.kind === 'text' || item.kind === 'graphic' || isLayer(item)
 }
 
 export interface SlidePlan { start: number; duration: number; edits: Override; changed: boolean }
@@ -527,7 +527,7 @@ export function planTextTrim(item: TimelineItem, side: Side, dt: number, fps: nu
 
 /** Sliding a sound or words by `dt` seconds. */
 export function planSlide(item: TimelineItem, dt: number, fps: number, duration = Infinity): SlidePlan {
-  if (item.kind === 'text' || isLayer(item)) {
+  if (item.kind === 'text' || item.kind === 'graphic' || isLayer(item)) {
     const d = clamp(dt, -item.start, Math.max(0, duration - item.start - item.duration))
     return planText(item, d, d, fps, duration)
   }
@@ -591,7 +591,7 @@ export const swapLabel = (item: TimelineItem) => `Swap in another ${item.kind ==
 
 /** Several parts by one name: "5 shots", "2 captions". */
 export function manyLabel(items: readonly TimelineItem[]): string {
-  const kind = items.every(i => i.kind === 'text') ? 'texts' : items.every(i => i.kind === 'audio') ? 'sounds' : 'shots'
+  const kind = items.every(i => i.kind === 'graphic') ? 'graphics' : items.every(i => i.kind === 'text') ? 'texts' : items.every(i => i.kind === 'audio') ? 'sounds' : 'shots'
   return `${items.length} ${kind}`
 }
 
@@ -755,7 +755,7 @@ export function readableWarnings(doc: Timeline | null | undefined): string[] {
 }
 
 /** Seconds into words before they are all there: past their fade and their way in. */
-export function textLead(it: TextItem): number {
+export function textLead(it: TextItem | GraphicItem): number {
   const enter = it.motion?.enter
   return Math.max(it.fade_in || 0, enter ? (enter.dur || 0) + (enter.delay || 0) : 0)
 }

@@ -60,6 +60,8 @@ export interface Override {
   style?: Partial<TextStyle> | null
   /** Drawn things: their keyframes, replacing the program's. */
   motion?: Motion | null
+  /** Graphics: settings changed by hand, over the program's. */
+  element?: Record<string, unknown> | null
   /** Text: which side its lines line up on. */
   align?: 'left' | 'center' | 'right' | null
   /** Text: seconds of fade in and out. */
@@ -81,7 +83,10 @@ export interface Override {
 export interface SoundPlace { shot: string; offset: number; src?: number; take?: string }
 
 export interface AddedItem {
-  kind: 'shot' | 'card' | 'layer' | 'text' | 'audio'
+  kind: 'shot' | 'card' | 'layer' | 'text' | 'audio' | 'graphic'
+  /** A graphic added by hand: which one, and its settings. */
+  type?: string
+  settings?: Record<string, unknown>
   label?: string
   /** Shots and cards: the item it follows; null puts it first. */
   after?: string | null
@@ -278,7 +283,32 @@ export interface AudioItem extends ItemBase {
   media_duration?: number | null
 }
 
-export type TimelineItem = VisualItem | CardItem | TextItem | AudioItem
+/** A drawn graphic: a shape, arrow, callout, lower third, icon, counter, progress bar or captions. */
+export interface GraphicItem extends ItemBase {
+  kind: 'graphic'
+  element: ElementSettings
+  over?: string[]
+  /** Its words' style (lower thirds, counters, captions); its look and size. */
+  look_style?: TextStyle
+  look?: string
+  font_size?: number
+  text?: string
+  image?: { key: string | null; width: number; height: number; bbox?: Rect | null } | null
+  frames?: DrawnFrames
+  motion?: Motion | null
+  fade_in?: number
+  fade_out?: number
+  size?: number
+  position?: [number, number] | null
+  placed?: [number, number] | null
+  align?: string
+  font?: string
+  color?: string
+}
+
+export interface ElementSettings { type: string; [setting: string]: any }
+
+export type TimelineItem = VisualItem | CardItem | TextItem | AudioItem | GraphicItem
 
 export interface Track { id: string; kind: 'video' | 'text' | 'audio'; items: TimelineItem[] }
 
