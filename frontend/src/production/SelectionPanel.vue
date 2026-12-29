@@ -61,7 +61,10 @@
           <div v-if="shared.length" class="text-xs text-content-tertiary" data-testid="production-shared">Also changes {{ shared.join(', ') }}</div>
         </div>
 
-        <div v-if="partOf" class="text-xs text-content-tertiary" data-testid="production-part-of">Part of the {{ partOf.toLowerCase() }}</div>
+        <div v-if="partOf" class="flex min-h-6 items-center gap-1.5" data-testid="production-part-of">
+          <span class="min-w-0 flex-1 truncate text-xs text-content-tertiary">Part of the {{ partOf.toLowerCase() }}</span>
+          <IconButton size="sm" :label="`Remove the whole ${partOf.toLowerCase()}`" data-testid="production-remove-template" @click="editor.removeTemplate(templateOf!.id)"><TrashIcon class="h-icon-inline w-icon-inline" /></IconButton>
+        </div>
 
         <!-- A graphic: its own settings, its words' look when it has words, and how it moves. -->
         <div v-if="shows('text') && it.kind === 'graphic'" class="space-y-1" data-testid="production-graphic">
@@ -194,8 +197,9 @@
 // The selected item, as an inspector: its picture, its timing, its sound, its
 // transition in, or its words. Every change is a hand edit over the program.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { ChatBubbleLeftEllipsisIcon, CheckIcon } from '@heroicons/vue/24/outline'
+import { ChatBubbleLeftEllipsisIcon, CheckIcon, TrashIcon } from '@heroicons/vue/24/outline'
 import Button from '../components/ui/Button.vue'
+import IconButton from '../components/ui/IconButton.vue'
 import OverflowButton from '../components/ui/OverflowButton.vue'
 import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import Toggle from '../components/ui/Toggle.vue'
@@ -229,10 +233,11 @@ const props = defineProps<{
   /** The words are typed elsewhere. */
   noWords?: boolean
 }>()
-/** The card it is a part of, when it came from a template. */
+/** The template it is a part of (an opening title, a quote...). */
+const templateOf = computed(() => editor.selectedItem.value?.template ?? null)
 const partOf = computed(() => {
-  const t = (editor.selectedItem.value as any)?.template
-  return t?.name ? TEMPLATE_NAMES[t.name] || '' : ''
+  const t = templateOf.value
+  return t?.name ? TEMPLATE_NAMES[t.name] || 'Template' : ''
 })
 const shows = (group: PanelGroup) => (props.only ? props.only === group : !props.tab || tabOf(editor.selectedItem.value, group) === props.tab)
 const emit = defineEmits<{

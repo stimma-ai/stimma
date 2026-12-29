@@ -137,7 +137,7 @@ import { canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, PanelGroup, TimelineItem } from './types'
 import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
-import { ADDABLE, TEMPLATES } from './elements'
+import { ADDABLE, TEMPLATE_NAMES, TEMPLATES } from './elements'
 
 const props = defineProps<{
   mediaId: number
@@ -379,7 +379,12 @@ const menuActions = computed(() => {
   }
   const main = rowsOf(state.timeline).main
   const at = main.findIndex(m => m.id === id)
-  const remove = { id: 'remove', label: 'Remove from the video', shortcut: 'Del', danger: true, action: () => editor.remove(id) }
+  // A template's part: the whole template goes (Del), or just this part.
+  const group = it.template
+  const remove = group
+    ? [{ id: 'remove', label: `Remove the whole ${(TEMPLATE_NAMES[group.name] || 'template').toLowerCase()}`, shortcut: 'Del', danger: true, action: () => editor.removeTemplate(group.id) },
+        { id: 'remove-part', label: 'Remove just this part', danger: true, action: () => editor.remove(id) }]
+    : [{ id: 'remove', label: 'Remove from the video', shortcut: 'Del', danger: true, action: () => editor.remove(id) }]
   const swap = 'slot' in it ? [{ id: 'swap', label: swapLabel(it), action: () => swapPart(it) }] : []
   const refer = { id: 'refer', label: 'Refer in chat', action: () => emit('refer', referenceFor(it, props.title)) }
   // A message ready to send, about this part.
@@ -397,7 +402,7 @@ const menuActions = computed(() => {
   const tighten = it.kind === 'audio' || (it.kind === 'clip' && it.has_audio && !it.hold && !it.mute)
     ? [{ id: 'tighten', label: 'Take out the pauses', action: () => takeOutPauses(id) }] : []
   const cut = { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() }
-  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [copied, twin, looped]), ...captions([it]), ...swap, { id: 'divider' }, remove]
+  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [copied, twin, looped]), ...captions([it]), ...swap, { id: 'divider' }, ...remove]
   return [
     refer,
     ...retake,
@@ -416,7 +421,7 @@ const menuActions = computed(() => {
     { id: 'left', label: 'Move left', disabled: at === 0, action: () => editor.moveItem(id, at - 1) },
     { id: 'right', label: 'Move right', disabled: at === main.length - 1, action: () => editor.moveItem(id, at + 1) },
     { id: 'divider' },
-    remove,
+    ...remove,
   ]
 })
 

@@ -315,9 +315,11 @@ export function createProductionEditor(opts: EditorOptions) {
     edit(() => emptyEdits())
   }
 
-  /** Take what is selected out of the video. */
+  /** Take what is selected out of the video. One part of a template takes the whole template with it. */
   function removeSelected() {
     const ids = selectedItems.value.map(i => i.id)
+    const group = ids.length === 1 ? selectedItems.value[0].template?.id : null
+    if (group) { removeTemplate(group); return }
     if (ids.length < 2) { if (ids[0]) remove(ids[0]); return }
     edit(e => ids.reduce((next, id) => setOverride(next, id, 'hidden', true), e))
     select(rowsOf(state.timeline).main.find(m => !ids.includes(m.id))?.id ?? null)
@@ -337,6 +339,19 @@ export function createProductionEditor(opts: EditorOptions) {
     const neighbor = main[i + 1] || main[i - 1] || null
     edit(e => setOverride(e, id, 'hidden', true))
     select(neighbor ? neighbor.id : null)
+  }
+
+  /** Take a whole template out of the video: every part, in one step. */
+  function removeTemplate(templateId: string) {
+    edit(adding.removeTemplate(state.timeline, templateId))
+    select(shotAt(state.timeline, state.t)?.id ?? null)
+  }
+
+  /** Put every part of a removed template back, in one step. */
+  function restoreTemplate(templateId: string) {
+    const first = adding.templateParts(state.timeline, templateId)[0]
+    edit(adding.restoreTemplate(state.timeline, templateId), { reveal: first })
+    if (first) select(first)
   }
 
   /** Put a removed item back. */
@@ -772,7 +787,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
-    load, refresh, edit, undo, redo, reset, remove, restore, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
+    load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }

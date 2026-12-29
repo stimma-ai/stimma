@@ -11,7 +11,7 @@ export function tabsFor(it: TimelineItem | null | undefined, waiting = 0): Array
   if (it.kind === 'text') return [{ value: 'part', label: 'Text' }, video]
   if (it.kind === 'graphic') return [{ value: 'part', label: 'Graphic' }, video]
   if (it.kind === 'audio') return [{ value: 'part', label: 'Sound' }, video]
-  if (it.kind === 'card') return [{ value: 'part', label: 'Card' }, video]
+  if (it.kind === 'card') return [{ value: 'part', label: 'Color screen' }, video]
   return [
     { value: 'part', label: isLayer(it) ? 'Place' : 'Shot' },
     { value: 'look', label: 'Picture' },

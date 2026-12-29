@@ -149,7 +149,13 @@ interface ItemBase {
   added?: boolean
   base?: Record<string, unknown> | null
   ov?: Override | null
+  /** One of a template's parts: which template (its id) and what kind it is. */
+  template?: TemplateRef | null
+  part?: string
 }
+
+/** A template that items are parts of: an opening title, a lower third, a quote, a chapter title, an end screen. */
+export interface TemplateRef { id: string; name: string }
 
 export interface VisualItem extends ItemBase {
   /** It ends at a time of the video, whatever comes before it. */
@@ -370,6 +376,6 @@ export interface Timeline {
   frames_token?: string
 }
 
-export interface RemovedItem { id: string; label?: string | null; kind: string; media_id?: number | null; line?: number | null }
+export interface RemovedItem { id: string; label?: string | null; kind: string; media_id?: number | null; line?: number | null; template?: TemplateRef | null }
 
 export type TimelineResult = { ok: true; timeline: Timeline } | { ok: false; error: string; line?: number | null }

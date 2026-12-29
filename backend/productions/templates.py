@@ -1,9 +1,10 @@
-"""Templates: title, lower third, quote, chapter and end cards, made of ordinary parts.
+"""Templates: an opening title, lower third, quote, chapter title and end screen, made of ordinary parts.
 
 A template is a function that declares a few parts (words, shapes, lines) with their looks and
 motion, sized and placed for the frame. Every part is an ordinary item with an id of its own
 (``<id>-title``, ``<id>-rule``, ...), so the person changes its words, look and timing like any
-other, and the agent can change any part by its id. Nothing is baked into a picture.
+other, and the agent can change any part by its id. Nothing is baked into a picture. The parts
+carry ``template`` ({"id", "name"}), so the editor removes and puts back a template as one.
 
 A program can make its own the same way: a function that takes ``p`` and declares parts.
 
@@ -11,8 +12,8 @@ Pure on purpose: the program worker imports it beside ``program.py``.
 """
 
 TEMPLATES = ("title", "lower_third", "quote", "chapter", "end")
-NAMES = {"title": "Title card", "lower_third": "Lower third", "quote": "Quote card", "chapter": "Chapter card",
-         "end": "End card"}
+NAMES = {"title": "Opening title", "lower_third": "Lower third", "quote": "Quote", "chapter": "Chapter title",
+         "end": "End screen"}
 # What each takes besides where and when, with what it starts with.
 PARAMS = {
     "title": {"title": "Title", "subtitle": "", "accent": "#FFB000", "look": "plain", "font": None, "color": "#FFFFFF",
@@ -25,6 +26,12 @@ PARAMS = {
     "end": {"title": "Thanks for watching", "action": "", "link": "", "accent": "#FFB000", "look": "plain",
             "font": None, "color": "#FFFFFF", "icon": None, "background": None},
 }
+
+
+# The parts each is made of, by name (the ids are ``<id>-<part>``).
+PARTS = {"title": ("background", "title", "rule", "subtitle"), "lower_third": ("bar",),
+         "quote": ("background", "marks", "quote", "by"), "chapter": ("background", "number", "rule", "title"),
+         "end": ("background", "icon", "title", "action", "link")}
 
 
 class TemplateError(ValueError):
@@ -43,16 +50,17 @@ def params_of(name, given, what):
     return out
 
 
-def build(p, id, name, when, params):
-    """Declare the parts of template `name`; returns them by part name."""
+def build(p, id, name, when, params, without=()):
+    """Declare the parts of template `name`, except those named in `without`; returns them by part name."""
     a = params
     tag = {"template": {"id": id, "name": name}}
     parts = {}
+    left_out = set(without)
     text_kw = {k: a[k] for k in ("look", "font") if a.get(k)}
     color = a.get("color")
 
     def text(part, words, **kw):
-        if not words:
+        if not words or part in left_out:
             return None
         kw = {**text_kw, **({"color": color} if color else {}), **kw}
         parts[part] = p.text(f"{id}-{part}", words, label=kw.pop("label", None), **when, **kw)
@@ -60,6 +68,8 @@ def build(p, id, name, when, params):
         return parts[part]
 
     def graphic(part, make, *args, **kw):
+        if part in left_out:
+            return None
         parts[part] = make(f"{id}-{part}", *args, **when, **kw)
         parts[part]._d.update(tag, part=part)
         return parts[part]

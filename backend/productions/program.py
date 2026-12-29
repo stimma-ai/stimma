@@ -97,7 +97,7 @@ _APPLIES = {
 }
 _KIND_NAMES = {
     "shot_clip": "a shot of a clip", "shot_hold": "a held frame", "shot_still": "a shot of a still",
-    "card": "a card", "layer_clip": "a layer of a clip", "layer_hold": "a layer holding a frame",
+    "card": "a color screen", "layer_clip": "a layer of a clip", "layer_hold": "a layer holding a frame",
     "layer_still": "a layer of a still", "text_over": "text shown over items",
     "text_at": "text placed with at/dur", "audio": "an audio item",
     "graphic_over": "a graphic shown over items", "graphic_at": "a graphic placed with at/dur",
@@ -1542,21 +1542,28 @@ class Production:
         d["_voice"] = (a["id"], d["_sf"] - a["_sf"], d["_nf"] - a["_nf"])
         return item
 
-    def template(self, id, name, /, *, over=None, at=None, dur=None, **params):
-        """A title, lower third, quote, chapter or end card, made of parts you (and the person) can change.
+    def template(self, id, name, /, *, over=None, at=None, dur=None, without=(), **params):
+        """An opening title, lower third, quote, chapter title or end screen, made of parts you (and the person)
+        can change.
 
         Returns its parts by name (``parts["title"]`` ...); each is an ordinary item with the id
-        ``<id>-<part>``.
+        ``<id>-<part>``. ``without`` names parts to leave out.
         """
         what = f"'{id}'"
         try:
             given = _templates.params_of(name, params, what)
         except _templates.TemplateError as exc:
             raise ProgramError(str(exc)) from None
+        if isinstance(without, str):
+            without = (without,)
+        unknown = [w for w in without if w not in _templates.PARTS[name]] if isinstance(without, (list, tuple)) else [without]
+        if unknown:
+            raise ProgramError(f"{what}: without= takes part names of the {_templates.NAMES[name].lower()}: "
+                               f"{', '.join(_templates.PARTS[name])}; got {unknown[0]!r}")
         when = {"over": over} if over is not None else {"at": at, "dur": dur}
         if over is None and (at is None or dur is None):
             raise ProgramError(f"{what} needs over= (an item or list of items) or both at= and dur=")
-        return _templates.build(self, id, name, when, given)
+        return _templates.build(self, id, name, when, given, without)
 
     def word_times(self, voice):
         """(word, start, end) in the video's seconds for each word a voice says, spread over its speech by length."""
@@ -2327,7 +2334,8 @@ class Production:
         self._add_by_hand()
         natural = self._natural_order(self._items["V1"])
         removed = [{"id": m["id"], "label": m["label"], "kind": m["kind"], "line": m["line"],
-                    **({"media_id": m["media_id"]} if m.get("media_id") is not None else {})}
+                    **({"media_id": m["media_id"]} if m.get("media_id") is not None else {}),
+                    **({"template": m["template"]} if m.get("template") else {})}
                    for t in ("V1", "V2", "text", "audio") for m in self._items[t]
                    if (m["_hidden"] if t == "V1" else m["ov"].get("hidden") is True)]
         removed += [{"id": m["id"], "label": m["label"], "kind": "audio", "line": m["line"],

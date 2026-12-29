@@ -197,6 +197,14 @@ def _s(v: float | None) -> float | None:
     return None if v is None else round(float(v), 2)
 
 
+def _template_name(name: str | None) -> str:
+    try:
+        from productions.templates import NAMES
+    except ImportError:  # imported as a top-level module in some tools
+        from templates import NAMES  # type: ignore
+    return (NAMES.get(name or "") or "template").lower()
+
+
 def summarize_timeline(timeline: dict) -> dict:
     """A compact view of a timeline for the agent to read."""
     slots = timeline.get("slots") or {}
@@ -265,7 +273,19 @@ def summarize_timeline(timeline: dict) -> dict:
         "orphans": list(timeline.get("orphans") or []),
         "warnings": list(timeline.get("warnings") or []),
     }
-    removed = [r.get("id") for r in timeline.get("removed") or [] if isinstance(r, dict)]
+    out_removed = [r for r in timeline.get("removed") or [] if isinstance(r, dict)]
+    # A template whose parts were all removed is named once, as a whole.
+    shown = {(it.get("template") or {}).get("id") for track in timeline.get("tracks") or []
+             for it in track.get("items") or []} - {None}
+    removed, named = [], set()
+    for r in out_removed:
+        t = r.get("template") or {}
+        if t.get("id") and t["id"] not in shown:
+            if t["id"] not in named:
+                named.add(t["id"])
+                removed.append(f"{t['id']} (the whole {_template_name(t.get('name'))}, every part)")
+        else:
+            removed.append(r.get("id"))
     if removed:
         out["removed"] = removed
     made = timeline.get("shape")

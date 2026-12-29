@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, repeatToEnd, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
+import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, removeTemplate, repeatToEnd, restoreTemplate, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded } from './edits.ts'
 import { beatTimes, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import { record, undoStep } from './history.ts'
 import type { AudioItem, TextItem, TextStyle, Timeline, VisualItem } from './types'
 
 const clip = (over: Partial<VisualItem> = {}): VisualItem => ({
@@ -312,4 +313,25 @@ test('a muted sound stays silent in its pieces and copies', () => {
   const it = { id: 'n', kind: 'audio', track: 'audio', slot: 'n', take: 't1', media_id: 9, start: 0, duration: 4, src_in: 0, src_out: 4, media_duration: 4, gain_db: 0, fade_in: 0, fade_out: 0, envelope: [], mute: true } as any
   const piece = splitSound(it, 2), copy = duplicateSound(doc([clip({ id: 'a', start: 0, duration: 9 })]), it)
   assert.deepEqual([piece.change(emptyEdits()).overrides[piece.id].mute, copy.change(emptyEdits()).overrides[copy.id].mute], [true, true])
+})
+
+test('a template is removed whole in one step, put back whole, and its parts one by one', () => {
+  const tag = { id: 'q', name: 'quote' }
+  const d = doc([clip()])
+  d.tracks.push({ id: 'text', kind: 'text', items: [
+    words({ id: 'q-marks', template: tag, part: 'marks' }), words({ id: 'q-quote', template: tag, part: 'quote' }),
+    words({ id: 'cap' }),
+  ] })
+  d.removed = [{ id: 'q-by', kind: 'text', template: tag }]
+  const before = emptyEdits()
+  const after = removeTemplate(d, 'q')(before)
+  // Every part, the one already out too, and nothing else.
+  assert.deepEqual(after.overrides, { 'q-marks': { hidden: true }, 'q-quote': { hidden: true }, 'q-by': { hidden: true } })
+  // One gesture: a single undo brings all of it back.
+  const h = record({ undo: [], redo: [], base: {} }, before, after)
+  assert.equal(h.undo.length, 1)
+  assert.deepEqual(undoStep(h, after)!.draft.overrides, {})
+  // Put back whole; a part on its own is still just that part.
+  assert.deepEqual(restoreTemplate(d, 'q')(after).overrides, {})
+  assert.deepEqual(removeTemplate(d, 'nope')(before), before)
 })

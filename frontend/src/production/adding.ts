@@ -3,7 +3,7 @@
 // shots of one. Each is a hand edit like the others: plain data over the
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride, undoOverride } from './edits.ts'
-import { MIN_LENGTH, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
+import { MIN_LENGTH, allItems, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
 import type { AddedItem, AudioItem, CardItem, Edits, Override, Place, Rect, SoundPlace, TextItem, TextStyle, Timeline, TimelineItem, VisualItem } from './types'
 
 /** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
@@ -352,10 +352,28 @@ export function addGraphic(over: string, type: string, settings: Record<string, 
   return { id, change: e => withItem(e, id, { kind: 'graphic', type, settings, over, ...(label ? { label } : {}) }) }
 }
 
-/** A card made of parts over a shot; the id of the part to pick first. */
+/** A template made of parts over a shot; the id of the part to pick first. */
 export function addTemplate(over: string, name: string, params: Record<string, unknown>, first: string): { id: string; change: Change } {
   const id = newId(name.replace('_', '-'))
   return { id: `${id}-${first}`, change: e => withItem(e, id, { kind: 'template', name, params, over } as AddedItem) }
+}
+
+/** Every part of template `id`, shown or removed. */
+export function templateParts(doc: Timeline | null | undefined, id: string): string[] {
+  const of = (i: { id: string; template?: { id: string } | null }) => i.template?.id === id
+  return [...new Set([...allItems(doc).filter(of).map(i => i.id), ...(doc?.removed || []).filter(of).map(r => r.id)])]
+}
+
+/** Take a whole template out (every part), as one change. */
+export function removeTemplate(doc: Timeline | null | undefined, id: string): Change {
+  const parts = templateParts(doc, id)
+  return e => parts.reduce((next, part) => setOverride(next, part, 'hidden', true), e)
+}
+
+/** Put every removed part of a template back, as one change. */
+export function restoreTemplate(doc: Timeline | null | undefined, id: string): Change {
+  const parts = templateParts(doc, id)
+  return e => parts.reduce((next, part) => undoOverride(next, part, ['hidden']), e)
 }
 
 /** The same words again: over the next shot, else over the same one. */

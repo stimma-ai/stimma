@@ -1,8 +1,8 @@
-"""Templates: cards made of ordinary parts that can each be changed."""
+"""Templates: titles made of ordinary parts that can each be changed, and removed whole."""
 
 import pytest
 
-from productions.runner import ProductionProgramError, run_program
+from productions.runner import ProductionProgramError, run_program, summarize_timeline
 
 
 def program(body):
@@ -50,3 +50,23 @@ async def test_a_template_by_hand_and_bad_ones():
         await run('a = p.card("a", dur=3)\np.template("t", "poster", over=a)')
     with pytest.raises(ProductionProgramError, match="it takes: title, subtitle"):
         await run('a = p.card("a", dur=3)\np.template("t", "title", over=a, headline="x")')
+
+
+async def test_a_whole_template_is_removed_and_reported_as_one():
+    body = 'a = p.card("a", dur=3)\np.template("q", "quote", over=a, quote="Cook where people watch.", by="Ana")'
+    parts = ("q-marks", "q-quote", "q-by")
+    tl = await run(body, {"overrides": {i: {"hidden": True} for i in parts}})
+    assert not any(i.startswith("q-") for i in items(tl))
+    assert {r["id"]: r.get("template") for r in tl["removed"]} == {i: {"id": "q", "name": "quote"} for i in parts}
+    assert summarize_timeline(tl)["removed"] == ["q (the whole quote, every part)"]
+    # One part taken out is reported as that part.
+    one = await run(body, {"overrides": {"q-marks": {"hidden": True}}})
+    assert summarize_timeline(one)["removed"] == ["q-marks"]
+
+
+async def test_parts_can_be_left_out():
+    tl = await run('a = p.card("a", dur=3)\nparts = p.template("t", "chapter", over=a, title="Two", without=("rule",))\n'
+                   'assert sorted(parts) == ["number", "title"]')
+    assert "t-rule" not in items(tl) and "t-number" in items(tl)
+    with pytest.raises(ProductionProgramError, match="background, number, rule, title"):
+        await run('a = p.card("a", dur=3)\np.template("t", "chapter", over=a, without=["frame"])')

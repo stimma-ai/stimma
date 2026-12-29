@@ -389,7 +389,7 @@ test('graphics of every kind in the editor, and their settings', { timeout: 1800
   assert.ok(order.every(z => z != null) && order[0] < order[1] && order[1] < order[2], JSON.stringify(order))
   // A template's parts are ordinary items, each changed on its own.
   await page.locator('[data-item="q-quote"]').click()
-  await expect(page.getByTestId('production-part-of')).toHaveText('Part of the quote card')
+  await expect(page.getByTestId('production-part-of')).toHaveText('Part of the quote')
   // Each graphic has its own settings in the panel, and moves like words do.
   await page.locator('[data-item="point"]').click()
   if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
@@ -407,4 +407,28 @@ test('graphics of every kind in the editor, and their settings', { timeout: 1800
   await page.locator('[data-item="who"]').click()
   await expect(page.getByTestId('production-look')).toBeVisible()
   if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'graphics-panel-lower-third.png') })
+})
+
+test('a template is removed whole, in one step, or one part of it', { timeout: 120000 }, async t => {
+  const doc = fixture.elements
+  const { page, calls } = await boot(t, { held: false, doc })
+  const parts = doc.tracks.find(tr => tr.id === 'text').items.filter(i => i.template?.id === 'q').map(i => i.id)
+  assert.deepEqual(parts, ['q-marks', 'q-quote', 'q-by'])
+  const hidden = () => Object.entries(calls.timeline.at(-1)?.overrides || {}).filter(([, o]) => o.hidden).map(([id]) => id).sort()
+  // Its menu offers both; Delete takes the whole quote.
+  await page.locator('[data-item="q-quote"]').click({ button: 'right' })
+  await expect(page.getByText('Remove the whole quote')).toBeVisible()
+  await expect(page.getByText('Remove just this part')).toBeVisible()
+  if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'template-remove-menu.png') })
+  await page.keyboard.press('Escape')
+  await page.locator('[data-item="q-quote"]').click()
+  await page.keyboard.press('Delete')
+  await expect.poll(hidden).toEqual([...parts].sort())
+  // One undo puts every part back.
+  await page.keyboard.press('Control+z')
+  await expect.poll(hidden).toEqual([])
+  // Just this part.
+  await page.locator('[data-item="q-marks"]').click({ button: 'right' })
+  await page.getByText('Remove just this part').click()
+  await expect.poll(hidden).toEqual(['q-marks'])
 })

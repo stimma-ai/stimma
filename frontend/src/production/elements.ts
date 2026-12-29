@@ -21,14 +21,15 @@ export const ADDABLE: Array<{ id: string; label: string; type: string; settings:
   { id: 'icon', label: 'Icon', type: 'icon', settings: { name: 'check' } },
 ]
 
-/** Cards made of parts that are each changed like any other: what the Add menu offers, and the part picked first. */
+/** Titles made of parts that are each changed like any other: what the Add menu offers, and the part picked first. */
 export const TEMPLATES: Array<{ id: string; label: string; first: string; params: Record<string, unknown> }> = [
-  { id: 'title', label: 'Title card', first: 'title', params: { title: 'Title', subtitle: 'Subtitle' } },
-  { id: 'quote', label: 'Quote card', first: 'quote', params: { quote: 'Quote', by: 'Who said it' } },
-  { id: 'chapter', label: 'Chapter card', first: 'title', params: { number: 1, title: 'Chapter' } },
-  { id: 'end', label: 'End card', first: 'title', params: { title: 'Thanks for watching', action: 'Subscribe' } },
+  { id: 'title', label: 'Opening title', first: 'title', params: { title: 'Title', subtitle: 'Subtitle' } },
+  { id: 'quote', label: 'Quote', first: 'quote', params: { quote: 'Quote', by: 'Who said it' } },
+  { id: 'chapter', label: 'Chapter title', first: 'title', params: { number: 1, title: 'Chapter' } },
+  { id: 'end', label: 'End screen', first: 'title', params: { title: 'Thanks for watching', action: 'Subscribe' } },
 ]
-export const TEMPLATE_NAMES: Record<string, string> = { title: 'Title card', lower_third: 'Lower third', quote: 'Quote card', chapter: 'Chapter card', end: 'End card' }
+/** What each template is called, in the person's words (backend/productions/templates.py NAMES). */
+export const TEMPLATE_NAMES: Record<string, string> = { title: 'Opening title', lower_third: 'Lower third', quote: 'Quote', chapter: 'Chapter title', end: 'End screen' }
 
 export const LINE_ENDS = [
   { value: 'none', label: 'None' }, { value: 'arrow-solid', label: 'Arrow' }, { value: 'arrow', label: 'Open arrow' },
