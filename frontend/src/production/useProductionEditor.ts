@@ -23,6 +23,8 @@ import type { Key } from './motion'
 const DRAFT_SAVE_DELAY = 500
 /** While words are typed the picture waits for a pause this long; the draft does not. */
 const TYPING_DELAY = 300
+/** How long a copy may be asked for, with everything waiting for it, before it is given up. */
+const COPY_DEADLINE = 10_000
 
 export interface EditorOptions {
   mediaId: () => number
@@ -172,7 +174,7 @@ export function createProductionEditor(opts: EditorOptions) {
     if (arriving && arrived) {
       const { focus, then } = arriving
       arriving = null
-      state.making = false
+      state.making = !!asking
       select(arrived.id)
       if (focus) state.typing = arrived.id
       then?.(arrived)
@@ -275,7 +277,7 @@ export function createProductionEditor(opts: EditorOptions) {
     return reading ||= api.fetchDraft(assetId, mediaNow()).then(stored => {
       if (disposed) return false
       session.unread = false
-      session.token = stored.token
+      session.written = stored.token ? { token: stored.token, left: stored.edits } : null
       session.draft = state.draft = mergeEdits(stored.edits, state.draft)
       settle('draft', null)
       return true
@@ -296,8 +298,9 @@ export function createProductionEditor(opts: EditorOptions) {
     store(toStore())
   }
 
-  /** The draft as it is stored. During a save it says of all that is being saved what it is now, taken back or not: so it is right over this version and over the saved one. */
-  const toStore = () => (submittedNow ? mergeEdits(rebaseEdits(state.draft, submittedNow, session.history.base), state.draft) : state.draft)
+  /** The draft as it is stored. It says of all that is being saved, or will be for a download, what it is now, taken back or not: so it is right over this version and over the ones saved. */
+  const toStore = () => [submittedNow, ...[...held].map(h => h.now.edits)].reduce<Edits>((out, going) =>
+    (going ? mergeEdits(rebaseEdits(state.draft, going, session.history.base), out) : out), state.draft)
 
   /** Write the draft, after any writing of it still on its way. */
   let sending: Edits | null = null
@@ -310,8 +313,10 @@ export function createProductionEditor(opts: EditorOptions) {
     session.storing = (async () => {
       await before
       try {
-        if (hasEdits(draft)) session.token = await api.saveDraft(assetId, draft)
-        else if (session.token) { await api.deleteDraft(assetId, session.token); session.token = null }
+        if (hasEdits(draft)) {
+          const token = await api.saveDraft(assetId, draft)
+          session.written = token ? { token, left: draft } : null
+        } else if (session.written) { await api.deleteDraft(assetId, session.written.token); session.written = null }
         if (session.changes === changes) session.unsent = false
         settle('draft', null)
         return true
@@ -373,6 +378,8 @@ export function createProductionEditor(opts: EditorOptions) {
    */
   function edit(change: (e: Edits) => Edits, opts: { group?: string; reveal?: string | null; replay?: string | null; typing?: boolean } = {}) {
     if (disposed || locked.value) return
+    // While a copy is asked for nothing is changed: what is, is changed right after.
+    if (asking) return void coming.then(() => edit(change, opts))
     const before = state.draft
     const wanted = adding.rehomed(state.timeline, before, change(before))
     if (sameEdits(before, wanted)) return
@@ -399,6 +406,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   function undo() {
+    if (asking) return
     const r = undoStep(session.history, state.draft)
     if (!r) return
     session.history = r.history
@@ -406,6 +414,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   function redo() {
+    if (asking) return
     const r = redoStep(session.history, state.draft)
     if (!r) return
     session.history = r.history
@@ -583,7 +592,7 @@ export function createProductionEditor(opts: EditorOptions) {
   /** The video as it is with every change so far: asked for when the last ones are not back yet, for only the program knows all they do. */
   async function timelineNow(): Promise<Timeline | null> {
     if (!state.updating && !state.error && !failed.picture) return state.timeline
-    const res = await api.fetchTimeline(mediaNow(), state.draft).catch(() => null)
+    const res = await api.fetchTimeline(mediaNow(), state.draft, AbortSignal.timeout(COPY_DEADLINE)).catch(() => null)
     if (res?.ok) return res.timeline
     addToast("Couldn't copy it. Try again in a moment.", 'error')
     return null
@@ -592,24 +601,29 @@ export function createProductionEditor(opts: EditorOptions) {
   /** The copies asked for that are not in the draft yet: whoever saves waits for them. */
   let coming: Promise<unknown> = Promise.resolve()
   const allHere = () => coming
-  const wait = (work: Promise<unknown>) => { coming = Promise.all([coming, work.catch(() => {})]) }
-
-  function duplicate(id: string) {
-    if (!state.making) wait(makeTwin(id))
-  }
-  async function makeTwin(id: string) {
+  /** One is being asked for, to be picked when it is there unless something else is meanwhile. */
+  let asking: { pick: boolean } | null = null
+  function bring(make: () => Promise<{ id?: string; change: adding.Change } | null>) {
+    if (asking) return
+    const mine = asking = { pick: true }
     state.making = true
+    coming = Promise.all([coming, make().catch(() => null).then(made => {
+      asking = null
+      state.making = false
+      if (disposed || !made?.id) return
+      if (mine.pick) editAndSelect(made.change, made.id)
+      else edit(made.change)
+    })])
+  }
+
+  const duplicate = (id: string) => bring(async () => {
     const doc = await timelineNow()
-    const waited = state.making
-    state.making = false
     const it = allItems(doc).find(m => m.id === id)
-    if (disposed || !doc || !it) return
-    const made = it.kind === 'text' || it.kind === 'graphic' ? adding.duplicateOver(doc, it)
+    if (!doc || !it) return null
+    return it.kind === 'text' || it.kind === 'graphic' ? adding.duplicateOver(doc, it)
       : it.kind === 'audio' ? adding.duplicateSound(doc, it)
       : rowsOf(doc).main.some(m => m.id === id) ? adding.duplicate(doc, it as VisualItem | CardItem) : null
-    if (made && waited) editAndSelect(made.change, made.id)
-    else if (made) edit(made.change)
-  }
+  })
 
   /** Copy what is selected; false when there is nothing to copy. */
   function copy(): boolean {
@@ -629,14 +643,14 @@ export function createProductionEditor(opts: EditorOptions) {
   /** Put what was copied in at the playhead. */
   function paste(): boolean {
     if (!state.timeline || !(session.copied.length || session.copying)) return false
-    wait((async () => {
-      const at = state.t
+    const at = state.t
+    bring(async () => {
       const copied = await session.copying ?? session.copied
       const doc = state.timeline
-      if (disposed || !doc) return
-      const made = adding.paste(doc, copied, shotAtPlayhead()?.id ?? null, frameFloor(at, doc.fps))
-      if (made.ids.length) editAndSelect(made.change, made.ids[0])
-    })())
+      if (!doc) return null
+      const { ids, change } = adding.paste(doc, copied, shotAtPlayhead()?.id ?? null, frameFloor(at, doc.fps))
+      return { id: ids[0], change }
+    })
     return true
   }
 
@@ -817,34 +831,35 @@ export function createProductionEditor(opts: EditorOptions) {
     if (state.saving || !hasEdits(submitted)) return null
     if (draftTimer) { clearTimeout(draftTimer); draftTimer = null }
     // Stored first: should it fail, or never answer, it is all there, whoever looks for it.
-    if (!gone && session.unsent) store(state.draft)
+    if (!gone && session.unsent) store(toStore())
     state.saving = session.saving = true
     submittedNow = submitted
     if (!gone) session.history = closeStep(session.history)
     const { base } = session.history
     try {
-      // Which writing of the draft goes with it is known once that has arrived; one from elsewhere, or later, stays.
+      // The stored draft goes with it only when it holds just what is saved, asked right as it is sent: any other one stays, and is read without what the version has.
       await session.storing
-      const token = gone ? null : session.token
+      const token = !gone && session.written && sameEdits(session.written.left, submitted) ? session.written.token : null
       const saved = await api.saveVersion(only?.media ?? mediaNow(), { edits: submitted, note, chat_id: opts.chatId(), as_new_asset: asNew, draft: token })
       if (asNew) await session.storing
       // What was changed while it was saved is over the version saved, and so are the steps back.
       for (const h of held) h.now = heldAfter(h.now, submitted, base, saved.media_id)
       // Another version was opened meanwhile: what was left here was stored as it was.
       if (disposed) return saved
-      // What was written meanwhile is another writing, and says the same over the version saved.
-      if (session.token === token) session.token = null
+      if (session.written) session.written = session.written.token === token ? null : { ...session.written, left: rebaseEdits(session.written.left, submitted, session.history.base) }
       session.draft = state.draft = rebaseEdits(state.draft, submitted, session.history.base)
       session.history = rebaseHistory(session.history, submitted)
       session.draftMedia = saved.media_id
       // The original is as it was: the new video has what was going on here.
-      if (asNew) {
-        const [asset, written] = [assetNow(), session.token]
-        if (asset != null && written) void api.deleteDraft(asset, written).catch(() => {})
-        Object.assign(session, { token: null, unsent: hasEdits(state.draft) })
-        moveSession(sessionKey(asset, mediaNow()), sessionKey(saved.asset_id, saved.media_id))
-      }
+      const [asset, written] = [assetNow(), session.written]
+      if (asNew) moveSession(sessionKey(asset, mediaNow()), sessionKey(saved.asset_id, saved.media_id))
       version = { media: saved.media_id, asset: saved.asset_id }
+      if (asNew) {
+        // What is left goes to the new video first, and only then from the original.
+        Object.assign(session, { written: null, unsent: hasEdits(state.draft) })
+        if (session.unsent) store(state.draft)
+        if (asset != null && written) void Promise.resolve(!session.unsent || session.storing).then(ok => ok && api.deleteDraft(asset, written.token)).catch(() => {})
+      }
       savedHere.add(saved.media_id)
       void refresh()
       return saved
@@ -891,7 +906,8 @@ export function createProductionEditor(opts: EditorOptions) {
   function letCome() {
     if (reveal && reveal === arriving?.id) reveal = null
     arriving = null
-    state.making = false
+    if (asking) asking.pick = false
+    state.making = !!asking
   }
 
   function select(id: string | null, focus: 'transition' | null = null) {
