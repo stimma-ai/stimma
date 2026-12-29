@@ -14,7 +14,9 @@ turned into frames ahead of time, and the player and the exporter show the same 
   past its limit.
 * **Drawing.** A pool of threads draws frames in the background as soon as a timeline names them:
   frames near the playhead first (small, then full), then the rest. The frame under a scrub jumps
-  the queue. doodla does its work without holding the GIL, so threads draw in parallel.
+  the queue. doodla does its work without holding the GIL, so threads draw in parallel. Frames of
+  an agent's own drawing (``p.drawing``) run in the Prints sandbox, a run of nearby frames to a
+  process (doodla's ``render_frames``), because a process costs more to start than a frame to draw.
 
 The editor asks how far along a timeline's frames are with its ``token`` (``status``); the player
 shows what is ready and a thin bar for what is not.
@@ -45,6 +47,10 @@ EVICT_EVERY = 200               # frames written between checks of the folder's 
 MAX_PLANS = 64
 MAX_JOBS = 20000
 MAX_LAYOUTS = 512
+# Frames of one agent drawing (p.drawing) drawn by one sandboxed process: many, as the process costs more
+# to start than a frame does to draw; few for a frame asked for by a scrub, which is waited on.
+PROGRAM_BATCH = 24
+PROGRAM_BATCH_EXACT = 4
 
 
 def low_scale(width: int, height: int) -> float | None:
@@ -144,6 +150,14 @@ class Job:
     low: bool
     # Seconds of the timeline the frame is on screen: (start, end).
     spans: list = field(default_factory=list)
+    # Frames of one agent drawing share this (all but their t): they are drawn together.
+    batch: str | None = None
+
+    def __post_init__(self):
+        sp = self.spec
+        if sp.get("kind") == "graphic" and (sp.get("element") or {}).get("type") == "program" and self.batch is None:
+            anim = {k: v for k, v in (sp.get("anim") or {}).items() if k != "t"}
+            self.batch = _digest([dict(sp, anim=anim), self.lay["rect"], self.scale])
 
 
 @dataclass
@@ -358,6 +372,7 @@ class Renderer:
         self._plans: OrderedDict[str, Plan] = OrderedDict()
         self._lock = threading.Condition()
         self._threads: list[threading.Thread] = []
+        self._picked: tuple = (0, 0.0)  # the priority of the job _next returned last (read under the lock)
         self.timings: list[tuple[str, float, float]] = []  # (key, scale, ms), the last few hundred
 
     # -- what is wanted
@@ -494,8 +509,36 @@ class Renderer:
                 continue
             job = self._jobs.get(k)
             if job is not None:
+                self._picked = pr
                 return job
         return None
+
+    def _companions(self, job: Job, exact: bool) -> list[Job]:
+        """Frames of the same drawing waiting to be drawn, nearest in time to `job` first (later ones before
+        earlier ones: playback goes forward), taken off the queue to be drawn with it."""
+        t0 = job.spans[0][0] if job.spans else 0.0
+        near = []
+        for k in self._prio:
+            j = self._jobs.get(k)
+            if j is not None and j.batch == job.batch and k not in self._running and j.spans:
+                d = j.spans[0][0] - t0
+                near.append((d if d >= 0 else -4 * d, k, j))
+        near.sort(key=lambda x: (x[0], x[1]))
+        # Shared out among the threads, so all of them draw while there are frames for all of them.
+        W, H = job.spec["frame"]
+        share = max(PROGRAM_BATCH_EXACT, math.ceil((len(near) + 1) / self.workers))
+        limit = min(PROGRAM_BATCH_EXACT if exact else min(PROGRAM_BATCH, share),
+                    graphics.program_batch_limit(job.spec["element"], job.scale, W, H)) - 1
+        if limit <= 0:
+            return []
+        out = []
+        for _, k, j in near[:limit]:
+            if self.store.has(k):
+                continue
+            del self._prio[k]
+            self._running.add(k)
+            out.append(j)
+        return out
 
     def _finish(self, key: str) -> None:
         for plan in self._plans.values():
@@ -515,28 +558,34 @@ class Renderer:
                             self._threads = [t for t in self._threads if t is not threading.current_thread()]
                             return
                 self._running.add(job.key)
+                batch = [job] + (self._companions(job, self._picked[0] in (-2, -1)) if job.batch else [])
             t0 = time.perf_counter()
             error = None
             try:
-                if job.spec.get("kind") == "graphic":
+                if len(batch) > 1:
+                    W, H = job.spec["frame"]
+                    graphics.draw_program_frames([(j.spec, j.lay, j.scale, self.store.path(j.key)) for j in batch], W, H)
+                elif job.spec.get("kind") == "graphic":
                     W, H = job.spec["frame"]
                     graphics.draw_element(job.spec, job.lay, job.scale, self.store.path(job.key), W, H)
                 else:
                     graphics.draw(_graphics_spec(job.spec), job.lay, job.scale, self.store.path(job.key))
             except Exception as exc:  # a frame that cannot be drawn is reported, never retried in a loop
                 error = f"{type(exc).__name__}: {exc}"
-            ms = (time.perf_counter() - t0) * 1000
+            ms = (time.perf_counter() - t0) * 1000 / len(batch)
             with self._lock:
-                self._running.discard(job.key)
-                if error:
-                    self._failed[job.key] = error
-                else:
-                    self._finish(job.key)
-                    self.timings.append((job.key, job.scale, ms))
-                    del self.timings[:-400]
+                for j in batch:
+                    self._running.discard(j.key)
+                    if error:
+                        self._failed[j.key] = error
+                    else:
+                        self._finish(j.key)
+                        self.timings.append((j.key, j.scale, ms))
+                del self.timings[:-400]
                 self._lock.notify_all()
             if not error:
-                self.store.wrote()
+                for _ in batch:
+                    self.store.wrote()
 
 
 _renderer: Renderer | None = None

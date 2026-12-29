@@ -1,5 +1,6 @@
 """Graphic elements: settings and their checks, the program API, hand edits, frames and export."""
 
+import asyncio
 import shutil
 import subprocess
 
@@ -181,6 +182,65 @@ async def test_a_drawing_of_ones_own_is_drawn_at_its_rate(store, tmp_path):
     assert first[..., 1].max() > 200 and (last[..., 3] > 128).sum() > 2 * (first[..., 3] > 128).sum()
     with pytest.raises(ProductionProgramError, match="doodla program"):
         await run('a = p.card("a", dur=1)\np.drawing("d", "print(1)", over=a)')
+
+
+@ffmpeg
+async def test_frames_of_a_drawing_are_drawn_many_to_a_process(tmp_path, monkeypatch):
+    """One sandboxed process draws a run of a drawing's frames (doodla's render_frames), the same pixels as alone."""
+    from productions import graphics
+
+    calls = []
+    real = graphics.program_frames
+
+    def counted(el, times, bw):
+        calls.append(list(times))
+        return real(el, times, bw)
+
+    monkeypatch.setattr(graphics, "program_frames", counted)
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    frames.use_renderer(r)
+    try:
+        src = (f'a = p.card("a", dur=2)\n'
+               f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
+        tl = await run(src)
+        frames.plan_timeline(tl)
+        full = items(tl)["d"]["frames"]["full"]
+        assert len(full) == 24
+        r.wait(full, timeout=120)
+        assert len(calls) < 4 and max(len(c) for c in calls) > 12
+        # A frame drawn with the others is the frame drawn alone.
+        job = r._jobs[full[5]]
+        alone = tmp_path / "alone.png"
+        await asyncio.to_thread(graphics.draw_element, job.spec, job.lay, job.scale, alone, 640, 360)
+        assert calls[-1] == [job.spec["anim"]["t"]]
+        a = np.asarray(Image.open(alone).convert("RGBA")).astype(int)
+        b = np.asarray(Image.open(r.store.path(full[5])).convert("RGBA")).astype(int)
+        assert a.shape == b.shape and np.abs(a - b).max() <= 1
+    finally:
+        frames.use_renderer(None)
+
+
+async def test_a_drawings_frames_go_together_from_the_playhead(tmp_path):
+    """The frame a scrub asks for comes first, with a few after it; the rest go in long runs."""
+    r = frames.Renderer(frames.Store(tmp_path / "frames"), workers=1)
+    r._start = lambda: None  # nothing draws: the test takes the jobs itself
+    src = (f'a = p.card("a", dur=2)\n'
+           f'p.drawing("d", {DRAWING!r}, box=(0.1, 0.1, 0.4, 0.2), moving=True, rate=12, over=a)')
+    tl = await run(src)
+    jobs = [j for j in frames.plan_item(items(tl)["d"], 640, 360) if not j.low]
+    token = r.register(jobs)
+    r.focus(token, 1.0, exact=True)
+    with r._lock:
+        job = r._next()
+        r._running.add(job.key)
+        batch = [job, *r._companions(job, r._picked[0] in (-2, -1))]
+    assert [round(j.spans[0][0], 3) for j in batch] == [1.0, 1.083, 1.167, 1.25]
+    r.focus(token, 0.0)
+    with r._lock:
+        job = r._next()
+        batch = [job, *r._companions(job, r._picked[0] in (-2, -1))]
+    assert batch[0].spans[0][0] == 0.0 and len(batch) == min(24, len({j.key for j in jobs}) - 4)  # the rest, in one run
+    assert all(j.batch == job.batch for j in batch)
 
 
 async def test_captions_go_with_their_voice_when_shots_move():

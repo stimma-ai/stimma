@@ -2674,6 +2674,12 @@ def _execute_request(request: dict[str, Any]) -> dict[str, Any]:
             f"exceeds maximum pixel limit ({MAX_OUTPUT_PIXELS:,} px)."
         )
 
+    times = request.get("times")
+    if times is not None:
+        return _render_frames(dd, ProgramError, prog, request, user_props, display_name, restore_guards,
+                              dict(width=width, height=height, dpi=dpi, density=density, long_edge=long_edge,
+                                   seed=seed, only=only), est_w, est_h)
+
     try:
         rendered = dd.render(
             prog,
@@ -2746,6 +2752,48 @@ def _execute_request(request: dict[str, Any]) -> dict[str, Any]:
         "warnings": list(rendered.warnings),
         "timings": _json_safe(rendered.timings),
     }
+
+
+MAX_FRAMES_PER_REQUEST = 240
+
+
+def _render_frames(dd, ProgramError, prog, request, user_props, display_name, restore_guards, size, est_w, est_h):
+    """Many frames of one program, at the times in ``request["times"]``, in this one process.
+
+    doodla keeps the canvas and its layers between frames (``render_frames``). The frames are written one
+    after another to the output file as packed straight-alpha RGBA, ``width * height * 4`` bytes each.
+    """
+    times = request["times"]
+    if (not isinstance(times, list) or not 1 <= len(times) <= MAX_FRAMES_PER_REQUEST
+            or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) for t in times)):
+        raise ValueError(f"times must be a list of 1 to {MAX_FRAMES_PER_REQUEST} finite numbers")
+    if est_w * est_h * 4 * len(times) > MAX_OUTPUT_FILE_BYTES:
+        raise ValueError(f"{len(times)} frames of {est_w}x{est_h} px are more than one request can return; ask for fewer")
+    output_path = Path(request["output_path"])
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    frame_bytes = est_w * est_h * 4
+    count = 0
+    try:
+        with open(output_path, "wb") as out:
+            for frame in dd.render_frames(prog, [float(t) for t in times], user_props, format="rgba", **size):
+                if len(frame) != frame_bytes:
+                    raise ValueError(f"a frame came out {len(frame)} bytes, not {est_w}x{est_h}")
+                out.write(frame)
+                count += 1
+    except PermissionError as exc:
+        raise ScalableImageSandboxError(str(exc), error_type="SandboxError", file=display_name) from None
+    except ProgramError as exc:
+        if isinstance(exc.__cause__, PermissionError):
+            raise ScalableImageSandboxError(
+                str(exc.__cause__), error_type="SandboxError", file=exc.file or display_name, line=exc.line
+            ) from None
+        raise ScalableImageProgramError(
+            str(exc), error_type="ProgramError", file=exc.file or display_name, line=exc.line
+        ) from None
+    finally:
+        restore_guards()
+    return {"ok": True, "output_path": str(output_path), "width": est_w, "height": est_h, "count": count,
+            "frames": "rgba", "engine": "doodla", "engine_version": str(getattr(dd, "__version__", "0.1.0"))}
 
 
 def _main() -> int:
