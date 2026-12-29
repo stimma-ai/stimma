@@ -15,6 +15,7 @@ import * as adding from './adding'
 import type { Player } from './player'
 import { FrameFeed } from './frameFeed'
 import { textLead } from './timeline'
+import { applyLists, parseRef, removedKeys, type Animated, type KeyLists, type KeyRef } from './dopeSheet'
 
 const DRAFT_SAVE_DELAY = 500
 
@@ -39,6 +40,8 @@ export function createProductionEditor(opts: EditorOptions) {
     selected: session.selected,
     /** Several parts picked together, the selected one among them; empty when there is only that one. */
     picked: [] as string[],
+    /** Keyframes picked on the dope sheet, by name (item|property|place in its list). */
+    keys: [] as string[],
     focus: session.focus,
     t: session.t,
     /** The text just added, whose words are waiting to be typed. */
@@ -302,6 +305,27 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   /** Take what is selected out of the video. One part of a template takes the whole template with it. */
+  /** The keyframes picked on the dope sheet that are still there. */
+  const pickedKeys = computed<KeyRef[]>(() => state.keys.map(parseRef).filter(r => {
+    const it = items.value.find(i => i.id === r.id) as Animated | undefined
+    return !!it?.motion?.keys?.[r.prop]?.[r.i]
+  }))
+
+  /** New keyframe lists by item and property, written by hand as one step. */
+  function editKeys(lists: KeyLists) {
+    const all = items.value as Animated[]
+    edit(e => applyLists(e, all, lists))
+  }
+
+  /** Take out the keyframes picked on the dope sheet; false when none are. */
+  function removeKeys(): boolean {
+    const refs = session.keyframes ? pickedKeys.value : []
+    if (!refs.length) return false
+    editKeys(removedKeys(items.value as Animated[], refs))
+    state.keys = []
+    return true
+  }
+
   function removeSelected() {
     const ids = selectedItems.value.map(i => i.id)
     const group = ids.length === 1 ? selectedItems.value[0].template?.id : null
@@ -645,6 +669,7 @@ export function createProductionEditor(opts: EditorOptions) {
   // ---- selection and transport ---------------------------------------------------------
 
   function select(id: string | null, focus: 'transition' | null = null) {
+    state.keys = []
     state.selected = id
     state.picked = []
     state.focus = id ? focus : null
@@ -773,6 +798,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
+    pickedKeys, editKeys, removeKeys,
     load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,

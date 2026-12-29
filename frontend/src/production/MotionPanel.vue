@@ -59,7 +59,7 @@
           @click="prop = p.id"
         >{{ p.label }}<span v-if="keysOf(p.id).length" class="ml-1 font-mono tabular-nums opacity-70">{{ keysOf(p.id).length }}</span></button>
       </div>
-      <div v-for="(k, n) in keys" :key="n" class="flex items-center gap-1.5" :data-key="n">
+      <div v-for="(k, n) in keys" :key="n" class="flex items-center gap-1.5 rounded-md" :class="pickedHere.has(n) ? 'bg-selection/15 ring-1 ring-selection/60' : ''" :data-key="n" :data-picked="pickedHere.has(n) || undefined">
         <span class="w-14 flex-none rounded-md bg-field px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-content-secondary [&>span]:block">
           <ScrubValue :model-value="k[0]" :min="-30" :max="30" :step="1 / 24" :format="formatKeyTime" label="When" @update:model-value="setKey(n, { t: $event })" />
         </span>
@@ -87,7 +87,7 @@
 // How a drawn element moves: a way in and a way out, each written out as
 // ordinary keyframes, and the keyframes of each property by themselves. A key
 // changed by hand replaces that property's keys from the program.
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { TrashIcon } from '@heroicons/vue/24/outline'
 import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import ScrubValue from '../components/ui/ScrubValue.vue'
@@ -101,6 +101,7 @@ import { fetchBeats } from './api'
 import { setOverride, undoOverride } from './edits'
 import { useEditor } from './useProductionEditor'
 import { DEFAULTS, valueAt, type Key } from './motion'
+import { EASES } from './dopeSheet'
 
 const props = defineProps<{ item: TextItem }>()
 const editor = useEditor()
@@ -117,10 +118,6 @@ const ENTERS = [
 const EXITS = ENTERS.filter(p => ['none', 'fade', 'slide', 'pop', 'blur', 'spread', 'wipe'].includes(p.id))
 const FROMS = [{ value: 'down', label: 'Below' }, { value: 'up', label: 'Above' }, { value: 'left', label: 'Left' }, { value: 'right', label: 'Right' }]
 const BYS = [{ value: 'letters', label: 'Letters' }, { value: 'words', label: 'Words' }, { value: 'typewriter', label: 'Typing' }, { value: 'wipe', label: 'Wipe' }]
-const EASES = [
-  { id: 'smooth', label: 'Smooth' }, { id: 'linear', label: 'Steady' }, { id: 'out', label: 'Slows down' }, { id: 'in', label: 'Speeds up' },
-  { id: 'snappy', label: 'Snappy' }, { id: 'overshoot', label: 'Overshoots' }, { id: 'anticipate', label: 'Winds up' },
-]
 const pct = (v: number) => `${Math.round(v)}%`
 const PROPS = [
   { id: 'opacity', label: 'Opacity', min: 0, max: 100, step: 1, scale: 100, format: pct },
@@ -143,6 +140,9 @@ const exitKind = computed(() => exit.value?.kind || 'none')
 const changed = computed(() => itemChanges(props.item).some(c => c.name === 'motion'))
 
 const prop = ref<PropId>('opacity')
+// A key picked on the dope sheet shows here, among its property's keys.
+const pickedHere = computed(() => new Set(editor.pickedKeys.value.filter(r => r.id === props.item.id && r.prop === prop.value).map(r => r.i)))
+watch(() => editor.pickedKeys.value.find(r => r.id === props.item.id)?.prop, p => { if (p && PROPS.some(x => x.id === p)) prop.value = p as PropId })
 const meta = computed(() => PROPS.find(p => p.id === prop.value)!)
 const keysOf = (p: string) => (motion.value?.keys?.[p] || []) as Key[]
 const keys = computed(() => keysOf(prop.value))
