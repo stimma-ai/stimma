@@ -1,6 +1,6 @@
 // Pure time math over a timeline document: formatting, lookups, trims and
 // gains. No DOM, no Vue, so it runs under the plain node test runner.
-import type { Adjust, AudioItem, CardItem, Move, Override, OverrideKey, Rect, Timeline, TimelineItem, Transition, VisualItem } from './types'
+import type { Adjust, AudioItem, CardItem, Move, Override, OverrideKey, Rect, TextItem, Timeline, TimelineItem, Transition, VisualItem } from './types'
 
 export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 export const dbToGain = (db: number) => Math.pow(10, db / 20)
@@ -709,6 +709,7 @@ const CHANGE_GROUPS: ChangeGroup[] = [
   { name: 'transition', label: 'Transition', keys: ['transition'] },
   { name: 'text', label: 'Words', keys: ['text'] },
   { name: 'look', label: 'Look', keys: ['look', 'color', 'font', 'style', 'align'] },
+  { name: 'motion', label: 'Motion', keys: ['motion'] },
   { name: 'size', label: 'Size', keys: ['size'] },
   { name: 'position', label: 'Place', keys: ['position', 'place'] },
   { name: 'fade', label: 'Fade', keys: ['fade', 'fade_in', 'fade_out'] },
@@ -751,4 +752,10 @@ export function readableWarnings(doc: Timeline | null | undefined): string[] {
     const text = String(w).replace(/'([^']+)'/g, (m, id) => (names[id] ? `“${names[id]}”` : m))
     return text.charAt(0).toUpperCase() + text.slice(1)
   })
+}
+
+/** Seconds into words before they are all there: past their fade and their way in. */
+export function textLead(it: TextItem): number {
+  const enter = it.motion?.enter
+  return Math.max(it.fade_in || 0, enter ? (enter.dur || 0) + (enter.delay || 0) : 0)
 }

@@ -58,6 +58,8 @@ export interface Override {
   font?: string | null
   /** Text drawn as frames: the settings changed by hand, over its look and its program. */
   style?: Partial<TextStyle> | null
+  /** Drawn things: their keyframes, replacing the program's. */
+  motion?: Motion | null
   /** Text: which side its lines line up on. */
   align?: 'left' | 'center' | 'right' | null
   /** Text: seconds of fade in and out. */
@@ -209,6 +211,19 @@ export interface TextItem extends ItemBase {
   draw?: 'doodla'
   look_style?: TextStyle
   frames?: DrawnFrames
+  motion?: Motion | null
+}
+
+/** How a drawn element moves: keyframes by property ([t, value, ease]; t below zero counts from its end). */
+export interface Motion {
+  keys: Record<string, Array<[number, number | string, string]>>
+  /** How words come out while `reveal` is under 1. */
+  by?: 'letters' | 'words' | 'typewriter' | 'wipe'
+  /** Each word's own time to come out (words following a voice). */
+  times?: number[]
+  /** The presets the keyframes were written from, as given. */
+  enter?: { kind: string; dur: number; from?: string; delay?: number; ease?: string } | null
+  exit?: { kind: string; dur: number; from?: string; delay?: number; ease?: string } | null
 }
 
 /** A paint: a color, or a gradient through two to five colors. */
@@ -243,6 +258,8 @@ export interface DrawnFrames {
   /** When each frame starts, in seconds from the item's start. */
   at: number[]
   low_scale: number | null
+  /** The compositor moves it (position, scale, rotation, opacity keyframes). */
+  moves?: boolean
 }
 
 export interface AudioItem extends ItemBase {

@@ -14,6 +14,7 @@ import * as api from './api'
 import * as adding from './adding'
 import type { Player } from './player'
 import { FrameFeed } from './frameFeed'
+import { textLead } from './timeline'
 
 const DRAFT_SAVE_DELAY = 500
 
@@ -195,7 +196,7 @@ export function createProductionEditor(opts: EditorOptions) {
     const fps = state.timeline?.fps || 24
     // Past its end (it got shorter), its last frame; else where it is fully there.
     if (state.t >= itemEnd(it) && state.t - itemEnd(it) < 1) return seek(frameFloor(itemEnd(it) - 0.5 / fps, fps))
-    const lead = it.kind === 'text' ? it.fade_in || 0 : transitionOf(it).duration
+    const lead = it.kind === 'text' ? textLead(it) : transitionOf(it).duration
     seek(frameFloor(Math.min(it.start + lead + 0.5 / fps, itemEnd(it) - 0.5 / fps), fps))
   }
 

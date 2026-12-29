@@ -308,6 +308,7 @@ import { setOverride } from './edits'
 import { fetchBeats, fetchPeaks, framesUrl } from './api'
 import { Player } from './player'
 import { useEditor } from './useProductionEditor'
+import { textLead } from './timeline'
 
 const props = withDefaults(defineProps<{
   /** There is height to spare: the shots' frames are drawn larger. */
@@ -534,7 +535,7 @@ function pick(it: TimelineItem | undefined, focus: 'transition' | null = null) {
     editor.seek(frameFloor(Math.min(it.start + tr.duration / 2, end - 0.02), fps.value))
   } else {
     // Land where the item is fully there: past its transition, or past a text's fade.
-    const lead = it.kind === 'text' ? it.fade_in || 0 : tr.duration
+    const lead = it.kind === 'text' ? textLead(it) : tr.duration
     if (t < it.start + lead || t >= end) {
       editor.player.value?.pause()
       editor.seek(frameFloor(Math.min(it.start + lead + 0.5 / fps.value, end - 0.5 / fps.value), fps.value))

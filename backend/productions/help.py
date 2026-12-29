@@ -316,6 +316,40 @@ Above the main track
       Pick what suits the video, and keep all captions of one video alike and
       off the faces.
 
+      How the words move. enter= and exit= are ways in and out; each is written
+      out as keyframes the person can change:
+        enter: "fade", "slide", "pop", "blur", "spread" (letters close in),
+          "wipe", "typewriter", "words" (one word after another), "letters",
+          "draw" (the outlines draw themselves on)
+        exit: "fade", "slide", "pop", "blur", "spread", "wipe"
+      A dict sets more: {"kind": "slide", "dur": 0.6, "from": "left" (or
+      "right", "up", "down"), "delay": 0.2, "ease": "overshoot"}. Words that
+      come in as a voice says them: enter={"kind": "words", "follow": line},
+      where line is what p.audio returned for a voice made from words.
+      motion= keyframes of your own, by property: each keyframe is (seconds,
+      value) or (seconds, value, ease); seconds count from the words' start,
+      or before their end when negative (-0.5: half a second before the end).
+      Properties: x and y (a shift, as a fraction of the frame's width and
+      height), scale (1 is as drawn), rotation (degrees), opacity (0 to 1),
+      blur (of the letters' size), color ("#RRGGBB"), tracking, reveal (0 to 1,
+      with "by": "letters", "words", "typewriter" or "wipe") and draw (0 to 1).
+      Eases (how it arrives at that keyframe): "smooth" (the default),
+      "linear", "out" (slows down), "in" (speeds up), "snappy", "overshoot",
+      "anticipate".
+        p.text("hi", "Hello", over=a, style="title", enter="pop",
+               motion={"rotation": [(0, -6), (0.8, 0, "overshoot")]})
+  p.move(item, **keyframes)
+      adds keyframes to words already declared, e.g. on the music's beats:
+        t = p.text("drop", "Tonight", over=b, style="title", look="poster")
+        p.move(t, scale=p.pulse(p.beats("music"), of=t))
+  p.pulse(times, *, of, amount=1.08, length=0.25, prop="scale")
+      keyframes that kick prop up at each of times (seconds of the video) that
+      falls while `of` is shown, and settle again within length.
+  p.word_times(line)
+      (word, start, end) for each word of a voice line made from words, in
+      seconds of the video. Spread over its speech by the words' lengths, so
+      close, not exact.
+
 The end
   p.fade_out(seconds=1.0)
       fades the picture and the sound out at the end. A video that just stops

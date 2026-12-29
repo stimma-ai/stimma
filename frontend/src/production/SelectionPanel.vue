@@ -76,6 +76,7 @@
           <InspectorRow label="Fade" :value="textFade" :min="0" :max="2" :step="0.05" :format="formatSeconds" :changed="hasChange('fade')" @update="setKey('fade', round2($event))" @reset="undo('fade')" />
           <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <Button v-if="alike && !many" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-match" @click="editor.matchTexts(it.id)">{{ alike }}</Button>
+          <MotionPanel v-if="it.look_style" :item="it" class="pt-3" />
         </div>
 
         <!-- Timing -->
@@ -192,6 +193,7 @@ import ClipWindow from './ClipWindow.vue'
 import SpokenField from './SpokenField.vue'
 import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
+import MotionPanel from './MotionPanel.vue'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import { tabOf, type PanelTab } from './panelTabs'
