@@ -564,6 +564,7 @@ function onKeydown(e: KeyboardEvent) {
       consumeEscape(e)
       if (group.value) group.value = null
       else if (field) field.blur()
+      else if (state.keys.length) state.keys = []
       else if (state.picked.length) editor.select(state.selected)
       return
     }
@@ -612,6 +613,7 @@ function onKeydown(e: KeyboardEvent) {
     case 'l': take(); editor.play(); break
     case 'Delete':
     case 'Backspace': {
+      if (editor.removeKeys()) { take(); break }
       if (!state.selected) return
       take(); editor.removeSelected(); break
     }

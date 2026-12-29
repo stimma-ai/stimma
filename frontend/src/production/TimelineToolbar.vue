@@ -23,6 +23,18 @@
     </div>
     <!-- Zoom: the scale stays put while editing; Fit shows the whole video again. -->
     <div class="flex flex-none items-center">
+      <Button
+        variant="ghost"
+        size="sm"
+        class="gap-1.5"
+        :class="editor.session.keyframes ? 'bg-selection/15 text-content' : ''"
+        title="Show the keyframes of the selected words and graphics"
+        :aria-pressed="editor.session.keyframes"
+        data-testid="production-keyframes"
+        @click="toggleKeyframes"
+      >
+        <svg viewBox="0 0 16 16" class="h-icon-inline w-icon-inline" aria-hidden="true"><path d="M8 2.5 13.5 8 8 13.5 2.5 8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" /></svg><span :class="narrow ? 'sr-only' : ''">Keyframes</span>
+      </Button>
       <IconButton title="Zoom out" aria-label="Zoom out" :disabled="!canZoomOut" @click="emit('zoom', 1 / 1.6)">
         <MagnifyingGlassMinusIcon class="h-icon-nav w-icon-nav" />
       </IconButton>
@@ -47,6 +59,10 @@ import { useEditor } from './useProductionEditor'
 defineProps<{ canZoomIn: boolean; canZoomOut: boolean; narrow?: boolean; /** Room for names beside the glyphs. */ wide?: boolean }>()
 const emit = defineEmits<{ add: [at: HTMLElement]; zoom: [ratio: number]; fit: []; swap: [at: HTMLElement] }>()
 const editor = useEditor()
+function toggleKeyframes() {
+  editor.session.keyframes = !editor.session.keyframes
+  if (!editor.session.keyframes) editor.state.keys = []
+}
 /** What is done most to the kind of part that is selected; the rest is in its menu. */
 const tools = computed(() => {
   const it = editor.selectedItem.value
