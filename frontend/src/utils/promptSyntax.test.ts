@@ -20,6 +20,10 @@ test('a line marks lists, wildcards and verbatim text, in order', () => {
   ])
 })
 
+test('on a tool whose model reads brackets, they are plain text and the rest is marked', () => {
+  assert.deepEqual(marked('[whispering] a {red|blue} coat', { modelBrackets: true }), [['wildcard', '{red|blue}']])
+})
+
 test('braces without a pipe are plain text; nested lists are one list', () => {
   assert.deepEqual(marked('{just braces} and {a|{b|c}}'), [['wildcard', '{a|{b|c}}']])
 })

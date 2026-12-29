@@ -324,6 +324,30 @@ def test_materialize_prunes_removed_tools(tmp_path: Path):
     assert (t2i / "flux_klein_9b.py").exists()
 
 
+def test_only_tools_that_can_vary_document_it(tmp_path):
+    from agent.v2.prompt_handling import VARY_DOC
+
+    speech = "Direct the delivery with short tags in square brackets, such as [whispering]."
+    reg = FakeRegistry(tools=[
+        ("cloud:krea-2", None, FakeDescriptor(
+            name="Krea 2", description="Images.", task_types=["text-to-image"], parameter_schema=_t2i_schema())),
+        ("cloud:eleven-v4", None, FakeDescriptor(
+            name="Eleven v4", description=speech, task_types=["text-to-speech"],
+            parameter_schema={"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]})),
+    ])
+    root = tool_fs.materialize_tool_fs(reg, tmp_path)
+    image = next((root / "tools" / "text-to-image").glob("*.py")).read_text()
+    voice = next((root / "tools" / "text-to-speech").glob("*.py")).read_text()
+    # One line each, plain words, no feature name.
+    assert "vary: bool = False" in image and "keep_choices: dict | None = None" in image
+    assert "draw_seed: int | None = None" in image and f"vary: {VARY_DOC}" in image
+    assert "fluent" not in image.lower()
+    # A speech model's own brackets are the only ones its page mentions.
+    assert speech in voice and "exactly as written" in voice
+    for gone in ("vary", "keep_choices", "draw_seed", ".choices", "[exact", "{a|b"):
+        assert gone not in voice, gone
+
+
 def test_h3_reference_tracks_enhancer_source_and_is_pruned(tmp_path, monkeypatch):
     import prompts
 
@@ -343,11 +367,7 @@ def test_h3_reference_tracks_enhancer_source_and_is_pruned(tmp_path, monkeypatch
     assert ".stimma/prompt-formats/minimax-h3.md" in stub
     assert "requires its documented prompt format" in stub
     assert "enhance_prompt: bool | None = None" in stub
-    # How the prompt is read: one line each, plain words, no feature name.
-    from agent.v2.prompt_handling import VARY_DOC
-    assert "vary: bool = False" in stub and "keep_choices: dict | None = None" in stub
-    assert "draw_seed: int | None = None" in stub and f"vary: {VARY_DOC}" in stub
-    assert "fluent" not in stub.lower()
+    assert "vary" not in stub  # its format can't be drawn from
     assert "{h3_" not in text and "{protected_text_guidance}" not in text
     for task in ("T2VA", "I2VA", "FL2VA", "L2VA", "REF2VA"):
         assert task in text

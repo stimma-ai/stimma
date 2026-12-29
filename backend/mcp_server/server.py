@@ -477,7 +477,7 @@ def _prompt_handling_properties():
 
     return {
         "enhance_prompt": {"type": "boolean", "description": ENHANCE_DOC},
-        "vary": {"type": "boolean", "default": False, "description": VARY_DOC},
+        "vary": {"type": "boolean", "default": False, "description": VARY_DOC + " Speech, music, sound and most image editing tools can't vary and refuse it."},
         "keep_choices": {"type": "object", "description": KEEP_CHOICES_DOC},
         "draw_seed": {"type": "integer", "minimum": 0, "description": DRAW_SEED_DOC},
     }

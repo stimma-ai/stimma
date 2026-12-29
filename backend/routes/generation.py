@@ -1443,6 +1443,26 @@ def native_prompt_format(tool_id: str, task_type: Optional[str] = None) -> Optio
     return _NATIVE_PROMPT_FORMAT_LABELS.get(mode.removesuffix("-edit"))
 
 
+def can_vary_prompt(tool_id: str, task_type: Optional[str] = None) -> bool:
+    """Whether the tool's prompt can be drawn from per image (<slots>, {a|b}): the same
+    test each call makes with its real inputs, made here with the task's usual ones."""
+    from model_family import model_family
+    from prompt_pipeline import is_ideogram4
+    from routes.prompt_enhancement import enhancement_mode
+
+    model, model_vendor, effective_task, _ = _prompt_pipeline_context(tool_id, task_type, None)
+    if is_ideogram4(model_vendor, model):
+        return False
+    is_video = "video" in effective_task
+    mode = enhancement_mode(
+        model_family(model),
+        is_video=is_video,
+        is_image_edit=not is_video and effective_task != "text-to-image",
+        is_audio=effective_task in _AUDIO_TASK_TYPES,
+    )
+    return mode not in _PROGRAM_UNSUPPORTED_MODES
+
+
 async def enhance_tool_prompt(
     parameters: Dict[str, Any],
     *,
@@ -1450,16 +1470,18 @@ async def enhance_tool_prompt(
     task_type: Optional[str],
     project_id: Optional[int] = None,
     outcome: Optional[Dict[str, Any]] = None,
+    literal: bool = False,
 ) -> Dict[str, Any]:
     """Run a submit's prompt through ToolView's Enhance pipeline, exactly as an
     editor submit with Enhance on would (same live-parameter context). `outcome`
     receives what the improver did ("fallback" plus a reason when its rewrite
-    couldn't be used and the prompt went as given)."""
+    couldn't be used and the prompt went as given). `literal`: the prompt wasn't
+    written in the prompt box, so nothing in it is read as its syntax."""
     return await _apply_generation_prompt_pipeline(
         parameters,
         tool_id=tool_id,
         task_type=task_type,
-        prompt_options={"autoImprove": {"enabled": True}},
+        prompt_options={"autoImprove": {"enabled": True}, **({"literal": True} if literal else {})},
         prompt_preload=None,
         project_id=project_id,
         improve_outcome=outcome,

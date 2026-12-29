@@ -352,9 +352,22 @@ const timeNow = async page => {
   const [m, s] = text.split('/')[0].trim().split(':')
   return Number(m) * 60 + Number(s)
 }
+/** Where an element is once it has stopped moving: a panel opening or an edit's new timeline
+    shifts what is under it, and a click at the old place misses on a busy machine. */
+async function steadyBox(locator) {
+  let last = null
+  let since = Date.now()
+  await expect.poll(async () => {
+    const box = await locator.boundingBox()
+    if (!box || JSON.stringify(box) !== JSON.stringify(last)) { last = box; since = Date.now(); return false }
+    return Date.now() - since >= 150
+  }, { intervals: [30] }).toBe(true)
+  return last
+}
+
 async function seekTo(page, t) {
   const ruler = page.getByTestId('production-ruler')
-  const box = await ruler.boundingBox()
+  const box = await steadyBox(ruler)
   const duration = await page.evaluate(() => Number(document.querySelector('[data-testid="production-ruler"]').getAttribute('aria-valuemax')))
   // The ruler maps time onto its width less 8px of padding each side.
   await ruler.click({ position: { x: 8 + (t / duration) * (box.width - 16), y: 8 } })
@@ -454,7 +467,7 @@ test('hand edits update the draft and ask for the timeline again', { timeout: 60
   assert.equal(calls.timeline.at(-1).params.music, false)
   await expect(page.locator('[data-row="audio"]')).toHaveCount(0)
   const pace = controls.locator('[data-param="pace"] [role="button"]')
-  const pb = await pace.boundingBox()
+  const pb = await steadyBox(pace)
   await page.mouse.move(pb.x + pb.width / 2, pb.y + pb.height / 2)
   await page.mouse.down()
   await page.mouse.move(pb.x + pb.width / 2 + 60, pb.y + pb.height / 2, { steps: 6 })
@@ -624,7 +637,7 @@ test('a slider in the panel edits, and undo works right after it', { timeout: 60
   await openTab(page, 'sound')
   const volume = page.getByTestId('production-sound').locator('input[type="range"]')
   await volume.scrollIntoViewIfNeeded()
-  const vb = await volume.boundingBox()
+  const vb = await steadyBox(volume)
   await page.mouse.click(vb.x + vb.width * 0.25, vb.y + vb.height / 2)
   await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db < -20).toBe(true)
   // The slider follows once the video is laid out again.
@@ -1282,14 +1295,15 @@ test('a shot moves over its picture and has its colors adjusted, for one shot or
 
   const zoom = () => page.evaluate(() => Math.max(1, ...[...document.querySelectorAll('[data-testid="production-viewer"] div')].map(d => Number(/scale\(([\d.]+)\)/.exec(d.style.transform)?.[1] || 1))))
   await page.keyboard.press('End')
-  await seekTo(page, 6.2)
-  await expect.poll(zoom).toBeGreaterThan(1.01)
+  // Halfway through the shot: at its start the picture has hardly moved yet.
+  await seekTo(page, 7.1)
+  await expect.poll(zoom).toBeGreaterThan(1.03)
 
   await page.locator('[data-item="lantern"]').click()
   const before = await colorAt(page)
   const slider = panel.getByRole('slider', { name: 'Saturation' })
   await slider.scrollIntoViewIfNeeded()
-  const b = await slider.boundingBox()
+  const b = await steadyBox(slider)
   await page.mouse.click(b.x + 1, b.y + b.height / 2)
   await expect.poll(() => lastEdits(calls).overrides.lantern?.adjust?.saturation).toBeLessThan(-0.9)
   // Yellow without its color is gray.

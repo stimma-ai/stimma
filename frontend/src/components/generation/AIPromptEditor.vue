@@ -315,6 +315,8 @@ interface Props {
       replacing Enhance, Raw and the … help entry. A prop, not a slot check: slots
       aren't reactive, and the host can switch this at runtime. */
   promptControl?: boolean
+  /** A speech, music or sound tool: [brackets] are the model's own tags, sent as typed. */
+  modelBrackets?: boolean
   /** How each slot shows what is chosen for it (Fluent's marks); null: the plain slot look. */
   slotMarks?: SlotMarks | null
 }
@@ -722,7 +724,8 @@ function addSlot(add: SuggestedAdd) {
 }
 // The tips panel in Tool View: what you can type, slots first, in the user's words. Each kind
 // of mark wears its color in the editor (useCodeMirrorPrompt's theme).
-const shownTips = computed(() => (hasMode.value ? fluentTips : classicTips))
+const shownTips = computed(() => (hasMode.value ? fluentTips : classicTips)
+  .filter(tip => !(props.modelBrackets && tip.code?.tone === 'exact')))
 // In Direct or Raw, a line on top says what this way does with the rest.
 const tipsWay = computed(() =>
   rawMode.value ? `Raw sends your prompt exactly as typed. Choose ${PROMPT_BRAND} or Direct to use the rest.`
@@ -736,8 +739,8 @@ const syntaxMode = computed<PromptSyntaxMode>(() =>
     : props.promptOptions.direct && hasMode.value ? 'plain'
     : props.hideAutoImprove || props.programs || (!llmUnconfigured.value && props.promptOptions.autoImprove?.enabled) ? 'enhance'
     : 'plain')
-watch([syntaxMode, wildcards, segments], () => {
-  setSyntax(syntaxMode.value, [...wildcards.value.map(w => w.name), ...segments.value.map(sg => sg.name)])
+watch([syntaxMode, wildcards, segments, () => props.modelBrackets], () => {
+  setSyntax(syntaxMode.value, [...wildcards.value.map(w => w.name), ...segments.value.map(sg => sg.name)], props.modelBrackets)
 }, { immediate: true })
 
 // Diff segment type (used by computeWordDiff)

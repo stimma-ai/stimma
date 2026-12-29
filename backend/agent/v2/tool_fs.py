@@ -48,7 +48,7 @@ ENUM_INLINE_THRESHOLD = 100
 # Bumped whenever stub *rendering* changes (not just the catalog). Folded into the
 # materialization fingerprint so a logic change refreshes already-cached .stimma/
 # trees, instead of waiting for a provider/schema change to invalidate them.
-_RENDERER_VERSION = 7
+_RENDERER_VERSION = 8
 
 # Params the model should not fill in unprompted. Shown in the signature with
 # their default, grouped under one docstring line rather than hidden — the agent
@@ -308,6 +308,14 @@ def _native_prompt_format(tool_id: str, task_type: str) -> str | None:
         return None
 
 
+def _can_vary_prompt(tool_id: str, task_type: str) -> bool:
+    try:
+        from routes.generation import can_vary_prompt
+        return can_vary_prompt(tool_id, task_type)
+    except Exception:
+        return False
+
+
 def _render_params(
     schema: dict[str, Any],
     tool_id: str,
@@ -455,6 +463,7 @@ def render_tool_stub(
     # result's recorded parameters. Synthesized like `controlnet` — not in the
     # provider schema, resolved at dispatch.
     supports_params_from = "prompt" in (schema.get("properties") or {})
+    supports_vary = supports_params_from and _can_vary_prompt(binding.tool_id, binding.task_type)
     # Data tools (detect-objects, ...) return a plain dict of results, not media.
     metadata = getattr(descriptor, "metadata", None) or {}
     metadata_only = bool(metadata.get("metadata_only"))
@@ -479,7 +488,8 @@ def render_tool_stub(
         lines.append(f"#   returns a plain dict of results{keys_note} — no media is generated")
     else:
         lines.append("#   the returned ToolResult has: .media_id .path .seed .width .height"
-                     + (" .sent_prompt .choices .draw_seed" if supports_params_from else ""))
+                     + (" .sent_prompt" if supports_params_from else "")
+                     + (" .choices .draw_seed" if supports_vary else ""))
     lines.append("")
 
     # Signature
@@ -496,6 +506,7 @@ def render_tool_stub(
     if supports_params_from:
         lines.append("    params_from: int | None = None,")
         lines.append("    enhance_prompt: bool | None = None,")
+    if supports_vary:
         lines.append("    vary: bool = False,")
         lines.append("    keep_choices: dict | None = None,")
         lines.append("    draw_seed: int | None = None,")
@@ -572,13 +583,12 @@ def render_tool_stub(
             )
         else:
             doc.append(
-                "enhance_prompt: omit to send your prompt as written; True rewrites it into "
+                "enhance_prompt: omit to send your prompt exactly as written; True rewrites it into "
                 "this model's preferred style first."
             )
+    if supports_vary:
         from .prompt_handling import DRAW_SEED_DOC, KEEP_CHOICES_DOC, VARY_DOC
         doc.append("")
-        doc.append("Prompt syntax: {a|b|c} picks one option, [exact text] is kept word for word, "
-                   "# lines are notes that never reach the model, {{name}} fills a saved list.")
         doc.append(f"    vary: {VARY_DOC}")
         doc.append(f"    keep_choices: {KEEP_CHOICES_DOC}")
         doc.append(f"    draw_seed: {DRAW_SEED_DOC}")

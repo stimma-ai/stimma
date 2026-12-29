@@ -1,22 +1,21 @@
 """How an agent's prompt reaches the image model.
 
-The agent uses the surface a person uses in Tool View, with the same syntax:
+The prompt box's syntax (``{a|b}``, ``{{name}}``, ``[exact text]``, ``<slots>``, ``#``
+lines) is a person's tool for typing prompts. An agent's prompt is text for the model, and
+those characters may be the model's own: ``[sighs]`` directs a speech model, ``[Verse]``
+a music one.
 
-* By default its prompt gets the person's Direct handling: the words go out as
-  written, ``{a|b}`` picks one option, saved ``{{name}}`` lists and segments fill,
-  ``[exact text]`` unwraps and ``#`` lines drop. A ``{{name}}`` that isn't saved stops
-  the call with a message saying how to fix it, rather than reaching the model as
-  text. Structured prompts (MiniMax H3, a JSON prompt) are left untouched.
-  ``enhance_prompt`` keeps its meaning: omitted rewrites only for models with their
-  own prompt format, True rewrites for any model, False never rewrites.
-* ``vary=True`` opts into the person's Fluent handling: the prompt's ``<slots>`` and
-  ``{a|b}`` lists are read once, with the same program cache as Tool View, and each image
-  draws its own choices, then has its prompt written for the model at the detail level
-  ``enhance_prompt`` gives. ``keep_choices`` are the person's chosen values and
-  ``draw_seed`` the person's *Same draws*.
-
-Every path goes through the person's own pipeline (``routes.generation`` and
-``prompt_pipeline``); nothing here prepares or draws on its own.
+* By default the prompt goes out exactly as the agent wrote it. ``enhance_prompt``
+  omitted rewrites only for models with their own prompt format, True rewrites for any
+  model, False never rewrites. A rewrite reads the prompt as plain text too.
+* ``vary=True`` is the one switch that turns the syntax on, as the person's Fluent
+  handling: the prompt's ``<slots>`` and ``{a|b}`` lists are read once, with the same
+  program cache as Tool View, and each image draws its own choices, then has its prompt
+  written for the model at the detail level ``enhance_prompt`` gives. ``keep_choices``
+  are the person's chosen values and ``draw_seed`` the person's *Same draws*. Tools whose
+  prompt can't be varied refuse it, before anything is generated.
+* A prompt taken from an earlier result as a person typed it (``params_from``, see
+  ``source_prompt_for_new_input``) keeps the meaning it had for them: ``typed``.
 """
 
 from __future__ import annotations
@@ -35,13 +34,14 @@ log = get_logger(__name__)
 VARY_DOC = (
     "Give each image its own fresh choices from this prompt. Put angle brackets around each "
     "part that should change from image to image, as <young woman> or <pet>: options are "
-    "found for it within its words. Write your own options as {a|b|c}. Lines starting with "
-    "# are notes for choosing and writing; they never reach the image model. Choices are "
+    "found for it within its words. Write your own options as {a|b|c}. {{name}} fills one of "
+    "the user's saved lists, and [exact words] are kept as they are without the brackets. "
+    "Lines starting with # are notes for choosing and writing; they never reach the image "
+    "model. Choices are "
     "made to fit together, and the result lists what each image got. Calls never wait for "
     "the options: a part whose options aren't ready yet goes in as its own words, and later "
     "images vary it. "
-    "Without vary, each {a|b|c} picks one option at random, <words> are sent as their words "
-    "and the rest is sent as written."
+    "Without vary none of this applies: every character of the prompt is sent."
 )
 KEEP_CHOICES_DOC = (
     "Only with vary. Hold choices from an earlier result while the rest vary: a choice's "
@@ -56,9 +56,8 @@ DRAW_SEED_DOC = (
 )
 ENHANCE_DOC = (
     "Rewrite the prompt for the selected model before generating. Omit for the default: "
-    "on for models with their own prompt format, off otherwise. False keeps your wording, "
-    "with the prompt syntax applied ({a|b} picks one, [brackets] unwrap, # lines drop); "
-    "true rewrites for any model. With vary, each image's prompt is rewritten after its "
+    "on for models with their own prompt format, off otherwise. False sends your prompt "
+    "exactly as written; true rewrites for any model. With vary, each image's prompt is rewritten after its "
     "choices are made, keeping them word for word: true writes it fuller, omitted writes it "
     "in the model's format, false sends your wording with the choices filled in."
 )
@@ -68,13 +67,12 @@ UNCHECKED_NOTE = (
     "Later calls are checked once it is."
 )
 
-NO_CHOICES_NOTE = (
-    "Fresh choices aren't available for this model, so each image's prompt was written "
-    "separately and there are no choices to keep."
+CANT_VARY = (
+    "vary doesn't work with this tool and these inputs. Write out each prompt you want and "
+    "make one call per prompt, without vary. Nothing was generated."
 )
 
 _NAMED = re.compile(r"\{\{([^{}]+)\}\}")
-_SYNTAX = re.compile(r"[{\[]")
 
 
 class PromptHandlingError(ValueError):
@@ -83,12 +81,14 @@ class PromptHandlingError(ValueError):
 
 @dataclass
 class PromptRequest:
-    """What the caller asked for. ``enhance`` is True, False or "auto" (omitted)."""
+    """What the caller asked for. ``enhance`` is True, False or "auto" (omitted).
+    ``typed``: the prompt is a person's, as typed in the prompt box, so its syntax counts."""
 
     enhance: Any = "auto"
     vary: bool = False
     keep_choices: Optional[Dict[str, Any]] = None
     draw_seed: Optional[int] = None
+    typed: bool = False
 
 
 @dataclass
@@ -156,8 +156,15 @@ def _is_json_prompt(prompt: str) -> bool:
         return False
 
 
-def _has_syntax(prompt: str) -> bool:
-    return bool(_SYNTAX.search(prompt)) or any(line.lstrip().startswith("#") for line in prompt.split("\n"))
+def _prompt_box_changes(prompt: str, *, keeps_brackets: bool) -> bool:
+    """Whether the prompt box would send this text differently from how it stands."""
+    from prompt_programs.slots import unwrap_slots
+    return (
+        "{" in prompt
+        or ("[" in prompt and not keeps_brackets)
+        or any(line.lstrip().startswith("#") for line in prompt.split("\n"))
+        or unwrap_slots(prompt) != prompt
+    )
 
 
 def unknown_names(prompt: str, profile_id: Optional[str]) -> List[str]:
@@ -180,14 +187,23 @@ def unknown_names(prompt: str, profile_id: Optional[str]) -> List[str]:
 def _unknown_name_error(name: str) -> PromptHandlingError:
     return PromptHandlingError(
         f"{{{{{name}}}}} isn't one of your saved lists. Write its options as {{a|b|c}}, "
-        f"or write it as <{name}> and pass vary=True for options to be found. Nothing was generated."
+        f"or write it as <{name}> with vary=True for options to be found. Nothing was generated."
     )
 
 
-def _prompt_metadata(written: str, enhanced: bool) -> Dict[str, Any]:
+def _prompt_metadata(written: str, enhanced: bool, **extra: Any) -> Dict[str, Any]:
     # The shape Tool View records, so Generation details and Use in Tool View read an
     # agent's image as they read a person's.
-    return {"original_prompt": written, "auto_improve_enabled": bool(enhanced)}
+    return {"original_prompt": written, "auto_improve_enabled": bool(enhanced), **extra}
+
+
+def _literal_metadata(prompt: str, enhanced: bool, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """For a prompt sent, or rewritten, as plain text. ``literal`` tells later reads that
+    its brackets and braces aren't syntax. Sent as it stands, it opens in Tool View as Raw
+    when the prompt box would otherwise change it."""
+    keeps_brackets = ctx["mode"] in ("audio", "minimax-h3")
+    raw = not enhanced and not _is_json_prompt(prompt) and _prompt_box_changes(prompt, keeps_brackets=keeps_brackets)
+    return _prompt_metadata(prompt, enhanced, literal=True, **({"prompt_way": "raw"} if raw else {}))
 
 
 def _structured(ctx_mode: str, prompt: str) -> bool:
@@ -261,6 +277,8 @@ async def prepare_prompt(
     """
     prompt = job_params.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
+        if request.vary:
+            raise PromptHandlingError("vary needs a prompt with parts to vary. Nothing was generated.")
         return PreparedPrompt(job_params)
     if not request.vary and (request.keep_choices or request.draw_seed is not None):
         raise PromptHandlingError(
@@ -277,42 +295,55 @@ async def prepare_prompt(
     format_label = native_prompt_format(tool_id, task_type)
     structured = _structured(ctx["mode"], prompt)
 
-    # Nothing fills a {{name}} that isn't saved, with vary or without.
-    if not structured:
+    # Structured formats, edits and audio: their prompt can't be drawn from. A speech
+    # tool's prompt is the script itself, so nothing stands in for it.
+    if request.vary and not ctx["program_supported"]:
+        raise PromptHandlingError(CANT_VARY)
+
+    # vary, and a prompt as a person typed it, are where the syntax counts, and nothing
+    # fills a {{name}} that isn't saved.
+    if (request.vary or request.typed) and not structured:
         missing = unknown_names(prompt, profile_id)
         if missing:
             raise _unknown_name_error(missing[0])
 
     if request.vary:
-        return await _vary(job_params, prompt, ctx=ctx, format_model=format_label is not None,
+        return await _vary(job_params, prompt, format_model=format_label is not None,
                            tool_id=tool_id, task_type=task_type, request=request, project_id=project_id)
 
     enhance = request.enhance
     if enhance == "fill":
         enhance = "auto"
     if enhance is True or (enhance == "auto" and format_label is not None):
-        return await _enhance(job_params, prompt, tool_id=tool_id, task_type=task_type,
-                              project_id=project_id, target=format_label)
+        return await _enhance(job_params, prompt, ctx=ctx, tool_id=tool_id, task_type=task_type,
+                              project_id=project_id, target=format_label, typed=request.typed)
 
-    # Direct: the person's Direct handling, no model.
     updated = dict(job_params)
-    if not structured and _has_syntax(prompt):
-        from prompt_pipeline import run_prompt_pipeline
-        updated["prompt"] = await run_prompt_pipeline(None, prompt, None, profile_id=profile_id,
-                                                      project_id=project_id)
-    updated["prompt_metadata"] = _prompt_metadata(prompt, False)
+    if request.typed:
+        # A person's prompt, sent as their Direct would send it.
+        if not structured:
+            from prompt_pipeline import run_prompt_pipeline
+            updated["prompt"] = await run_prompt_pipeline(None, prompt, None, profile_id=profile_id,
+                                                          project_id=project_id, is_audio=ctx["mode"] == "audio")
+        updated["prompt_metadata"] = _prompt_metadata(prompt, False)
+    else:
+        updated["prompt_metadata"] = _literal_metadata(prompt, False, ctx)
     return PreparedPrompt(updated)
 
 
-async def _enhance(job_params: Dict[str, Any], prompt: str, *, tool_id: str, task_type: Optional[str],
-                   project_id: Optional[int], target: Optional[str], note: Optional[str] = None) -> PreparedPrompt:
-    """The classic per-image rewrite (Tool View's Enhance), as today."""
+async def _enhance(job_params: Dict[str, Any], prompt: str, *, ctx: Dict[str, Any], tool_id: str,
+                   task_type: Optional[str], project_id: Optional[int], target: Optional[str],
+                   typed: bool) -> PreparedPrompt:
+    """The classic per-image rewrite (Tool View's Enhance)."""
     from routes.generation import enhance_tool_prompt
+
+    def metadata(enhanced: bool) -> Dict[str, Any]:
+        return _prompt_metadata(prompt, enhanced) if typed else _literal_metadata(prompt, enhanced, ctx)
 
     outcome: Dict[str, Any] = {}
     try:
         enhanced = await enhance_tool_prompt(job_params, tool_id=tool_id, task_type=task_type,
-                                             project_id=project_id, outcome=outcome)
+                                             project_id=project_id, outcome=outcome, literal=not typed)
     except Exception as e:
         log.warning(f"[prompt_handling] Prompt enhancement failed for {tool_id}: {e}")
         detail = getattr(e, "detail", None)
@@ -329,26 +360,21 @@ async def _enhance(job_params: Dict[str, Any], prompt: str, *, tool_id: str, tas
     enhanced = dict(enhanced)
     if outcome.get("improved") == "fallback":
         # A rewrite that couldn't be used never stops the run: the prompt went as written.
-        enhanced["prompt_metadata"] = _prompt_metadata(prompt, False)
+        enhanced["prompt_metadata"] = metadata(False)
         reason = outcome.get("reason") or "the rewrite couldn't be used"
-        fallback = f"Prompt enhancement was skipped ({reason}), so your prompt was sent as written."
-        return PreparedPrompt(enhanced, note=f"{note} {fallback}" if note else fallback)
-    enhanced["prompt_metadata"] = _prompt_metadata(prompt, True)
-    if note is None and enhanced.get("prompt") != prompt:
+        return PreparedPrompt(enhanced, note=f"Prompt enhancement was skipped ({reason}), "
+                                             "so your prompt was sent as written.")
+    enhanced["prompt_metadata"] = metadata(True)
+    note = None
+    if enhanced.get("prompt") != prompt:
         note = (f"Your prompt was rewritten for {target or 'this model'} before generating. "
                 "The result includes the exact prompt sent.")
     return PreparedPrompt(enhanced, note=note)
 
 
-async def _vary(job_params: Dict[str, Any], prompt: str, *, ctx: Dict[str, Any], format_model: bool,
+async def _vary(job_params: Dict[str, Any], prompt: str, *, format_model: bool,
                 tool_id: str, task_type: Optional[str], request: PromptRequest,
                 project_id: Optional[int]) -> PreparedPrompt:
-    # Tools whose prompts can't be prepared (structured formats, edits, audio): what
-    # Tool View does there, a fuller prompt written for each image.
-    if not ctx["program_supported"]:
-        return await _enhance(job_params, prompt, tool_id=tool_id, task_type=task_type,
-                              project_id=project_id, target=None, note=NO_CHOICES_NOTE)
-
     from fastapi import HTTPException
     from prompt_programs.choices import UnknownChoiceError
     from routes.generation import _apply_generation_prompt_pipeline
@@ -429,7 +455,8 @@ async def source_prompt_for_new_input(session, media_id: Any, input_images: Any)
         if new_first is not None and new_first in (entry.get("media_id"), entry.get("file_path")):
             return None
         break
-    return {"prompt": written, "enhance": True}
+    # An agent's own prompt is plain text here as it was there.
+    return {"prompt": written, "enhance": True, "typed": meta.get("literal") is not True}
 
 
 async def source_prompt_for_vary(session, media_id: Any) -> Optional[Dict[str, Any]]:
