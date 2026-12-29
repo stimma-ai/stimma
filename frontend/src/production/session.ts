@@ -27,6 +27,8 @@ export interface EditorSession {
   unread: boolean
   /** The draft here has changes the stored one has not. */
   unsent: boolean
+  /** How many changes there have been: whether one came after what was sent. */
+  changes: number
   /** The last writing of it on its way, and whether it got there: whoever reads it waits for that. */
   storing: Promise<boolean> | null
   /** Which writing of it is the stored one, as far as is known here. */
@@ -60,7 +62,7 @@ export function sessionKey(assetId: number | null | undefined, mediaId: number):
 export function sessionFor(key: string): EditorSession {
   let s = sessions.get(key)
   if (!s) {
-    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, unread: false, unsent: false, storing: null, token: null, saving: false, flatSeen: false, copied: [], copying: null, keyframes: false, quietBefore: new Map() }) as EditorSession
+    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, unread: false, unsent: false, changes: 0, storing: null, token: null, saving: false, flatSeen: false, copied: [], copying: null, keyframes: false, quietBefore: new Map() }) as EditorSession
     sessions.set(key, s)
   }
   return s
