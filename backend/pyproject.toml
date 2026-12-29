@@ -69,6 +69,7 @@ dependencies = [
     "psutil>=5.9",
     "claude-agent-sdk>=0.2.189,<0.3",
     "pydantic-ai-slim>=2.78,<3",
+    "regex>=2025.11.3",
 ]
 
 [project.optional-dependencies]

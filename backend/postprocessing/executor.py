@@ -23,6 +23,7 @@ from core.logging import get_logger
 from core.profile_context import set_current_profile
 from database import GenerationJob, MediaItem, PostProcessingChainRun
 from database_registry import get_database_registry
+from prompt_rewrite import ExecutionPrompts, chain_rules
 from utils.lineage import decode_metadata, existing_media_ids
 
 log = get_logger(__name__)
@@ -150,12 +151,25 @@ async def start_chain_for_job(
     chain_steps: List[Dict[str, Any]],
     profile_id: str,
     websocket_manager,
+    prompts: ExecutionPrompts | None = None,
 ) -> Optional[int]:
     """Create a chain run for a completed base generation and start executing
     it in the background. Returns the chain_run_id (None if nothing to run)."""
     steps = [s for s in (chain_steps or []) if isinstance(s, dict)]
     if not steps:
         return None
+
+    execution_steps = None
+    step_results = [{"status": "queued"} for _ in steps]
+    if prompts and any(path[0] == "post_processing_chain" for path in prompts.originals):
+        raw = {"post_processing_chain": chain_steps}
+        prompts.restore(raw, chain_only=True)
+        execution_steps = [s for s in raw["post_processing_chain"] if isinstance(s, dict)]
+        # The original steps only live on this task. A paused run must never silently
+        # execute a different prompt from its saved history on Retry.
+        for result, step, original in zip(step_results, steps, execution_steps):
+            if step != original:
+                result["_requires_prompt"] = True
 
     db = get_database_registry().get_database(profile_id)
     async with db.async_session_maker() as session:
@@ -171,7 +185,7 @@ async def start_chain_for_job(
             chain=json.dumps(steps),
             step_index=0,
             step_count=len(steps),
-            step_results=json.dumps([{"status": "queued"} for _ in steps]),
+            step_results=json.dumps(step_results),
             status="running",
             last_good_media_id=base_media_id,
         )
@@ -180,7 +194,12 @@ async def start_chain_for_job(
         run_id = run.id
 
     log.info(f"[postproc] Job {job.id}: starting chain run {run_id} with {len(steps)} step(s)")
-    _spawn(run_id, profile_id, job.generator_instance_id, websocket_manager, run.created_at)
+    token = chain_rules.set((profile_id, prompts.rules)) if prompts else None
+    try:
+        _spawn(run_id, profile_id, job.generator_instance_id, websocket_manager, run.created_at, execution_steps)
+    finally:
+        if token is not None:
+            chain_rules.reset(token)
     return run_id
 
 
@@ -200,9 +219,11 @@ async def retry_chain_run(chain_run_id: int, profile_id: str, websocket_manager)
         run = result.scalar_one_or_none()
         if not run or run.status not in ("paused", "failed"):
             return False
+        step_results = json.loads(run.step_results or "[]")
+        if any(step.get("_requires_prompt") for step in step_results[run.step_index:]):
+            return False
         job_instance_id = await _base_job_instance_id(session, run.job_id)
         # Reset the failed step back to queued and resume.
-        step_results = json.loads(run.step_results or "[]")
         if run.step_index < len(step_results):
             step_results[run.step_index] = {"status": "queued"}
         # BEGIN IMMEDIATE also serializes concurrent Retry clicks.
@@ -256,8 +277,10 @@ async def _base_job_instance_id(session, job_id: int) -> Optional[str]:
     return row[0] if row else None
 
 
-def _spawn(run_id: int, profile_id: str, job_instance_id: Optional[str], websocket_manager, created_at: datetime) -> None:
-    task = asyncio.create_task(_run_chain(run_id, profile_id, job_instance_id, websocket_manager, created_at))
+def _spawn(run_id: int, profile_id: str, job_instance_id: Optional[str], websocket_manager,
+           created_at: datetime, execution_steps=None) -> None:
+    task = asyncio.create_task(_run_chain(run_id, profile_id, job_instance_id, websocket_manager,
+                                          created_at, execution_steps))
     key = (profile_id, run_id)
     _running_tasks[key] = task
 
@@ -286,7 +309,7 @@ def cancel_chain_run(run_id: int, profile_id: str) -> bool:
 
 
 async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str], websocket_manager,
-                     run_created_at: datetime) -> None:
+                     run_created_at: datetime, execution_steps=None) -> None:
     set_current_profile(profile_id)
     db = get_database_registry().get_database(profile_id)
 
@@ -302,7 +325,7 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
             run = result.scalar_one_or_none()
             if not run:
                 return
-            steps: List[Dict[str, Any]] = json.loads(run.chain)
+            steps: List[Dict[str, Any]] = execution_steps or json.loads(run.chain)
             step_results: List[Dict[str, Any]] = json.loads(run.step_results or "[]")
             while len(step_results) < len(steps):
                 step_results.append({"status": "queued"})
@@ -391,13 +414,14 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
                         run_id=base_run_id, profile_id=profile_id,
                     )
             except Exception as e:
-                log.error(f"[postproc] Run {run_id} step {idx} ({_step_label(step)}) failed: {e}")
+                error = _chain_error(e)
+                log.error(f"[postproc] Run {run_id} step {idx} ({_step_label(step)}) failed: {error}")
                 step_results[idx] = {
                     "status": "failed",
-                    "error": str(e),
+                    "error": error,
                     "duration_ms": int((time.perf_counter() - started) * 1000),
                 }
-                if not await _save_progress(db, run, idx, step_results, "paused", current_media_id, error=str(e)):
+                if not await _save_progress(db, run, idx, step_results, "paused", current_media_id, error=error):
                     return
                 await _broadcast(websocket_manager, db, run_id, profile_id, job_instance_id)
 
@@ -413,7 +437,7 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
                 _track_chain_executed("failed")
                 await _settle_pipeline_for_run(
                     db, job_id, "failed", steps, run_created_at,
-                    failed_step_index=idx, error_message=str(e),
+                    failed_step_index=idx, error_message=error,
                 )
                 return
 
@@ -465,14 +489,15 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
         raise
 
     except Exception as e:
-        log.error(f"[postproc] Chain run {run_id} crashed: {e}", exc_info=True)
+        error = _chain_error(e)
+        log.error(f"[postproc] Chain run {run_id} crashed: {error}", exc_info=chain_rules.get() is None)
         try:
             async with db.async_session_maker() as session:
                 await session.execute(
                     update(PostProcessingChainRun)
                     .where(PostProcessingChainRun.id == run_id, PostProcessingChainRun.deleted_at.is_(None),
                            PostProcessingChainRun.created_at == run_created_at)
-                    .values(status="paused", error=str(e), updated_at=datetime.utcnow())
+                    .values(status="paused", error=error, updated_at=datetime.utcnow())
                 )
                 await session.commit()
             await _broadcast(websocket_manager, db, run_id, profile_id, job_instance_id)
@@ -481,10 +506,15 @@ async def _run_chain(run_id: int, profile_id: str, job_instance_id: Optional[str
         try:
             _track_chain_executed("failed")
             await _settle_pipeline_for_run(
-                db, job_id, "failed", steps, run_created_at, error_message=str(e),
+                db, job_id, "failed", steps, run_created_at, error_message=error,
             )
         except Exception:
             pass
+
+
+def _chain_error(exc: Exception) -> str:
+    pinned = chain_rules.get()
+    return pinned[1].error(str(exc)) if pinned else str(exc)
 
 
 async def _broadcast_base_job(profile_id: str, job_id: int, websocket_manager) -> None:
@@ -531,6 +561,10 @@ async def _save_progress(
             elif mid is not None and mid not in live:
                 saved.append({"status": step.get("status"), "deleted": True})
             else:
+                if i >= step_index and i < len(previous) and previous[i].get("_requires_prompt"):
+                    step = {**step, "_requires_prompt": True}
+                elif "_requires_prompt" in step:
+                    step = {k: v for k, v in step.items() if k != "_requires_prompt"}
                 saved.append(step)
         run.step_index = step_index
         run.step_results = json.dumps(saved)

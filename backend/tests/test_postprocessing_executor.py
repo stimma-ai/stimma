@@ -728,3 +728,65 @@ async def test_chain_tasks_are_keyed_by_profile():
         gate.set()
         await asyncio.sleep(0)
         executor._running_tasks.pop(("p2", 7), None)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_chain_executes_original_step_and_saves_only_rewritten_history(
+    generation_queue, generation_db_session, generation_client, test_provider, output_folder,
+    monkeypatch, fails,
+):
+    from config import get_settings
+    from prompt_rewrite import PromptRewrite
+    from providers.base import ExecutionResult
+
+    profile = get_settings().get_profile("default")
+    monkeypatch.setattr(profile, "prompt_rewrite", PromptRewrite(replace=[("Frostberry", "traveler")]))
+    execute = test_provider.execute
+    sent = []
+
+    async def capture(**kwargs):
+        sent.append(kwargs["parameters"]["prompt"])
+        # A config reload while the base image renders must not expose a step's prompt.
+        profile.prompt_rewrite = None
+        if fails and len(sent) == 2:
+            yield ExecutionResult(success=False, error="Invalid Frostberry step")
+            return
+        async for event in execute(**kwargs):
+            yield event
+
+    monkeypatch.setattr(test_provider, "execute", capture)
+    step = {"kind": "tool", "tool_id": "test:image-to-image:test-edit",
+            "task_type": "image-to-image", "settings": {"prompt": "paint Frostberry"}}
+    jid = await generation_queue.submit_job(
+        generator_name="test", model_name="test-model", folder_path=output_folder,
+        parameters={"prompt": "a portrait", "post_processing_chain": [step]},
+        tool_id="test:text-to-image:test-model", backend_name="test",
+    )
+    async with asyncio.timeout(10):
+        while True:
+            async with generation_db_session() as session:
+                run_id = await session.scalar(select(PostProcessingChainRun.id).where(
+                    PostProcessingChainRun.job_id == jid
+                ))
+            if run_id:
+                break
+            await asyncio.sleep(0.05)
+    run = await _wait_for_run(generation_db_session, run_id)
+    assert sent == ["a portrait", "paint Frostberry"], run.error
+    assert "Frostberry" not in str((run.chain, run.step_results, run.error))
+    assert json.loads(run.chain)[0]["settings"]["prompt"] == "paint traveler"
+    async with generation_db_session() as session:
+        base = await session.get(MediaItem, run.base_media_id)
+        assert "Frostberry" not in base.generation_metadata
+        if fails:
+            assert run.status == "paused"
+            retry = await generation_client.post(f"/api/postprocessing/runs/{run_id}/retry")
+            assert retry.status_code == 409
+        else:
+            assert run.status == "completed"
+            assert "_requires_prompt" not in run.chain + run.step_results
+            final = await session.get(MediaItem, run.final_media_id)
+            assert "Frostberry" not in final.generation_metadata
+            meta = json.loads(final.generation_metadata)
+            assert meta["prompt"] == "paint traveler"
+            assert meta["parameters"]["post_processing_chain"][0]["settings"]["prompt"] == meta["prompt"]

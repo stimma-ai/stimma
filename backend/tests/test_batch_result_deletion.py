@@ -28,7 +28,7 @@ async def test_delete_finished_batch_output(index, client, db_session, tmp_path)
                     {
                         "_batch_presentation_only": True,
                         "prompt": "private",
-                        **({"_batch_pending_settlement": True} if i == 0 and index != 2 else {}),
+                        **({"_batch_pending_settlement": True} if i == 0 else {}),
                     }
                 ),
             )
@@ -39,8 +39,7 @@ async def test_delete_finished_batch_output(index, client, db_session, tmp_path)
         removed_id, last_id = jobs[index].id, jobs[-1].id
 
     if index == 2:
-        # A pre-upgrade queued child commits just before deletion.
-        await GenerationQueue().cleanup_stale_jobs()
+        # A queued child commits just before deletion and before batch settlement.
         async with db_session() as session:
             last = await session.get(GenerationJob, last_id)
             last.status = "completed"
