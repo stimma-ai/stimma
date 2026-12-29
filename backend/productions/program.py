@@ -1256,6 +1256,8 @@ class Production:
                 self._warnings.append(f"'{id}': the hand-edited text is not a string and was set aside")
         # What the program gave it, by which words of one kind are told apart: a step's number from its caption.
         base["position"] = list(position) if position is not None else None
+        # What a copy of them needs to start from the same.
+        base["size"], base["fade"] = px, fade
         mult = 1.0
         if "size" in ov and ov["size"] is not None:
             if isinstance(ov["size"], bool) or not isinstance(ov["size"], (int, float)) or not math.isfinite(ov["size"]):
@@ -1326,7 +1328,7 @@ class Production:
         hand_keys = {}
         if hand is not None:
             try:
-                if not isinstance(hand, dict) or set(hand) - {"enter", "exit", "keys", "by"}:
+                if not isinstance(hand, dict) or set(hand) - {"enter", "exit", "keys", "by", "times"}:
                     raise _motion.MotionError("not a motion")
                 for side in ("enter", "exit"):
                     if side in hand:
@@ -1335,6 +1337,11 @@ class Production:
                     hand_keys[prop] = _motion.check_keys(prop, ks, what) if ks else []
                 if hand.get("by") is not None:
                     by = hand["by"]
+                times = _motion.check({"times": hand.get("times")}, what).get("times")
+                if times and presets.get("enter"):
+                    # A copy of words that came in as a voice said them: at the same moments, without the voice.
+                    keys, _by, given, _times = presets["enter"]
+                    presets["enter"] = ({p: k for p, k in keys.items() if p != "reveal"}, "words", given, times)
                 edited.append("motion")
             except (_motion.MotionError, ProgramError):
                 self._warnings.append(f"{what}: the hand-set motion is not usable and was set aside")
@@ -1383,7 +1390,8 @@ class Production:
             out["by"] = by
         if times is not None:
             out["times"] = times
-        if not out["keys"] and not times:
+        # With every key taken out by hand, a way in or out that was chosen is still shown as chosen.
+        if not out["keys"] and not times and not (out.get("enter") or out.get("exit")):
             return None
         try:
             checked = _motion.check(out, what)
@@ -1428,6 +1436,7 @@ class Production:
         self._check_keys(id, ov, role)
         if fade is not None:
             fade = _num(fade, f"{what} fade", minimum=0.0, maximum=10.0)
+        given_fade = fade
         if "fade" in ov and isinstance(ov["fade"], (int, float)) and not isinstance(ov["fade"], bool):
             fade = _bmin(_bmax(float(ov["fade"]), 0.0), TEXT_FADE_MAX)
             edited.append("fade")
@@ -1463,7 +1472,7 @@ class Production:
              "element": el, "draw": "doodla", "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)),
              "over": over_ids, "fade_in": 0.0, "fade_out": 0.0, "size": mult, "position": base_center,
              "placed": position, "_fade": fade, "_at": at, "_sf": sf, "_nf": _bmax(0, ef - sf), "edited": edited,
-             "base": {"element": type_}, "line": line, "ov": ov}
+             "base": {"element": type_, "fade": given_fade, "center": base_center}, "line": line, "ov": ov}
         if style is not None:
             d["look_style"] = style
             d["look"] = look_
@@ -2063,7 +2072,7 @@ class Production:
                 return  # what it was shown over is gone, and so is it
             settings = a.get("settings") if isinstance(a.get("settings"), dict) else {}
             try:
-                self._graphic(id, type_, settings, over=Item(items[over]), label=a.get("label"))
+                self._graphic(id, type_, settings, over=Item(items[over]), label=a.get("label"), fade=a.get("fade"))
             except ProgramError as exc:
                 self._warnings.append(f"'{id}': {exc}")
                 self._ids.pop(id, None)
@@ -2072,7 +2081,7 @@ class Production:
             if over not in items:
                 return  # what it was shown over is gone, and so is it
             self.text(id, a.get("text") if isinstance(a.get("text"), str) else "", over=Item(items[over]),
-                      style=a.get("style") or "caption", label=a.get("label"))
+                      style=a.get("style") or "caption", label=a.get("label"), size=a.get("size"), fade=a.get("fade"))
         elif kind == "audio":
             at = _ov_num(a, "at")
             src = a.get("src")

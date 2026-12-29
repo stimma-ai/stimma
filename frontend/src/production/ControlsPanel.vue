@@ -74,7 +74,9 @@ function inSubset(p: Param, value: unknown) {
   return Array.isArray(p.value) && p.value.some(v => same(v, value))
 }
 function toggleOption(p: Param, value: unknown) {
-  const current = Array.isArray(p.value) ? [...p.value] : []
+  // The video may not be back from the last one yet.
+  const now = editor.state.draft.params[p.name] ?? p.value
+  const current = Array.isArray(now) ? [...now] : []
   const i = current.findIndex(v => same(v, value))
   if (i >= 0) current.splice(i, 1)
   else current.push(value)

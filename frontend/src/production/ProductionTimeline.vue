@@ -1,7 +1,7 @@
 <template>
   <div class="flex min-w-0 select-none gap-1.5" data-testid="production-timeline">
     <!-- What each track holds. -->
-    <div class="flex w-6 flex-none flex-col items-center gap-1 text-content-tertiary">
+    <div class="flex flex-none flex-col items-center gap-1 text-content-tertiary" :class="session.keyframes ? 'w-[76px]' : 'w-6'">
       <div class="flex-none" :style="{ height: RULER + 'px' }" />
       <template v-for="lane in lanes" :key="lane.id">
         <button
@@ -23,6 +23,34 @@
           <component :is="lane.icon" class="h-icon-nav w-icon-nav" />
         </div>
       </template>
+      <!-- The dope sheet's rows: each item, then what of it has keyframes. -->
+      <div
+        v-if="session.keyframes"
+        ref="labelsRef"
+        class="flex w-full flex-none flex-col gap-px overflow-hidden"
+        :style="{ maxHeight: sheetMax + 'px' }"
+        data-testid="production-dope-labels"
+        @wheel="onLabelsWheel"
+      >
+        <div v-if="!sheetRows.length" class="flex-none" :style="{ height: sheetRow + 'px' }" />
+        <div
+          v-for="row in sheetRows"
+          :key="row.key"
+          class="flex w-full flex-none items-center gap-0.5 overflow-hidden"
+          :style="{ height: sheetRow + 'px' }"
+          :data-sheet-label="row.key"
+        >
+          <span class="min-w-0 flex-1 truncate text-[11px]" :class="row.kind === 'item' ? 'font-medium text-content' : 'pl-1.5 text-content-secondary'" :title="row.label">{{ row.label }}</span>
+          <button
+            type="button"
+            class="flex h-4 w-4 flex-none items-center justify-center rounded text-content-tertiary hover:bg-overlay-strong hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-5 coarse:w-5"
+            :title="row.kind === 'item' ? 'Add a keyframe here' : `Add a keyframe here: ${row.label}`"
+            :aria-label="row.kind === 'item' ? `Add a keyframe to ${row.label}` : `Add a keyframe here: ${row.label}`"
+            :data-add-key="row.key"
+            @click.stop="row.kind === 'item' ? sheetRef?.addMenu(row.item.id, $event) : sheetRef?.addAtPlayhead(row.item.id, row.prop!)"
+          ><PlusIcon class="h-3 w-3" /></button>
+        </div>
+      </div>
     </div>
 
     <div
@@ -261,6 +289,8 @@
           </template>
         </div>
 
+        <DopeSheet v-if="session.keyframes" ref="sheetRef" :inert="state.making || undefined" :x="x" :pps="pps" :time-at="timeAt" :beats="beatStops" :snap-px="SNAP_PX" :max-height="sheetMax" @scrolled="onSheetScrolled" />
+
         <!-- The playhead: a flag in the ruler and a line down every track. -->
         <div class="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 bg-content shadow-[0_0_0_1px_rgb(var(--color-matte-rgb)/0.7)]" :style="{ left: x(state.t) + 'px', zIndex: 300 }" data-testid="production-playhead">
           <svg viewBox="0 0 12 14" class="absolute left-1/2 top-0 h-3.5 w-3 -translate-x-1/2 text-content" aria-hidden="true"><path d="M1 0h10a1 1 0 0 1 1 1v7l-6 6-6-6V1a1 1 0 0 1 1-1z" fill="currentColor" /></svg>
@@ -284,6 +314,7 @@
         ><PlusIcon class="h-icon-nav w-icon-nav" /></button>
         <div v-else class="flex-none" :style="{ height: lane.height + 'px' }" />
       </template>
+      <div v-if="session.keyframes" class="flex-none" :style="{ height: Math.min(sheetMax, Math.max(1, sheetRows.length) * (sheetRow + 1) - 1) + 'px' }" />
     </div>
   </div>
 </template>
@@ -299,6 +330,7 @@ import { useMediaApi } from '../composables/useMediaApi'
 import { getDroppedMediaIds } from '../composables/useDragPreview'
 import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
+import DopeSheet from './DopeSheet.vue'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
   beatTimes, canSlide, dropIndex, formatClock, formatDb, formatSeconds, frameFloor, isEdited, isLayer, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
@@ -313,7 +345,9 @@ import { textLead } from './timeline'
 const props = withDefaults(defineProps<{
   /** There is height to spare: the shots' frames are drawn larger. */
   tall?: boolean
-}>(), { tall: false })
+  /** The most room the dope sheet takes; past it, its rows scroll. */
+  sheetHeight?: number
+}>(), { tall: false, sheetHeight: 200 })
 const emit = defineEmits<{ open: [id: string]; menu: [at: { x: number; y: number; id: string }]; add: [at: HTMLElement] }>()
 const SIDES: Side[] = ['start', 'end']
 
@@ -329,6 +363,19 @@ const session = editor.session
 const { getThumbnailUrl } = useMediaApi()
 
 const scrollerRef = ref<HTMLElement | null>(null)
+const sheetRef = ref<InstanceType<typeof DopeSheet> | null>(null)
+const sheetRows = computed(() => sheetRef.value?.rows ?? [])
+const sheetRow = computed(() => sheetRef.value?.ROW ?? 22)
+/** At least three rows, whatever the room. */
+const sheetMax = computed(() => Math.max(3 * 23 - 1, props.sheetHeight))
+const labelsRef = ref<HTMLElement | null>(null)
+function onSheetScrolled(top: number) {
+  if (labelsRef.value) labelsRef.value.scrollTop = top
+}
+function onLabelsWheel(e: WheelEvent) {
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+  sheetRef.value?.scrollBy(e.deltaY)
+}
 const viewWidth = ref(300)
 const rows = computed(() => rowsOf(state.timeline))
 const frameHeight = computed(() => (props.tall ? 64 : 44))

@@ -432,3 +432,58 @@ test('a template is removed whole, in one step, or one part of it', { timeout: 1
   await page.getByText('Remove just this part').click()
   await expect.poll(hidden).toEqual(['q-marks'])
 })
+
+test('whatever is typed is in what is saved, field by field, however soon', { timeout: 120000 }, async t => {
+  const { page } = await boot(t, { held: false, doc: fixture.elements })
+  const saved = []
+  await page.route('**/api/productions/media/*/revision', route => { saved.push(route.request().postDataJSON().edits); return route.fulfill({ status: 500, json: { detail: 'not here' } }) })
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  const type = async (field, words) => { await field.click(); await page.keyboard.press('Control+a'); await page.keyboard.type(words) }
+  const field = name => page.getByRole('textbox', { name, exact: true })
+  const save = async (press = false) => {
+    // Not by a press: nothing leaves the field first.
+    const n = saved.length
+    if (press) await page.getByTestId('production-save').click()
+    else await page.evaluate(() => document.querySelector('[data-testid="production-save"]').click())
+    await expect.poll(() => saved.length).toBe(n + 1)
+    await expect(page.getByTestId('production-save')).toBeEnabled()
+    return saved.at(-1).overrides
+  }
+  // Two fields of one part, one right after the other.
+  await page.locator('[data-item="who"]').click()
+  await type(field('Name'), 'Ana Reyes')
+  await type(field('What they do'), 'Chef')
+  let ov = await save()
+  assert.deepEqual([ov.who.element.name, ov.who.element.role], ['Ana Reyes', 'Chef'])
+  await page.locator('[data-item="count"]').click()
+  await type(field('Before the number'), '€')
+  await type(field('After the number'), ' sold')
+  ov = await save()
+  assert.deepEqual([ov.count.element.prefix, ov.count.element.suffix], ['€', ' sold'])
+  // A number typed into a value, and then a press somewhere else.
+  await page.getByRole('button', { name: /^12,500$/ }).click()
+  await page.keyboard.press('Control+a')
+  await page.keyboard.type('900')
+  const away = await page.getByTestId('production-time').boundingBox()
+  await page.mouse.click(away.x + 5, away.y + 5)
+  ov = await save(true)
+  assert.equal(ov.count.element.end, 900)
+})
+
+test('words set apart are typed key by key, and emptied they are let go of', { timeout: 60000 }, async t => {
+  const { page, calls } = await boot(t, { held: false })
+  await page.locator('[data-item="quote"]').click()
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  const words = page.getByRole('textbox', { name: 'Words that stand out' })
+  await words.click()
+  await page.keyboard.press('Control+a')
+  await page.keyboard.type('out loud')
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.quote?.style?.emphasis?.[0]?.words).toBe('out loud')
+  // Emptied to be typed anew, they are still there; left empty, they are gone.
+  await words.click()
+  await page.keyboard.press('Control+a')
+  await page.keyboard.press('Backspace')
+  await expect(words).toHaveCount(1)
+  await page.getByTestId('production-time').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.quote?.style?.emphasis).toEqual([])
+})

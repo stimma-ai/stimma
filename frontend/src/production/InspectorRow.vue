@@ -15,11 +15,13 @@
         :aria-label="label"
         :aria-valuetext="format ? format(value) : String(value)"
         @input="onSlide"
+        @change="emit('commit')"
         @keydown.left.right.up.down.prevent.stop="onKey"
+        @keyup.left.right.up.down="emit('commit')"
       >
       <span v-else class="flex-1" />
       <div class="flex-none" :class="isCoarsePointer ? '' : 'rounded-md bg-field [&>span]:block [&>span]:min-w-[4.25rem] [&>span]:px-2 [&>span]:py-1'">
-        <ScrubValue :model-value="value" :min="min" :max="max" :step="step" :label="label" :format="format" :disabled="disabled" :default-value="defaultValue" :non-default="changed" @update:model-value="emit('update', $event)" />
+        <ScrubValue :model-value="value" :min="min" :max="max" :step="step" :label="label" :format="format" :disabled="disabled" :default-value="defaultValue" :non-default="changed" @update:model-value="emit('update', $event)" @commit="emit('commit')" />
       </div>
     </template>
     <div v-else class="flex min-w-0 flex-1 justify-end"><slot /></div>
@@ -49,7 +51,7 @@ const props = withDefaults(defineProps<{
   changed?: boolean
   defaultValue?: number
 }>(), { value: null, min: 0, max: 1, step: 0.05, format: undefined, slider: true, ratio: false, disabled: false, changed: false, defaultValue: undefined })
-const emit = defineEmits<{ update: [value: number]; reset: [] }>()
+const emit = defineEmits<{ update: [value: number]; /** Let go of: what comes next is another change. */ commit: []; reset: [] }>()
 const { isCoarsePointer } = useViewport()
 
 const clamp = (v: number) => Math.min(props.max, Math.max(props.min, v))

@@ -4,7 +4,7 @@
     ref="rootRef"
     class="relative -mx-3 -mt-3 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     data-testid="production-stage"
-    :data-mode="session.editing ? 'edit' : 'watch'"
+    :data-mode="editing ? 'edit' : 'watch'"
     :data-panel="panel"
     @pointerenter="pointerInside = true"
     @pointerleave="pointerInside = false"
@@ -19,12 +19,12 @@
         </IconButton>
         <Spinner v-if="state.updating && !state.saving && editor.dirty.value" size="sm" class="text-content-muted" />
         <template v-if="editor.dirty.value || state.saving">
-          <Button v-if="session.editing" variant="ghost" size="sm" title="Drop the changes since the last version" :disabled="state.saving || !editor.dirty.value" @click="editor.reset()">Discard</Button>
+          <Button v-if="editing" variant="ghost" size="sm" title="Drop the changes since the last version" :disabled="state.saving || !editor.dirty.value" @click="editor.reset()">Discard</Button>
           <Button variant="secondary" size="sm" :loading="state.saving" :disabled="state.saving || !editor.dirty.value" data-testid="production-save" @click="save()">Save version</Button>
           <IconButton title="More ways to save" aria-label="More ways to save" :disabled="state.saving || !editor.dirty.value" data-testid="production-save-more" @click.stop="openSaveMenu"><ChevronDownIcon class="h-icon-inline w-icon-inline" /></IconButton>
         </template>
-        <Button v-if="session.editing" variant="primary" size="sm" :title="editor.dirty.value ? 'Save and go back to watching' : 'Back to watching'" :disabled="state.saving" data-testid="production-done" @click="done">Done</Button>
-        <Button v-else variant="primary" size="sm" data-testid="production-edit" @click="setEditing(true)">Edit</Button>
+        <Button v-if="editing" variant="primary" size="sm" :title="editor.dirty.value ? 'Save and go back to watching' : 'Back to watching'" :disabled="state.saving" data-testid="production-done" @click="done">Done</Button>
+        <Button v-else variant="primary" size="sm" :disabled="locked" :title="locked ? 'Another version of this video is being saved' : undefined" data-testid="production-edit" @click="setEditing(true)">{{ locked ? 'Saving…' : 'Edit' }}</Button>
       </div>
     </Teleport>
 
@@ -32,14 +32,14 @@
       <ProductionViewer class="flex-1" />
       <div v-if="panel === 'beside'" ref="panelRef" class="custom-scrollbar w-80 flex-none overflow-y-auto overflow-x-hidden border-l border-edge-subtle bg-surface" data-testid="production-panel">
         <PanelHead :tab="tab" :tabs="tabs" @tab="wantedTab = $event" @close="setPanel(false)" />
-        <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
+        <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1" :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
         <div v-else class="px-4 py-3"><WholeVideo :media-id="mediaId" /></div>
       </div>
     </div>
 
     <div class="flex-none bg-surface">
-      <ProductionTransport v-show="!cramped" :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!session.editing || panel === 'below'" />
-      <template v-if="session.editing">
+      <ProductionTransport v-show="!cramped" :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!editing || panel === 'below'" />
+      <template v-if="editing">
         <div v-if="flat" class="flex items-center gap-2 border-t border-edge-subtle px-3 py-1.5 text-xs text-content-secondary" data-testid="production-flat">
           <span class="min-w-0 flex-1 truncate">This clip has {{ flat.cuts.length + 1 }} shots in it.</span>
           <Button variant="secondary" size="sm" @click="editor.splitAtCuts(flat.id, flat.cuts)">Split into shots</Button>
@@ -58,15 +58,15 @@
           </div>
         </div>
         <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle" @focusin="typingInBar = ($event.target as HTMLElement).tagName === 'TEXTAREA'" @focusout="typingInBar = false">
-          <ShotBar :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @ask="askAbout" @say="sayCaption" @menu="menu = $event" />
+          <ShotBar :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''" :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @ask="askAbout" @say="sayCaption" @menu="menu = $event" />
         </div>
         <div v-if="panel !== 'below'" v-show="!cramped" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
-          <ProductionTimeline ref="stripRef" :tall="tall" @menu="menu = $event" @add="openAdd" @open="openPart" />
+          <ProductionTimeline ref="stripRef" :tall="tall" :sheet-height="Math.round(box.height * 0.3)" @menu="menu = $event" @add="openAdd" @open="openPart" />
           <TimelineToolbar
             :can-zoom-in="stripRef?.canZoomIn ?? false"
             :can-zoom-out="stripRef?.canZoomOut ?? false"
-            :narrow="box.width < 460"
-            :wide="box.width >= 700"
+            :narrow="box.width < (isCoarsePointer ? 640 : 500)"
+            :wide="box.width >= (isCoarsePointer ? 1000 : 920)"
             @add="openAdd"
             @swap="swapSelected"
             @zoom="stripRef?.zoomBy($event)"
@@ -79,19 +79,19 @@
     <!-- With no room beside the picture, the panel takes the strip's place and the picture stays in view. -->
     <div v-if="panel === 'below'" ref="panelRef" class="custom-scrollbar h-1/2 flex-none overflow-y-auto overflow-x-hidden border-t border-edge-subtle bg-surface" data-testid="production-panel">
       <PanelHead :tab="tab" :tabs="tabs" @tab="wantedTab = $event" @close="setPanel(false)" />
-      <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
+      <div v-if="tab !== 'video'" class="px-4 pb-4 pt-1" :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''"><SelectionPanel :title="title" :tab="tab" @refer="emit('refer', $event)" @menu="menu = $event" /></div>
       <div v-else class="px-4 py-3"><WholeVideo :media-id="mediaId" /></div>
     </div>
 
     <!-- One group of properties, over the value in the bar that opened it. -->
     <div
-      v-if="group && panel === 'closed' && session.editing"
+      v-if="group && panel === 'closed' && editing"
       ref="popRef"
       class="absolute z-chrome max-w-[calc(100%-16px)] overflow-y-auto overscroll-contain rounded-lg border border-edge-subtle bg-surface p-3 shadow-lg"
       :style="popStyle"
       data-testid="production-pop"
     >
-      <SelectionPanel :title="title" :only="group" :no-words="box.width >= 460" />
+      <SelectionPanel :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''" :title="title" :only="group" :no-words="box.width >= 460" />
     </div>
 
     <ActionMenu v-if="menu" :x="menu.x" :y="menu.y" :actions="menuActions" @close="menu = null" />
@@ -130,12 +130,13 @@ import TakePeek from './TakePeek.vue'
 import WholeVideo from './WholeVideo.vue'
 import { tabOf, tabsFor, type PanelTab } from './panelTabs'
 import { panelChoice, rememberPanel } from './panelChoice'
-import { sessionFor, sessionKey, videoEditorOnScreen } from './session'
+import { typedAway, videoEditorOnScreen } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans } from './edits'
-import { canSeparate, cutsInside } from './adding'
+import { canDuplicate, canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, PanelGroup, TimelineItem } from './types'
+import type { Held } from './history'
 import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
 import { ADDABLE, TEMPLATE_NAMES, TEMPLATES } from './elements'
 
@@ -156,7 +157,7 @@ const emit = defineEmits<{
   /** Back to the conversation. */
   chat: []
 }>()
-const { isCompact } = useViewport()
+const { isCompact, isCoarsePointer } = useViewport()
 
 const editor = createProductionEditor({
   mediaId: () => props.mediaId,
@@ -166,6 +167,7 @@ const editor = createProductionEditor({
 provideEditor(editor)
 const state = editor.state
 const session = editor.session
+const { editing, locked } = editor
 onMounted(() => { void editor.load() })
 // After the fields in it are gone: they hand over what was still being typed.
 onUnmounted(() => editor.dispose())
@@ -173,22 +175,22 @@ onUnmounted(() => editor.dispose())
 // ---- watching and editing ---------------------------------------------------------------
 // Editing happens in the chat: everything around the video stays as it is.
 
-watch(() => session.editing, on => { videoEditorOnScreen.value = on }, { immediate: true })
+watch(() => editing.value, on => { videoEditorOnScreen.value = on }, { immediate: true })
 // A page that is left stays alive behind the next one.
-onActivated(() => { videoEditorOnScreen.value = session.editing })
+onActivated(() => { videoEditorOnScreen.value = editing.value })
 onDeactivated(() => { videoEditorOnScreen.value = false })
 onBeforeUnmount(() => { videoEditorOnScreen.value = false })
 function setEditing(on: boolean) {
   group.value = null
   session.editing = on
 }
-useBackOverride(() => session.editing, () => setEditing(false))
+useBackOverride(() => editing.value, () => setEditing(false))
 
 // ---- a video that was already cut together ----------------------------------------------
 // Several shots in one file come in as one; opening it for editing offers to take it apart.
 
 const cuts = ref<number[]>([])
-watch(() => session.editing && !!state.timeline?.plain_clip, async (look) => {
+watch(() => editing.value && !!state.timeline?.plain_clip, async (look) => {
   if (!look || cuts.value.length || session.flatSeen) return
   try { cuts.value = await fetchCuts(props.mediaId) } catch { /* It stays one shot. */ }
 }, { immediate: true })
@@ -247,7 +249,7 @@ const roomy = computed(() => {
 const shape = computed(() => (aspect.value > 1.2 ? 'wide' : 'tall'))
 const panelOpen = computed(() => panelChoice[shape.value] ?? roomy.value)
 const panel = computed<'none' | 'closed' | 'beside' | 'below'>(() => {
-  if (!session.editing || !state.timeline) return 'none'
+  if (!editing.value || !state.timeline) return 'none'
   // The bar stays while words are typed in it, whatever a keyboard leaves of the screen.
   if (typingInBar.value) return 'closed'
   // Too narrow for both, it opens in the strip's place, and only for as long as it is wanted.
@@ -396,13 +398,13 @@ const menuActions = computed(() => {
     { id: 'trim-end', label: 'Trim end to the playhead', shortcut: 'W', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('end') },
   ]
   const copied = { id: 'copy', label: 'Copy', shortcut: 'Ctrl C', action: () => { editor.select(id); editor.copy() } }
-  const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => editor.duplicate(id) }
+  const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => { editor.duplicate(id) } }
   const looped = loop([id])
   const apart = canSeparate(it) ? [{ id: 'separate', label: 'Separate its sound', action: () => editor.separateSound(id) }] : []
   const tighten = it.kind === 'audio' || (it.kind === 'clip' && it.has_audio && !it.hold && !it.mute)
     ? [{ id: 'tighten', label: 'Take out the pauses', action: () => takeOutPauses(id) }] : []
   const cut = { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() }
-  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [copied, twin, looped]), ...captions([it]), ...swap, { id: 'divider' }, ...remove]
+  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [...(canDuplicate(it) ? [copied, twin] : []), looped]), ...captions([it]), ...swap, { id: 'divider' }, ...remove]
   return [
     refer,
     ...retake,
@@ -498,35 +500,28 @@ function openSaveMenu(e: MouseEvent) {
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
   saveMenu.value = { x: Math.max(8, r.right - 200), y: r.bottom + 4 }
 }
-/** The save on its way: a download waits for it. */
+/** The save on its way: another one, or a download, waits for it. */
 let saving: Promise<SavedVersion | null> | null = null
-/** The version just saved, until the view moves on to it. */
-let kept: number | null = null
-function save(asNew = false): Promise<SavedVersion | null> {
-  if (saving) return saving
-  saving = saveNow(asNew).finally(() => { saving = null })
-  return saving
+function save(asNew = false, only?: Held): Promise<SavedVersion | null> {
+  return saving ||= saveNow(asNew, only).finally(() => { saving = null })
 }
 /** What was changed is kept as a version, and the video plays. */
 async function done() {
+  await editor.allHere()
   if (editor.dirty.value && !await save()) return
   // Something was changed while it was saved: not done yet.
   if (!editor.dirty.value) setEditing(false)
 }
-/** Everything on screen as a file: null when it could not be saved. */
-async function savedMedia(): Promise<number | null> {
-  if (saving) return (await saving)?.media_id ?? null
-  // What was changed since is the next editor's to save.
-  if (kept != null) return kept
-  return editor.dirty.value ? (await save())?.media_id ?? null : props.mediaId
-}
-async function saveNow(asNew: boolean): Promise<SavedVersion | null> {
+/** What is on screen as a file: the version it is saved in, null when it could not be saved. */
+const savedMedia = () => editor.savedMedia(async what => {
+  if (saving) { await saving; return true }
+  return save(false, what)
+})
+async function saveNow(asNew: boolean, only?: Held): Promise<SavedVersion | null> {
   try {
-    const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew)
+    const saved = await editor.saveVersion(asNew ? 'A video of its own' : 'Edited by hand', asNew, only)
     if (!saved) return null
-    if (asNew) sessionFor(sessionKey(saved.asset_id, saved.media_id)).editing = true
     addToast(asNew ? 'Saved as a new video. The original is as it was.' : `Saved version ${saved.revision_number}`, 'success')
-    if (!asNew) kept = saved.media_id
     emit('saved', saved)
     return saved
   } catch (error: any) {
@@ -544,12 +539,17 @@ async function saveNow(asNew: boolean): Promise<SavedVersion | null> {
 const pointerInside = ref(false)
 const FIELD = 'input:not([type="range"]),textarea,select,[contenteditable]:not([contenteditable="false"])'
 let spaceTaken = false
+/** The key held down since it took keyframes out: until it is let go, it does nothing else. */
+let deleteHeld: string | null = null
+/** The dope sheet is there to be seen, with rows in it. */
+const sheetShown = computed(() => editing.value && session.keyframes && panel.value !== 'below' && !cramped.value && editor.sheetItems.value.length > 0)
 
 function ours(e: KeyboardEvent): boolean {
   const root = rootRef.value
   if (!root || e.defaultPrevented || e.altKey || hasEscapeLayer()) return false
   const target = e.target as HTMLElement | null
-  if (target?.closest?.(FIELD)) return false
+  if (target?.closest?.(FIELD)) { typedAway.on = false; return false }
+  if (typedAway.on) return false
   const active = document.activeElement as HTMLElement | null
   if (active && root.contains(active)) return true
   // The pointer is over the editor and the focus is nowhere in particular, or around it.
@@ -557,13 +557,18 @@ function ours(e: KeyboardEvent): boolean {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (e.repeat && e.key === deleteHeld) { e.preventDefault(); e.stopPropagation(); return }
+  if (e.key === deleteHeld) deleteHeld = null
+  // A drag under way is what Escape stops first.
+  if (e.key === 'Escape' && editor.keyDrag.cancel) { consumeEscape(e); editor.keyDrag.cancel(); return }
   // Escape lets go of a field or a popover, and never of the editor: Done does that.
-  if (e.key === 'Escape' && session.editing && !e.defaultPrevented && !hasEscapeLayer()) {
+  if (e.key === 'Escape' && editing.value && !e.defaultPrevented && !hasEscapeLayer()) {
     const field = (e.target as HTMLElement | null)?.closest?.<HTMLElement>(FIELD)
     if ((field && rootRef.value?.contains(field)) || ours(e)) {
       consumeEscape(e)
       if (group.value) group.value = null
       else if (field) field.blur()
+      else if (state.keys.length) state.keys = []
       else if (state.picked.length) editor.select(state.selected)
       return
     }
@@ -574,13 +579,15 @@ function onKeydown(e: KeyboardEvent) {
   const take = () => { e.preventDefault(); e.stopPropagation() }
   const doc = state.timeline
   // Only watching, nothing changes by a key.
-  if (!session.editing && (mod || key === 'Delete' || key === 'Backspace')) return
+  if (!editing.value && (mod || key === 'Delete' || key === 'Backspace')) return
+  // What is typed is meant for what is on its way, and nothing is to be done to what was picked before.
+  if (state.making && (!mod || /^[dxc]$/.test(key))) return take()
   if (mod) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
     else if (key === 'a') { take(); editor.pickAll() }
     else if (key === 'd' && state.selected) { take(); editor.duplicate(state.selected) }
-    else if (key === 's') { take(); if (editor.dirty.value && !state.saving) void save() }
+    else if (key === 's') { take(); if (!state.saving) void save() }
     // Words marked on the page are what is copied then.
     else if ((key === 'c' || key === 'x') && !getSelection()?.toString()) { if (editor.copy()) { take(); if (key === 'x') editor.removeSelected() } }
     else if (key === 'v') { if (editor.paste()) take() }
@@ -612,19 +619,22 @@ function onKeydown(e: KeyboardEvent) {
     case 'l': take(); editor.play(); break
     case 'Delete':
     case 'Backspace': {
+      // With the dope sheet in view, Delete is for its keys, and never takes the item.
+      if (sheetShown.value) { take(); deleteHeld = key; editor.removeKeys(); break }
       if (!state.selected) return
       take(); editor.removeSelected(); break
     }
     case '[':
-    case 'q': if (session.editing) { take(); editor.trimToPlayhead('start') } break
+    case 'q': if (editing.value) { take(); editor.trimToPlayhead('start') } break
     case ']':
-    case 'w': if (session.editing) { take(); editor.trimToPlayhead('end') } break
-    case 's': if (session.editing) { take(); editor.split() } break
+    case 'w': if (editing.value) { take(); editor.trimToPlayhead('end') } break
+    case 's': if (editing.value) { take(); editor.split() } break
   }
 }
 
 // A focused button would also click on Space's release.
 function onKeyup(e: KeyboardEvent) {
+  if (e.key === deleteHeld) deleteHeld = null
   if (e.key === ' ' && spaceTaken) {
     spaceTaken = false
     e.preventDefault()
@@ -632,14 +642,18 @@ function onKeyup(e: KeyboardEvent) {
   }
 }
 
+const pressed = () => { typedAway.on = false }
+onBeforeUnmount(() => { if ((document.activeElement as HTMLElement | null)?.closest?.(FIELD) && rootRef.value?.contains(document.activeElement)) typedAway.on = true })
 onMounted(() => {
+  window.addEventListener('pointerdown', pressed, true)
   window.addEventListener('keydown', onKeydown, true)
   window.addEventListener('keyup', onKeyup, true)
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('pointerdown', pressed, true)
   window.removeEventListener('keydown', onKeydown, true)
   window.removeEventListener('keyup', onKeyup, true)
 })
 
-defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, dirty: () => editor.dirty.value })
+defineExpose({ togglePlayback: () => editor.togglePlayback(), savedMedia, goesOn: editor.goesOn, saving: () => saving })
 </script>

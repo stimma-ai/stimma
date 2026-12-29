@@ -44,6 +44,12 @@ export function record(h: History, before: Edits, after: Edits, opts: { group?: 
   return { undo: [...h.undo, { before, after, group, at: now }].slice(-LIMIT), redo: [], base }
 }
 
+/** What comes next is a step of its own, however soon. */
+export function closeStep(h: History): History {
+  const top = h.undo[h.undo.length - 1]
+  return top?.group ? { ...h, undo: [...h.undo.slice(0, -1), { ...top, group: null }] } : h
+}
+
 export function undoStep(h: History, current: Edits): { history: History; draft: Edits } | null {
   const step = h.undo[h.undo.length - 1]
   if (!step) return null
@@ -62,9 +68,16 @@ export function redoStep(h: History, current: Edits): { history: History; draft:
   }
 }
 
+/** What a download was asked for: the changes no version has yet, and the version that has the rest. */
+export interface Held { edits: Edits; media: number }
+/** The same after `submitted` was saved as `media`: one that had all of it in a version already stays with that one. */
+export function heldAfter(h: Held, submitted: Edits, base: History['base'], media: number): Held {
+  return pathsOf(h.edits).length ? { edits: rebaseEdits(h.edits, submitted, base), media } : h
+}
+
 /** Every step restated over the saved edits that now include `submitted`. */
 export function rebaseHistory(h: History, submitted: Edits): History {
-  const move = (s: Step): Step => ({ ...s, group: null, before: rebaseEdits(s.before, submitted, h.base), after: rebaseEdits(s.after, submitted, h.base) })
+  const move = (s: Step): Step => ({ ...s, before: rebaseEdits(s.before, submitted, h.base), after: rebaseEdits(s.after, submitted, h.base) })
   const base = { ...h.base }
   for (const p of pathsOf(submitted)) {
     const v = getPath(submitted, p)

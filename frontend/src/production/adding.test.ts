@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateText, evenSound, heardRanges, matchTexts, removeTemplate, repeatToEnd, restoreTemplate, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
+import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateOver, canDuplicate, evenSound, heardRanges, matchTexts, removeTemplate, repeatToEnd, restoreTemplate, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded, tidyEdits } from './edits.ts'
 import { beatTimes, valueInEffect, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import { record, undoStep } from './history.ts'
@@ -140,7 +140,7 @@ test('new words are drawn like the ones of their kind before them', () => {
   tall.tracks = tall.tracks.map(t => (t.id === 'text' ? { ...t, items: [words({ font_size: 74, size: 2 })] } : t))
   const there = addWords(tall, 'end', 'caption')
   assert.deepEqual(there.change(emptyEdits()).overrides[there.id], { look: 'plain', style: styled('plain'), size: 2 })
-  const copy = duplicateText(d, words({ look: 'pill' }))!
+  const copy = duplicateOver(d, words({ look: 'pill' }))!
   assert.deepEqual(copy.change(emptyEdits()).added?.[copy.id], { kind: 'text', style: 'caption', over: 'end', text: 'Fresh fish' })
 })
 
@@ -349,4 +349,44 @@ test('a template removed in a saved version is put back after it is opened again
   // Each part's saved removal is undone in the draft, not dropped as no change.
   assert.deepEqual(kept.overrides, { 'q-marks': { hidden: null }, 'q-quote': { hidden: null }, 'q-by': { hidden: null } })
   assert.equal(valueInEffect(d, ['o', 'q-quote', 'hidden']), true)
+})
+
+const arrow = (over = {}) => ({
+  id: 'point', kind: 'graphic', track: 'text', label: 'Arrow', start: 2, duration: 3, size: 1, position: [0.5, 0.5], placed: null, base: { element: 'arrow', fade: null, center: [0.5, 0.5] },
+  element: { type: 'arrow', start: [0.4, 0.6], end: [0.6, 0.4], bend: 0.3, color: '#FF0000' }, motion: null, ...over,
+}) as any
+
+test('a copy goes over the next shot when all of it fits there, else at its own time beside what it was made from', () => {
+  const d = doc([clip({ id: 'a', start: 0, duration: 2 }), clip({ id: 'b', start: 2, duration: 1 }), clip({ id: 'c', start: 3, duration: 5, transition: { kind: 'dissolve', duration: 0.5 } } as any)])
+  const place = (it: any) => { const { id, change } = duplicateOver(d, it)!; const e = change(emptyEdits()); const o = e.overrides[id] || {}; return [e.added![id]!.over, o.in_delta, o.out_delta, o.position] }
+  // Words over b end in the middle of the dissolve, at 2.75: there is room for 0.75 s.
+  assert.deepEqual(place(arrow({ start: 0.5, duration: 0.5 })), ['b', undefined, -0.25, undefined])
+  assert.deepEqual(place(arrow({ start: 0.5, duration: 0.75 })), ['b', undefined, undefined, undefined])
+  assert.deepEqual(place(arrow({ start: 0.5, duration: 1.5 })), ['a', 0.5, undefined, [0.528125, 0.55]])
+  // In a video from before the second rules words stay to the end of a dissolve: b has room for all of its second.
+  const { id, change } = duplicateOver({ ...d, rules: 1 } as any, arrow({ start: 0.5, duration: 1 }))!
+  assert.deepEqual([change(emptyEdits()).added![id]!.over, change(emptyEdits()).overrides[id].out_delta], ['b', undefined])
+  // On past the end of its shot, as the original.
+  assert.deepEqual(place(words({ start: 0.5, duration: 4 })).slice(0, 3), ['a', 0.5, 2.5])
+  // Words of a shot that starts in a dissolve are that shot's. Near the edge a copy is put the other way.
+  assert.deepEqual(place(words({ start: 3.25, duration: 2, placed: [0.94, 0.93] })), ['c', undefined, -2.75, [0.911875, 0.88]])
+  assert.deepEqual(place(arrow({ start: 4, duration: 1, placed: [0.3, 0.3] })), ['c', 0.75, -3, [0.328125, 0.35]])
+})
+
+test('a copied graphic has its settings, and what was done to it by hand done to it too', () => {
+  const d = doc([clip(), clip({ id: 'end', start: 5 })])
+  const made = (it: any) => { const { id, change } = duplicateOver(d, it)!; const e = change(emptyEdits()); return [e.added![id], e.overrides[id]] as any }
+  const [plain, how] = made(arrow())
+  assert.deepEqual(plain, { kind: 'graphic', type: 'arrow', label: 'Arrow', over: 'end', settings: { start: [0.4, 0.6], end: [0.6, 0.4], bend: 0.3, color: '#FF0000' } })
+  // One that does not move says so: a new arrow draws itself on.
+  assert.deepEqual(how, { motion: { enter: null, exit: null, keys: {} } })
+  // Twice the size, its middle put at (0.3, 0.3): the server makes that of the settings from before.
+  const [grown, by] = made(arrow({ size: 2, placed: [0.3, 0.3], element: { ...arrow().element, start: [0.1, 0.5], end: [0.5, 0.1] } }))
+  assert.deepEqual([grown.settings.start, grown.settings.end], [[0.4, 0.6], [0.6, 0.4]])
+  assert.deepEqual([by.size, by.position], [2, [0.3, 0.3]])
+  assert.equal(made(arrow({ base: { fade: 0.4, center: [0.5, 0.5] } }))[0].fade, 0.4)
+  // Captions belong to their voice.
+  const captions = arrow({ element: { type: 'captions', words: ['Hi'], times: [0] } })
+  assert.equal(canDuplicate(captions), false)
+  assert.equal(duplicateOver(d, captions), null)
 })

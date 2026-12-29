@@ -453,7 +453,8 @@ export class Player {
   private drawnLayer(it: TextItem, t: number): Layer | null {
     const fr = it.frames
     if (!fr || !this.doc) return null
-    const key = `drawn|${it.id}|${fr.rect.x},${fr.rect.y},${fr.rect.w},${fr.rect.h}`
+    // Other words are another layer: until their picture is there, the old ones stay just as they were.
+    const key = `drawn|${it.id}|${it.text ?? ''}|${fr.rect.x},${fr.rect.y},${fr.rect.w},${fr.rect.h}`
     let L = this.layers.get(key)
     if (!L) {
       const el = this.div('position:absolute;opacity:0')
@@ -620,7 +621,8 @@ export class Player {
         transform += ` translate(${(m.dx / fr.rect.w) * 100}%, ${(m.dy / fr.rect.h) * 100}%) rotate(${m.rotation}deg) scale(${m.scale})`
         o *= m.opacity
       }
-      L.el.style.opacity = String(o)
+      // Without a frame yet it is an empty picture, and the browser draws a box round those.
+      L.el.style.opacity = String(L.ready ? o : 0)
       L.el.style.transform = transform.trim()
     }
 

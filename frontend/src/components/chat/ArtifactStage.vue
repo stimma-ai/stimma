@@ -5,7 +5,7 @@
     <!-- Header -->
     <div v-if="!isEmpty" class="flex flex-wrap items-center gap-2.5 px-3.5 py-2 border-b border-edge-subtle bg-surface/60 flex-shrink-0">
       <div v-if="!workspaceArchive" class="min-w-0" :draggable="!!workspaceFile" @dragstart="workspaceFile && chatId != null && dragWorkspaceFile($event, chatId, workspaceFile)">
-        <VideoTitle v-if="isVideoNamed && !workspaceFile" :asset-id="asset!.id" :title="asset?.title" />
+        <VideoTitle ref="videoTitleRef" v-if="isVideoNamed && !workspaceFile" :asset-id="asset!.id" :title="asset?.title" />
         <div v-else class="text-[12.5px] font-semibold text-content truncate">{{ workspaceFile?.name || asset?.title || 'Untitled' }}</div>
         <div class="text-[10.5px] text-content-muted">
           <span v-if="workspaceFile" class="font-mono">{{ workspaceFile.path }} · {{ fileSize(workspaceFile.size) }}</span>
@@ -176,7 +176,7 @@
           class="flex-1 min-h-0 !bg-transparent"
           @select-cell="onGridCellSelect"
         />
-        <ProductionStage v-else-if="production && active !== false" ref="productionRef" :key="'production-' + viewedRevision.media_id" :media-id="viewedRevision.media_id" :asset-id="asset?.id ?? null" :chat-id="chatId ?? null" :title="asset?.title" :actions-target="productionActions" :agent-working="agentWorking" @chat="$emit('close')" @saved="$emit('controls-saved', $event)" @refer="$emit('refer-item', $event)" />
+        <ProductionStage v-else-if="production && active !== false" ref="productionRef" :key="'production-' + productionKey" :media-id="viewedRevision.media_id" :asset-id="asset?.id ?? null" :chat-id="chatId ?? null" :title="asset?.title" :actions-target="productionActions" :agent-working="agentWorking" @chat="$emit('close')" @saved="$emit('controls-saved', $event)" @refer="$emit('refer-item', $event)" />
         <div
           v-else
           class="relative flex-1 min-h-0 rounded-media overflow-hidden"
@@ -361,7 +361,7 @@ const emit = defineEmits<{
   'controls-saved': [result: Record<string, unknown>]
   'refer-item': [reference: Record<string, unknown>]
 }>()
-const { savedMedia: savedVideo, production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null)
+const { savedMedia: savedVideo, productionKey, production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null, () => (props.revisions || []).map(r => r.media_id))
 
 const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem, getImageTierUrl } = useMediaApi()
 // The viewed version carries the program's props in its sidecars.
@@ -729,13 +729,15 @@ function onOverflowClick(event?: MouseEvent) {
 }
 
 const { downloadFromResponse, downloadUrl } = useDesktopDownload()
+const videoTitleRef = ref<InstanceType<typeof VideoTitle> | null>(null)
 // The print the Export dialog is open for; null when it's closed.
 const exportItem = ref<Record<string, any> | null>(null)
 
 async function downloadRevision() {
   const rev = props.viewedRevision
   if (!rev) return
-  const base = (props.asset?.title || 'artifact').replace(/[\\/:*?"<>|]+/g, '-')
+  const title = videoTitleRef.value?.name() || props.asset?.title
+  const base = (title || 'artifact').replace(/[\\/:*?"<>|]+/g, '-')
   // Unsaved control changes become a version first, so every file that
   // leaves has a version behind it. A save already on its way is waited for,
   // and the file is that new version's, whatever is viewed by then.
@@ -774,7 +776,7 @@ async function downloadRevision() {
     return
   }
   // Under the name it has now, not the one its file was first given.
-  downloadUrl(getMediaFileUrl(mediaId), !props.asset?.title && rev.filename && format === rev.file_format ? rev.filename : `${base}.${format}`)
+  downloadUrl(getMediaFileUrl(mediaId), !title && rev.filename && format === rev.file_format ? rev.filename : `${base}.${format}`)
 }
 const downloadingPackage = ref(false)
 

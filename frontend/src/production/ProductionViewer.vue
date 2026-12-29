@@ -120,7 +120,7 @@ watch(() => [editor.state.timeline?.width, editor.state.timeline?.height], fit)
 // ---- direct manipulation --------------------------------------------------------------
 
 // Only while editing; watching, a click plays and pauses.
-const selected = computed(() => (editor.session.editing ? editor.selectedItem.value : null))
+const selected = computed(() => (editor.editing.value ? editor.selectedItem.value : null))
 const doc = computed(() => editor.state.timeline)
 
 /** The selected picture, when it has room to move inside its area. */
@@ -182,7 +182,7 @@ function percent(r: Rect) {
 function layerUnder(e: PointerEvent): { item: VisualItem; rect: Rect } | null {
   const d = doc.value
   const r = stageRef.value?.getBoundingClientRect()
-  if (!editor.session.editing || !d || !r) return null
+  if (!editor.editing.value || !d || !r) return null
   const fx = ((e.clientX - r.left) / r.width) * d.width
   const fy = ((e.clientY - r.top) / r.height) * d.height
   const under = rowsOf(d).overlay.flatMap(item => {
@@ -258,7 +258,7 @@ const textBox = computed(() => {
 function textAt(e: PointerEvent): TextItem | null {
   const d = doc.value
   const r = stageRef.value?.getBoundingClientRect()
-  if (!editor.session.editing || !d || !r) return null
+  if (!editor.editing.value || !d || !r) return null
   const fx = ((e.clientX - r.left) / r.width) * d.width
   const fy = ((e.clientY - r.top) / r.height) * d.height
   const pad = 6 * (d.width / r.width)
@@ -353,7 +353,7 @@ function onDown(e: PointerEvent) {
       placeLayer(layer.item.id, movedLayer(layer.rect, dx, dy))
     } else if (pic) {
       const box = movedBox(pic, dx, dy)
-      const frame = { ...(pic.item.ov?.frame || {}) }
+      const frame = { ...(editor.handNow(editor.state.draft, pic.item.id, 'frame') || {}) }
       if (pic.sx) frame.x = slackPosition(box.x, pic.area.x, pic.area.w, box.w)
       if (pic.sy) frame.y = slackPosition(box.y, pic.area.y, pic.area.h, box.h)
       editor.edit(e2 => setOverride(e2, pic.item.id, 'frame', frame))
