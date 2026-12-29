@@ -40,7 +40,7 @@ def build(p):
     p.text("caption", "Every stall has a story", over=f, look="pill")
 `
 // Graphics of every kind, over pictures, for the elements' test and screenshots.
-const ELEMENTS = `@production(width=1280, height=720, fps=24, background="#101014")
+const ELEMENTS = `@production(width=960, height=540, fps=24, background="#101014")
 def build(p):
     a = p.card("explain", dur=3, color="#2B3A4A")
     p.shape("panel", "rounded", box=(0.08, 0.12, 0.36, 0.3), fill={"gradient": "ocean"}, over=a, enter="pop")
@@ -105,7 +105,9 @@ asyncio.run(main())
 `
 let fixture
 try {
-  fixture = JSON.parse(execFileSync('uv', ['run', '--no-sync', 'python', '-c', python], {
+  // At a low priority: the other browser tests run beside it.
+  const [cmd, args] = process.platform === 'win32' ? ['uv', []] : ['nice', ['-n', '15', 'uv']]
+  fixture = JSON.parse(execFileSync(cmd, [...args, 'run', '--no-sync', 'python', '-c', python], {
     cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, PROGRAM, ELEMENTS, VOICE: JSON.stringify(VOICE), FRAMES: JSON.stringify(FRAMES) }, encoding: 'utf8', timeout: 180_000,
   }))
 } catch (error) { rmSync(scratch, { recursive: true, force: true }); throw error }
