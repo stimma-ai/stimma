@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from fractions import Fraction
 import os
 import shutil
 import tempfile
@@ -457,20 +458,26 @@ def _drawn(g: _Graph, cur: str, item: dict, frame_path, start: float, dur: float
     F = g.fps
     seq = item.get("_sequence")
     t, timed = g.label("drw"), g.label("at")
+    # Whole frames, counted in a time base of exactly one frame: a start written in seconds (2/24 as
+    # 0.083333) can land a tick early and show the next picture first.
+    rate = Fraction(F).limit_denominator(1001)
+    tb = f"{rate.denominator}/{rate.numerator}"
+    first = round(start * F)
+    count = max(1, round(dur * F))
     if seq:
         # One picture per frame, already moved and changed as the player shows it.
         rect = seq["rect"]
-        idx = g.add_input(["-framerate", _f(F), "-start_number", "0", "-i", str(seq["pattern"])])
-        head = f"[{idx}:v]format=yuva444p,setpts=N/({_f(F)}*TB),trim=end={_f(dur)}"
+        idx = g.add_input(["-framerate", f"{rate.numerator}/{rate.denominator}", "-start_number", "0",
+                           "-i", str(seq["pattern"])])
+        head = f"[{idx}:v]format=yuva444p,settb={tb},setpts=N,trim=end_frame={count}"
     else:
         if len(keys) != 1:
             raise ProductionRenderError(f"'{item['id']}' changes over time but has no frames laid out for export")
-        path = Path(frame_path(keys[0]))
+        path = Path(item.get("_still") or frame_path(keys[0]))
         if not path.is_file():
             raise ProductionRenderError(f"the frames for '{item['id']}' are missing")
         idx = g.add_input(["-i", str(path)])
-        count = max(1, math.ceil(dur * F - 1e-6)) + 1
-        head = f"[{idx}:v]format=yuva444p,loop=loop={count - 1}:size=1:start=0,setpts=N/({_f(F)}*TB),trim=end={_f(dur)}"
+        head = f"[{idx}:v]format=yuva444p,loop=loop={count}:size=1:start=0,settb={tb},setpts=N,trim=end_frame={count}"
     fades = ""
     fi, fo = float(item.get("fade_in") or 0.0), float(item.get("fade_out") or 0.0)
     if fi > EPS:
@@ -478,8 +485,8 @@ def _drawn(g: _Graph, cur: str, item: dict, frame_path, start: float, dur: float
     if fo > EPS:
         fades += f",fade=t=out:st={_f(max(0.0, dur - fo))}:d={_f(fo)}:alpha=1"
     g.chains.append(f"{head}{fades}[{t}]")
-    g.chains.append(f"[{t}]setpts=PTS+{_f(start)}/TB[{timed}]")
-    return _overlay(g, cur, timed, int(rect["x"]), int(rect["y"]), start, start + dur)
+    g.chains.append(f"[{t}]setpts=PTS+{first}[{timed}]")
+    return _overlay(g, cur, timed, int(rect["x"]), int(rect["y"]), first / F, (first + count) / F)
 
 
 def build_graph(timeline: dict, *, media_paths: dict[int, Path], text_dir: Path,
@@ -664,56 +671,67 @@ async def render_timeline(timeline: dict, *, media_paths: dict[int, Path], text_
             await asyncio.to_thread(frames.plan_timeline, timeline)
         await asyncio.to_thread(frames.ensure_full, timeline)
 
-        def sequences():
-            W, H, F = int(timeline["width"]), int(timeline["height"]), float(timeline["fps"])
-            for it in texts:
-                if it.get("frames"):
-                    seq = frames.sequence(it, W, H, F)
-                    if seq:
-                        it["_sequence"] = seq
+    with tempfile.TemporaryDirectory(prefix="stimma-production-render-") as tmp:
+        if any(i.get("frames") for i in texts):
+            from productions import frames
 
-        await asyncio.to_thread(sequences)
+            def sequences():
+                W, H, F = int(timeline["width"]), int(timeline["height"]), float(timeline["fps"])
+                for it in texts:
+                    if it.get("frames"):
+                        seq = frames.sequence(it, W, H, F, Path(tmp))
+                        if seq:
+                            it["_sequence"] = seq
+                        else:
+                            it["_still"] = str(frames.still(it, Path(tmp)))
+
+            await asyncio.to_thread(sequences)
+        return await _run_ffmpeg(timeline, texts, media_paths=media_paths, text_dir=text_dir, out_path=out_path,
+                                 timeout=timeout, tmp=tmp, ffmpeg=ffmpeg)
+
+
+async def _run_ffmpeg(timeline, texts, *, media_paths, text_dir, out_path, timeout, tmp, ffmpeg) -> dict:
     channels = await _sound_channels(timeline, media_paths)
     g = build_graph(timeline, media_paths=media_paths, text_dir=text_dir, channels=channels)
     for it in texts:
         it.pop("_sequence", None)
+        it.pop("_still", None)
     graph = ";\n".join(g.chains)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_name(f".{out_path.stem}.{os.getpid()}.rendering.mp4")
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="stimma-production-render-") as tmp:
-        args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
-        for inp in g.inputs:
-            args += inp
-        if len(graph) > INLINE_GRAPH_LIMIT:
-            script = Path(tmp) / "graph.txt"
-            script.write_text(graph, encoding="utf-8")
-            args += ["-/filter_complex", str(script)]
-        else:
-            args += ["-filter_complex", graph]
-        args += ["-map", "[vout]", "-map", "[aout]",
-                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-                 "-r", _f(g.fps), "-frames:v", str(g.frames),
-                 "-c:a", "aac", "-b:a", "192k", "-ar", str(SAMPLE_RATE), "-ac", "2",
-                 "-movflags", "+faststart", "-f", "mp4", str(tmp_out)]
-        kwargs: dict = {"stdout": asyncio.subprocess.DEVNULL, "stderr": asyncio.subprocess.PIPE,
-                        "stdin": asyncio.subprocess.DEVNULL}
-        if os.name == "posix":
-            kwargs["start_new_session"] = True
-        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
-        try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            tmp_out.unlink(missing_ok=True)
-            raise ProductionRenderError(f"rendering took longer than {timeout:g}s and was stopped") from None
-        except BaseException:
-            proc.kill()
-            await proc.wait()
-            tmp_out.unlink(missing_ok=True)
-            raise
+    args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    for inp in g.inputs:
+        args += inp
+    if len(graph) > INLINE_GRAPH_LIMIT:
+        script = Path(tmp) / "graph.txt"
+        script.write_text(graph, encoding="utf-8")
+        args += ["-/filter_complex", str(script)]
+    else:
+        args += ["-filter_complex", graph]
+    args += ["-map", "[vout]", "-map", "[aout]",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+             "-r", _f(g.fps), "-frames:v", str(g.frames),
+             "-c:a", "aac", "-b:a", "192k", "-ar", str(SAMPLE_RATE), "-ac", "2",
+             "-movflags", "+faststart", "-f", "mp4", str(tmp_out)]
+    kwargs: dict = {"stdout": asyncio.subprocess.DEVNULL, "stderr": asyncio.subprocess.PIPE,
+                    "stdin": asyncio.subprocess.DEVNULL}
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        tmp_out.unlink(missing_ok=True)
+        raise ProductionRenderError(f"rendering took longer than {timeout:g}s and was stopped") from None
+    except BaseException:
+        proc.kill()
+        await proc.wait()
+        tmp_out.unlink(missing_ok=True)
+        raise
     if proc.returncode != 0 or not tmp_out.is_file():
         tmp_out.unlink(missing_ok=True)
         tail = (stderr or b"")[-MAX_STDERR_BYTES:].decode("utf-8", "replace").strip()

@@ -5,12 +5,32 @@
 // swapping frames never flashes. Playback never waits for any of it: the
 // player shows the nearest frame that is ready.
 import { reactive } from 'vue'
-import { fetchFramesStatus, frameUrl } from './api'
+import type { FramesStatus } from './api'
 import type { DrawnFrames, Timeline, TimelineItem } from './types'
 
 const POLL_MS = 150
 const IDLE_MS = 1500
-const MAX_IMAGES = 900
+// Decoded frames kept at once; those let go of are loaded again when asked for.
+export const MAX_IMAGES = 1500
+
+/** How the feed reaches the server and the browser: swapped in tests. */
+export interface FeedIo {
+  status(token: string, t: number, since: number, exact: boolean): Promise<FramesStatus>
+  load(key: string): Promise<HTMLImageElement>
+}
+
+const BROWSER: FeedIo = {
+  async status(token, t, since, exact) {
+    return (await import('./api')).fetchFramesStatus(token, t, since, exact)
+  },
+  async load(key) {
+    const img = new Image()
+    img.decoding = 'async'
+    img.src = (await import('./api')).frameUrl(key)
+    await img.decode()
+    return img
+  },
+}
 
 export class FrameFeed {
   /** Frames decoded and ready to show, by key. */
@@ -20,13 +40,26 @@ export class FrameFeed {
   private since = 0
   private timer: ReturnType<typeof setTimeout> | null = null
   private busy = false
+  /** A poll was asked for while one was out: it runs as soon as that one is back. */
+  private again = false
+  private loading = new Set<string>()
+  /** Frames decoded at least once: the progress bar counts these, not the ones held right now. */
+  private seen = new Set<string>()
   private exactAt: number | null = null
   private items: Array<{ id: string; frames: DrawnFrames }> = []
   private disposed = false
   /** How much of each element is drawn at full size, 0..1, for elements not done yet. */
   progress = reactive<Record<string, number>>({})
 
-  constructor(private playhead: () => number, private onUnknown: () => void) {}
+  private playhead: () => number
+  private onUnknown: () => void
+  private io: FeedIo
+
+  constructor(playhead: () => number, onUnknown: () => void, io: FeedIo = BROWSER) {
+    this.playhead = playhead
+    this.onUnknown = onUnknown
+    this.io = io
+  }
 
   setTimeline(doc: Timeline | null) {
     this.items = []
@@ -58,6 +91,9 @@ export class FrameFeed {
       // Most recently used last, so the oldest go first.
       this.images.delete(key)
       this.images.set(key, img)
+    } else if (this.drawn.has(key)) {
+      // Drawn, but let go of to keep memory in bounds: load it again (the nearest frame shows meanwhile).
+      void this.load(key)
     }
     return img || null
   }
@@ -79,23 +115,30 @@ export class FrameFeed {
 
   private async poll() {
     this.timer = null
-    if (this.disposed || !this.token || this.busy) return
+    if (this.disposed || !this.token) return
+    if (this.busy) {
+      this.again = true
+      return
+    }
     this.busy = true
+    this.again = false
     const token = this.token
     const exact = this.exactAt
     this.exactAt = null
     try {
-      const res = await fetchFramesStatus(token, exact ?? this.playhead(), this.since, exact != null)
-      if (this.disposed || token !== this.token) return
-      if (!res.known) {
-        // The server forgot these frames (it restarted): the timeline names them again.
-        this.onUnknown()
-        return
-      }
-      this.since = res.next ?? this.since
-      for (const key of res.ready || []) {
-        this.drawn.add(key)
-        void this.load(key)
+      const res = await this.io.status(token, exact ?? this.playhead(), this.since, exact != null)
+      // An answer about frames the editor has moved on from changes nothing; the poll below asks again.
+      if (!this.disposed && token === this.token) {
+        if (!res.known) {
+          // The server forgot these frames (it restarted): the timeline names them again.
+          this.onUnknown()
+        } else {
+          this.since = res.next ?? this.since
+          for (const key of res.ready || []) {
+            this.drawn.add(key)
+            void this.load(key)
+          }
+        }
       }
     } catch {
       // Not reachable for a moment: try again a little later.
@@ -104,21 +147,23 @@ export class FrameFeed {
     }
     if (this.disposed) return
     const pending = this.items.some(({ frames }) => frames.full.some(k => !this.drawn.has(k)))
-    this.kick(pending ? POLL_MS : IDLE_MS)
+    this.kick(this.again ? 0 : pending ? POLL_MS : IDLE_MS)
   }
 
   private async load(key: string) {
-    if (this.images.has(key)) return
-    const img = new Image()
-    img.decoding = 'async'
-    img.src = frameUrl(key)
+    if (this.images.has(key) || this.loading.has(key)) return
+    this.loading.add(key)
+    let img: HTMLImageElement
     try {
-      await img.decode()
+      img = await this.io.load(key)
     } catch {
       return
+    } finally {
+      this.loading.delete(key)
     }
     if (this.disposed) return
     this.images.set(key, img)
+    this.seen.add(key)
     while (this.images.size > MAX_IMAGES) {
       const oldest = this.images.keys().next().value as string
       this.images.delete(oldest)
@@ -130,7 +175,7 @@ export class FrameFeed {
     const seen = new Set<string>()
     for (const { id, frames } of this.items) {
       seen.add(id)
-      const done = frames.full.filter(k => this.images.has(k)).length / Math.max(1, frames.full.length)
+      const done = frames.full.filter(k => this.seen.has(k)).length / Math.max(1, frames.full.length)
       if (done >= 1) delete this.progress[id]
       else this.progress[id] = done
     }

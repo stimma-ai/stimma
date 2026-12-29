@@ -281,3 +281,54 @@ p.text("t", "Make it move", over=c, style="title", look="neon", fade=0.5, emphas
         want[y:y + h, x:x + w] = png[..., :3] * a + bg * (1 - a)
         diff = np.abs(got[k] - want)
         assert diff.mean() < 2.0 and np.percentile(diff, 99) < 24, (k, diff.mean(), np.percentile(diff, 99))
+
+
+def test_leftover_folders_go_and_frames_gone_while_waiting_are_drawn_again(store, tmp_path):
+    item = {"id": "t", "text": "Hello", "look_style": looks.style_of("plain")[0], "font_size": 40, "align": "center",
+            "style": "title", "placed": None, "start": 0.0, "duration": 1.0}
+    jobs = frames.plan_item(item, 640, 360)
+    store.register(jobs)
+    key = item["frames"]["full"][0]
+    store.wait([key], timeout=60)
+    # Taken by the cache making room: asked for again, it is drawn again rather than waited on forever.
+    store.store.path(key).unlink()
+    store.wait([key], timeout=60)
+    assert store.store.path(key).is_file()
+    old = store.store.root / "seq" / "abc"
+    old.mkdir(parents=True)
+    (old / "000000.png").write_bytes(b"x")
+    store.store.max_bytes = 1
+    store.store.evict()
+    assert not (store.store.root / "seq").exists()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+async def test_an_element_starting_on_a_frame_shows_its_first_frame_there(store, tmp_path):
+    # A counter that shows its frame number: frame k of the element is the number k.
+    src = ('@production(width=320, height=180, fps=24, background="#000000")\ndef build(p):\n'
+           '    p.card("a", dur=2, color="#000000")\n'
+           '    p.counter("n", 0, 23, at=2/24, dur=1, separator=False, motion={"progress": [(0, 0, "linear"), (23/24, 1, "linear")]})\n')
+    tl = await run_program(program_source=src, slots={}, edits=None)
+    out = tmp_path / "out.mp4"
+    await render_timeline(tl, media_paths={}, text_dir=tmp_path / "text", out_path=out)
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                         check=True, capture_output=True).stdout
+    got = [np.frombuffer(raw[i:i + 320 * 180], np.uint8).reshape(180, 320).astype(float) for i in range(0, len(raw), 320 * 180)]
+    n = [i for t in tl["tracks"] for i in t["items"] if i["id"] == "n"][0]
+    fr = n["frames"]
+    r = fr["rect"]
+
+    def drawn(j):
+        im = np.asarray(Image.open(store.store.path(fr["full"][frames._frame_at(fr, j / 24)])).convert("RGBA")).astype(float)
+        return (im[..., :3] @ np.array([0.299, 0.587, 0.114])) * im[..., 3] / 255
+
+    def shown(k):
+        return got[k][r["y"]:r["y"] + r["h"], r["x"]:r["x"] + r["w"]]
+
+    assert shown(1).max() < 30  # nothing yet
+    for k in (2, 3, 13, 25):
+        here = np.abs(shown(k) - drawn(k - 2)).mean()
+        assert here < 3, (k, here)
+        if k < 25:
+            assert here < np.abs(shown(k) - drawn(k - 1)).mean()
+    assert shown(26).max() < 30  # gone after its last frame

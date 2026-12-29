@@ -105,6 +105,10 @@ class Store:
         for sub in self.root.iterdir():
             if not sub.is_dir():
                 continue
+            if len(sub.name) != 2:
+                # Not a folder of frames (sequences were once kept here): it goes whole.
+                shutil.rmtree(sub, ignore_errors=True)
+                continue
             for f in sub.iterdir():
                 try:
                     st = f.stat()
@@ -200,7 +204,9 @@ def _frame_spec(base: dict, vals: dict, units: list | None) -> dict:
     if not vals and units is None:
         return base
     if base.get("kind") == "graphic":
-        anim = {k: v for k, v in vals.items() if k in ("draw", "progress", "word", "blur", "counted", "t")}
+        anim = {k: v for k, v in vals.items() if k in ("draw", "progress", "word", "blur", "counted", "t", "reveal", "by")}
+        if "reveal" not in anim:
+            anim.pop("by", None)
         return dict(base, anim=anim) if anim else base
     style = dict(base["style"])
     if "tracking" in vals:
@@ -453,6 +459,13 @@ class Renderer:
                 missing = [k for k in keys if not self.store.has(k)]
                 if not missing:
                     return
+                for k in missing:
+                    # One that went (the folder made room) while waiting is drawn again, first.
+                    if k not in self._prio and k not in self._running and k not in self._failed and k in self._jobs:
+                        self._prio[k] = (-3, 0.0)
+                        heapq.heappush(self._heap, ((-3, 0.0), next(self._seq), k))
+                        self._start()
+                        self._lock.notify_all()
                 bad = [k for k in missing if k in self._failed]
                 if bad:
                     raise RuntimeError(self._failed[bad[0]])
@@ -649,8 +662,25 @@ def _frame_at(fr: dict, dt: float) -> int:
     return lo
 
 
-def sequence(item: dict, width: int, height: int, fps: float) -> dict | None:
-    """For an item that moves or changes: a numbered run of pictures, one per frame, and where it goes.
+def still(item: dict, out_dir: Path) -> Path:
+    """The one frame of a still element, linked into `out_dir`, so making room in the cache cannot take it mid-export."""
+    key = item["frames"]["full"][0]
+    return _link(renderer().store.path(key), Path(out_dir) / "still" / f"{key}.png")
+
+
+def _link(src: Path, dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists():
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copyfile(src, dst)
+    return dst
+
+
+def sequence(item: dict, width: int, height: int, fps: float, out_dir: Path) -> dict | None:
+    """For an item that moves or changes: a numbered run of pictures, one per frame, in `out_dir` (the export's
+    own folder, gone with it), and where it goes.
 
     Returns None for an item that is one still frame (the exporter loops that one). Sets nothing on
     the item. Frames must be drawn already (``ensure_full``).
@@ -703,21 +733,7 @@ def sequence(item: dict, width: int, height: int, fps: float) -> dict | None:
             composite(store.path(key), rect, out_rect, tr_r, o, cp)
         files.append(cp)
     # A numbered run of pictures, one per frame, read at the video's rate: exactly one picture per frame.
-    names = "\n".join(f.name for f in files)
-    folder = store.root / "seq" / hashlib.sha256(f"{out_rect}|{names}".encode()).hexdigest()[:32]
-    done = folder / ".done"
-    if not done.is_file():
-        tmp = folder.with_name(f".{folder.name}.{os.getpid()}.{threading.get_ident()}")
-        tmp.mkdir(parents=True, exist_ok=True)
-        for k, f in enumerate(files):
-            dst = tmp / f"{k:06d}.png"
-            try:
-                os.link(f, dst)
-            except OSError:
-                shutil.copyfile(f, dst)
-        (tmp / ".done").write_text(str(n), encoding="utf-8")
-        try:
-            os.replace(tmp, folder)
-        except OSError:
-            shutil.rmtree(tmp, ignore_errors=True)  # another thread made the same one
+    folder = Path(out_dir) / "seq" / item["id"].replace("/", "_")
+    for k, f in enumerate(files):
+        _link(f, folder / f"{k:06d}.png")
     return {"pattern": str(folder / "%06d.png"), "rect": out_rect, "frames": n}
