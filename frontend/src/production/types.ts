@@ -112,6 +112,10 @@ export interface AddedItem {
   text?: string
   style?: string
   over?: string
+  /** Words copied from others: the size those were made at, in the program's pixels. */
+  size?: number
+  /** Words and graphics copied from others: the fade those were given. */
+  fade?: number
   /** A picture on top of the whole video, not of one shot. */
   through?: boolean
   at?: number

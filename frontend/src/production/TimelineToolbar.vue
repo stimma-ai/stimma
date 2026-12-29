@@ -53,7 +53,8 @@ import { ArrowPathRoundedSquareIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, Sq
 import Button from '../components/ui/Button.vue'
 import IconButton from '../components/ui/IconButton.vue'
 import { TrimEndIcon, TrimStartIcon } from './trimIcons'
-import { isLayer, swapLabel } from './timeline'
+import { canDuplicate } from './adding'
+import { swapLabel } from './timeline'
 import { useEditor } from './useProductionEditor'
 
 defineProps<{ canZoomIn: boolean; canZoomOut: boolean; narrow?: boolean; /** Room for names beside the glyphs. */ wide?: boolean }>()
@@ -72,7 +73,7 @@ const tools = computed(() => {
   return [
     { id: 'trim-start', label: 'Trim start', icon: TrimStartIcon, title: where || 'Cut off what is before the playhead (Q)', disabled: off, run: () => editor.trimToPlayhead('start') },
     { id: 'trim-end', label: 'Trim end', icon: TrimEndIcon, title: where || 'Cut off what is after the playhead (W)', disabled: off, run: () => editor.trimToPlayhead('end') },
-    ...(isLayer(it) ? [] : [{ id: 'duplicate', label: 'Duplicate', icon: Square2StackIcon, title: 'Duplicate (Ctrl D)', disabled: false, run: () => editor.duplicate(it.id) }]),
+    ...(!canDuplicate(it) ? [] : [{ id: 'duplicate', label: 'Duplicate', icon: Square2StackIcon, title: 'Duplicate (Ctrl D)', disabled: false, run: () => { void editor.duplicate(it.id) } }]),
     ...('slot' in it ? [{ id: 'swap', label: 'Swap', icon: ArrowPathRoundedSquareIcon, title: swapLabel(it), disabled: false, run: (e: MouseEvent) => emit('swap', e.currentTarget as HTMLElement) }] : []),
   ]
 })

@@ -440,10 +440,11 @@ test('whatever is typed is in what is saved, field by field, however soon', { ti
   if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
   const type = async (field, words) => { await field.click(); await page.keyboard.press('Control+a'); await page.keyboard.type(words) }
   const field = name => page.getByRole('textbox', { name, exact: true })
-  const save = async () => {
-    // By the keys: nothing leaves the field first.
+  const save = async (press = false) => {
+    // Not by a press: nothing leaves the field first.
     const n = saved.length
-    await page.evaluate(() => document.querySelector('[data-testid="production-save"]').click())
+    if (press) await page.getByTestId('production-save').click()
+    else await page.evaluate(() => document.querySelector('[data-testid="production-save"]').click())
     await expect.poll(() => saved.length).toBe(n + 1)
     await expect(page.getByTestId('production-save')).toBeEnabled()
     return saved.at(-1).overrides
@@ -465,7 +466,7 @@ test('whatever is typed is in what is saved, field by field, however soon', { ti
   await page.keyboard.type('900')
   const away = await page.getByTestId('production-time').boundingBox()
   await page.mouse.click(away.x + 5, away.y + 5)
-  ov = await save()
+  ov = await save(true)
   assert.equal(ov.count.element.end, 900)
 })
 
