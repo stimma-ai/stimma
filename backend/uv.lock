@@ -995,18 +995,18 @@ wheels = [
 
 [[package]]
 name = "doodla"
-version = "0.2.1"
+version = "0.2.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e6/e6/0373896620a27c8160da947701bff0117bd968f6d19087dd68c2d77cceac/doodla-0.2.1.tar.gz", hash = "sha256:0bed1f44d0457d31af14055c3d79fff59533c7f96a5d95e8be33eb9169e9b059", size = 4725867, upload-time = "2026-12-08T18:48:55.884Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9d/dd/17b35ae3b14dd5b4575c3d8cef7132292cf4bd1ff3ce134757417cd3e36a/doodla-0.2.2.tar.gz", hash = "sha256:a873094825a1329b4852b536b10b61099cff99f4ee253953e36999d9fc857cbc", size = 4751997, upload-time = "2026-12-29T05:13:36.303Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7f/09/e24bf3ea5f9a2a74b78ed99a7f84524ad23761bcbf0479fe55fdeed94fe7/doodla-0.2.1-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:6663afa2e99a0096d58448e6e5b7ac30998fcfc9f29993d5668699e9f7cebead", size = 10171983, upload-time = "2026-12-08T18:48:45.109Z" },
-    { url = "https://files.pythonhosted.org/packages/09/30/46346f5deedc6b78534269b6ea837b0c3f8cfd414fa9b398fd7b8fac8492/doodla-0.2.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:d8add518ad9993497478124930710eb8d022a021516f4b47454de0553576838a", size = 9651426, upload-time = "2026-12-08T18:48:47.498Z" },
-    { url = "https://files.pythonhosted.org/packages/ee/36/3e45bd5fc330163b395c20b11e8b3be5614ebee206712ef2caf30099fd10/doodla-0.2.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:148f86a28a6a1218eb90b84e68ce159a68bea3cd539d8cd1f9377f844af1e894", size = 9766120, upload-time = "2026-12-08T18:48:49.803Z" },
-    { url = "https://files.pythonhosted.org/packages/5e/84/b1a8960aff0e52272ba74bce1ef416d1c04a246d8462023bffa10b40e265/doodla-0.2.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:cb83ac4f38b3b279b7efabec073b5876589257740139625ad10740e40de9943c", size = 10497469, upload-time = "2026-12-08T18:48:51.804Z" },
-    { url = "https://files.pythonhosted.org/packages/9e/3d/f428956966a6707bff60313ce351035a6f737928cfbfe451198f76c42190/doodla-0.2.1-cp310-abi3-win_amd64.whl", hash = "sha256:7171d57863198ee33437fff1627ac5943cb1473e2a23bbc31a0a1c3aea1a0afa", size = 11243419, upload-time = "2026-12-08T18:48:53.99Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/23/aecf6bad553a907d1872d0c39332348ad8c3558f556050e441dd1e624d75/doodla-0.2.2-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:ea0e7fd9f592a4a6faa3744b16cc9e94eb566168f5cf23e66a4258f1fb20917f", size = 10287334, upload-time = "2026-12-29T05:13:24.059Z" },
+    { url = "https://files.pythonhosted.org/packages/cd/c1/e29be65fb88166a848595d061d3791ea09ad48a94179923ee641d9c9342c/doodla-0.2.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:704c4eca616e40691eb4559ecc3ac467c8ceaa43f42d1c3a04aecbbebc913492", size = 9762194, upload-time = "2026-12-29T05:13:26.972Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/2a/48b2834ba35bada021677449f632889e0267d67d34798dc5e3d9a7598fd5/doodla-0.2.2-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:c6b3cf84799cd0dc73835a7b8189801a1713401672b7875edea2b2b7447c39be", size = 9877446, upload-time = "2026-12-29T05:13:28.928Z" },
+    { url = "https://files.pythonhosted.org/packages/56/95/b5460d5bbe3fc7d08192a87273bffad2db4c9f1ec9066559c524f326c589/doodla-0.2.2-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:067078351221ffeca6da2c506d9a820f2ac257e6ba1b9024c63c8754d28a83fa", size = 10627115, upload-time = "2026-12-29T05:13:31.411Z" },
+    { url = "https://files.pythonhosted.org/packages/30/0a/6551610dfac56676b8f47cf0e0e0126c20e8257aa73e2769b4422661b50b/doodla-0.2.2-cp310-abi3-win_amd64.whl", hash = "sha256:6d94e5e4c1db9a9c742cf2526bacc595238301d20fd7cd0dfd1f6e0121ed9405", size = 11367447, upload-time = "2026-12-29T05:13:33.992Z" },
 ]
 
 [package.optional-dependencies]
@@ -3805,7 +3805,7 @@ requires-dist = [
     { name = "claude-agent-sdk", specifier = ">=0.2.189,<0.3" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "ddgs", specifier = ">=8.0" },
-    { name = "doodla", extras = ["cjk"], specifier = ">=0.2.1,<0.3" },
+    { name = "doodla", extras = ["cjk"], specifier = ">=0.2.2,<0.3" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "ffmpeg-python", specifier = "==0.2.0" },
     { name = "filelock", specifier = ">=4.2.1,<5" },
