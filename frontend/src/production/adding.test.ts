@@ -363,6 +363,9 @@ test('a copy goes over the next shot when all of it fits there, else at its own 
   assert.deepEqual(place(arrow({ start: 0.5, duration: 0.5 })), ['b', undefined, -0.25, undefined])
   assert.deepEqual(place(arrow({ start: 0.5, duration: 0.75 })), ['b', undefined, undefined, undefined])
   assert.deepEqual(place(arrow({ start: 0.5, duration: 1.5 })), ['a', 0.5, undefined, [0.528125, 0.55]])
+  // In a video from before the second rules words stay to the end of a dissolve: b has room for all of its second.
+  const { id, change } = duplicateOver({ ...d, rules: 1 } as any, arrow({ start: 0.5, duration: 1 }))!
+  assert.deepEqual([change(emptyEdits()).added![id]!.over, change(emptyEdits()).overrides[id].out_delta], ['b', undefined])
   // On past the end of its shot, as the original.
   assert.deepEqual(place(words({ start: 0.5, duration: 4 })).slice(0, 3), ['a', 0.5, 2.5])
   // Words of a shot that starts in a dissolve are that shot's. Near the edge a copy is put the other way.

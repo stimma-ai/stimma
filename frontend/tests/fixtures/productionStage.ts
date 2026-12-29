@@ -31,6 +31,9 @@ const refs = useFlowReferences(1)
   remount: () => { generation.value++ },
   // A version comes into view by itself: the chat heard of it before the editor did.
   show: (id: number, mediaId: number) => { revisions.value = [...revisions.value, revision(id, mediaId)]; viewed.value = revisions.value.at(-1)! },
+  // One more there is, and one picked from the versions.
+  know: (id: number, mediaId: number) => { revisions.value = [...revisions.value, revision(id, mediaId)] },
+  pick: (mediaId: number) => { viewed.value = revisions.value.find(r => r.media_id === mediaId)! },
 }
 useMarkers().init()
 void loadProductionsPreference().then(() => createApp({

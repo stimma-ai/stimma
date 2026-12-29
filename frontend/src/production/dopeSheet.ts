@@ -54,7 +54,7 @@ export interface SheetKey extends KeyRef {
 }
 
 const r4 = (v: number) => Math.round(v * 1e4) / 1e4
-const listOf = (it: Animated, prop: string) => ((it.motion?.keys?.[prop] || []) as Key[])
+const listOf = (it: Animated, prop: string) => marked(it, prop, (it.motion?.keys?.[prop] || []) as Key[])
 
 /** One place on the sheet: a key held to the end from its end sits 0.0001 s before it, and both are the end. */
 const samePlace = (a: number, b: number) => Math.abs(a - b) < 1.5e-4
@@ -145,8 +145,8 @@ export interface KeyChange { lists: KeyLists; picks: PickedKey[] }
 export interface PickedKey { ref: KeyRef; key: Key }
 
 const copy = (k: Readonly<Key>): Key => [...k] as Key
-/** A key with another time, value or ease: where it came from stays with it. */
-const turned = (k: Readonly<Key>, t: number, v: number | string, e: string): Key => (k[3] ? [t, v, e, k[3]] : [t, v, e])
+/** A key with another time, value or ease: where it came from stays with it, and one of the program's own is the hand's now. */
+const turned = (k: Readonly<Key>, t: number, v: number | string, e: string): Key => [t, v, e, k[3] || 'hand']
 
 /**
  * The keys `dt` seconds later (earlier when negative), as far apart as they were, where they really are;
@@ -286,8 +286,7 @@ export function addedKey(it: Animated, prop: string, rel: number, fps: number): 
   const off = (k: Key) => Math.abs(realTime(k[0], it.duration) - t)
   const near = list.map((k, i) => ({ k, i })).filter(({ k }) => sameTime(realTime(k[0], it.duration), t, fps)).sort((a, b) => off(a.k) - off(b.k))[0]
   if (near) return { lists: {}, picks: [{ ref: { id: it.id, prop, i: near.i }, key: near.k }] }
-  // In a list from before keys said where they came from, one that did would make the others the hand's.
-  const key: Key = [t, storable(prop, valueNow(it, prop, t)), 'smooth', ...(!list.length || list.some(k => k[3]) ? ['hand' as const] : [])]
+  const key: Key = [t, storable(prop, valueNow(it, prop, t)), 'smooth', 'hand']
   const later = list.findIndex(k => realTime(k[0], it.duration) > t)
   const i = later < 0 ? list.length : later
   list.splice(i, 0, key)
@@ -364,7 +363,7 @@ export function motionForCopy(it: Animated): Override['motion'] | null {
   const m = it.motion
   if (!m) return null
   const keys: Record<string, Key[]> = {}
-  for (const p of new Set([...Object.keys(m.own || {}), ...Object.keys(it.ov?.motion?.keys || {})])) keys[p] = ((m.keys[p] || []) as Key[]).map(copy)
+  for (const p of new Set([...Object.keys(m.own || {}), ...Object.keys(it.ov?.motion?.keys || {})])) keys[p] = listOf(it, p).map(k => turned(k, k[0], k[1], k[2]))
   return { enter: m.enter ?? null, exit: m.exit ?? null, ...(m.by ? { by: m.by } : {}), ...(m.times ? { times: m.times } : {}), keys }
 }
 
@@ -414,39 +413,42 @@ function written(list: readonly Key[], key: Key, taken: ReadonlySet<number>, sid
 }
 
 /**
+ * A list from before keys said where they came from, with that said: those its ways in and out wrote, as
+ * far as they can still be told, and the rest the hand's. What the program wrote itself stays unsaid.
+ */
+function marked(it: Animated, prop: string, list: Key[], ways: { enter?: Preset | null; exit?: Preset | null } = it.motion || {}): Key[] {
+  if (!list.length || list.some(k => k[3]) || it.motion?.own?.[prop]) return list
+  const from = new Map<number, Side>()
+  for (const side of ['enter', 'exit'] as const) {
+    for (const k of presetKeys(side, ways[side], it.look_style?.tracking || 0)[prop] || []) {
+      const i = written(list, k, new Set(from.keys()), side)
+      if (i >= 0) from.set(i, side)
+    }
+  }
+  return list.map((k, i) => [k[0], k[1], k[2], from.get(i) || 'hand'])
+}
+
+/**
  * The lists of the hand when a way in or out is chosen after them: exactly the keys of the way before it
- * make room for the new one's. In a list from before keys said where they came from, and in one the
- * program wrote, that is what lies at that end of the item. Only lists the hand or the program wrote are
+ * make room for the new one's. The person's own keys stay, and one at the moment of a new key is the one
+ * there; the program's own at that end of the item go. Only lists the hand or the program wrote are
  * given: the others follow the way in or out by themselves.
  */
-export function listsForPreset(it: Animated, hand: Record<string, Key[]>, own: Record<string, Key[]>, side: Side, before: Preset | null | undefined, after: Preset | null, fps: number, tracking = 0): Record<string, Key[]> {
-  const was = presetKeys(side, before, tracking)
+export function listsForPreset(it: Animated, hand: Record<string, Key[]>, side: Side, before: Preset | null | undefined, after: Preset | null, fps: number): Record<string, Key[]> {
+  const tracking = it.look_style?.tracking || 0
   const now = presetKeys(side, after, tracking)
+  const at = (k: Key) => realTime(k[0], it.duration)
   const out: Record<string, Key[]> = {}
-  for (const prop of new Set([...Object.keys(was), ...Object.keys(now)])) {
-    const list = (hand[prop] ?? own[prop])?.map(copy).sort((a, b) => realTime(a[0], it.duration) - realTime(b[0], it.duration))
-    if (!list) continue
-    const put = (rest: Key[]) => { out[prop] = side === 'enter' ? [...(now[prop] || []).map(copy), ...rest] : [...rest, ...(now[prop] || []).map(copy)] }
-    if (list.some(k => k[3])) {
-      // One of the hand's at the very moment of a new one makes room too: the last thing chosen is what is seen.
-      put(list.filter(k => k[3] !== side && !(now[prop] || []).some(n => sameTime(realTime(n[0], it.duration), realTime(k[0], it.duration), fps))))
-      continue
-    }
-    const mine = new Set<number>()
-    for (const k of was[prop] || []) {
-      const i = written(list, k, mine, side)
-      if (i >= 0) mine.add(i)
-    }
-    // How far into the item this end reaches: as far as the old keys went, or the new ones do.
-    const times = [...[...mine].map(i => list[i][0]), ...(now[prop] || []).map(k => k[0])].map(t => realTime(t, it.duration))
-    if (!times.length) continue
-    const edge = side === 'enter' ? Math.max(...times) : Math.min(...times)
-    put(list.filter((k, i) => {
-      if (mine.has(i)) return false
-      // The other end's keys are the other end's, however short the item is.
-      if (side === 'enter') return k[0] < 0 || k[0] > edge + 1e-3
-      return k[0] >= 0 && k[0] < edge - 1e-3
-    }))
+  for (const prop of new Set([...Object.keys(presetKeys(side, before, tracking)), ...Object.keys(now)])) {
+    const raw = hand[prop] ?? (it.motion?.own?.[prop] as Key[] | undefined)
+    if (!raw) continue
+    const list = marked(it, prop, raw, { ...it.motion, [side]: before })
+    const ramp = now[prop] || []
+    const near = 0.5 / (fps > 0 ? fps : 24) + 1e-6
+    const rest = list.filter(k => k[3] !== side && (k[3] || !ramp.length || (side === 'enter' ? k[0] < 0 || at(k) > at(ramp[1]) + near : k[0] >= 0 && at(k) < at(ramp[0]) - near)))
+    const made = ramp.filter(n => !rest.some(k => k[3] === 'hand' && sameTime(at(k), at(n), fps)))
+    if (!hand[prop] && !made.length && rest.length === list.length) continue
+    out[prop] = [...rest, ...made].map(copy).sort((a, b) => at(a) - at(b))
   }
   return out
 }

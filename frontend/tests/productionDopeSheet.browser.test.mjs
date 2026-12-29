@@ -154,7 +154,9 @@ async function boot(t, { width = 1180, height = 760, touch = false, edits = null
       const edits = request.postDataJSON().edits
       calls.timeline.push(edits)
       if (calls.delay) await new Promise(resolve => setTimeout(resolve, calls.delay))
-      return route.fulfill({ json: { ok: true, timeline: await timelineFor(source, edits, saved.versions[live[1]]) } })
+      const timeline = await timelineFor(source, edits, saved.versions[live[1]]).catch(() => null)
+      // The test is over, and its page with it.
+      return timeline && !page.isClosed() ? route.fulfill({ json: { ok: true, timeline } }) : undefined
     }
     if (path === '/api/productions/frames/status') {
       const body = request.postDataJSON()
@@ -622,6 +624,8 @@ test('a box takes only the rows in view', { timeout: 120000 }, async t => {
   for (const p of unseen) assert.equal(lastKeys(calls, p).length, 2)
 })
 
+/** Keys without where they came from: what the program wrote is the copy's own in a copy. */
+const bare = keys => Object.fromEntries(Object.entries(keys || {}).map(([p, l]) => [p, l.map(k => k.slice(0, 3))]))
 const itemOf = (doc, id) => doc.tracks.flatMap(t => t.items).find(i => i.id === id)
 /** What the program makes of the last draft the editor sent: how an item moves. */
 const motionOf = async (calls, id, source = PROGRAM) => itemOf((await run(source, calls.timeline.at(-1))).timeline, id).motion
@@ -740,7 +744,7 @@ test('a duplicate moves the way the words it was made from do', { timeout: 12000
   const id = Object.keys(calls.timeline.at(-1).added)[0]
   const [mine, copy] = [await motionOf(calls, 'title'), await motionOf(calls, id)]
   assert.equal(mine.keys.scale[1][0], 1)
-  assert.deepEqual(copy.keys, mine.keys)
+  assert.deepEqual(bare(copy.keys), bare(mine.keys))
   assert.deepEqual([copy.enter, copy.exit], [mine.enter, mine.exit])
   // It is a copy: what is changed on it is changed on it alone.
   await expect(page.locator(`[data-key^="${id}|scale|"]`)).toHaveCount(2)
@@ -905,7 +909,7 @@ test('everything Duplicate is offered for is copied whole', { timeout: 180000 },
     assert.ok(copy, `${id}: ${now.warnings.join()}`)
     assert.deepEqual(elementOf(copy), elementOf(was), id)
     assert.deepEqual([copy.look, copy.look_style, copy.size, copy.placed], [was.look, was.look_style, was.size, was.placed], id)
-    assert.deepEqual(copy.motion?.keys ?? {}, was.motion?.keys ?? {}, id)
+    assert.deepEqual(bare(copy.motion?.keys), bare(was.motion?.keys), id)
     assert.deepEqual([copy.motion?.enter ?? null, copy.motion?.exit ?? null], [was.motion?.enter ?? null, was.motion?.exit ?? null], id)
     // Words that came in as they were said come in at the same moments.
     assert.deepEqual(copy.motion?.times, was.motion?.times, id)
@@ -965,14 +969,14 @@ test('a graphic and trimmed words with motion are duplicated, saved and there ag
   const { timeline: after } = await run(MANY, null, saved.versions[101])
   for (const id of ['title', 'arrow', words, arrow]) assert.deepEqual(itemOf(after, id), itemOf(before, id), id)
   const [title, copy, first, second] = ['title', words, 'arrow', arrow].map(id => itemOf(after, id))
-  assert.deepEqual(copy.motion.keys, title.motion.keys)
+  assert.deepEqual(bare(copy.motion.keys), bare(title.motion.keys))
   assert.equal(copy.motion.keys.scale[1][0], 1)
   assert.deepEqual([copy.text, copy.font_size, copy.look_style], [title.text, title.font_size, title.look_style])
   assert.ok(Math.abs(copy.duration - title.duration) < 1e-4 && title.duration < 2.5 && copy.start === 4, JSON.stringify([title.duration, copy.start, copy.duration]))
   assert.deepEqual(first.element.start, [0.32, 0.5])
   assert.deepEqual(second.element.start.map(v => Math.round(v * 1e4) / 1e4), [0.6581, 0.37])
   assert.deepEqual([first.start, first.duration, second.start, second.duration], [0, 4, 0, 4])
-  assert.deepEqual(second.motion.keys, first.motion.keys)
+  assert.deepEqual(bare(second.motion.keys), bare(first.motion.keys))
   // On the sheet, and still each its own.
   await select(words)
   if (!(await page.getByTestId('production-dope-sheet').isVisible())) await page.getByTestId('production-keyframes').click()
@@ -1081,4 +1085,88 @@ test('keys of a way in just replaced are not to be had while the new ones are on
   await expect(page.locator(KEY('scale', 1))).toHaveCount(0, { timeout: 6000 })
   const now = await motionOf(calls, 'title')
   assert.deepEqual([now.enter.kind, now.keys.scale], ['fade', undefined])
+})
+
+test('a copy made before the video is back from a change is of what was changed', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t, { source: KINDS, height: 900, first: 'shape' })
+  const select = async id => { await page.locator(`[data-item="${id}"]`).evaluate(el => el.click()); await expect(page.locator(`[data-item="${id}"]`)).toHaveAttribute('aria-pressed', 'true') }
+  const added = () => calls.timeline.at(-1)?.added || {}
+  // A voice line cut by a second at its end, and copied before the answer.
+  await select('vo')
+  const end = await page.locator('[data-edge="end"][data-edge-of="vo"]').boundingBox()
+  const long = (await page.locator('[data-item="vo"]').boundingBox()).width
+  calls.delay = 700
+  await drag(page, { x: end.x + end.width / 2, y: end.y + end.height / 2 }, -long / 2)
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+d')
+  await expect.poll(() => Object.keys(added()).length, { timeout: 8000 }).toBe(1)
+  let now = (await run(KINDS, calls.timeline.at(-1))).timeline
+  const [was, copy] = [itemOf(now, 'vo'), itemOf(now, Object.keys(added())[0])]
+  assert.ok(was.src_out < 1.2, `cut at ${was.src_out}`)
+  assert.deepEqual([copy.src_in, copy.src_out], [was.src_in, was.src_out])
+  await expect(page.locator(`[data-item="${copy.id}"]`)).toHaveAttribute('aria-pressed', 'true')
+  // A way in picked, taken back, and at once a copy, by the keys and by copy and paste: with the way in there was.
+  calls.delay = 0
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  await select('who')
+  await page.getByTestId('production-motion').locator('[data-enter="pop"]').click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.who?.motion?.enter?.kind).toBe('pop')
+  await expect(page.getByTestId('production-motion').locator('[data-enter="pop"]')).toHaveAttribute('aria-pressed', 'true')
+  await page.waitForTimeout(400)
+  calls.delay = 700
+  const before = Object.keys(added())
+  await page.getByTestId('production-undo').click()
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Control+c')
+  await page.keyboard.press('Control+d')
+  await expect.poll(() => Object.keys(added()).length, { timeout: 8000 }).toBe(before.length + 1)
+  await page.keyboard.press('Control+v')
+  await expect.poll(() => Object.keys(added()).length, { timeout: 8000 }).toBe(before.length + 2)
+  now = (await run(KINDS, calls.timeline.at(-1))).timeline
+  assert.equal(itemOf(now, 'who').motion.enter.kind, 'slide')
+  for (const id of Object.keys(added()).filter(i => !before.includes(i))) assert.deepEqual([itemOf(now, id).motion.enter.kind, bare(itemOf(now, id).motion.keys)], ['slide', bare(itemOf(now, 'who').motion.keys)], id)
+})
+
+test('the length of a way in dragged past a key of the person\'s and back leaves it, each drag one step', { timeout: 120000 }, async t => {
+  const { page, calls } = await boot(t)
+  await openSheet(page)
+  const motion = await openMotion(page)
+  await goToFrame(page, 24)
+  await page.locator('[data-add-key="title:opacity"]').click()
+  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBe(5)
+  const began = lastKeys(calls, 'opacity')
+  const takes = motion.getByRole('slider', { name: 'Takes' }).first()
+  await takes.scrollIntoViewIfNeeded()
+  const b = await takes.boundingBox()
+  const x = dur => b.x + 7 + (b.width - 14) * ((dur - 0.1) / 2.9)
+  const y = b.y + b.height / 2
+  const slide = async (...to) => { for (const dur of to) await page.mouse.move(x(dur), y, { steps: 12 }) }
+  await page.mouse.move(x(0.5), y)
+  await page.mouse.down()
+  await slide(1.5)
+  await expect.poll(() => lastKeys(calls, 'opacity')?.find(k => k[3] === 'enter' && k[0] > 0)?.[0]).toBe(1.5)
+  assert.ok(lastKeys(calls, 'opacity').some(k => k[0] === 1 && k[3] === 'hand'))
+  await slide(0.5)
+  await page.mouse.up()
+  await expect.poll(() => lastKeys(calls, 'opacity')).toEqual(began)
+  // Two drags, one right after the other: two steps.
+  const length = () => calls.timeline.at(-1)?.overrides?.title?.motion?.enter?.dur
+  for (const [from, to] of [[0.5, 1], [1, 2]]) { await page.mouse.move(x(from), y); await page.mouse.down(); await slide(to); await page.mouse.up() }
+  await expect.poll(length).toBe(2)
+  await page.getByTestId('production-undo').click()
+  await expect.poll(length).toBe(1)
+  await page.getByTestId('production-undo').click()
+  await expect.poll(async () => (await motionOf(calls, 'title')).enter.dur).toBe(0.5)
+  // How words come out, chosen twice in a hurry: two steps.
+  await motion.locator('[data-enter="words"]').click()
+  await motion.locator('[data-prop="reveal"]').click()
+  const by = () => calls.timeline.at(-1)?.overrides?.title?.motion?.by
+  await expect.poll(by).toBe('words')
+  await motion.getByRole('radio', { name: 'Letters' }).click()
+  await motion.getByRole('radio', { name: 'Typing' }).click()
+  await expect.poll(by).toBe('typewriter')
+  await page.getByTestId('production-undo').click()
+  await expect.poll(by).toBe('letters')
+  await page.getByTestId('production-undo').click()
+  await expect.poll(by).toBe('words')
 })

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { emptyEdits, setOverride, setParam } from './edits.ts'
-import { closeStep, emptyHistory, rebaseHistory, record, redoStep, undoStep } from './history.ts'
+import { closeStep, emptyHistory, heldAfter, rebaseHistory, record, redoStep, undoStep } from './history.ts'
 
 test('undo and redo walk the steps, one gesture each', () => {
   const e0 = emptyEdits()
@@ -57,4 +57,16 @@ test('a step closed before a save takes nothing more in', () => {
   assert.equal(h.undo.length, 1)
   h = record(closeStep(h), b, c, { group: 'w:text', now: 200 })
   assert.equal(h.undo.length, 2)
+})
+
+test('a download stays with the version that has what it was asked for', () => {
+  const [a, b] = ['One', 'Two'].map(text => setOverride(emptyEdits(), 'w', 'text', text))
+  // Asked for with nothing changed: a version saved later is not it.
+  assert.deepEqual(heldAfter({ edits: emptyEdits(), media: 100 }, a, {}, 101), { edits: emptyEdits(), media: 100 })
+  // With what is being saved: that version, and not the next one either.
+  const got = heldAfter({ edits: a, media: 100 }, a, {}, 101)
+  assert.deepEqual(got, { edits: emptyEdits(), media: 101 })
+  assert.deepEqual(heldAfter(got, b, {}, 102), got)
+  // With something more: what is left is to be saved over that one.
+  assert.deepEqual(heldAfter({ edits: b, media: 100 }, a, {}, 101), { edits: b, media: 101 })
 })

@@ -68,6 +68,13 @@ export function redoStep(h: History, current: Edits): { history: History; draft:
   }
 }
 
+/** What a download was asked for: the changes no version has yet, and the version that has the rest. */
+export interface Held { edits: Edits; media: number }
+/** The same after `submitted` was saved as `media`: one that had all of it in a version already stays with that one. */
+export function heldAfter(h: Held, submitted: Edits, base: History['base'], media: number): Held {
+  return pathsOf(h.edits).length ? { edits: rebaseEdits(h.edits, submitted, base), media } : h
+}
+
 /** Every step restated over the saved edits that now include `submitted`. */
 export function rebaseHistory(h: History, submitted: Edits): History {
   const move = (s: Step): Step => ({ ...s, before: rebaseEdits(s.before, submitted, h.base), after: rebaseEdits(s.after, submitted, h.base) })

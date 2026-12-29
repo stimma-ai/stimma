@@ -2,14 +2,19 @@
 // eased and added, and what that writes into the draft (one undo step).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  addedKey, applyLists, easedKeys, keySig, keysInBox, keysOf, moments, moveRange, movedKeys, parseRef, refName, remapPicks, removedKeys, snapDt, stackOf, storable, valueNow,
-  changedKey, listsForPreset, motionForCopy, presetKeys, reach,
-  type Animated,
-} from './dopeSheet.ts'
+import * as sheet from './dopeSheet.ts'
+import { applyLists, keySig, keysInBox, keysOf, listsForPreset, moments, moveRange, parseRef, presetKeys, reach, refName, remapPicks, snapDt, stackOf, storable, valueNow, type Animated } from './dopeSheet.ts'
 import { valueAt, type Key } from './motion.ts'
 import { emptyEdits } from './edits.ts'
 import { emptyHistory, record, undoStep } from './history.ts'
+
+// Most of these are about times and values: keys without where they came from.
+const bare = (v: any): any => (Array.isArray(v) ? (v.length === 4 && ['enter', 'exit', 'hand'].includes(v[3]) ? v.slice(0, 3) : v.map(bare)) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, bare(x)])) : v)
+const movedKeys = (...a: Parameters<typeof sheet.movedKeys>) => bare(sheet.movedKeys(...a)) as sheet.KeyChange
+const removedKeys = (...a: Parameters<typeof sheet.removedKeys>) => bare(sheet.removedKeys(...a)) as sheet.KeyChange
+const easedKeys = (...a: Parameters<typeof sheet.easedKeys>) => bare(sheet.easedKeys(...a)) as sheet.KeyChange
+const addedKey = (...a: Parameters<typeof sheet.addedKey>) => bare(sheet.addedKey(...a)) as sheet.KeyChange
+const changedKey = (...a: Parameters<typeof sheet.changedKey>) => bare(sheet.changedKey(...a)) as sheet.KeyChange
 
 // Words 4 s long from 2 s in: a pop in (opacity and scale) and a fade out counted from the end.
 const title = (): Animated => ({
@@ -98,7 +103,7 @@ test('taking keys out, easing them and adding one', () => {
   // At the very end, the key counted from the end is the one there.
   assert.deepEqual(addedKey(it, 'opacity', 4, 24).picks[0].ref, ref('opacity', 3))
   // A property with no keys starts from how it is drawn.
-  assert.deepEqual(addedKey(it, 'rotation', 1, 24).lists.title.rotation, [[1, 0, 'smooth', 'hand']])
+  assert.deepEqual(addedKey(it, 'rotation', 1, 24).lists.title.rotation, [[1, 0, 'smooth']])
   assert.equal(valueNow({ ...it, look_style: { fill: '#000000' }, motion: { keys: { color: [[0, '#000000', 'linear'], [1, '#FFFFFF', 'linear']] } } }, 'color', 0.5), '#808080')
 })
 
@@ -249,30 +254,31 @@ test('in a list from before keys were marked, a way in or out chosen takes its p
   const hand = { opacity: [[0, 0, 'linear'], [1.2, 1, 'out'], [2, 0.5, 'smooth'], [-0.5, 1, 'linear'], [-0.0001, 0, 'in']] as Key[] }
   const kept = [[2, 0.5, 'smooth'], [-0.5, 1, 'linear'], [-0.0001, 0, 'in']]
   // None: its keys go, the rest stays. A list nobody wrote follows by itself.
-  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, null, 24), { opacity: kept })
+  assert.deepEqual(bare(listsForPreset(it, hand, 'enter', pop, null, 24)), { opacity: kept })
   // Another: its keys are there instead.
-  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, fade, 24), { opacity: [[0, 0, 'linear', 'enter'], [0.5, 1, 'out', 'enter'], ...kept] })
+  assert.deepEqual(bare(listsForPreset(it, hand, 'enter', pop, fade, 24)), { opacity: [[0, 0, 'linear'], [0.5, 1, 'out'], ...kept] })
   // The same, longer.
-  assert.deepEqual(listsForPreset(it, hand, {}, 'enter', pop, { kind: 'pop', dur: 1 }, 24).opacity.slice(0, 2), [[0, 0, 'linear', 'enter'], [1, 1, 'out', 'enter']])
+  assert.deepEqual(bare(listsForPreset(it, hand, 'enter', pop, { kind: 'pop', dur: 1 }, 24).opacity.slice(0, 2)), [[0, 0, 'linear'], [1, 1, 'out']])
   // At the other end: moved earlier and its value changed, it is still the way out's.
   const out = { opacity: [[0, 0, 'linear'], [0.5, 1, 'out'], [-1.5, 0.9, 'linear'], [-0.0001, 0, 'in']] as Key[] }
-  assert.deepEqual(listsForPreset(it, out, {}, 'exit', fade, null, 24), { opacity: [[0, 0, 'linear'], [0.5, 1, 'out']] })
+  assert.deepEqual(bare(listsForPreset(it, out, 'exit', fade, null, 24)), { opacity: [[0, 0, 'linear'], [0.5, 1, 'out']] })
   // Nothing left: an empty list, so that nothing of the way in shows.
-  assert.deepEqual(listsForPreset(it, { scale: [[0.3, 0.6, 'linear'], [0.9, 1, 'overshoot']] }, {}, 'enter', pop, null, 24), { scale: [] })
-  // What the program itself wrote at that end makes room too.
-  assert.deepEqual(listsForPreset(it, {}, { opacity: [[0, 1, 'linear'], [0.4, 0.2, 'smooth'], [3, 1, 'smooth']] }, 'enter', null, fade, 24), { opacity: [[0, 0, 'linear', 'enter'], [0.5, 1, 'out', 'enter'], [3, 1, 'smooth']] })
+  assert.deepEqual(bare(listsForPreset(it, { scale: [[0.3, 0.6, 'linear'], [0.9, 1, 'overshoot']] }, 'enter', pop, null, 24)), { scale: [] })
+  // What the program itself wrote at that end makes room too, and with the hand's own keys stays the rest of the time.
+  const program = { ...it, motion: { ...it.motion!, own: { opacity: [[0, 1, 'linear'], [0.4, 0.2, 'smooth'], [3, 1, 'smooth']] } } } as any
+  assert.deepEqual(bare(listsForPreset(program, {}, 'enter', null, fade, 24)), { opacity: [[0, 0, 'linear'], [0.5, 1, 'out'], [3, 1, 'smooth']] })
   // A way in's own key taken out by hand: a key of the hand's far behind is not mistaken for it.
-  assert.deepEqual(listsForPreset(it, { opacity: [[0, 0, 'linear'], [2, 0.5, 'smooth']] }, {}, 'enter', pop, null, 24), { opacity: [[2, 0.5, 'smooth']] })
+  assert.deepEqual(bare(listsForPreset(it, { opacity: [[0, 0, 'linear'], [2, 0.5, 'smooth']] }, 'enter', pop, null, 24)), { opacity: [[2, 0.5, 'smooth']] })
 })
 
 test('a copy moves the same way: its ways in and out, and the lists of the program and the hand', () => {
   const it = { ...title(), motion: { ...title().motion!, enter: { kind: 'pop', dur: 0.5 }, exit: { kind: 'fade', dur: 0.5 }, own: { rotation: [[0, -8, 'smooth']] }, keys: { ...title().motion!.keys, rotation: [[0, -8, 'smooth']] } },
     ov: { motion: { keys: { scale: [[0, 0.6, 'linear'], [0.5, 1, 'overshoot']], blur: [] } } } } as unknown as Animated
-  assert.deepEqual(motionForCopy(it), { enter: { kind: 'pop', dur: 0.5 }, exit: { kind: 'fade', dur: 0.5 },
+  assert.deepEqual(bare(sheet.motionForCopy(it)), { enter: { kind: 'pop', dur: 0.5 }, exit: { kind: 'fade', dur: 0.5 },
     keys: { rotation: [[0, -8, 'smooth']], scale: [[0, 0.6, 'linear'], [0.5, 1, 'overshoot']], blur: [] } })
-  assert.equal(motionForCopy({ ...it, motion: null }), null)
+  assert.equal(sheet.motionForCopy({ ...it, motion: null }), null)
   // Words that came in as a voice said them keep their moments.
-  assert.deepEqual((motionForCopy({ ...it, motion: { ...it.motion!, times: [0, 0.4] } }) as any).times, [0, 0.4])
+  assert.deepEqual((sheet.motionForCopy({ ...it, motion: { ...it.motion!, times: [0, 0.4] } }) as any).times, [0, 0.4])
 })
 
 test('a way in or out replaces exactly the keys the one before it wrote', () => {
@@ -282,25 +288,57 @@ test('a way in or out replaces exactly the keys the one before it wrote', () => 
   it.motion!.keys = { scale: presetKeys('enter', pop).scale, opacity: [...presetKeys('enter', pop).opacity, ...presetKeys('exit', { kind: 'fade' }).opacity] }
   const live = (keys: Record<string, Key[]>) => ({ ...it, motion: { ...it.motion!, keys: { ...it.motion!.keys, ...keys } } })
   // Moved, valued and eased anew, both of them, with one of the hand's own in between and one behind.
-  let scale = movedKeys([it], [ref('scale', 0), ref('scale', 1)], 0.3, 24).lists.title.scale
-  for (const [i, v, e] of [[0, 0.2, 'smooth'], [1, 1.4, 'smooth']] as const) scale = changedKey(live({ scale }), 'scale', i, { v, e }).lists.title.scale
-  scale = easedKeys([live({ scale })], [ref('scale', 1)], 'in').lists.title.scale
-  scale = addedKey(live({ scale }), 'scale', 0.55, 24).lists.title.scale
-  scale = addedKey(live({ scale }), 'scale', 3, 24).lists.title.scale
+  let scale = sheet.movedKeys([it], [ref('scale', 0), ref('scale', 1)], 0.3, 24).lists.title.scale
+  for (const [i, v, e] of [[0, 0.2, 'smooth'], [1, 1.4, 'smooth']] as const) scale = sheet.changedKey(live({ scale }), 'scale', i, { v, e }).lists.title.scale
+  scale = sheet.easedKeys([live({ scale })], [ref('scale', 1)], 'in').lists.title.scale
+  scale = sheet.addedKey(live({ scale }), 'scale', 0.55, 24).lists.title.scale
+  scale = sheet.addedKey(live({ scale }), 'scale', 3, 24).lists.title.scale
   assert.deepEqual(scale.map(k => [k[0], k[3]]), [[0.3, 'enter'], [0.55, 'hand'], [0.8, 'enter'], [3, 'hand']])
   const mine = scale.filter(k => k[3] === 'hand')
-  assert.deepEqual(listsForPreset(it, { scale }, {}, 'enter', pop, null, 24), { scale: mine })
-  assert.deepEqual(listsForPreset(it, { scale }, {}, 'enter', pop, { kind: 'pop', dur: 1 }, 24).scale, [...presetKeys('enter', { kind: 'pop', dur: 1 }).scale, ...mine])
-  // The other end's stay, and one of the hand's at the very moment of a new one makes room.
-  const opacity = [...it.motion!.keys.opacity, [0.5, 0.3, 'smooth', 'hand'] as Key]
-  assert.deepEqual(listsForPreset(it, { opacity }, {}, 'enter', pop, { kind: 'fade' }, 24).opacity.map(k => k[3]), ['enter', 'enter', 'exit', 'exit'])
+  assert.deepEqual(listsForPreset(it, { scale }, 'enter', pop, null, 24), { scale: mine })
+  assert.deepEqual(listsForPreset(it, { scale }, 'enter', pop, { kind: 'pop', dur: 1 }, 24).scale.map(k => [k[0], k[3]]), [[0, 'enter'], [0.55, 'hand'], [1, 'enter'], [3, 'hand']])
   // Its keys all taken out by hand: there is nothing to replace, and what is there is the hand's.
-  assert.deepEqual(listsForPreset(it, { scale: mine }, {}, 'enter', pop, null, 24), { scale: mine })
+  assert.deepEqual(listsForPreset(it, { scale: mine }, 'enter', pop, null, 24), { scale: mine })
   // Written to the draft, they keep their marks.
   const e = applyLists(emptyEdits(), () => null, { title: { scale } })
   assert.deepEqual((e.overrides.title.motion as any).keys.scale, scale)
-  // A key added to a list from before there were marks has none either.
-  assert.equal(addedKey({ ...it, motion: { keys: { scale: [[0, 1, 'linear']] } } } as Animated, 'scale', 1, 24).lists.title.scale[1].length, 3)
+})
+
+test('the person\'s own key stays where a way in comes past it, and the way in gives way', () => {
+  const it = title()
+  const fade = (dur: number) => ({ kind: 'fade', dur })
+  it.motion = { keys: { opacity: [...presetKeys('enter', fade(0.5)).opacity, ...presetKeys('exit', fade(0.5)).opacity] }, enter: fade(0.5), exit: fade(0.5) }
+  const began = sheet.addedKey(it, 'opacity', 1, 24).lists.title.opacity
+  let list = began
+  let before = fade(0.5)
+  const seen: number[] = []
+  // The length dragged out past the key and back, a step at a time, each over the one before.
+  for (let dur = 0.55; dur < 1.51; dur += 0.05) { const next = fade(Math.round(dur * 100) / 100); list = listsForPreset(it, { opacity: list }, 'enter', before, next, 24).opacity; before = next; seen.push(list.filter(k => k[3] === 'enter').length); assert.ok(list.some(k => k[0] === 1 && k[3] === 'hand')) }
+  // Right at it there is one key, the person's.
+  assert.ok(seen.includes(1) && seen.at(-1) === 2)
+  for (let dur = 1.45; dur > 0.49; dur -= 0.05) { const next = fade(Math.round(dur * 100) / 100); list = listsForPreset(it, { opacity: list }, 'enter', before, next, 24).opacity; before = next }
+  assert.deepEqual(list, began)
+  // The way out's keys are nobody's to take, however far the way in comes.
+  assert.equal(listsForPreset(it, { opacity: began }, 'enter', fade(0.5), fade(3.5), 24).opacity.filter(k => k[3] === 'exit').length, 2)
+})
+
+test('a list from before there were marks is marked at both ends the first time it is changed', () => {
+  const it = title()
+  it.motion!.exit = { kind: 'fade', dur: 0.5 }
+  const old: Key[] = [[0, 0, 'linear'], [0.9, 1, 'out'], [2, 0.5, 'smooth'], [-0.7, 1, 'linear'], [-0.0001, 0, 'in']]
+  const marks = (l: Key[]) => l.map(k => k[3])
+  const want = ['enter', 'enter', 'hand', 'exit', 'exit']
+  // By another way in, and then the way out turned off: nothing of either is left behind.
+  const slid = listsForPreset(it, { opacity: old }, 'enter', { kind: 'pop', dur: 0.5 }, { kind: 'slide', dur: 0.5 }, 24)
+  assert.deepEqual(marks(slid.opacity), want)
+  assert.deepEqual(listsForPreset(it, slid, 'exit', { kind: 'fade', dur: 0.5 }, null, 24).opacity.map(k => k[3]), ['enter', 'enter', 'hand'])
+  // Or by a key of it.
+  const live = { ...it, motion: { ...it.motion!, keys: { opacity: old } } } as Animated
+  assert.deepEqual(marks(sheet.movedKeys([live], [ref('opacity', 1)], 0.1, 24).lists.title.opacity), want)
+  assert.deepEqual(marks(sheet.changedKey(live, 'opacity', 2, { v: 0.4 }).lists.title.opacity), want)
+  // What the program wrote itself says nothing, until the hand changes it.
+  const own = { ...live, motion: { keys: { rotation: [[0, 5, 'smooth'], [1, 0, 'smooth']] }, own: { rotation: [[0, 5, 'smooth'], [1, 0, 'smooth']] } } } as any
+  assert.deepEqual(marks(sheet.changedKey(own, 'rotation', 1, { v: 2 }).lists.title.rotation), [undefined, 'hand'])
 })
 
 test('two moved keys less than half a frame apart land as one', () => {

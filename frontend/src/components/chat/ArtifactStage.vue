@@ -361,7 +361,7 @@ const emit = defineEmits<{
   'controls-saved': [result: Record<string, unknown>]
   'refer-item': [reference: Record<string, unknown>]
 }>()
-const { savedMedia: savedVideo, productionKey, production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null)
+const { savedMedia: savedVideo, productionKey, production, productionRef, productionActions, canEdit: canEditVideo, isNamed: isVideoNamed, startEditing: startEditingVideo } = useProductionHero(() => props.viewedRevision, () => props.asset?.id ?? null, () => (props.revisions || []).map(r => r.media_id))
 
 const { getThumbnailUrl, getMediaFileUrl, getMseLoopUrls, getMediaItem, getImageTierUrl } = useMediaApi()
 // The viewed version carries the program's props in its sidecars.

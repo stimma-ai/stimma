@@ -254,17 +254,17 @@ const icon = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>'
 const catalog = ['Favorite', 'Star'].map((name, i) => ({ id: i + 1, name, color: '#f43f5e', icon_svg: icon }))
 let media = null
 
-async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true, saved = null, touch = false } = {}) {
+async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true, saved = null, touch = false, draft = null, unread = false } = {}) {
   media ??= makeMedia()
   ;[W, H] = portrait ? [180, 320] : [320, 180]
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: Math.max(width + 40, 400), height: height + 40 }, colorScheme: 'dark', hasTouch: touch })
   page.setDefaultTimeout(8000)
-  const calls = { timeline: [], delay: 0, offline: false, assetDrafts: {}, draftPuts: [], draftDeletes: 0, revisions: [], frames: 0 }
+  const calls = { timeline: [], delay: 0, offline: false, unread, assetDrafts: {}, draftPuts: [], draftDeletes: 0, revisions: [], frames: 0 }
   // What each version has saved, as the server keeps it.
   const versions = { 100: saved || { overrides: {}, takes: {}, params: {} } }
-  let stored = null
+  let stored = draft
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   t.after(() => assert.deepEqual(errors, []))
@@ -299,6 +299,7 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
     }
     const kept = path.match(/^\/api\/productions\/assets\/(\d+)\/draft$/)
     if (kept && method === 'PUT') calls.assetDrafts[kept[1]] = request.postDataJSON().edits
+    if (kept && method === 'GET' && calls.unread) return route.fulfill({ status: 503, json: {} })
     if (kept) {
       if (method === 'PUT') { calls.draftPuts.push(request.postDataJSON().edits); stored = request.postDataJSON().edits }
       if (method === 'DELETE') { calls.draftDeletes++; stored = null }
@@ -1748,4 +1749,54 @@ test('a file goes out under the name just typed', { timeout: 60000, skip: !hasFf
   const file = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Download', exact: true }).click()
   assert.equal((await file).suggestedFilename(), 'Last light.mp4')
+})
+
+test('another version picked while one is being saved is not taken for it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls, versions } = await boot(t)
+  versions[150] = { overrides: { stalls: { hidden: true } }, takes: {}, params: {} }
+  await page.evaluate(() => window.stage.know(2, 150))
+  let rendered
+  calls.rendering = new Promise(resolve => { rendered = resolve })
+  await page.locator('[data-item="title"]').click()
+  await typeWords(page, 'Over the first')
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => calls.revisions.length).toBe(1)
+  await page.evaluate(() => window.stage.pick(150))
+  // An editor of its own, with that version's shots and none of the other's changes.
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await expect(page.locator('[data-item="title"]')).toContainText('Title')
+  await page.locator('[data-item="title"]').click()
+  await expect(page.getByTestId('production-words').first()).toHaveValue('Night market')
+  await typeWords(page, 'Over the second')
+  rendered()
+  await page.waitForTimeout(600)
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => calls.saves).toEqual([100, 150])
+  assert.deepEqual(calls.revisions.map(r => r.edits.overrides), [{ title: { text: 'Over the first' } }, { title: { text: 'Over the second' } }])
+  assert.deepEqual([titleIn(versions, 101), titleIn(versions, 102), versions[102].overrides.stalls.hidden], ['Over the first', 'Over the second', true])
+})
+
+test('a stored draft that could not be read is not written over', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const draft = { overrides: { stalls: { hidden: true }, title: { text: 'From before', size: 1.5 } }, takes: {}, params: {} }
+  const { page, calls } = await boot(t, { draft, unread: true })
+  await expect(page.getByTestId('production-stage').getByRole('alert')).toBeVisible()
+  await page.locator('[data-item="lantern"]').click()
+  await page.getByTestId('production-stage').hover()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('[data-item="lantern"]')).toHaveCount(0)
+  // Saving would let go of it as well.
+  await page.getByTestId('production-save').click()
+  await page.waitForTimeout(1200)
+  assert.deepEqual([calls.draftPuts.length, calls.draftDeletes, calls.revisions.length], [0, 0, 0])
+  // Built again meanwhile, it still knows that it has not seen it.
+  await page.evaluate(() => window.stage.remount())
+  await expect(page.locator('[data-item="arrive"]')).toBeVisible()
+  await page.waitForTimeout(700)
+  assert.deepEqual([calls.draftPuts.length, calls.draftDeletes], [0, 0])
+  // Read by itself in the end: what was stored, with what was changed meanwhile over it.
+  calls.unread = false
+  await expect.poll(() => calls.draftPuts.at(-1), { timeout: 20000 }).toEqual({ overrides: { ...draft.overrides, lantern: { hidden: true } }, takes: {}, params: {} })
+  await expect(page.locator('[data-item="stalls"]')).toHaveCount(0)
+  await expect(page.locator('[data-item="lantern"]')).toHaveCount(0)
+  await expect(page.getByTestId('production-stage').getByRole('alert')).toHaveCount(0)
 })
