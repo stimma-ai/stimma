@@ -1059,6 +1059,8 @@ test('each change of a key is a step of its own, and a key pressed alone is what
     await page.getByTestId('production-undo').click()
     await expect.poll(now).toEqual(want)
   }
+  // The keys as they were are on their way back: until then they are not to be taken hold of.
+  await expect(page.locator('[data-sheet-row][aria-busy="true"]')).toHaveCount(0)
   // A box over two properties, then one of its keys: the panel goes to that key's.
   const [a, b] = [await centerOf(page, KEY('opacity', 1)), await centerOf(page, KEY('scale', 1))]
   await drag(page, { x: a.x + 24, y: a.y - 6 }, -46, { dy: b.y - a.y + 12 })

@@ -23,6 +23,7 @@
       :class="[row.kind === 'item' ? 'bg-overlay-light' : 'bg-overlay-subtle', waits(row) ? 'opacity-50 transition-opacity delay-200' : '']"
       :style="{ height: ROW + 'px' }"
       :data-sheet-row="row.key"
+      :aria-busy="waits(row) || undefined"
       @pointerdown="onRowDown($event)"
       @dblclick="onRowDouble($event, row)"
     >
