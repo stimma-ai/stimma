@@ -571,7 +571,7 @@
                     v-for="(attachment, idx) in getMessageAttachments(item)"
                     :key="idx"
                     :media-id="attachment.deleted ? null : attachment.media_id"
-                    @open="openMediaDetails(attachment.media_id)"
+                    @open="openSlideshow(attachment.media_id)"
                     class="w-80"
                   >
                     <div class="w-16 h-16 rounded overflow-hidden flex-shrink-0">
