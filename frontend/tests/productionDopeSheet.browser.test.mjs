@@ -46,12 +46,14 @@ import asyncio, json, sys
 from productions.runner import run_program
 from productions import bundle, frames
 
+SLOTS = {'line': {'kind': 'audio', 'takes': [{'id': 'v1', 'media_id': 9, 'media_hash': 'h9', 'label': 'Voice', 'marks': {}, 'duration': 2, 'has_audio': True, 'said': 'Look here now', 'sound': {'lufs': -18, 'from': 0.1, 'to': 1.9}}]}}
+
 async def main():
     r = frames.Renderer(frames.Store(frames.cache_dir()), workers=2)
     frames.use_renderer(r)
     for line in sys.stdin:
         req = json.loads(line)
-        tl = await run_program(program_source=req['program'], slots={}, edits=bundle.merged_edits(None, req['edits']))
+        tl = await run_program(program_source=req['program'], slots=SLOTS, edits=bundle.merged_edits(req['saved'], req['edits']))
         keys = list(dict.fromkeys(j.key for j in frames.plan_timeline(tl)))
         r.wait(keys, 120)
         print(json.dumps({"timeline": tl, "keys": keys, "frames": str(r.store.root)}), flush=True)
@@ -63,9 +65,9 @@ const server = spawn(cmd, [...args, 'run', '--no-sync', 'python', '-c', python],
 const answers = createInterface({ input: server.stdout })[Symbol.asyncIterator]()
 let turn = Promise.resolve()
 /** The program run with a draft over it, its frames drawn. */
-function run(source, edits) {
+function run(source, edits, saved = null) {
   const asked = turn.then(async () => {
-    server.stdin.write(`${JSON.stringify({ program: source, edits })}\n`)
+    server.stdin.write(`${JSON.stringify({ program: source, edits, saved })}\n`)
     const { value, done } = await answers.next()
     if (done) throw new Error('the backend process ended')
     return JSON.parse(value)
@@ -93,8 +95,8 @@ const program = fixture.timeline
 const allKeys = [...fixture.keys]
 const framePath = key => join(fixture.frames, key.slice(0, 2), `${key}.png`)
 
-async function timelineFor(source, edits) {
-  const { timeline, keys } = await run(source, edits)
+async function timelineFor(source, edits, saved) {
+  const { timeline, keys } = await run(source, edits, saved)
   for (const key of keys) if (!allKeys.includes(key)) allKeys.push(key)
   return timeline
 }
@@ -116,7 +118,7 @@ function valueAt(keys, t, dur) {
   return ks.at(-1)[1]
 }
 
-async function open(page, width, height) {
+async function open(page, width, height, first) {
   await page.goto('http://production-dope.test/')
   for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
@@ -126,17 +128,18 @@ async function open(page, width, height) {
   }), { width, height })
   await expect(page.getByTestId('production-stage')).toBeVisible()
   await page.getByTestId('production-edit').click()
-  await expect(page.locator('[data-item="title"]')).toBeVisible()
+  await expect(page.locator(`[data-item="${first}"]`)).toBeVisible()
 }
 
-async function boot(t, { width = 1180, height = 760, touch = false, edits = null, source = PROGRAM } = {}) {
+async function boot(t, { width = 1180, height = 760, touch = false, edits = null, source = PROGRAM, first = 'title' } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const context = await browser.newContext({ viewport: { width: width + 40, height: height + 40 }, colorScheme: 'dark', hasTouch: touch })
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
   const calls = { timeline: [], puts: [], delay: 0 }
-  const saved = { edits }
+  // What each version has saved; the draft over the last one.
+  const saved = { edits, versions: {} }
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   t.after(() => assert.deepEqual(errors, []))
@@ -146,11 +149,12 @@ async function boot(t, { width = 1180, height = 760, touch = false, edits = null
     const method = request.method()
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' })
     if (path.endsWith('/preferences/experimental_productions')) return route.fulfill({ json: { value: { enabled: true } } })
-    if (/^\/api\/productions\/media\/\d+\/timeline$/.test(path)) {
+    const live = path.match(/^\/api\/productions\/media\/(\d+)\/timeline$/)
+    if (live) {
       const edits = request.postDataJSON().edits
       calls.timeline.push(edits)
       if (calls.delay) await new Promise(resolve => setTimeout(resolve, calls.delay))
-      return route.fulfill({ json: { ok: true, timeline: await timelineFor(source, edits) } })
+      return route.fulfill({ json: { ok: true, timeline: await timelineFor(source, edits, saved.versions[live[1]]) } })
     }
     if (path === '/api/productions/frames/status') {
       const body = request.postDataJSON()
@@ -163,13 +167,19 @@ async function boot(t, { width = 1180, height = 760, touch = false, edits = null
       if (method === 'PUT') { saved.edits = request.postDataJSON().edits; calls.puts.push(saved.edits) }
       return route.fulfill({ json: method === 'GET' ? { edits: saved.edits || { overrides: {}, takes: {}, params: {} } } : {} })
     }
+    if (/^\/api\/productions\/media\/\d+\/revision$/.test(path)) {
+      // These tests save once, over the program.
+      saved.versions[101] = request.postDataJSON().edits
+      saved.edits = null
+      return route.fulfill({ json: { asset_id: 1, revision_id: 2, media_id: 101, revision_number: 2 } })
+    }
     if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source } })
     if (/^\/api\/productions\/media\/\d+\/frames$/.test(path)) return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>' })
     if (path.endsWith('/markers')) return route.fulfill({ json: [] })
     return route.fulfill({ json: {} })
   })
-  await open(page, width, height)
-  return { page, calls, saved, reopen: () => open(page, width, height) }
+  await open(page, width, height, first)
+  return { page, calls, saved, reopen: () => open(page, width, height, first) }
 }
 
 const KEY = (prop, i, id = 'title') => `[data-key="${id}|${prop}|${i}"]`
@@ -841,4 +851,130 @@ test('every selected part is on the sheet, by its words where it has any', { tim
   await expect(names.locator('[data-sheet-label="t-title"]')).toContainText('Fresh every night')
   await page.locator('[data-item="t-subtitle"]').click()
   await expect(names.locator('[data-sheet-label="t-subtitle"]')).toContainText('Main Street')
+})
+
+// One of everything that can be copied, some of it changed by hand, and captions, which cannot.
+const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" rx="2" fill="#22AAFF"/></svg>'
+const KINDS = `@production(width=640, height=360, fps=24, background="#101014")
+def build(p):
+    a = p.card("one", dur=2, color="#1B1430")
+    p.shape("shape", "star", box=(0.1, 0.1, 0.2, 0.3), sides=7, fill={"gradient": "ocean"}, stroke={"width": 0.01}, over=a, enter="pop", fade=0.3)
+    p.arrow("arrow", (0.2, 0.8), (0.5, 0.5), bend=0.4, color="#FF4D2E", over=a)
+    p.arrow("still", (0.6, 0.8), (0.8, 0.5), over=a, motion={"rotation": [(0, 0), (1, 20)]})
+    p.callout("ring", "circle", box=(0.5, 0.4, 0.2, 0.3), over=a)
+    p.icon("icon", "heart", box=(0.8, 0.1, 0.1, 0.18), color="#7CE0C3", over=a, enter="draw")
+    p.icon("logo", svg=${JSON.stringify(LOGO)}, box=(0.02, 0.02, 0.1, 0.18), over=a)
+    p.counter("count", 0, 900, prefix="$", place=(0.5, 0.3), look="bold_condensed", over=a)
+    p.progress_bar("bar", box=(0.2, 0.9, 0.6, 0.02), over=a, motion={"progress": [(0, 0), (1.5, 1, "linear")]})
+    p.lower_third("who", "Maya Okafor", "Head of Design", over=a, enter={"kind": "slide", "from": "left"})
+    p.drawing("draw", """import doodla as dd
+@dd.program(size=(200, 50))
+def bar(p, t: float = 0.0, tint: str = "#FCA522"):
+    p.no_stroke()
+    p.fill(tint)
+    p.rect(0, 0, 200 * min(1.0, 0.1 + t), 50)
+""", box=(0.6, 0.02, 0.3, 0.1), moving=True, rate=12, over=a)
+    p.template("q", "quote", over=a, quote="Cooked where people watch", by="Ana")
+    p.text("words", "Look here", over=a, style="label", look="pill", align="left", position=(0.3, 0.6), fade=0.25, motion={"y": [(0, 0.1), (0.6, 0)]})
+    b = p.card("two", dur=1, color="#2E4A3A", transition=("dissolve", 0.5))
+    c = p.card("three", dur=3, color="#3A2A40")
+    line = p.audio("vo", "line", at=0)
+    p.captions("caps", line)
+`
+
+const elementOf = it => it.element ?? { text: it.text, style: it.style, align: it.align, position: it.placed, font_size: it.font_size }
+
+test('everything Duplicate is offered for is copied whole', { timeout: 180000 }, async t => {
+  const edits = { overrides: { arrow: { size: 1.5, position: [0.4, 0.4] }, who: { size: 0.8, position: [0.6, 0.5], element: { role: 'Chef' } }, 'q-marks': { size: 0.9 }, shape: { element: { sides: 5 } } }, takes: {}, params: {} }
+  const { page, calls } = await boot(t, { source: KINDS, edits, height: 900, first: 'shape' })
+  const doc = async () => (await run(KINDS, calls.timeline.at(-1))).timeline
+  const items = (await doc()).tracks.find(tr => tr.id === 'text').items.filter(i => i.id !== 'caps')
+  assert.equal(items.length, 14)
+  for (const { id } of items) {
+    await page.locator(`[data-item="${id}"]`).evaluate(el => el.click())
+    await expect(page.locator(`[data-item="${id}"]`)).toHaveAttribute('aria-pressed', 'true')
+    const before = Object.keys(calls.timeline.at(-1)?.added || {})
+    await page.getByRole('button', { name: 'Duplicate' }).click()
+    await expect.poll(() => Object.keys(calls.timeline.at(-1)?.added || {}).length, { message: id }).toBe(before.length + 1)
+    const copyId = Object.keys(calls.timeline.at(-1).added).find(i => !before.includes(i))
+    // Selected, and the only one.
+    await expect(page.locator(`[data-item="${copyId}"]`)).toHaveAttribute('aria-pressed', 'true')
+    const now = await doc()
+    const [was, copy] = [itemOf(now, id), itemOf(now, copyId)]
+    assert.ok(copy, `${id}: ${now.warnings.join()}`)
+    assert.deepEqual(elementOf(copy), elementOf(was), id)
+    assert.deepEqual([copy.look, copy.look_style, copy.size, copy.placed], [was.look, was.look_style, was.size, was.placed], id)
+    assert.deepEqual(copy.motion?.keys ?? {}, was.motion?.keys ?? {}, id)
+    assert.deepEqual([copy.motion?.enter ?? null, copy.motion?.exit ?? null], [was.motion?.enter ?? null, was.motion?.exit ?? null], id)
+    assert.ok(Math.abs(copy.duration - was.duration) < 1e-4, `${id}: ${copy.duration} for ${was.duration}`)
+    if (['shape', 'words'].includes(id)) assert.deepEqual([copy.fade_in, copy.fade_out], [was.fade_in, was.fade_out], id)
+    // One step.
+    await page.getByTestId('production-undo').click()
+    await expect.poll(() => Object.keys(calls.timeline.at(-1)?.added || {}).length, { message: id }).toBe(before.length)
+  }
+  // Captions belong to the voice they follow.
+  await page.locator('[data-item="caps"]').evaluate(el => el.click())
+  await expect(page.locator('[data-item="caps"]')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Duplicate' })).toHaveCount(0)
+})
+
+test('a graphic and trimmed words with motion are duplicated, saved and there again, each on its own', { timeout: 120000 }, async t => {
+  const { page, calls, saved, reopen } = await boot(t, { source: MANY })
+  const pps = await page.evaluate(() => { const b = id => document.querySelector(`[data-item="${id}"]`).getBoundingClientRect(); return (b('open').x - b('night').x) / 4 })
+  const select = async id => { await page.locator(`[data-item="${id}"]`).evaluate(el => el.click()); await expect(page.locator(`[data-item="${id}"]`)).toHaveAttribute('aria-pressed', 'true') }
+  const added = () => Object.keys(calls.timeline.at(-1)?.added || {})
+  // The words cut to 2 s, a key of theirs moved, then copied with the keys.
+  await select('title')
+  const end = await page.locator('[data-edge="end"][data-edge-of="title"]').boundingBox()
+  await drag(page, { x: end.x + end.width / 2, y: end.y + end.height / 2 }, -2 * pps)
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.out_delta).toBeLessThan(-1.5)
+  await page.getByTestId('production-keyframes').click()
+  await settled(page, KEY('scale', 1))
+  const step = await page.evaluate(() => (document.querySelector('[data-key="title|scale|1"]').getBoundingClientRect().x - document.querySelector('[data-key="title|scale|0"]').getBoundingClientRect().x) / 0.5)
+  await drag(page, await centerOf(page, KEY('scale', 1)), step * 0.5)
+  await expect.poll(() => lastKeys(calls, 'scale')?.[1][0]).toBe(1)
+  await page.getByTestId('production-dope-sheet').hover()
+  await page.keyboard.press('Control+d')
+  await expect.poll(() => added().length).toBe(1)
+  const words = added()[0]
+  await expect(page.locator(`[data-item="${words}"]`)).toHaveAttribute('aria-pressed', 'true')
+  // The arrow, 4 s long: its copy goes on over the end of the next shot only as far as the video does.
+  await select('arrow')
+  await page.getByRole('button', { name: 'Duplicate' }).click()
+  await expect.poll(() => added().length).toBe(2)
+  const arrow = added().find(i => i !== words)
+  await expect(page.locator(`[data-item="${arrow}"]`)).toHaveAttribute('aria-pressed', 'true')
+  // The copy pointed the other way: the original points where it did.
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  await page.getByRole('button', { name: 'Point the other way' }).click()
+  await expect.poll(() => calls.timeline.at(-1)?.overrides?.[arrow]?.element?.start).toEqual([0.63, 0.32])
+  const draft = calls.timeline.at(-1)
+  const { timeline: before } = await run(MANY, draft)
+  await page.getByTestId('production-save').click()
+  await expect.poll(() => page.evaluate(() => window.stage.shown())).toBe(101)
+  await expect(page.getByTestId('production-save')).toHaveCount(0)
+  // Opened again: the saved version, with nothing in the draft.
+  saved.versions[100] = saved.versions[101]
+  assert.equal(saved.edits, null)
+  await reopen()
+  await expect(page.locator(`[data-item="${words}"]`)).toBeVisible()
+  const { timeline: after } = await run(MANY, null, saved.versions[101])
+  for (const id of ['title', 'arrow', words, arrow]) assert.deepEqual(itemOf(after, id), itemOf(before, id), id)
+  const [title, copy, first, second] = ['title', words, 'arrow', arrow].map(id => itemOf(after, id))
+  assert.deepEqual(copy.motion.keys, title.motion.keys)
+  assert.equal(copy.motion.keys.scale[1][0], 1)
+  assert.deepEqual([copy.text, copy.font_size, copy.look_style], [title.text, title.font_size, title.look_style])
+  assert.ok(Math.abs(copy.duration - title.duration) < 1e-4 && title.duration < 2.5 && copy.start === 4, JSON.stringify([title.duration, copy.start, copy.duration]))
+  assert.deepEqual([first.element.start, second.element.start], [[0.32, 0.5], [0.63, 0.32]])
+  assert.deepEqual([first.duration, second.start, second.duration], [4, 4, 3])
+  assert.deepEqual(second.motion.keys, first.motion.keys)
+  // On the sheet, and still each its own.
+  await select(words)
+  if (!(await page.getByTestId('production-dope-sheet').isVisible())) await page.getByTestId('production-keyframes').click()
+  await expect(page.locator(`[data-key^="${words}|scale|"]`)).toHaveCount(2)
+  await page.locator(KEY('scale', 0, words)).click()
+  await page.keyboard.press('Delete')
+  await expect.poll(() => lastKeys(calls, 'scale', words)?.length).toBe(1)
+  assert.equal(calls.timeline.at(-1).overrides.title, undefined)
+  if (SHOTS) await page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, 'dope-sheet-duplicate.png') })
 })

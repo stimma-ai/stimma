@@ -4,8 +4,8 @@
 // program, so it can be undone, moved, trimmed and saved the same way.
 import { setAdded, setOverride, undoOverride } from './edits.ts'
 import { motionForCopy } from './dopeSheet.ts'
-import { MIN_LENGTH, allItems, frameFloor, isBed, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
-import type { AddedItem, AudioItem, CardItem, Edits, Override, Place, Rect, SoundPlace, TextItem, TextStyle, Timeline, TimelineItem, VisualItem } from './types'
+import { MIN_LENGTH, allItems, frameFloor, isBed, isLayer, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
+import type { AddedItem, AudioItem, CardItem, Edits, GraphicItem, Override, Place, Rect, SoundPlace, TextItem, TextStyle, Timeline, TimelineItem, VisualItem } from './types'
 
 /** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
 export function splitSoundTime(doc: Timeline | null | undefined, item: AudioItem, t: number): number | null {
@@ -377,18 +377,61 @@ export function restoreTemplate(doc: Timeline | null | undefined, id: string): C
   return e => parts.reduce((next, part) => undoOverride(next, part, ['hidden']), e)
 }
 
-/** The same words again: over the next shot, else over the same one. */
-export function duplicateText(doc: Timeline, item: TextItem, shot?: string): { id: string; change: Change } | null {
+/** Whether a part can be copied: captions belong to the voice they follow, and a picture on top is put in again. */
+export const canDuplicate = (it: TimelineItem | null | undefined) => !!it && !isLayer(it) && !(it.kind === 'graphic' && it.element.type === 'captions')
+
+/** A graphic's settings as they were before it was moved and sized by hand, which a copy has done to it again. */
+function settingsOf(item: GraphicItem): Record<string, unknown> {
+  const { type: _, ...el } = item.element
+  const [bx, by] = item.position || [0.5, 0.5]
+  const [cx, cy] = item.placed || [bx, by]
+  const k = item.size || 1
+  const back = ([x, y]: number[]) => [r6(bx + (x - cx) / k), r6(by + (y - cy) / k)]
+  if (Array.isArray(el.box)) {
+    const [x, y, w, h] = el.box as number[]
+    el.box = [...back([x, y]), r6(w / k), r6(h / k)]
+  }
+  if (item.element.type === 'arrow') { el.start = back(el.start); el.end = back(el.end) }
+  if (Array.isArray(el.at)) el.at = back(el.at)
+  return el
+}
+
+/** Words or a graphic again, as long as they are: over the next shot, else where they are; or over `to`, which may be the copy of their own shot. */
+export function duplicateOver(doc: Timeline, item: TextItem | GraphicItem, to?: { shot: string; twin?: boolean }): { id: string; change: Change } | null {
   const main = rowsOf(doc).main
-  const here = main.findIndex(m => m.start + m.duration > item.start + 1e-6)
-  const over = shot ? { id: shot } : main[here + 1] || main[here]
-  if (!over) return null
+  // Over a shot, words come and go in the middle of a dissolve: in whole frames, as the server counts them.
+  const lap = (m: VisualItem | CardItem | undefined) => (m && (m.transition?.kind === 'dissolve' || m.transition?.kind === 'wipe') ? Math.round(m.transition.duration * doc.fps) : 0)
+  const home = Math.max(0, main.findLastIndex(m => m.start + Math.floor(lap(m) / 2) / doc.fps <= item.start + 1e-6))
+  const n = to && !to.twin ? main.findIndex(m => m.id === to.shot) : to || home + 1 >= main.length ? home : home + 1
+  const shot = main[n]
+  if (!shot || !canDuplicate(item)) return null
+  // The copy of a shot joins on with a cut.
+  const from = shot.start + (to?.twin ? 0 : Math.floor(lap(shot) / 2) / doc.fps)
+  const until = shot.start + shot.duration - (to?.twin ? 0 : Math.ceil(lap(main[n + 1]) / 2) / doc.fps)
+  const start = to?.twin || (!to && n === home) ? item.start : from
+
+  const base = (item.base || {}) as { size?: number; fade?: number | null }
+  const motion = motionForCopy(item)
+  const ov: Override = {
+    ...(item.look_style ? { look: item.look || 'plain', style: item.look_style } : {}),
+    ...(item.size && item.size !== 1 ? { size: item.size } : {}),
+    ...(item.placed ? { position: item.placed } : {}),
+    ...(item.kind === 'text' && item.align ? { align: item.align as Override['align'] } : {}),
+    ...(item.ov?.fade != null ? { fade: item.ov.fade } : {}),
+    // An arrow that does not draw itself on says so: a new one would.
+    ...(motion || item.kind === 'graphic' ? { motion: motion || { enter: null, exit: null, keys: {} } } : {}),
+  }
+  const [din, dout] = [r6(start - from), r6(start + item.duration - until)]
+  if (Math.abs(din) > 1e-4) ov.in_delta = din
+  if (Math.abs(dout) > 1e-4) ov.out_delta = dout
+  const like = { over: to?.shot ?? shot.id, ...(base.fade != null ? { fade: base.fade } : {}) }
+  if (item.kind === 'graphic') {
+    const id = newId(item.element.type.replace('_', '-'))
+    return { id, change: e => withItem(e, id, { kind: 'graphic', type: item.element.type, settings: settingsOf(item), label: itemLabel(item), ...like }, ov) }
+  }
   const style = item.style === 'title' || item.style === 'label' ? item.style : 'caption'
   const id = newId(style)
-  const ov = lookOf(item, textBase(doc, style), UNSET)
-  const motion = motionForCopy(item)
-  if (motion) ov.motion = motion
-  return { id, change: e => withItem(e, id, { kind: 'text', style, over: over.id, text: item.text }, ov) }
+  return { id, change: e => withItem(e, id, { kind: 'text', style, text: item.text, ...(base.size ? { size: base.size } : {}), ...like }, ov) }
 }
 
 /** The shots whose own sound is heard. */
@@ -549,7 +592,11 @@ export function paste(doc: Timeline, items: readonly TimelineItem[], after: stri
     behind = made.id
   }
   const over = shotFor(doc, t)?.shot ?? main[0]?.id
-  for (const it of items) if (it.kind === 'text') add(duplicateText(doc, it, twins.get(it.over?.[0] || '') || over))
+  for (const it of items) {
+    if (it.kind !== 'text' && it.kind !== 'graphic') continue
+    const twin = twins.get(it.over?.[0] || '')
+    if (twin || over) add(duplicateOver(doc, it, twin ? { shot: twin, twin: true } : { shot: over! }))
+  }
   const sounds = items.filter((it): it is AudioItem => it.kind === 'audio')
   const first = Math.min(...sounds.map(s => s.start))
   // At the very end nothing would be heard of them.

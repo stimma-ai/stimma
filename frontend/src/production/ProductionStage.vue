@@ -133,7 +133,7 @@ import { panelChoice, rememberPanel } from './panelChoice'
 import { sessionFor, sessionKey, videoEditorOnScreen } from './session'
 import { createProductionEditor, provideEditor } from './useProductionEditor'
 import { discardOrphans, hasEdits } from './edits'
-import { canSeparate, cutsInside } from './adding'
+import { canDuplicate, canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, Edits, PanelGroup, TimelineItem } from './types'
 import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
@@ -403,13 +403,13 @@ const menuActions = computed(() => {
     { id: 'trim-end', label: 'Trim end to the playhead', shortcut: 'W', disabled: !editor.trimmable.value, action: () => editor.trimToPlayhead('end') },
   ]
   const copied = { id: 'copy', label: 'Copy', shortcut: 'Ctrl C', action: () => { editor.select(id); editor.copy() } }
-  const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => editor.duplicate(id) }
+  const twin = { id: 'duplicate', label: 'Duplicate', shortcut: 'Ctrl D', action: () => { void editor.duplicate(id) } }
   const looped = loop([id])
   const apart = canSeparate(it) ? [{ id: 'separate', label: 'Separate its sound', action: () => editor.separateSound(id) }] : []
   const tighten = it.kind === 'audio' || (it.kind === 'clip' && it.has_audio && !it.hold && !it.mute)
     ? [{ id: 'tighten', label: 'Take out the pauses', action: () => takeOutPauses(id) }] : []
   const cut = { id: 'split', label: 'Split at the playhead', shortcut: 'S', disabled: editor.splitAt.value == null, action: () => editor.split() }
-  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [copied, twin, looped]), ...captions([it]), ...swap, { id: 'divider' }, ...remove]
+  if (at < 0) return [refer, ...retake, { id: 'divider' }, ...(it.kind === 'audio' ? [cut] : []), ...trims, ...tighten, ...(it.track === 'V2' ? [] : [...(canDuplicate(it) ? [copied, twin] : []), looped]), ...captions([it]), ...swap, { id: 'divider' }, ...remove]
   return [
     refer,
     ...retake,
@@ -611,7 +611,7 @@ function onKeydown(e: KeyboardEvent) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }
     else if (key === 'a') { take(); editor.pickAll() }
-    else if (key === 'd' && state.selected) { take(); editor.duplicate(state.selected) }
+    else if (key === 'd' && state.selected) { take(); void editor.duplicate(state.selected) }
     else if (key === 's') { take(); if (editor.dirty.value && !state.saving) void save() }
     // Words marked on the page are what is copied then.
     else if ((key === 'c' || key === 'x') && !getSelection()?.toString()) { if (editor.copy()) { take(); if (key === 'x') editor.removeSelected() } }

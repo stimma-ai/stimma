@@ -506,11 +506,17 @@ export function createProductionEditor(opts: EditorOptions) {
     if (doc && it?.kind === 'clip') edit(adding.splitAtCuts(doc, it, cuts))
   }
 
-  function duplicate(id: string) {
+  async function duplicate(id: string) {
+    // A copy is of what is there now: changes on their way are waited for.
+    if (state.updating) {
+      if (typingTimer) void refresh()
+      await new Promise<void>(resolve => { const stop = watch(() => state.updating, on => { if (!on) { stop(); resolve() } }, { flush: 'sync' }) })
+      if (disposed) return
+    }
     const doc = state.timeline
     const it = animated.value.find(m => m.id === id) || allItems(doc).find(m => m.id === id)
     if (!doc || !it) return
-    const made = it.kind === 'text' ? adding.duplicateText(doc, it)
+    const made = it.kind === 'text' || it.kind === 'graphic' ? adding.duplicateOver(doc, it)
       : it.kind === 'audio' ? adding.duplicateSound(doc, it)
       : rowsOf(doc).main.some(m => m.id === id) ? adding.duplicate(doc, it as VisualItem | CardItem) : null
     if (made) editAndSelect(made.change, made.id)
