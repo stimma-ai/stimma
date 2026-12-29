@@ -72,7 +72,7 @@ class Downloads:
     def claude_release(self, version: str, body: bytes, *, checksum: str | None = None):
         key = CLAUDE.platform_key()
         binary = "claude"
-        self.files["/stable"] = version.encode() + b"\n"
+        self.files["/latest"] = version.encode() + b"\n"
         self.files[f"/{version}/manifest.json"] = json.dumps({"version": version, "platforms": {key: {
             "binary": binary, "checksum": checksum or hashlib.sha256(body).hexdigest(), "size": len(body)}}}).encode()
         self.files[f"/{version}/{key}/{binary}"] = body
