@@ -112,6 +112,8 @@ watch(() => props.mediaId, async mediaId => {
     const { data } = await axios.get<SheetContent>(`${getApiBase()}/media/${mediaId}/content`)
     if (token !== loadToken) return
     const parsed = parseSheet(data.html || '', `[data-sheet-scope="${scope}"]`)
+    // A new version can reuse a tile's id for another picture.
+    if (sheet.content.value) sheet.clearSelection()
     css.value = parsed.css
     sheet.root.value = parsed.root
     sheet.content.value = data
@@ -138,7 +140,7 @@ function newTargets() {
   const box = scroller.value?.getBoundingClientRect()
   const out = { above: [] as HTMLElement[], below: [] as HTMLElement[], count: 0 }
   if (!box) return out
-  for (const id of sheet.newIds.value) {
+  for (const id of sheet.unviewedIds.value) {
     const el = scroller.value!.querySelector<HTMLElement>(`[data-kid="${CSS.escape(id)}"]`)
       ?? scroller.value!.querySelector<HTMLElement>(`[data-kid="${CSS.escape(sectionOf(id) || '')}"]`)
     if (!el) continue
@@ -177,7 +179,7 @@ function placeNewPill() {
     offscreenNew.value = count
   })
 }
-watch(() => sheet.newIds.value, () => nextTick(placeNewPill))
+watch(() => sheet.unviewedIds.value, () => nextTick(placeNewPill))
 watch(() => sheet.content.value, () => setTimeout(placeNewPill, 300))
 
 function jumpToNew() {
@@ -204,15 +206,17 @@ async function videoFrom(tiles: readonly string[]): Promise<number[]> {
 const videoPicks = ref<number[]>([])
 watch(() => [...sheet.selected.value], async picked => {
   videoPicks.value = []
+  const selection = sheet.selected.value
   const ids = await videoFrom(picked)
-  if (sheet.selected.value.size === picked.length) videoPicks.value = ids
+  if (sheet.selected.value === selection) videoPicks.value = ids
 })
 /** The pictures with a thumb up, or four stars and more. */
 const liked = sheet.liked
 const likedVideo = ref<number[]>([])
-watch(() => liked.value.join(), async key => {
+watch([() => liked.value.join(), () => sheet.content.value], async ([key, content], previous) => {
+  if (previous && content !== previous[1]) likedVideo.value = []
   const ids = await videoFrom(liked.value)
-  if (key === liked.value.join()) likedVideo.value = ids
+  if (key === liked.value.join() && content === sheet.content.value) likedVideo.value = ids
 }, { immediate: true })
 function makeVideo() {
   const ids = [...videoPicks.value]

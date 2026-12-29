@@ -149,9 +149,11 @@
           class="flex-1 min-h-0"
           @open-media="(ids, index) => $emit('open-members', ids, index)"
         />
+        <!-- Keyed by the sheet, not the version: a new version loads in place
+             and the visit (what's marked new, where you are) carries on. -->
         <ContactSheetViewer
           v-else-if="heroKind === 'sheet'"
-          :key="'sheet-' + viewedRevision.media_id"
+          :key="'sheet-' + (asset?.id ?? viewedRevision.media_id)"
           :media-id="viewedRevision.media_id"
           :chat-id="chatId ?? null"
           class="flex-1 min-h-0"

@@ -76,11 +76,15 @@ export interface SheetContext {
   measure(mediaId: number, width: number, height: number): void
   refOf(componentId: string): string | null
   // new since you looked
+  /** Tiles marked new. The mark stays for the whole visit unless the picture is opened. */
   newIds: ComputedRef<Set<string>>
+  /** New tiles not yet on screen this visit: what the jump-to-new pill points at. */
+  unviewedIds: ComputedRef<Set<string>>
   newCount: ComputedRef<number>
+  /** The pictures were opened: they stop being new right away. */
   markSeen(mediaIds?: number[]): void
   flashIds: Ref<string[]>
-  /** Calls markSeen once el has been on screen for a moment. Returns a stop function. */
+  /** Records el's pictures as seen once on screen for a moment; their marks clear next visit. Returns a stop function. */
   watchSeen(el: HTMLElement, mediaIds: () => number[]): () => void
   // selection
   selected: Ref<Set<string>>
@@ -200,26 +204,34 @@ export function provideContactSheet(options: {
   }
 
   // -- new since you looked --------------------------------------------------
+  // `seen` is stored as soon as a picture has been on screen. The marks come
+  // from `marked`, which is what was seen when this visit began plus what was
+  // opened since, so nothing disappears while you look.
   const seen = ref<Set<number> | null>(null)
+  const marked = ref<Set<number> | null>(null)
   const flashIds = ref<string[]>([])
   watch(assetId, id => {
-    if (id == null) { seen.value = null; return }
-    const stored = readSeen(id)
-    if (stored) { seen.value = stored; return }
-    // First time this viewer opens the sheet: everything on it is the baseline.
-    const baseline = new Set(mediaList.value.map(entry => entry.mediaId))
-    seen.value = baseline
-    writeSeen(id, baseline)
+    if (id == null) { seen.value = null; marked.value = null; return }
+    let stored = readSeen(id)
+    if (!stored) {
+      // First time this viewer opens the sheet: everything on it is the baseline.
+      stored = new Set(mediaList.value.map(entry => entry.mediaId))
+      writeSeen(id, stored)
+    }
+    seen.value = stored
+    marked.value = new Set(stored)
   }, { immediate: true })
-  const newIds = computed(() => {
+  const tilesNotIn = (known: Set<number> | null) => {
     const out = new Set<string>()
-    if (!seen.value) return out
+    if (!known) return out
     for (const [id, ref] of Object.entries(refsById.value)) {
       const mediaId = mediaIdOfRef(ref)
-      if (mediaId != null && !seen.value.has(mediaId)) out.add(id)
+      if (mediaId != null && !known.has(mediaId)) out.add(id)
     }
     return out
-  })
+  }
+  const newIds = computed(() => tilesNotIn(marked.value))
+  const unviewedIds = computed(() => tilesNotIn(seen.value))
   const newCount = computed(() => {
     if (!seen.value) return 0
     return mediaList.value.filter(entry => !seen.value!.has(entry.mediaId)).length
@@ -239,7 +251,7 @@ export function provideContactSheet(options: {
       timer = setTimeout(() => {
         timer = null
         const ids = mediaIds().filter(id => seen.value && !seen.value.has(id))
-        if (ids.length) markSeen(ids)
+        if (ids.length) recordSeen(ids)
       }, SEEN_AFTER_MS)
     }
     const observer = new IntersectionObserver(([entry]) => {
@@ -254,12 +266,18 @@ export function provideContactSheet(options: {
       stop()
     }
   }
-  function markSeen(mediaIds?: number[]) {
+  function recordSeen(mediaIds: number[]) {
     if (assetId.value == null || !seen.value) return
     const next = new Set(seen.value)
-    for (const id of mediaIds ?? mediaList.value.map(entry => entry.mediaId)) next.add(id)
+    for (const id of mediaIds) next.add(id)
     seen.value = next
     writeSeen(assetId.value, next)
+  }
+  function markSeen(mediaIds?: number[]) {
+    const ids = mediaIds ?? mediaList.value.map(entry => entry.mediaId)
+    recordSeen(ids)
+    if (!marked.value || ids.every(id => marked.value!.has(id))) return
+    marked.value = new Set([...marked.value, ...ids])
   }
 
   // -- selection -------------------------------------------------------------
@@ -529,7 +547,7 @@ export function provideContactSheet(options: {
   const context: SheetContext = {
     content, root, assetId, chatId, readonly, mediaList, member, ratioOf, measure,
     refOf: id => refsById.value[id] ?? null,
-    newIds, newCount, markSeen, flashIds, watchSeen,
+    newIds, unviewedIds, newCount, markSeen, flashIds, watchSeen,
     selected, toggleSelect, clearSelection, select, liked,
     answers, comments, commentsFor, setAnswer, addComment, deleteComment,
     picksFor: mediaId => (mediaId == null ? [] : picksByMedia.value.get(mediaId) ?? []),
