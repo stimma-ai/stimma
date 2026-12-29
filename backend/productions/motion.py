@@ -226,7 +226,8 @@ def _mix(a, b, p):
     if isinstance(a, str):
         ra, ga, ba = int(a[1:3], 16), int(a[3:5], 16), int(a[5:7], 16)
         rb, gb, bb = int(b[1:3], 16), int(b[3:5], 16), int(b[5:7], 16)
-        return "#{:02X}{:02X}{:02X}".format(round(ra + (rb - ra) * p), round(ga + (gb - ga) * p), round(ba + (bb - ba) * p))
+        # An ease that overshoots goes past the two colors, not past what a channel holds.
+        return "#" + "".join(f"{min(255, max(0, round(u + (v - u) * p))):02X}" for u, v in ((ra, rb), (ga, gb), (ba, bb)))
     return a + (b - a) * p
 
 
