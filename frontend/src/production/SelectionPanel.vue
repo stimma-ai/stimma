@@ -74,6 +74,7 @@
           <!-- Pulled to its size on the picture; there are no grips for several at once. -->
           <InspectorRow v-if="many" label="Size" ratio :value="it.size || 1" :min="0.2" :max="5" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size') || pulledBox" @update="setKey('size', round2($event))" @reset="resetSize" />
           <InspectorRow v-else-if="hasChange('size') || pulledBox" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
+          <InspectorRow v-if="!many && movedEnds" label="Ends" changed @reset="resetElement('start', 'end')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <MotionPanel :item="(it as any)" class="pt-3" />
         </div>
@@ -89,8 +90,8 @@
           </template>
           <TextLook :item="it" class="pb-1" :class="noWords ? '' : 'pt-2'" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
-          <InspectorRow v-if="many" label="Size" ratio :value="textSize" :min="0.4" :max="3" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="undo('size')" />
-          <InspectorRow v-else-if="hasChange('size')" label="Size" changed @reset="undo('size')"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
+          <InspectorRow v-if="many" label="Size" ratio :value="textSize" :min="0.4" :max="3" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="resetSize" />
+          <InspectorRow v-else-if="hasChange('size')" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
           <InspectorRow label="Fade" :value="textFade" :min="0" :max="2" :step="0.05" :format="formatSeconds" :changed="hasChange('fade')" @update="setKey('fade', round2($event))" @reset="undo('fade')" />
           <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <Button v-if="alike && !many" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-match" @click="editor.matchTexts(it.id)">{{ alike }}</Button>
@@ -525,14 +526,22 @@ function undoChange(keys: readonly string[]) {
 function undo(...names: string[]) {
   undoChange(changes.value.filter(c => names.includes(c.name)).flatMap(c => c.keys))
 }
-/** Whether a graphic's own box was pulled on the picture. */
+/** Whether a graphic's own box was pulled on the picture, or an arrow's ends. */
 const pulledBox = computed(() => it.value?.kind === 'graphic' && !!it.value.ov?.element?.box)
-/** The size the program gave it, by the slider and by its box. */
+const movedEnds = computed(() => it.value?.kind === 'graphic' && !!(it.value.ov?.element?.start || it.value.ov?.element?.end) && it.value.element.type === 'arrow')
+/** `key` without some of what the hand set in it. */
+function without(e: Edits, id: string, key: 'element' | 'style', names: string[]): Edits {
+  const hand = (editor.handNow(e, id, key) || {}) as Record<string, unknown>
+  if (!names.some(n => n in hand)) return e
+  const rest = Object.fromEntries(Object.entries(hand).filter(([k]) => !names.includes(k)))
+  return setOverride(e, id, key, Object.keys(rest).length ? rest as any : null)
+}
+const resetElement = (...names: string[]) => editAll((e, i) => without(e, i.id, 'element', names))
+/** The size the program gave it: by its number, its box, and how wide its lines may be. */
 function resetSize() {
   editAll((e, i) => {
-    const { box: _, ...rest } = editor.handNow(e, i.id, 'element') || {}
-    const next = undoOverride(e, i.id, Object.keys(rest).length ? ['size'] : ['size', 'element'])
-    return Object.keys(rest).length ? setOverride(next, i.id, 'element', rest) : next
+    const next = without(without(e, i.id, 'element', ['box']), i.id, 'style', ['wrap'])
+    return editor.handNow(next, i.id, 'size') == null ? next : undoOverride(next, i.id, ['size'])
   })
 }
 function undoTake() {

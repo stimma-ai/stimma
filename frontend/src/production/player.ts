@@ -605,24 +605,21 @@ export class Player {
       if (o && it.fade_out && it.fade_out > 0) o = Math.min(o, clamp((end - tv) / it.fade_out, 0, 1))
       const fr = it.frames
       let transform = ''
-      let [ox, oy] = [50, 50]
+      const b = it.image?.bbox || fr?.rect
+      if (fr && b) L.el.style.transformOrigin = `${((b.x + b.w / 2 - fr.rect.x) / fr.rect.w) * 100}% ${((b.y + b.h / 2 - fr.rect.y) / fr.rect.h) * 100}%`
       if (fr?.moves && this.doc) {
         // Keyframed position, turn, size and opacity: the exporter moves the same frame with the same numbers.
         const m = movedAt(it.motion, Math.max(0, tv - it.start), it.duration, this.doc.width, this.doc.height)
-        const b = it.image?.bbox || fr.rect
-        ox = ((b.x + b.w / 2 - fr.rect.x) / fr.rect.w) * 100
-        oy = ((b.y + b.h / 2 - fr.rect.y) / fr.rect.h) * 100
         transform = `translate(${(m.dx / fr.rect.w) * 100}%, ${(m.dy / fr.rect.h) * 100}%) rotate(${m.rotation}deg) scale(${m.scale})`
         o *= m.opacity
       }
-      L.el.style.transformOrigin = `${ox}% ${oy}%`
       const drag = this.drawnBoxes.get(it.id)
       if (drag === null) o = 0
       if (drag && fr) {
-        // About the same origin as the motion, which it goes over.
-        const [kx, ky] = [drag.to.w / drag.from.w, drag.to.h / drag.from.h]
-        const by = (to: number, from: number, k: number, at: number, len: number, origin: number) => ((to - at + (at - from) * k) / len) * 100 + (k - 1) * origin
-        transform = `translate(${by(drag.to.x, drag.from.x, kx, fr.rect.x, fr.rect.w, ox)}%, ${by(drag.to.y, drag.from.y, ky, fr.rect.y, fr.rect.h, oy)}%) scale(${kx}, ${ky}) ${transform}`
+        // Stretched about its middle first, and moved, turned and scaled by its keyframes about the new one.
+        const { from, to } = drag
+        const [dx, dy] = [to.x + to.w / 2 - from.x - from.w / 2, to.y + to.h / 2 - from.y - from.h / 2]
+        transform = `translate(${(dx / fr.rect.w) * 100}%, ${(dy / fr.rect.h) * 100}%) ${transform} scale(${to.w / from.w}, ${to.h / from.h})`
       }
       // Without a frame yet it is an empty picture, and the browser draws a box round those.
       L.el.style.opacity = String(L.ready ? o : 0)

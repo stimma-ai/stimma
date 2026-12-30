@@ -56,6 +56,7 @@ def build(p):
     p.callout("spot", "spotlight", box=(0.3, 0.12, 0.4, 0.5), over=c)
     line = p.audio("vo", "line", at=6)
     p.captions("caps", line, mode="highlight")
+    p.text("tilt", "Turned as it moves", over=c, position=(0.3, 0.8), motion={"rotation": [(0, -14)], "x": [(0, 0), (4, 0.2, "linear")], "scale": [(0, 0.8)]})
     d = p.card("open", dur=3, color="#1B1430", transition=("dissolve", 0.4))
     p.template("t", "title", over=d, title="Night market", subtitle="Every Friday on Main Street")
     e = p.card("quote", dur=3, color="#EFE7DA", transition=("dissolve", 0.4))
@@ -540,7 +541,7 @@ test('graphics and words are pulled to their size on the picture', { timeout: 18
   }
   const near = (got, want, what, by = 2.5) => ['x', 'y', 'w', 'h'].forEach(p => assert.ok(Math.abs(got[p] - want[p]) < by, `${what}: ${JSON.stringify(got)} is not ${JSON.stringify(want)}`))
   /** Pull it, and hold what the real program makes of that to where it was let go. */
-  async function pull(id, at, dx, dy, want) {
+  async function pull(id, at, dx, dy, want, by = 4) {
     await select(id)
     // A circle goes round its box: what is seen of it is larger.
     const seenOf = () => { const [b, round] = [drawnItem(id).image.bbox, drawnItem(id).element?.kind === 'circle']; const [w, h] = round ? [b.w * 1.24, b.h * 1.32] : [b.w, b.h]; return { x: b.x + (b.w - w) / 2, y: b.y + (b.h - h) / 2, w, h } }
@@ -552,9 +553,9 @@ test('graphics and words are pulled to their size on the picture', { timeout: 18
     await settled(n)
     await shoot(id)
     const made = seenOf()
-    near(made, want(before), id, 4)
+    near(made, want(before), id, by)
     // On screen it was where it landed.
-    near({ x: (seen.x - view.x) * k, y: (seen.y - view.y) * k, w: seen.width * k, h: seen.height * k }, made, `${id} while it was held`, 4)
+    near({ x: (seen.x - view.x) * k, y: (seen.y - view.y) * k, w: seen.width * k, h: seen.height * k }, made, `${id} while it was held`, by)
     return before
   }
   // A circle, wider only; then from its corner, both ways.
@@ -588,6 +589,31 @@ test('graphics and words are pulled to their size on the picture', { timeout: 18
   await pull('who', 'top-right', 60, 0, b => { const g = (b.w + 60 * k) / b.w; return { x: b.x, y: b.y + b.h - b.h * g, w: b.w * g, h: b.h * g } })
   await pull('count', 'bottom-right', 60, 0, b => { const g = (b.w + 60 * k) / b.w; return { ...b, w: b.w * g, h: b.h * g } })
   await pull('t-title', 'top-left', -60, 0, b => { const g = (b.w + 60 * k) / b.w; return { x: b.x + b.w - b.w * g, y: b.y + b.h - b.h * g, w: b.w * g, h: b.h * g } })
+  // Larger than its lines may be wide, words stay on their line. (Its font is a little narrower when large.)
+  await pull('t-subtitle', 'bottom-right', 400, 0, b => { const g = (b.w + 400 * k) / b.w; return { ...b, w: b.w * g, h: b.h * g } }, 40)
+  assert.ok(drawnItem('t-subtitle').image.bbox.w > 0.9 * 960)
+  // Turned, scaled and on its way somewhere, it is pulled as it is seen: the corner across stays.
+  await select('tilt')
+  const spotOf = async id => { const b = await grip(id).boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2] }
+  const close = (a, b, what) => assert.ok(Math.hypot(a[0] - b[0], a[1] - b[1]) < 4, `${what}: ${a} is not ${b}`)
+  const [tl, br] = [await spotOf('top-left'), await spotOf('bottom-right')]
+  assert.ok(Math.abs(Math.atan2(br[1] - tl[1], br[0] - tl[0])) > 0.05)
+  const size = drawnItem('tilt').size
+  await drag(page, grip('bottom-right'), 70, -14, () => shoot('tilt-held'))
+  await expect.poll(() => drawnItem('tilt').size > size, { timeout: 15000 }).toBe(true)
+  await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 20000 })
+  await shoot('tilt')
+  close(await spotOf('top-left'), tl, 'the corner across')
+  // Another thing pulled while the one before is still on its way: neither stays as it was held.
+  await page.locator('[data-item="point"]').click()
+  const sent = calls.timeline.length
+  await drag(page, grip('start'), 20, -20)
+  await page.locator('[data-item="ring"]').click()
+  await drag(page, grip('right'), 30, 0)
+  await settled(sent)
+  await expect.poll(() => drawnItem('ring').element.box[2] > 0.25 && drawnItem('point').element.start[0] > 0.19, { timeout: 15000 }).toBe(true)
+  await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 20000 })
+  await expect.poll(async () => (await drawnAt(page, 'point')).some(p => drawnItem('point').frames.full.includes(p.key))).toBe(true)
   // Moved, it goes where it is dragged and no further.
   await select('who')
   const at = { ...drawnItem('who').image.bbox }

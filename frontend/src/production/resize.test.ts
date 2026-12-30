@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { boxChange, endsChange, gripsFor, grown, heldGrowth, movedPlace, pulled, wayOf, wholeChange } from './resize.ts'
+import { boxChange, endsChange, gripsFor, grown, heldGrowth, heldInFrame, isOn, movedPlace, posedPoint, pulled, pulledPosed, wayOf, wholeChange } from './resize.ts'
 import { effective } from './effective.ts'
 import type { GraphicItem, TextItem } from './types'
 
@@ -67,4 +67,33 @@ test('words and lower thirds grow from what is across from the grip', () => {
   // No further than the server lets it.
   assert.equal(heldGrowth({ ...text, ov: { size: 2 } } as TextItem, 4), 1.5)
   assert.equal(heldGrowth(text, 0.1), 0.4)
+})
+
+test('words keep their lines however large they are pulled', () => {
+  const words = () => ({ id: 't', kind: 'text', size: 1, font_size: 40, look_style: { wrap: 0.88 } }) as unknown as TextItem
+  const wrap = (h: number, w: number, k: number) => wholeChange(words(), { x: 100, y: 100, w, h }, { x: 100, y: 100, w: w * k, h: h * k }, frame).style?.wrap
+  assert.equal(wrap(50, 400, 1.5), undefined)
+  assert.ok(wrap(50, 700, 1.5)! > 1.05)
+  // On several lines, they break where they did: larger or smaller.
+  assert.ok(Math.abs(wrap(100, 800, 1.5)! - 1.32) < 0.01 && Math.abs(wrap(100, 800, 0.5)! - 0.44) < 0.01)
+  assert.deepEqual(heldInFrame({ x: 900, y: 0, w: 400, h: 100 }, frame), { x: 800, y: 0, w: 400, h: 100 })
+})
+
+test('turned and scaled by its keyframes, the corner across still stays', () => {
+  const m = { dx: 40, dy: -10, rotation: 30, scale: 0.5, opacity: 1 }
+  const from = { x: 300, y: 200, w: 200, h: 100 }
+  const to = pulledPosed(from, 50, 20, m, (x, y) => pulled(from, grip('bottom-right'), x, y, 4))
+  const cornerOf = (r: typeof from) => posedPoint([r.x, r.y], [r.x + r.w / 2, r.y + r.h / 2], m)
+  near(cornerOf(to), cornerOf(from))
+  const far = (r: typeof from) => posedPoint([r.x + r.w, r.y + r.h], [r.x + r.w / 2, r.y + r.h / 2], m)
+  near(far(to), [far(from)[0] + 50, far(from)[1] + 20])
+})
+
+test('a circle is taken hold of by what is seen of it, not by its corners', () => {
+  const ring = graphic({ type: 'callout', kind: 'circle' })
+  const still = { dx: 0, dy: 0, rotation: 0, scale: 1, opacity: 1 }
+  const own = { x: 400, y: 200, w: 200, h: 100 }
+  assert.ok(isOn(ring, own, [380, 250], still, 4))
+  assert.ok(!isOn(ring, own, [385, 190], still, 4))
+  assert.ok(isOn(graphic({ type: 'shape' }), own, [402, 202], still, 4))
 })

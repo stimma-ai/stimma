@@ -69,7 +69,9 @@ import { useEditor } from './useProductionEditor'
 import { clamp, isLayer, isWholeFrame, layerRect, rowsOf } from './timeline'
 import { setOverride } from './edits'
 import { useViewport } from '../composables/useViewport'
-import { arrowPath, boxChange, endsChange, gripsFor, grown, heldGrowth, movedPlace, ownBox, pulled, seenBox, wayOf, wholeChange, type Change, type Grip, type Point } from './resize'
+import { mergeStyle } from './textStyle'
+import { movedAt, type Moved } from './motion'
+import { arrowPath, boxChange, endsChange, gripsFor, grown, heldGrowth, heldInFrame, isOn, movedPlace, ownBox, posed, posedPoint, pulled, pulledPosed, seenBox, unposedPoint, wayOf, wholeChange, type Change, type Grip, type Point } from './resize'
 import type { Override, OverrideKey, Rect, TextItem, TimelineItem, VisualItem } from './types'
 
 const editor = useEditor()
@@ -262,7 +264,13 @@ function onCorner(e: PointerEvent, corner: typeof CORNERS[number]) {
 // ---- words and graphics: moved, and pulled to their size ------------------------------------
 
 const { isCoarsePointer } = useViewport()
-/** Where what is dragged is by now, until the new timeline has it there. */
+/** Where its keyframes have it now; too small to take hold of, it is shown at its full size. */
+function poseOf(it: TextItem): Moved {
+  const d = doc.value!
+  const m = movedAt(it.motion, Math.max(0, editor.state.t - it.start), it.duration, d.width, d.height)
+  return m.scale < 0.15 ? { ...m, scale: 1 } : m
+}
+/** Where what is dragged is by now, until the new timeline has it there: its box before its keyframes, an arrow's ends as they are seen. */
 const drawnTo = shallowRef<{ id: string; box?: Rect; ends?: [Point, Point] } | null>(null)
 /** The selected words or graphic as they are right now, where they are drawn. */
 const drawn = computed(() => {
@@ -275,46 +283,56 @@ const drawn = computed(() => {
   const held = drawnTo.value?.id === it.id ? drawnTo.value : null
   const b = way === 'box' ? el!.box as number[] : null
   const box = b ? seenBox(now, { x: b[0] * d.width, y: b[1] * d.height, w: b[2] * d.width, h: b[3] * d.height }) : it.image!.bbox!
-  const ends = way === 'ends' ? [el!.start, el!.end] as [Point, Point] : null
-  return { item: now, way, el, box, ends, shown: seenBox(it, it.image!.bbox!), at: held?.box || box, endsAt: held?.ends || ends, held: !!held }
+  const pose = poseOf(it)
+  const bbox = it.image!.bbox!
+  const about: Point = [bbox.x + bbox.w / 2, bbox.y + bbox.h / 2]
+  // An arrow's ends in output pixels, where they are seen; and back to its own, as fractions.
+  const ends = way === 'ends' ? [el!.start, el!.end].map(([x, y]: Point) => posedPoint([x * d.width, y * d.height], about, pose)) as [Point, Point] : null
+  const own = (p: Point): Point => { const [x, y] = unposedPoint(p, about, pose); return [x / d.width, y / d.height] }
+  return { item: now, way, el, box, pose, own, shown: seenBox(it, bbox), at: held?.box || box, ends, endsAt: held?.ends || ends, held: !!held }
 })
-const textBox = computed(() => (drawn.value && !drawn.value.ends ? percent(drawn.value.at) : null))
+const textBox = computed(() => (drawn.value && !drawn.value.ends ? { ...percent(posed(drawn.value.at, drawn.value.pose)), transform: turnOf(drawn.value.pose) } : null))
+const turnOf = (m: Moved) => (m.rotation ? `rotate(${m.rotation}deg)` : undefined)
 const isSpot = (it: TimelineItem) => it.kind === 'graphic' && it.element.type === 'callout' && it.element.kind === 'spotlight'
 const spot = computed(() => {
   const s = drawn.value
-  return s?.held && isSpot(s.item) ? { ...percent(ownBox(s.item, s.at)), boxShadow: `0 0 0 200vmax rgb(0 0 0 / ${s.el!.dim})` } : null
+  return s?.held && isSpot(s.item) ? { ...percent(posed(s.at, s.pose)), transform: turnOf(s.pose), boxShadow: `0 0 0 200vmax rgb(0 0 0 / ${s.el!.dim})` } : null
 })
 const arrow = computed(() => {
   const s = drawn.value
   const d = doc.value
   if (!s?.endsAt || !d) return null
   const color = s.el!.color
-  return { path: arrowPath(s.endsAt[0], s.endsAt[1], s.el!.bend || 0, d), pulled: s.held, width: s.el!.width * Math.min(d.width, d.height), color: typeof color === 'string' ? color : 'currentColor' }
+  return { path: arrowPath(s.endsAt[0], s.endsAt[1], s.el!.bend || 0), pulled: s.held, width: s.el!.width * Math.min(d.width, d.height) * s.pose.scale, color: typeof color === 'string' ? color : 'currentColor' }
 })
 
 const SHAPES = { corner: 'h-2.5 w-2.5 rounded-sm', across: 'h-1.5 w-4 rounded-sm', down: 'h-4 w-1.5 rounded-sm', end: 'h-3 w-3 rounded-full' }
 const cursorOf = (g: Grip) => (!g.x ? 'cursor-ns-resize' : !g.y ? 'cursor-ew-resize' : g.x === g.y ? 'cursor-nwse-resize' : 'cursor-nesw-resize')
+/** A place on the picture, in the frame so that it stays in reach. */
+const inFrame = ([x, y]: Point) => ({ left: clamp(x / doc.value!.width, 0, 1) * 100, top: clamp(y / doc.value!.height, 0, 1) * 100 })
 const grips = computed(() => {
   const s = drawn.value
   const d = doc.value
   if (!s || !d || editor.selectedItems.value.length > 1) return []
-  if (s.endsAt) return s.endsAt.map(([x, y], n) => ({ id: n ? 'end' : 'start', x: 0, y: 0, left: clamp(x, 0, 1) * 100, top: clamp(y, 0, 1) * 100, cursor: 'cursor-move', shape: SHAPES.end, title: n ? 'Move the tip' : 'Move the start' }) as Grip & Record<'cursor' | 'shape' | 'title', string> & Record<'left' | 'top', number>)
-  // On the part of it that is in the frame, so that they stay in reach.
-  const [x0, x1] = [clamp(s.at.x, 0, d.width), clamp(s.at.x + s.at.w, 0, d.width)]
-  const [y0, y1] = [clamp(s.at.y, 0, d.height), clamp(s.at.y + s.at.h, 0, d.height)]
-  const k = size.w / d.width
+  if (s.endsAt) return s.endsAt.map(([x, y], n) => ({ id: n ? 'end' : 'start', x: 0, y: 0, ...inFrame([x, y]), cursor: 'cursor-move', shape: SHAPES.end, title: n ? 'Move the tip' : 'Move the start' }) as Grip & Record<'cursor' | 'shape' | 'title', string> & Record<'left' | 'top', number>)
+  const k = (size.w / d.width) * s.pose.scale
+  const middle: Point = [s.at.x + s.at.w / 2, s.at.y + s.at.h / 2]
   return gripsFor(s.way, s.box.w * k, s.box.h * k, isCoarsePointer.value ? 44 : 20).map(g => ({
-    ...g, left: ((x0 + ((x1 - x0) * (g.x + 1)) / 2) / d.width) * 100, top: ((y0 + ((y1 - y0) * (g.y + 1)) / 2) / d.height) * 100,
+    ...g, ...inFrame(posedPoint([middle[0] + (g.x * s.at.w) / 2, middle[1] + (g.y * s.at.h) / 2], middle, s.pose)),
     cursor: cursorOf(g), shape: g.x && g.y ? SHAPES.corner : g.y ? SHAPES.across : SHAPES.down, title: 'Size',
   }))
 })
 
+/** The last drag of each: one still on its way is cleared when another thing is dragged by then. */
+const latest = new Map<string, unknown>()
 function showDrawn(it: TimelineItem, from: Rect, to: { box?: Rect; ends?: [Point, Point] }) {
   drawnTo.value = { id: it.id, ...to }
+  latest.set(it.id, drawnTo.value)
   editor.player.value?.setDrawnBox(it.id, to.ends || isSpot(it) || !to.box ? null : { from, to: to.box })
 }
 function dropDrawn(id: string) {
   if (drawnTo.value?.id === id) drawnTo.value = null
+  latest.delete(id)
   editor.player.value?.dropDrawnBox(id)
 }
 /** Keep what is on screen until the video is back with it. */
@@ -325,20 +343,23 @@ function keepDrawn(id: string, change: () => void) {
   // Let go where it was, nothing comes back.
   if (editor.state.draft === before) return dropDrawn(id)
   const was = doc.value
-  const stop = watch(() => [doc.value, editor.state.error, editor.state.failure], async () => {
+  const spotlit = !!selectedText.value && selectedText.value.id === id && isSpot(selectedText.value)
+  // Back with it, or without: nothing is asked for any more.
+  const stop = watch(() => [doc.value, editor.state.updating], async () => {
+    if (doc.value === was && editor.state.updating) return
     stop()
-    if (doc.value !== was && (kept?.ends || (selectedText.value?.id === id && isSpot(selectedText.value)))) {
+    if (doc.value !== was && (kept?.ends || spotlit)) {
       // Shown by its outline alone, it stays that way until its new picture is there.
       await nextTick()
-      for (let n = 0; n < 60 && editor.frames.progress[id] !== undefined && drawnTo.value === kept; n++) await new Promise(done => setTimeout(done, 50))
+      for (let n = 0; n < 60 && editor.frames.progress[id] !== undefined && latest.get(id) === kept; n++) await new Promise(done => setTimeout(done, 50))
     }
     // Pulled again by now, it is the later pull's.
-    if (drawnTo.value === kept) dropDrawn(id)
+    if (latest.get(id) === kept) dropDrawn(id)
   })
 }
 function setAll(id: string, change: Change) {
   editor.edit(e => (Object.entries(change) as Array<[OverrideKey, any]>).reduce((next, [key, value]) =>
-    setOverride(next, id, key, (key === 'element' ? { ...(editor.handNow(next, id, 'element') || {}), ...value } : value) as Override[OverrideKey]), e), { reveal: id })
+    setOverride(next, id, key, (key === 'element' ? { ...(editor.handNow(next, id, 'element') || {}), ...value } : key === 'style' ? mergeStyle(editor.handNow(next, id, 'style') || {}, value) : value) as Override[OverrideKey]), e), { reveal: id })
 }
 
 /** Pull the selected words or graphic by a grip: what is across from it stays. */
@@ -355,6 +376,8 @@ function onGrip(e: PointerEvent, grip: Grip) {
   const from = s.at
   let to: Rect | null = null
   let tips: [Point, Point] | null = null
+  // Over the picture of it there is by then: the one before may have come back meanwhile.
+  const show = (at: { box?: Rect; ends?: [Point, Point] }) => showDrawn(item, drawn.value?.item.id === item.id ? drawn.value.shown : s.shown, at)
   el.setPointerCapture?.(e.pointerId)
   const move = (ev: PointerEvent) => {
     const [dx, dy] = [(ev.clientX - e.clientX) * scale, (ev.clientY - e.clientY) * scale]
@@ -362,28 +385,34 @@ function onGrip(e: PointerEvent, grip: Grip) {
     if (ends) {
       const n = grip.id === 'end' ? 1 : 0
       const at = s.endsAt![n]
-      const tip: Point = [clamp(at[0] + dx / d.width, 0, 1), clamp(at[1] + dy / d.height, 0, 1)]
+      const tip: Point = [clamp(at[0] + dx, 0, d.width), clamp(at[1] + dy, 0, d.height)]
       tips = n ? [s.endsAt![0], tip] : [tip, s.endsAt![1]]
-      showDrawn(item, s.shown, { ends: tips })
+      show({ ends: tips })
       return
     }
     const least = 0.008 * Math.min(d.width, d.height)
-    to = pulled(from, grip, dx, dy, least, way === 'whole' || ev.shiftKey)
-    if (way === 'whole') to = grown(from, grip, heldGrowth(item, to.w / from.w))
-    showDrawn(item, s.shown, { box: to })
+    to = pulledPosed(from, dx, dy, s.pose, (x, y) => {
+      const r = pulled(from, grip, x, y, least, way === 'whole' || ev.shiftKey)
+      return way === 'whole' ? grown(from, grip, heldGrowth(item, r.w / from.w)) : r
+    })
+    if (way === 'whole') to = heldInFrame(to, d)
+    show({ box: to })
   }
   const up = (ev: PointerEvent) => {
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
     el.removeEventListener('pointercancel', up)
+    el.removeEventListener('lostpointercapture', up)
     if (!to && !tips) return
-    if (ev.type !== 'pointerup') return dropDrawn(item.id)
-    keepDrawn(item.id, () => setAll(item.id, item.kind === 'graphic' && tips ? endsChange(item, ...tips)
+    // Taken away from under the pointer, or from the pointer, it goes back.
+    if (ev.type !== 'pointerup' || drawn.value?.item.id !== item.id) return dropDrawn(item.id)
+    keepDrawn(item.id, () => setAll(item.id, item.kind === 'graphic' && tips ? endsChange(item, s.own(tips[0]), s.own(tips[1]))
       : item.kind === 'graphic' && way === 'box' ? boxChange(item, ownBox(item, to!), d) : wholeChange(item, from, to!, d)))
   }
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', up)
   el.addEventListener('pointercancel', up)
+  el.addEventListener('lostpointercapture', up)
 }
 
 /** The words under the pointer: the selected ones first, else the topmost. */
@@ -396,9 +425,8 @@ function textAt(e: PointerEvent): TextItem | null {
   const pad = 6 * (d.width / r.width)
   const t = editor.state.t
   const under = (rowsOf(d).text as TextItem[]).filter((it) => {
-    const b = it.image?.bbox && seenBox(it, it.image.bbox)
-    return !!b && t >= it.start && t < it.start + it.duration
-      && fx >= b.x - pad && fx <= b.x + b.w + pad && fy >= b.y - pad && fy <= b.y + b.h + pad
+    const b = it.image?.bbox
+    return !!b && t >= it.start && t < it.start + it.duration && isOn(it, b, [fx, fy], poseOf(it), pad)
   })
   return under.find(it => it.id === selectedText.value?.id) || under[under.length - 1] || null
 }
@@ -492,11 +520,10 @@ function onDown(e: PointerEvent) {
 
 /** Words or a graphic under the pointer, moved by (dx, dy) output pixels. */
 function moveDrawn(it: TextItem, dx: number, dy: number) {
-  const d = doc.value!
   const s = drawn.value?.item.id === it.id ? drawn.value : null
   const from = seenBox(it, it.image!.bbox!)
   const box = { ...from, x: from.x + dx, y: from.y + dy }
-  showDrawn(it, from, s?.ends ? { ends: s.ends.map(([x, y]) => [x + dx / d.width, y + dy / d.height]) as [Point, Point] } : { box })
+  showDrawn(it, from, s?.ends ? { ends: s.ends.map(([x, y]) => [x + dx, y + dy]) as [Point, Point] } : { box })
 }
 
 /** A picture on top moved by (dx, dy), with some of it left in the frame. */

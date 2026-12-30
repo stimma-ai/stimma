@@ -61,7 +61,7 @@
     <div class="space-y-0.5" data-testid="production-spacing">
       <InspectorRow label="Letter spacing" :value="style.tracking" :min="-100" :max="400" :step="5" :format="v => `${Math.round(v)}`" :default-value="0" @update="setStyle({ tracking: Math.round($event) })" />
       <InspectorRow label="Line spacing" :value="style.line_height" :min="0.8" :max="2" :step="0.02" :format="formatTimes" :default-value="1.2" @update="setStyle({ line_height: round2($event) })" />
-      <InspectorRow label="Line width" :value="Math.round(style.wrap * 100)" :min="20" :max="100" :step="1" :format="formatPercent" @update="setStyle({ wrap: round2($event / 100) })" />
+      <InspectorRow label="Line width" :value="Math.round(style.wrap * 100)" :min="20" :max="Math.max(100, Math.round(style.wrap * 100))" :step="1" :format="formatPercent" @update="setStyle({ wrap: round2($event / 100) })" />
       <InspectorRow label="Align">
         <SegmentedControl :model-value="item.align || 'center'" :options="ALIGNS" aria-label="Align" @update:model-value="setAlign($event as string)" />
       </InspectorRow>
