@@ -232,6 +232,26 @@ async def test_asking_listens_now_once_and_stores(db_session, tmp_path, ears):
     assert await speech_now(db_session, picture.id) is None
 
 
+async def test_a_pass_that_finishes_while_another_caller_looks_is_not_repeated(db_session, tmp_path, ears, monkeypatch):
+    async with db_session() as session:
+        item = await _sound(session, tmp_path, "race.wav")
+    look = speech.store.stored_speech
+    first = True
+
+    async def late_look(session, media_id):
+        nonlocal first
+        found = await look(session, media_id)
+        if first:
+            # Another caller's whole pass fits between this look and what it leads to.
+            first = False
+            await speech_now(db_session, media_id)
+        return found
+
+    monkeypatch.setattr(speech.store, "stored_speech", late_look)
+    assert (await speech_now(db_session, item.id)).text == "Hello Siobhan."
+    assert len(ears.calls) == 1
+
+
 async def test_a_file_saved_over_is_not_taken_for_the_old_one(db_session, tmp_path, ears):
     async with db_session() as session:
         item = await _sound(session, tmp_path, "over.wav")
