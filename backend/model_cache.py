@@ -39,7 +39,7 @@ from filelock import FileLock, Timeout as FileLockTimeout
 
 import app_dirs
 from core.logging import get_logger
-from privacy_lockdown import raise_for_stimma_url_if_enabled
+from privacy_lockdown import raise_for_stimma_url_if_enabled, raise_if_enabled
 
 log = get_logger(__name__)
 
@@ -413,6 +413,8 @@ def ensure_bundle(prefix: str, manifest: Dict[str, Any], *, progress: Optional[P
         if todo:
             root = base_url()
             raise_for_stimma_url_if_enabled(root + "/", "Stimma model downloads")
+            if mirrors:
+                raise_if_enabled("Model downloads are")  # from anybody's host, not only Stimma's
             log.info(f"Downloading model bundle {prefix} from {root} ({len(todo)} files, "
                      f"{sum(f['size'] for f in todo) / 1024 / 1024:.1f} MB)")
         for f in todo:

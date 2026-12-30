@@ -7,11 +7,17 @@ that was made from a text keeps that text; only its times are taken from the sou
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import ctypes
 import gc
 import re
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+from functools import partial
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -33,9 +39,10 @@ ENGINE_VERSION = "1"  # raise it when results change, and everything is listened
 # language it knows comes out above this, speech in any other and stray noises below.
 CLEAR = 0.72
 FEW = 3  # words: less than this in an unclear stretch is a noise, not somebody speaking
-# The two models time a word independently. Further apart than this, its time is not sure.
-AGREE = 0.2
-TEXT_SECONDS = 900.0  # a voice longer than this is listened to like any other sound
+# The two models time a word independently. Further apart than this, its time is not sure. After a
+# pause the recognizer writes a word down well before it starts, never as much after.
+LATER, EARLIER = 0.4, 0.2  # seconds the word may be placed after, and before, where it was heard
+TEXT_SECONDS = 3600.0  # a voice longer than this is listened to like any other sound
 
 
 @dataclass
@@ -96,6 +103,10 @@ class Listener:
     def _unload(self) -> None:
         self._models = None
         gc.collect()
+        if sys.platform == "linux":
+            # The C library holds on to most of what the models used (700 MB) until it is asked.
+            with contextlib.suppress(OSError, AttributeError):
+                ctypes.CDLL(None).malloc_trim(0)
 
     def _load(self) -> tuple[Recognizer, Any]:
         if self._models is None:
@@ -164,7 +175,7 @@ def _timed(align: Any, samples: np.ndarray, texts: list[str], heard: dict[int, H
         h = heard.get(i)
         if placed is not None:
             start, end = placed[i].start, placed[i].end
-            sure = h is not None and abs(start - h.start) <= AGREE
+            sure = h is not None and -EARLIER <= start - h.start <= LATER
         else:
             start = h.start if h else length * i / len(texts)
             following = heard.get(i + 1)
@@ -172,6 +183,15 @@ def _timed(align: Any, samples: np.ndarray, texts: list[str], heard: dict[int, H
             sure = False
         out.append(Word(text, round(begin + start, 3), round(begin + max(start, end), 3), round(h.sure, 2) if h else 0.0, sure))
     return out
+
+
+# Listening on demand, off the event loop. A line of its own: a batch waits here, not in the threads
+# the rest of the app answers with.
+_now = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speech")
+
+
+async def listen_now(path: Path, *, text: str | None = None) -> Speech:
+    return await asyncio.get_running_loop().run_in_executor(_now, partial(get_listener(), path, text=text))
 
 
 _listener: Listener | None = None

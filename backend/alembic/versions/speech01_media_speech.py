@@ -35,13 +35,16 @@ def upgrade():
             sa.Column("created_at", sa.DateTime(), nullable=False),
             sqlite_autoincrement=True,
         )
+    if "ix_media_speech_media_id" not in {i["name"] for i in sa.inspect(op.get_bind()).get_indexes("media_speech")}:
         op.create_index("ix_media_speech_media_id", "media_speech", ["media_id"], unique=True)
 
     have = {c["name"] for c in inspector.get_columns("media_items")}
     if "speech_status" not in have:
         op.add_column("media_items", sa.Column("speech_status", sa.String(), nullable=False, server_default="skipped"))
-        media = sa.table("media_items", sa.column("speech_status"), sa.column("file_format"))
-        op.execute(media.update().where(sa.func.lower(media.c.file_format).in_(SOUND)).values(speech_status="pending"))
+    # Also when the column is there already: an upgrade cut off right after adding it left everything skipped.
+    media = sa.table("media_items", sa.column("speech_status"), sa.column("file_format"))
+    op.execute(media.update().where(media.c.speech_status == "skipped", sa.func.lower(media.c.file_format).in_(SOUND))
+               .values(speech_status="pending"))
     for name, kind, extra in (
         ("speech_config_version", sa.String(), {}),
         ("speech_processed_at", sa.DateTime(), {}),

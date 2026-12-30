@@ -599,10 +599,10 @@ async def test_project_tool_discovery_honors_overrides(mcp_http, monkeypatch):
 
 
 async def test_transcript_of_a_clip(mcp_http, monkeypatch, tmp_path):
-    import speech.store
+    import speech.listen
     from speech.listen import Speech, Word
 
-    monkeypatch.setattr(speech.store, "get_listener",
+    monkeypatch.setattr(speech.listen, "get_listener",
                         lambda: lambda path, *, text=None: Speech("words", [Word("Hello.", 0.4, 0.9)]))
     workspace = await call(mcp_http, "workspace_get")
     response = await mcp_http.post(workspace["upload_url"], content=make_clip(tmp_path / "said.mp4").read_bytes(),

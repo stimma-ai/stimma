@@ -7,7 +7,6 @@ files are listened to and not stored.
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +31,7 @@ def as_dict(speech: "Speech | None") -> dict[str, Any]:
 
 
 async def transcript(sdk: "StimmaSDK", target: Any) -> dict[str, Any]:
-    from speech.listen import get_listener
+    from speech.listen import listen_now
     from speech.store import speech_now
 
     from .embeddings import _parse_ref, _sessions
@@ -42,7 +41,7 @@ async def transcript(sdk: "StimmaSDK", target: Any) -> dict[str, Any]:
         return as_dict(await speech_now(_sessions(sdk), ref.media_id))
     if ref.kind != "path":
         raise TypeError("transcript takes a media id or a workspace audio or video path")
-    return as_dict(await asyncio.to_thread(get_listener(), Path(ref.path)))
+    return as_dict(await listen_now(Path(ref.path)))
 
 
 async def at_a_glance(session, item) -> dict[str, Any]:

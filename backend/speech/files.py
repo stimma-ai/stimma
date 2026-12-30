@@ -13,7 +13,6 @@ from pathlib import Path
 
 import app_dirs
 import model_cache
-from privacy_lockdown import raise_if_enabled
 
 _PARAKEET = "parakeet-tdt-0.6b-v3-int8"
 RECOGNIZER = {"files": [
@@ -36,23 +35,16 @@ ALIGNER = {"files": [
 ]}
 
 
-def _ensure(prefix: str, manifest: dict, folder: Path, upstream: str) -> Path:
-    if not model_cache.bundle_is_present(prefix, manifest, directory=folder) and not all(
-            (folder / f["path"]).is_file() for f in manifest["files"]):
-        raise_if_enabled("The speech model download is")  # from anybody's host, not only Stimma's
-    return model_cache.ensure_bundle(prefix, manifest, directory=folder, mirrors=[upstream])
-
-
 def recognizer() -> Path:
     """The recognizer's folder, downloading what is missing. Blocking."""
-    return _ensure(
-        f"parakeet/{_PARAKEET}", RECOGNIZER, app_dirs.get_cache_dir() / "voice-models" / _PARAKEET,
-        "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/"
-        "2bda32ec70b097a55adaa07d9a7173915b43cc78")
+    return model_cache.ensure_bundle(
+        f"parakeet/{_PARAKEET}", RECOGNIZER, directory=app_dirs.get_cache_dir() / "voice-models" / _PARAKEET,
+        mirrors=["https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/"
+                 "2bda32ec70b097a55adaa07d9a7173915b43cc78"])
 
 
 def aligner() -> Path:
     """The aligner's folder, downloading what is missing. Blocking."""
-    prefix = "speech/fairforth-align-20m-v2"
-    return _ensure(prefix, ALIGNER, model_cache.bundle_path(prefix),
-                   "https://huggingface.co/Fairforth/align-20m-v2/resolve/ce98074a4261bc8d1c5528a7ae39b08bd689788c")
+    return model_cache.ensure_bundle(
+        "speech/fairforth-align-20m-v2", ALIGNER,
+        mirrors=["https://huggingface.co/Fairforth/align-20m-v2/resolve/ce98074a4261bc8d1c5528a7ae39b08bd689788c"])

@@ -66,6 +66,7 @@ class Recognizer:
         options = ort.SessionOptions()
         options.intra_op_num_threads = threads
         options.log_severity_level = 3
+        options.enable_cpu_mem_arena = False  # memory goes back as soon as a stretch of sound is done
         # Threads that wait for work sleep instead of keeping a core busy.
         options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         spec = ModelSpec(_Parakeet, lambda _: {

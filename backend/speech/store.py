@@ -18,7 +18,7 @@ from sqlalchemy.exc import OperationalError
 from core.logging import get_logger
 from database import SOUND_FORMATS, MediaItem, MediaSpeech
 
-from .listen import ENGINE, ENGINE_VERSION, Speech, Word, get_listener, spoken_text
+from .listen import ENGINE, ENGINE_VERSION, Speech, Word, listen_now, spoken_text
 
 log = get_logger(__name__)
 
@@ -121,7 +121,7 @@ async def speech_now(session_maker, media_id: int, *, timeout: float | None = No
     async with session_maker() as session:
         row = (await session.execute(select(
             MediaItem.file_path, MediaItem.file_format, MediaItem.generation_metadata, MediaItem.speech_status,
-            MediaItem.ephemeral_run_id, MediaItem.deleted_at).where(MediaItem.id == media_id))).first()
+            MediaItem.ephemeral_run_id, MediaItem.deleted_at, MediaItem.file_unavailable).where(MediaItem.id == media_id))).first()
         if row is None:
             raise ValueError(f"Media item {media_id} not found")
         known = await stored_speech(session, media_id)
@@ -131,11 +131,12 @@ async def speech_now(session_maker, media_id: int, *, timeout: float | None = No
     if (row.file_format or "").lower() not in SOUND_FORMATS:
         return None
     path = Path(row.file_path)
-    if not path.is_file():
+    # Marked unavailable: gone, or a watched file saved over, where the path now holds something else.
+    if row.file_unavailable or not path.is_file():
         raise FileNotFoundError(f"The file for media {media_id} is missing, so it can't be listened to.")
 
     async def listen() -> Speech:
-        found = await asyncio.to_thread(get_listener(), path, text=made_from(row.generation_metadata))
+        found = await listen_now(path, text=made_from(row.generation_metadata))
         if row.speech_status == "skipped" or row.ephemeral_run_id is not None or row.deleted_at is not None:
             return found  # a run's own file, or on its way out: not kept
         try:

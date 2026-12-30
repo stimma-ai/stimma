@@ -41,7 +41,6 @@ class Ears:
 def ears(monkeypatch):
     made = Ears()
     monkeypatch.setattr(speech.listen, "get_listener", lambda: made)
-    monkeypatch.setattr(speech.store, "get_listener", lambda: made)
     return made
 
 
@@ -112,6 +111,16 @@ def test_an_existing_library_waits_after_upgrading(tmp_path):
         rows = db.execute("SELECT id, speech_status, speech_retry_count FROM media_items ORDER BY id").fetchall()
         assert rows == [(1, "pending", 0), (2, "pending", 0), (3, "skipped", 0), (4, "skipped", 0)]
         assert db.execute("SELECT count(*) FROM media_speech").fetchone() == (0,)
+        # Cut off right after the column was added, the next start finishes the job.
+        db.execute("UPDATE media_items SET speech_status = 'skipped'")
+        db.execute("DROP INDEX ix_media_speech_media_id")
+        db.execute("UPDATE alembic_version SET version_num = 'turnmark01'")
+        db.commit()
+    command.upgrade(config, "speech01")
+    with closing(sqlite3.connect(path)) as db:
+        assert [s for s, in db.execute("SELECT speech_status FROM media_items ORDER BY id")] == [
+            "pending", "pending", "skipped", "skipped"]
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name = 'ix_media_speech_media_id'").fetchone()
     command.downgrade(config, "turnmark01")
     command.upgrade(config, "speech01")
 
@@ -223,11 +232,21 @@ async def test_asking_listens_now_once_and_stores(db_session, tmp_path, ears):
     assert await speech_now(db_session, picture.id) is None
 
 
+async def test_a_file_saved_over_is_not_taken_for_the_old_one(db_session, tmp_path, ears):
+    async with db_session() as session:
+        item = await _sound(session, tmp_path, "over.wav")
+        (await session.get(MediaItem, item.id)).file_unavailable = True
+        await session.commit()
+    with pytest.raises(FileNotFoundError):
+        await speech_now(db_session, item.id)
+    assert not ears.calls
+
+
 async def test_somebody_who_stops_waiting_still_gets_it_stored(db_session, tmp_path, monkeypatch):
     import threading
 
     done = threading.Event()
-    monkeypatch.setattr(speech.store, "get_listener", lambda: lambda path, *, text=None: (done.wait(10), HELLO)[1])
+    monkeypatch.setattr(speech.listen, "get_listener", lambda: lambda path, *, text=None: (done.wait(10), HELLO)[1])
     async with db_session() as session:
         item = await _sound(session, tmp_path, "slow.wav")
     with pytest.raises(TimeoutError):
@@ -328,6 +347,12 @@ def test_a_misheard_name_never_reaches_a_voice_made_from_text(monkeypatch):
     assert (found.words_from, found.text) == ("text", "Hello Siobhan. Welcome.")
     assert [w.start for w in found.words] == [0.5, 1.5, 2.5]
     assert [w.time_sure for w in found.words] == [True, True, False]  # the last was heard somewhere else
+
+
+@pytest.mark.parametrize("heard_at,sure", [(0.15, True), (0.05, False), (0.65, True), (0.75, False)])
+def test_a_word_after_a_pause_may_have_been_heard_early(monkeypatch, heard_at, sure):
+    found = _listener(monkeypatch, [Heard("Hello", heard_at, 0.99)])("x.wav")  # placed at 0.5
+    assert [w.time_sure for w in found.words] == [sure]
 
 
 def test_noise_and_other_languages_never_become_words(monkeypatch):
@@ -441,12 +466,18 @@ def test_files_come_from_the_pinned_upstream_when_ours_has_none(files_here, monk
     assert len(asked) == 2 * len(names) and "2bda32ec70b097a55adaa07d9a7173915b43cc78" in asked[1]
 
 
-def test_privacy_lockdown_downloads_from_nobody(files_here, monkeypatch):
+@pytest.mark.parametrize("damaged", [False, True])
+def test_privacy_lockdown_downloads_from_nobody(files_here, monkeypatch, damaged):
     import model_cache
     from privacy_lockdown import PrivacyLockdownError
 
-    files, *_ = files_here
+    files, folder, names = files_here
+    if damaged:
+        folder.mkdir(parents=True)
+        for name in names:
+            (folder / name).write_bytes(b"xyz")
     monkeypatch.setattr(model_cache, "_download", lambda *a, **k: pytest.fail("downloaded in lockdown"))
+    monkeypatch.setenv("STIMMA_MODELS_BASE_URL", "http://localhost:1")  # not even with a mirror of one's own
     monkeypatch.setenv("STIMMA_PRIVACY_LOCKDOWN", "1")
     for ensure in (files.recognizer, files.aligner):
         with pytest.raises(PrivacyLockdownError):
