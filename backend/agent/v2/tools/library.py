@@ -24,7 +24,7 @@ from project_service import infer_project_id_from_workspace_path
 from providers.registry import ProviderRegistry
 from database import (
     Asset, AssetMarker, AssetRevision, AssetTag, CollectionAssetItem, ProjectAsset,
-    MediaItem, MediaLineage, Tag,
+    MediaItem, MediaLineage, MediaSpeech, Tag,
     Collection, CollectionItem, CollectionSection, Marker,
     MediaToolLineage, Face, Project,
 )
@@ -1253,12 +1253,12 @@ def _prompt_snippet(item: MediaItem, terms: list[str]) -> str:
     return fallback
 
 
-async def _inventory_rows(session, pairs, filters):
+async def _inventory_rows(session, matches, filters):
     """Fetch markers and direct parents once per page, without walking each item's history."""
     from ..library_graph import live_media
 
     markers, parents = {}, {}
-    assets = {asset_id for _, asset_id in pairs if asset_id is not None}
+    assets = {asset_id for _, asset_id, _, _ in matches if asset_id is not None}
     if assets:
         rows = await session.execute(
             select(AssetMarker.asset_id, Marker.name).join(Marker, Marker.id == AssetMarker.marker_id)
@@ -1270,7 +1270,7 @@ async def _inventory_rows(session, pairs, filters):
     rows = await session.execute(
         select(MediaLineage.media_id, MediaLineage.source_media_id)
         .join(MediaItem, MediaItem.id == MediaLineage.source_media_id)
-        .where(MediaLineage.media_id.in_([item.id for item, _ in pairs]),
+        .where(MediaLineage.media_id.in_([item.id for item, *_ in matches]),
                MediaLineage.relationship_type == "derived", *live_media())
         .order_by(MediaLineage.source_order, MediaLineage.id)
     )
@@ -1281,8 +1281,9 @@ async def _inventory_rows(session, pairs, filters):
         {"media_id": item.id, "asset_id": asset_id, "file_format": item.file_format,
          "width": item.width, "height": item.height, "duration": item.duration,
          "snippet": _prompt_snippet(item, terms), "markers": markers.get(asset_id, []),
+         "speech": {"state": outcome, "text": spoken[:160] + ("…" if len(spoken) > 160 else "")} if outcome else None,
          "parent_ids": list(dict.fromkeys(parents.get(item.id, []))), "file_unavailable": bool(item.file_unavailable)}
-        for item, asset_id in pairs
+        for item, asset_id, outcome, spoken in matches
     ]
 
 
@@ -1325,9 +1326,14 @@ async def _browse(
     total = (await session.execute(total_stmt)).scalar() or 0
     if inventory:
         # Keep exactly the asset that matched the project and marker filters.
-        stmt = stmt.add_columns(Asset.id if scope == "assets" else literal(None))
-        pairs = (await session.execute(stmt.limit(limit).offset(offset))).all()
-        summaries = await _inventory_rows(session, pairs, normalized_filters) if pairs else []
+        # Include only already stored dialogue, without fetching word timings
+        # or starting a transcription job for each candidate.
+        stmt = stmt.outerjoin(MediaSpeech, and_(
+            MediaSpeech.media_id == MediaItem.id, MediaItem.speech_status == "completed",
+        )).add_columns(Asset.id if scope == "assets" else literal(None),
+                       MediaSpeech.outcome, func.substr(MediaSpeech.text, 1, 161))
+        matches = (await session.execute(stmt.limit(limit).offset(offset))).all()
+        summaries = await _inventory_rows(session, matches, normalized_filters) if matches else []
     else:
         items = (await session.scalars(stmt.limit(limit).offset(offset))).all()
         asset_ids = await _asset_ids_for_media(session, [item.id for item in items])

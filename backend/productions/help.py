@@ -648,6 +648,9 @@ Keep stimma.state["shots"] in play order. Give each shot a stable, unique
 slot and keep its source id and line. Add media_id when its clip is ready,
 src=[start, end] in seconds for trims, or reject=True to leave it out.
 Put the music media id in stimma.state["song"]. Reserve song and bed for it.
+If the shot list is missing, await stimma.library.inventory(scope="chat")
+returns clips with their source ids and any saved dialogue in row.speech.
+For a word's timing or a missing transcript use await stimma.transcript(media_id).
 For example, one finished shot might be
   {"slot": "gate", "source": 10, "line": "We're in!", "media_id": 21, "src": [0.2, 1.8]}
 

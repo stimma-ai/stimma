@@ -8,7 +8,7 @@ import pytest
 
 from agent.v2.code_runtime import StimmaLibraryAPI
 from agent.v2.tools.library import library
-from database import AssetMarker, Chat, ChatItem, Marker, MediaLineage, Project, ProjectAsset
+from database import AssetMarker, Chat, ChatItem, Marker, MediaLineage, MediaSpeech, Project, ProjectAsset
 from asset_service import create_asset_from_media
 from tests.helpers.media import create_media_item
 
@@ -346,6 +346,8 @@ async def test_inventory_matches_terms_with_markers_and_direct_live_inputs(db_se
         removed.deleted_at = datetime.utcnow()
         movie = await media(session, asset=False, file_format="mp4", prompt="blue sky " * 80 + "paper lantern")
         movie.duration = 3.5
+        movie.speech_status = "completed"
+        session.add(MediaSpeech(media_id=movie.id, outcome="words", text="Here we go!", engine="test", engine_version="1"))
         other = await media(session, prompt="scene", prompt_metadata={"original_prompt": "market at night"})
         await link(session, a, movie, order=1)
         await link(session, b, movie, order=0)
@@ -370,7 +372,9 @@ async def test_inventory_matches_terms_with_markers_and_direct_live_inputs(db_se
         assert page["total"] == 2 and not page["has_more"]
         rows = {row.media_id: row for row in page["items"]}
         assert rows[other.id].snippet == "market at night"
+        assert rows[other.id].speech is None
         row = rows[movie.id]
+        assert row.speech == {"state": "words", "text": "Here we go!"}
         assert len(row.snippet) <= 162 and row.snippet.endswith("paper lantern")
         assert row.parent_ids == [b.id, a.id] and row.markers == ["picks"]
         assert row.duration == 3.5 and row.asset_id == asset.id
@@ -384,12 +388,28 @@ async def test_inventory_matches_terms_with_markers_and_direct_live_inputs(db_se
         chat_page = await sdk.inventory(scope="chat")
         assert [i.media_id for i in chat_page["items"]] == [movie.id]
         assert chat_page["items"][0].markers == [] and chat_page["items"][0].asset_id is None
+        assert chat_page["items"][0].speech == row.speech
         with pytest.raises(ValueError, match="markers require"):
             await sdk.inventory(terms, scope="chat", markers=["picks"])
         with pytest.raises(ValueError, match="once"):
             await sdk.search(terms, markers=["picks"], filters={"markers": ["hidden"]})
         with pytest.raises(ValueError, match="supply include"):
             await sdk.inventory([])
+
+
+async def test_inventory_only_reports_current_speech_and_bounds_long_dialogue(db_session):
+    async with db_session() as session:
+        spoken, silent, pending = [await media(session, file_format="mp4") for _ in range(3)]
+        for clip, state, text in [(spoken, "words", "hello " * 300), (silent, "none", ""), (pending, "words", "stale")]:
+            clip.speech_status = "pending" if clip is pending else "completed"
+            session.add(MediaSpeech(media_id=clip.id, outcome=state, text=text, engine="test", engine_version="1"))
+        await session.commit()
+        sdk = StimmaLibraryAPI(SimpleNamespace(session=session, project_id=None, chat_id=None))
+        page = await sdk.inventory(scope="media", filters={"media_ids": [spoken.id, silent.id, pending.id]})
+        speech = {row.media_id: row.speech for row in page["items"]}
+        assert speech[spoken.id] == {"state": "words", "text": ("hello " * 300)[:160] + "…"}
+        assert speech[silent.id] == {"state": "none", "text": ""}
+        assert speech[pending.id] is None
 
 
 async def test_project_facets_match_browse_and_metadata_scope_is_explicit(db_session):

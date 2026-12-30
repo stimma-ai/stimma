@@ -411,11 +411,13 @@ Example:
     "library.inventory": SDKMethodHelp(
         name="library.inventory",
         signature="await stimma.library.inventory(query=None, *, markers=None, filters=None, limit=40, offset=0, scope='assets')",
-        summary="Shortlist media matching any of several terms, with sources, markers and prompt excerpts.",
+        summary="Shortlist media matching any of several prompt terms, with sources, markers and saved dialogue.",
         details="""Pass a string or list of prompt terms in one call. The page contains
 items, total and has_more. Each row has media_id, asset_id, file_format,
-width, height, duration, markers, snippet, parent_ids (direct source media ids
-in input order) and file_unavailable. Only scope='assets' includes markers
+width, height, duration, markers, snippet, speech, parent_ids (direct source
+media ids in input order) and file_unavailable. speech is a stored transcript
+excerpt {"state", "text"} or None when unavailable. Searching does not start
+transcription. Only scope='assets' includes markers
 and asset ids. Use scope='chat' to recover this chat's clips and their inputs.
   page = await stimma.library.inventory(["market", "lantern"], markers=["collect"],
       filters={"media_types": ["images"]})
