@@ -512,3 +512,64 @@ async def test_a_voice_without_its_pauses(client, db_session, tmp_path, producti
     assert made["media_id"] not in (None, voice) and made["before"] == 3.5 and 2.0 <= made["after"] <= 2.4
     # Only the part that is used, and nothing when it has no pause.
     assert (await client.post(f"/api/productions/media/{voice}/tighten", params={"end": 0.9})).json()["media_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_captioned_line_changed_to_a_recording_nobody_listened_to_shows_and_exports(
+    client, db_session, tmp_path, productions_routes, monkeypatch,
+):
+    import speech.listen
+    from productions.tests.app_support import make_clip
+    from speech.listen import Speech, Word
+    from speech.store import store_speech
+    from tests.helpers.media import create_media_item
+
+    said = Speech("words", [Word("Good", 0.1, 0.4, 0.9, True), Word("morning.", 0.45, 0.9, 0.9, True)])
+
+    async def recording(session, name):
+        path = make_clip(tmp_path / f"{name}.mp4", seconds=1.0, audio=True)
+        sound = tmp_path / f"{name}.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-vn", str(sound)], check=True)
+        return await create_media_item(session, file_path=sound, file_hash=name, file_format="wav", duration=1.0)
+
+    async with db_session() as session:
+        first, second = await recording(session, "take-one"), await recording(session, "take-two")
+        await session.commit()
+        first_id, second_id = first.id, second.id
+    await store_speech(db_session, first_id, said)
+    async with db_session() as session:
+        takes = [await B.take_record(await session.get(MediaItem, i), take_id=f"t{n}", label=None, marks=None, session=session)
+                 for n, i in enumerate((first_id, second_id), 1)]
+        media_id, _, _, before = await make_video(session, tmp_path, name="lines", slots={"line": {"kind": "audio", "takes": takes}}, program=(
+            "@production(width=320, height=180, fps=24)\ndef build(p):\n    a = p.card('a', dur=1.5)\n"
+            "    line = p.audio('vo', 'line', at=0.2)\n    p.captions('cap', line)\n"))
+    assert _items(before)["cap"]["element"]["words"] == ["Good", "morning."]
+
+    edits = {"takes": {"line": "t2"}}
+    live = (await client.post(f"/api/productions/media/{media_id}/timeline", json={"edits": edits})).json()
+    assert live["ok"], live
+    assert _items(live["timeline"])["cap"]["element"]["words"] == [] and live["timeline"]["unheard"] == [second_id]
+    # A save listens first. When that fails, it is saved without.
+    async def cap_of(video, asked):
+        timeline = (await client.post(f"/api/productions/media/{video}/timeline", json={"edits": asked})).json()["timeline"]
+        return _items(timeline)["cap"]["element"]["words"]
+
+    def failing(path, *, text=None):
+        raise RuntimeError("no ears")
+
+    monkeypatch.setattr(speech.listen, "get_listener", lambda: failing)
+    saved = await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": edits})
+    assert saved.status_code == 200, saved.text
+    assert await cap_of(saved.json()["media_id"], {}) == []
+    monkeypatch.setattr(speech.listen, "get_listener", lambda: lambda path, *, text=None: said)
+    copy = await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": edits})
+    async with db_session() as session:
+        stored = await B.load_production_source(session, copy.json()["media_id"], "default")
+    assert stored["slots"]["line"]["takes"][1]["words"] == [["Good", 0.1, 0.4], ["morning.", 0.45, 0.9]]
+
+    # They come when the words do, in what was saved without them as well.
+    for video, asked in ((media_id, edits), (saved.json()["media_id"], {})):
+        live = (await client.post(f"/api/productions/media/{video}/timeline", json={"edits": asked})).json()
+        cap = _items(live["timeline"])["cap"]["element"]
+        assert cap["words"] == ["Good", "morning."] and cap["times"] == pytest.approx([0.1, 0.45], abs=1 / 48)
+        assert "unheard" not in live["timeline"]

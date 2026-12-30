@@ -387,6 +387,7 @@ class Production:
         self._ids = {}
         self._slots_used = {}
         self._warnings = []
+        self._unheard = []  # media ids of voices whose words were asked for and are not known
         self._end_fade = 0.0
         self._music = []  # music laid under the finished video, once its length and voices are known
         self._cursor = 0  # where the main track ends, in frames
@@ -1362,9 +1363,11 @@ class Production:
         if follow is not None:
             if side != "enter" or given["kind"] not in ("words", "letters"):
                 raise ProgramError(f"{what}: follow= goes with enter=\"words\", to bring each word in as it is said")
-            times = [_r(t - start, 4) for _, t, _ in self._said(follow, cut_off=True)]
-            keys.pop("reveal", None)
-            by = "words"
+            said = self._said(follow, cut_off=True)
+            if said is not None:  # else they come in one after the other, on their own
+                times = [_r(t - start, 4) for _, t, _ in said]
+                keys.pop("reveal", None)
+                by = "words"
         return keys, by, given, times
 
     def _built_motion(self, what, presets, own, hand_keys, by):
@@ -1546,7 +1549,7 @@ class Production:
         """What a voice says, a few words at a time, the word being said picked out as it is said."""
         if not isinstance(line, Item) or line._d.get("kind") != "audio":
             raise ProgramError(f"'{id}': captions follow a voice line (what p.audio returned)")
-        words = self.word_times(line)
+        words = self._said(line) if self._knows_words(line, "its captions are left out") else []
         start = float(line._d["start"])
         dur = float(line._d["duration"])
         settings = _given(words=[w for w, _, _ in words], times=[_r(t - start, 4) for _, t, _ in words], group=group,
@@ -1585,20 +1588,38 @@ class Production:
 
     def word_times(self, voice):
         """(word, start, end) in the video's seconds for each word a voice says: when it is heard, where that is
-        known, else spread over its speech by length."""
-        return self._said(voice)
+        known, else spread over its speech by length. Empty when the words are not known at all."""
+        return self._said(voice) or []
+
+    def _knows_words(self, voice, otherwise):
+        """Whether the words of a voice are known. When not, the video shows all the same, and says what it does without."""
+        take = self.take(voice._d["slot"]) if voice._d.get("slot") else None
+        if take is not None and (take.words or take.said):
+            return True
+        if take is not None and take.media_id not in self._unheard:
+            self._unheard.append(take.media_id)
+        note = f"the words of '{voice._d['id']}' are not known, so {otherwise}"
+        if note not in self._warnings:
+            self._warnings.append(note)
+        return False
 
     def _said(self, voice, cut_off=False):
-        """The words of ``word_times``; with ``cut_off``, those cut off with the ends of the voice too, at those ends."""
+        """The words of ``word_times``; with ``cut_off``, those cut off with the ends of the voice too, at those ends.
+
+        Those of a recording that are not known are taken to be the ones of another take of the line. None when
+        there is no such take either."""
         if not isinstance(voice, Item):
             raise ProgramError(f"word_times needs a voice line (what p.audio returned), got {voice!r}")
         d = voice._d
         take = self.take(d["slot"]) if d.get("slot") else None
-        said = take.said if take is not None else None
-        heard = take.words if take is not None else []
-        if not said and not heard:
-            raise ProgramError(f"the words of '{d['id']}' are not known: it is not a voice made from words, and none "
-                               "were heard in it. If it has not been listened to yet, read its transcript, then save again")
+        said, heard = (take.said, take.words) if take is not None else (None, [])
+        if d.get("kind") != "audio":
+            raise ProgramError(f"'{d['id']}' is not a voice line, so it has no words to go by")
+        if not self._knows_words(voice, "when each is said is a guess"):
+            others = (Take(d["slot"], "audio", t) for t in self._slots[d["slot"]]["takes"]) if take is not None else ()
+            said = next((t.said or " ".join(w for w, _, _ in t.words) for t in others if t.said or t.words), None)
+            if not said:
+                return None
         start, dur = float(d["start"]), float(d["duration"])
         src_in = float(d.get("src_in") or 0.0)
         if heard:
@@ -2431,6 +2452,7 @@ class Production:
             "order": {"program": natural, "hand": hand},
             "removed": removed,
             "orphans": orphans,
+            **({"unheard": self._unheard} if self._unheard else {}),
             "warnings": self._warnings,
         }
 

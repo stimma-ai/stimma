@@ -369,6 +369,8 @@ export interface Timeline {
   slots: Record<string, Slot>
   orphans: Array<{ id: string; keys: string[] }>
   warnings?: string[]
+  /** Voices (media ids) whose words the video asks for and that were not known when it was laid out. */
+  unheard?: number[]
   /** Items removed by hand, in program order. */
   removed?: RemovedItem[]
   order?: { program: string[]; hand: boolean } | null

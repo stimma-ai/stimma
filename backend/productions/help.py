@@ -354,7 +354,12 @@ Above the main track
       (word, start, end) for each word of a voice line made from words, in
       seconds of the video: as heard in the recording. Where that is not known
       yet they are spread over its speech by the words' lengths, so close, not
-      exact. A recorded voice works too, once its words are known.
+      exact. A recorded voice works too, once its words are known: until then
+      its captions and this list stay empty, and check says so. Reading its
+      transcript makes them known. The person can choose another take of the
+      line, which may be heard a little differently: look a word up without its
+      punctuation or case, and with a time to fall back on, next((... if ...),
+      2.0).
 
 Graphics
   Shapes, arrows, callouts, lower thirds, icons, counters, progress bars and

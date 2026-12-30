@@ -136,6 +136,10 @@ async def test_a_voice_comes_with_the_times_of_its_words(db_session, tmp_path, m
         laid = await B.with_hand_clips(session, slots, {"clips": {"put in": [third.id]}})
         assert laid["mine"]["takes"][0]["words"] and "words" not in laid["made"]["takes"][0] and laid["put in"]["takes"][0]["words"]
         assert "words" not in saved
+        # So do a clip that is used for its sound, and a voice with a beat; music and effects have none.
+        for take, any_words in (({"kind": "clip", "has_audio": True}, True), ({"kind": "clip"}, False), ({"kind": "audio", "rhythm": {"bpm": 90}}, True), ({"kind": "audio", "effect": True}, False)):
+            laid = await B.with_hand_clips(session, {"s": {"takes": [{"id": "t1", "media_id": first.id, **take}]}}, {})
+            assert bool(laid["s"]["takes"][0].get("words")) is any_words, take
         # Laying it out never waits for anybody to listen.
         slots = {"mine": {"kind": "audio", "takes": [{**saved, "media_id": second.id}]}}
         calls = len(asked)

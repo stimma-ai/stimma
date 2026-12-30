@@ -480,13 +480,20 @@ async def words_heard(session: AsyncSession | None, media_id: int, *, patience: 
     return [[w.text, round(w.start, 3), round(w.end, 3)] for w in speech.words]
 
 
+async def listened(session: AsyncSession, media_ids: list[int]) -> bool:
+    """Listens to voices whose words a video asks for, for as long as a save waits; whether any are known now."""
+    patience = Patience()
+    return any([await words_heard(session, int(i), patience=patience) for i in media_ids])
+
+
 async def with_words(session: AsyncSession, slots: dict[str, Any]) -> dict[str, Any]:
-    """The slots with the words of recorded voices that were not known when they came in, and are by now.
+    """The slots with the words of recorded voices, clips with sound too, that were not known when they came in,
+    and are by now.
 
     Nothing could follow those words so far, so nothing changes. A voice made from words has had them
     spread over its speech, and keeps that."""
     async def heard(take: dict[str, Any]) -> dict[str, Any]:
-        if take.get("kind") != "audio" or any(take.get(k) for k in ("said", "words", "effect", "rhythm")):
+        if not (take.get("kind") == "audio" or take.get("has_audio")) or any(take.get(k) for k in ("said", "words", "effect")):
             return take
         words = await words_heard(session, int(take["media_id"]))
         return {**take, "words": words} if words else take

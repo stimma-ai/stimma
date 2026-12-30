@@ -465,11 +465,45 @@ async def test_captions_of_a_video_from_before_words_were_heard_stay_as_they_wer
     assert el["times"] == [0.3, 0.8482, 1.3964, 1.7759, 1.9867, 2.5349, 3.0831]
 
 
+async def test_a_line_whose_words_are_not_known_never_stops_the_video():
+    recorded = heard_in(said=False)["line"]["takes"][0]
+    unheard = {**{k: v for k, v in recorded.items() if k != "words"}, "id": "t2", "media_id": 77}
+    slots = {"line": {"kind": "audio", "takes": [recorded, unheard]}}
+    body = '''
+a = p.card("a", dur=6)
+line = p.audio("vo", "line", at=1.0)
+cap = p.captions("cap", line, enter="fade")
+p.move(cap, opacity=[(0, 0), (1, 1)])
+p.text("t", "Every bowl has a story worth telling", at=1.0, dur=4, enter={"kind": "words", "follow": line})
+p.text("story", "A story", at=next(t for w, t, _ in p.word_times(line) if w == "story"), dur=1)
+'''
+    known = await run_program(program_source=program(body), slots=slots)
+    assert "unheard" not in known and items(known)["cap"]["element"]["words"]
+    # Another take of the line, which nobody has listened to yet.
+    tl = await run_program(program_source=program(body), slots=slots, edits={"takes": {"line": "t2"}, "overrides": {"cap": {"position": [0.5, 0.2]}}})
+    got = items(tl)
+    assert got["cap"]["element"]["words"] == [] and got["cap"]["placed"] == [0.5, 0.2]
+    assert tl["unheard"] == [77]
+    assert tl["warnings"] == ["the words of 'vo' are not known, so its captions are left out",
+                              "the words of 'vo' are not known, so when each is said is a guess"]
+    assert 1.0 < got["story"]["start"] < 5.0 and len(got["t"]["motion"]["times"]) == 7
+    frames.plan_timeline(tl)
+    # And with its words.
+    slots["line"]["takes"][1] = {**unheard, "words": HEARD}
+    tl = await run_program(program_source=program(body), slots=slots, edits={"takes": {"line": "t2"}})
+    assert "unheard" not in tl and items(tl)["cap"]["element"]["words"] == [w for w, _, _ in HEARD]
+
+
 async def test_words_of_a_sound_nobody_was_heard_in():
     slots = heard_in(said=False)
     slots["line"]["takes"][0].pop("words")
-    with pytest.raises(ProductionProgramError, match="the words of 'vo' are not known"):
-        await run_program(program_source=program('a = p.card("a", dur=6)\np.captions("c", p.audio("vo", "line", at=0))'), slots=slots)
+    body = 'a = p.card("a", dur=6)\nline = p.audio("vo", "line", at=0)\n'
+    tl = await run_program(program_source=program(body + 'p.captions("c", line)\np.text("t", "Hi there", at=0, dur=2, enter={"kind": "words", "follow": line})'), slots=slots)
+    assert items(tl)["c"]["element"]["words"] == [] and tl["unheard"] == [slots["line"]["takes"][0]["media_id"]]
+    frames.plan_timeline(tl)
+    # Nor does a program that looks for one of its words.
+    tl = await run_program(program_source=program(body + 'p.text("t", "Hi", at=next((t for w, t, _ in p.word_times(line) if w == "hi"), 2.0), dur=1)'), slots=slots)
+    assert items(tl)["t"]["start"] == 2.0 and tl["unheard"] and "are not known" in tl["warnings"][0]
 
 
 async def test_graphics_wipe_and_reveal_like_words(store):

@@ -113,8 +113,9 @@ p.move(t, scale=p.pulse(p.beats("music"), of=t))
     assert len(times) == 5 and times[0] == pytest.approx(0.5) and times == sorted(times) and times[-1] < 3.5
     sc = it["t"]["motion"]["keys"]["scale"]
     assert sc[0] == [0.0, 1.08, "snappy"] and sc[1] == [0.25, 1.0, "smooth"] and len(sc) == 16
-    with pytest.raises(ProductionProgramError, match="it is not a voice made from words"):
-        await run('a = p.card("a", dur=4)\nm = p.audio("m", "music", at=0)\np.text("w", "x", over=a, enter={"kind": "words", "follow": m})')
+    # With nothing said in it to follow, they come in one after the other on their own.
+    tl = await run('a = p.card("a", dur=4)\nm = p.audio("m", "music", at=0)\np.text("w", "x", over=a, enter={"kind": "words", "follow": m})')
+    assert "times" not in items(tl)["w"]["motion"] and "the words of 'm' are not known" in tl["warnings"][0]
 
 
 async def test_frames_only_differ_where_the_drawing_changes(store):

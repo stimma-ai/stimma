@@ -436,6 +436,9 @@ async def _render(stored: dict[str, Any], edits: dict[str, Any], session: AsyncS
 
     try:
         timeline = await _run(session, stored, edits)
+        # A file keeps what it was made with: words that are only a moment away are waited for.
+        if timeline.get("unheard") and await B.listened(session, timeline["unheard"]):
+            timeline = await _run(session, stored, edits)
     except runner.ProductionProgramError as exc:
         detail = _program_error(exc)
         raise HTTPException(status_code=422, detail={"error": detail["error"], "line": detail["line"]})

@@ -71,7 +71,7 @@ const built = await build({ ...base, configFile: false, logLevel: 'error',
 })
 const output = (Array.isArray(built) ? built : [built]).flatMap(result => result.output)
 
-async function boot(t, { width = 1180, height = 760, touch = false, speech, overrides = {} } = {}) {
+async function boot(t, { width = 1180, height = 760, touch = false, speech, overrides = {}, unheard } = {}) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const context = await browser.newContext({ viewport: { width: width + 40, height: height + 40 }, colorScheme: 'dark', hasTouch: touch })
@@ -90,6 +90,7 @@ async function boot(t, { width = 1180, height = 760, touch = false, speech, over
       const { edits } = request.postDataJSON()
       calls.timeline.push(edits)
       const timeline = await timelineFor({ ...edits, overrides: { ...overrides, ...edits.overrides } })
+      if (unheard) timeline.unheard = unheard(calls)
       return page.isClosed() ? undefined : route.fulfill({ json: { ok: true, timeline } })
     }
     const said = path.match(/^\/api\/media\/(\d+)\/speech$/)
@@ -278,6 +279,20 @@ test('two voices at once have a row each, with room for their words, and a word 
   await expect.poll(async () => Number(await page.getByTestId('production-ruler').getAttribute('aria-valuenow'))).toBeCloseTo(3.2, 1)
   await expect(page.locator('[data-item="other"]')).toHaveAttribute('aria-pressed', 'false')
   await shot(page, 'words-two-rows')
+})
+
+test('a video laid out before the words were there, a failed try too, is laid out again when they are, once', async (t) => {
+  const heard = calls => calls.speech.filter(x => x === 10).length > 1
+  // Whatever the server says then, it is not asked over and over.
+  const { page, calls } = await boot(t, { unheard: () => [10],
+    speech: (id, calls) => (id === 10 && !heard(calls) ? { state: 'failed', words: [] } : { state: 'words', words: id === 9 ? WORDS : [['Then', 0.2, 0.34, 0.9, true]] }) })
+  await expect.poll(() => words(page)).not.toEqual([])
+  const before = calls.timeline.length
+  await expect.poll(() => calls.timeline.length, { timeout: 8000 }).toBe(before + 1)
+  assert.ok(heard(calls))
+  await expect.poll(() => words(page, 'other')).toEqual(['Then'])
+  await page.waitForTimeout(700)
+  assert.equal(calls.timeline.length, before + 1)
 })
 
 test('a tap on a line takes the playhead to the nearest word', async (t) => {

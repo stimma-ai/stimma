@@ -71,9 +71,9 @@ export function useWords(strip: Strip) {
       const got = await fetchSpeech(id)
       if (gone) return
       speech.value = { ...speech.value, [id]: got }
-      if (got.state !== 'pending') return
+      if (got.state !== 'pending' && got.state !== 'failed') return
     } catch { if (gone) return }
-    // Not listened to yet: it is asked for again now and then, less and less often.
+    // Not listened to yet, or to be tried again: it is asked for again now and then, less and less often.
     const timer = setTimeout(() => { timers.delete(timer); void ask(id, Math.min(wait * 1.6, 60_000)) }, wait)
     timers.add(timer)
   }
@@ -85,6 +85,13 @@ export function useWords(strip: Strip) {
     }
   }, { immediate: true })
   onBeforeUnmount(() => { gone = true; timers.forEach(clearTimeout) })
+  // The video was laid out without words that are here by now: its captions come with them. Once each, whatever comes of it.
+  const told = new Set<number>()
+  watch(() => (state.timeline?.unheard || []).filter(id => speech.value[id]?.state === 'words' && !told.has(id)), ids => {
+    if (!ids.length) return
+    ids.forEach(id => told.add(id))
+    void editor.refresh()
+  }, { immediate: true })
 
   /** Everything in which somebody is heard speaking. A long recording with a steady beat is a song. */
   const voices = computed<Voice[]>(() => ([...rows.value.main, ...rows.value.audio] as TimelineItem[]).filter(hasSound).filter(it => {
