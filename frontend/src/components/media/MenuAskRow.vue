@@ -54,6 +54,9 @@ watch([text, history], () => {
   active.value = !!text.value.trim() || history.value
 })
 
+// Tools arriving late shift the rows: Enter goes back to asking.
+watch(() => props.tools, () => { if (text.value) highlighted.value = -1 })
+
 const placeholder = computed(() => props.mediaIds.length === 1 ? 'Do something with this…' : `Do something with these ${props.mediaIds.length}…`)
 
 async function send(prompt: string, open = false) {

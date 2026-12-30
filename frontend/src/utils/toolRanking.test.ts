@@ -21,11 +21,19 @@ const tab = (name: string, customName?: string, lastActivatedAt = 0) => ({
 
 test('what you use on this kind of media comes first; the rest of the list covers other jobs', () => {
   const usage = [used('Editor B', 'image-to-image', 3), used('Enlarge', 'upscale-image', 9), used('Editor A', 'image-to-image', 50, 'video')]
-  assert.deepEqual(names(rankTools({ tools: TOOLS, usage, target: image() }).suggested), ['Enlarge', 'Editor B', 'Animate', 'Cutter'])
+  assert.deepEqual(names(rankTools({ tools: TOOLS, usage, target: image() }).suggested), ['Enlarge', 'Editor B', 'Animate', 'Cutter', 'Painter'])
 })
 
 test('with no history there is one tool per job, common jobs first', () => {
-  assert.deepEqual(names(rankTools({ tools: TOOLS, target: image() }).suggested), ['Editor A', 'Enlarge', 'Animate', 'Cutter'])
+  assert.deepEqual(names(rankTools({ tools: TOOLS, target: image() }).suggested), ['Editor A', 'Enlarge', 'Animate', 'Cutter', 'Painter'])
+  // Painter is an editor too; here it stands for the job nothing else does.
+  assert.equal(rankTools({ tools: TOOLS, target: image() }).suggested[4].taskType, 'inpaint-image')
+})
+
+test('a clip is offered tools that take clips, and frame tools only when there are none', () => {
+  const clip: SendTarget = { mediaTypes: ['video'], count: 1, items: [{ width: 1280, height: 720 }] }
+  assert.deepEqual(names(rankTools({ tools: [...TOOLS, tool('Clip Enlarge', 'upscale-video')], target: clip }).suggested), ['Clip Enlarge'])
+  assert.deepEqual(names(rankTools({ tools: [TOOLS[0]], target: clip }).suggested), ['Editor A'])
 })
 
 test('a job the media is already past drops off the short list but stays in the full one', () => {
@@ -53,8 +61,8 @@ test('a named tab has its own row above its tool, and an unnamed one does not', 
 
 test('an open tab settles which unused tool stands for its job, without adding a second', () => {
   const { suggested } = rankTools({ tools: TOOLS, tabs: [tab('Editor B'), tab('Editor A', 'Outfits')], target: image() })
-  assert.deepEqual(names(suggested), ['Outfits', 'Editor A', 'Enlarge', 'Animate', 'Cutter'])
-  assert.deepEqual(names(rankTools({ tools: TOOLS, tabs: [tab('Editor B')], target: image() }).suggested), ['Editor B', 'Enlarge', 'Animate', 'Cutter'])
+  assert.deepEqual(names(suggested), ['Outfits', 'Editor A', 'Enlarge', 'Animate', 'Cutter', 'Painter'])
+  assert.deepEqual(names(rankTools({ tools: TOOLS, tabs: [tab('Editor B')], target: image() }).suggested), ['Editor B', 'Enlarge', 'Animate', 'Cutter', 'Painter'])
 })
 
 test('two providers of one tool name are told apart', () => {

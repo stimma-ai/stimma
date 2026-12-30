@@ -120,30 +120,33 @@ export function rankTools({ tools, tabs = [], usage = [], target }: {
     const taskType = used.find(task => taskTypes.includes(task)) ?? plan().taskType
     if (!taskType) return []
     const weight = [...(byTask?.values() ?? [])].reduce((sum, value) => sum + value, 0)
-    const suits = fit(taskType, target)
     const twin = (nameCounts.get(tool.name) ?? 0) > 1
     const entry: ToolEntry = {
       key: tool.full_tool_id, tool, taskType, taskTypes, label: tool.name,
       detail: formatTaskTypeAction(taskType) + (twin ? ` · ${tool.provider_name}` : ''),
     }
-    return [{ entry, score: weight * suits, suits }]
+    return [{ entry, score: weight * fit(taskType, target) }]
   }).sort((a, b) => b.score - a.score
-    // Between two unused tools, the one that's open.
+    // Between equals, the one that's open.
     || Number(openTools.has(b.entry.key)) - Number(openTools.has(a.entry.key))
     || a.entry.label.localeCompare(b.entry.label))
 
   const picked = scored.filter(({ score }) => score >= 0.25).slice(0, SUGGESTED_TOOLS)
-  if (picked.length < SUGGESTED_TOOLS) {
-    // Jobs that take this media as it is come before ones that take a frame of it.
-    const takes = (task: string) => source === 'element' || !!TASK_INPUT_MEDIA[task]?.includes(source)
-    const covered = new Set(picked.map(({ entry }) => entry.taskType))
-    for (const task of JOB_ORDER) {
-      if (picked.length >= SUGGESTED_TOOLS) break
-      if (covered.has(task) || !takes(task)) continue
-      const first = scored.find(({ entry, suits }) => entry.taskType === task && suits >= 0.25)
-      if (first) picked.push(first)
+  // Cover other jobs with one tool each: a tool made for the job first, else one
+  // that also does it. Jobs that only take a frame of the media wait until
+  // nothing takes it whole.
+  const takes = (task: string) => source === 'element' || !!TASK_INPUT_MEDIA[task]?.includes(source)
+  const cover = (jobs: string[]) => {
+    for (const task of jobs) {
+      if (picked.length >= SUGGESTED_TOOLS) return
+      if (picked.some(({ entry }) => entry.taskType === task) || fit(task, target) < 0.25) continue
+      const free = scored.filter(({ entry }) => entry.taskTypes.includes(task) && !picked.some(item => item.entry.key === entry.key))
+      const first = free.find(({ entry }) => entry.taskType === task) ?? free[0]
+      if (first) picked.push({ ...first, entry: forTask(first.entry, task) })
     }
   }
+  cover(JOB_ORDER.filter(takes))
+  if (!picked.length) cover(JOB_ORDER)
 
   // sendToTool never picks a named tab on its own, so each gets a row, just
   // above its tool.
@@ -154,10 +157,10 @@ export function rankTools({ tools, tabs = [], usage = [], target }: {
     const rowsFor = (item: typeof scored[number]) => shown
       .filter(tab => tab.entityId === item.entry.tool.full_tool_id)
       .map(tab => ({ ...item.entry, key: tab.id, tab, label: tab.customName!, detail: item.entry.tool.name }))
-    const listed = new Set(list)
+    const listed = new Set(list.map(item => item.entry.key))
     return [
       ...list.flatMap(item => [...rowsFor(item), item.entry]),
-      ...scored.filter(item => !listed.has(item)).flatMap(rowsFor),
+      ...scored.filter(item => !listed.has(item.entry.key)).flatMap(rowsFor),
     ]
   }
   return { all: withTabs(scored), suggested: withTabs(picked, MAX_NAMED_TABS) }

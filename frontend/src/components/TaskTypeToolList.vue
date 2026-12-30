@@ -30,7 +30,7 @@
         <svg v-if="view !== 'all'" class="w-3.5 h-3.5 flex-shrink-0 text-content-tertiary" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" :d="getTaskTypeIconPath(view)" />
         </svg>
-        <span class="flex-1 font-medium text-content">{{ view === 'all' ? 'All tools' : formatTaskTypeAction(view) }}</span>
+        <span class="flex-1 font-medium text-content">{{ view === 'all' ? 'All tools' : jobLabel(view) }}</span>
       </button>
 
       <!-- Every job, each opening its tools -->
@@ -39,7 +39,7 @@
           <svg class="w-3.5 h-3.5 flex-shrink-0 text-content-tertiary" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" :d="getTaskTypeIconPath(taskType)" />
           </svg>
-          <span class="flex-1 text-content">{{ formatTaskTypeAction(taskType) }}</span>
+          <span class="flex-1 text-content">{{ jobLabel(taskType) }}</span>
           <span class="text-[11.5px] text-content-muted font-mono tabular-nums">{{ byTask[taskType].length }}</span>
           <ChevronRightIcon class="w-3 h-3 flex-shrink-0 text-content-muted" :stroke-width="2" />
         </button>
@@ -90,7 +90,7 @@ import type { WorkspaceTab } from '../composables/useWorkspaceTabs'
 import ToolIcon from './tools/ToolIcon.vue'
 import ToolProviderLabel from './tools/ToolProviderLabel.vue'
 import { isStimmaCloudTool } from '../utils/stimmaCloud'
-import { getTaskTypeIconPath, formatTaskTypeAction, TASK_TYPE_ORDER } from '../utils/taskTypeIcons'
+import { getTaskTypeIconPath, formatTaskTypeAction, formatTaskTypeLabel, TASK_TYPE_ORDER } from '../utils/taskTypeIcons'
 import { searchTools, type SendTarget, type ToolEntry } from '../utils/toolRanking'
 
 const props = withDefaults(defineProps<{
@@ -132,6 +132,11 @@ const taskTypes = computed(() => [
   ...TASK_TYPE_ORDER.filter(taskType => byTask.value[taskType]),
   ...Object.keys(byTask.value).filter(taskType => !TASK_TYPE_ORDER.includes(taskType)),
 ])
+// A clip can be upscaled whole or as a frame: two jobs of one name say which.
+const jobLabel = (taskType: string) => {
+  const action = formatTaskTypeAction(taskType)
+  return taskTypes.value.some(other => other !== taskType && formatTaskTypeAction(other) === action) ? formatTaskTypeLabel(taskType) : action
+}
 // By job there can be more to pick than the short list has: other tools, other
 // jobs of the same tool, more named tabs.
 const hasMore = computed(() => Object.values(byTask.value).reduce((sum, entries) => sum + entries.length, 0) > ranked.value.suggested.length)

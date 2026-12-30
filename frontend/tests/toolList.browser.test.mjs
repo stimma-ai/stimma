@@ -19,7 +19,7 @@ const tool = (name, task_type) => ({ full_tool_id: `test:${name.toLowerCase().re
   provider_id: 'test', provider_name: 'Test provider', metadata: {}, availability: 'available', parameter_outline: { properties: { input_images: { type: 'array' } } } })
 const TOOLS = [...Array.from({ length: 9 }, (_, i) => tool(`Editor ${i + 1}`, 'image-to-image')), tool('Enlarger', 'upscale-image'), tool('Cutter', 'remove-background')]
 
-async function open(t, { phone, tools = TOOLS }) {
+async function open(t, { phone, tools = TOOLS, format = 'png' }) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage(phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : { viewport: { width: 1200, height: 800 } })
@@ -42,10 +42,10 @@ async function open(t, { phone, tools = TOOLS }) {
   await page.goto(`http://tool-list.test/${phone ? '?viewport=compact&pointer=coarse' : ''}`)
   for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
-  await page.evaluate(() => window.mobileMediaActions.openHeldMenu({
-    id: 7, asset_id: 7, media_id: 42, file_format: 'png', file_hash: 'h', file_path: 'a.png', width: 1024, height: 1024, deleted_at: null,
+  await page.evaluate(file_format => window.mobileMediaActions.openHeldMenu({
+    id: 7, asset_id: 7, media_id: 42, file_format, file_hash: 'h', file_path: 'a.png', width: 1024, height: 1024, deleted_at: null,
     has_clip_embedding: true, has_face_embeddings: false, markers: [], tags: [],
-  }))
+  }), format)
   return page
 }
 const list = page => page.getByTestId('tool-list')
@@ -68,6 +68,14 @@ test('All tools stays when a listed tool has another job', async t => {
   await rows(page).filter({ hasText: 'All tools' }).click()
   await rows(page).filter({ hasText: 'Outpaint' }).click()
   await expect(rows(page).nth(1)).toHaveText(/^Editor 7/)
+})
+
+test('a clip\'s two upscaling jobs say which is which', async t => {
+  const clip = { ...tool('Clip Enlarger', 'upscale-video'), parameter_outline: { properties: { input_videos: { type: 'array' } } } }
+  const page = await open(t, { phone: false, tools: [...TOOLS, clip], format: 'mp4' })
+  await page.getByRole('button', { name: 'Tools', exact: true }).hover()
+  await rows(page).filter({ hasText: 'All tools' }).click()
+  await expect(rows(page).filter({ hasText: 'Upscale' })).toHaveText([/^Upscale image/, /^Upscale video/])
 })
 
 test('typing in the menu\'s prompt finds tools; Enter still asks', async t => {
