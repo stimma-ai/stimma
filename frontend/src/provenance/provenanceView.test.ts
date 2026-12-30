@@ -207,6 +207,11 @@ test('inputs with no history of their own stay as tiles', () => {
   assert.equal(runs[0].nodes[0].inputs.length, 2)
 })
 
+test('a closed branch made from several uploads counts them, and names none as its start', () => {
+  const { runs, index } = history(made(9, [5, 6]), made(5, [1, 2, 3, 4]), made(6))
+  assert.deepEqual(strip(runs[0].fork[0], index), ['5', '+4'])
+})
+
 test('steps past a deleted one follow on', () => {
   const { runs } = history(made(3, [{ deleted: true, role: 'start_image' }]), made(1), { deleted: true, task_type: 'image-to-image' })
   assert.deepEqual(ids(runs[0]), ['3', null, '1'])

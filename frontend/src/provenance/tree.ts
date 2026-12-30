@@ -111,7 +111,6 @@ export type StripItem = { picture: ViewInput } | { more: number }
  */
 export function branchStrip(branch: Branch, index: StepIndex): StripItem[] {
   if (!branch.step?.made) return [{ picture: branch.input }]
-  const { fork } = runFrom(branch.step, index)
   const pictures: ViewInput[] = []
   const drawn = new Set<string>()
   const add = (picture: ViewInput) => {
@@ -135,7 +134,7 @@ export function branchStrip(branch: Branch, index: StepIndex): StripItem[] {
   }
   if (pictures.length <= 3) return pictures.map(picture => ({ picture }))
   const first = { picture: pictures[0] }
-  return fork.length
+  return pending.some(step => step.inputs.length > 1)
     ? [first, { more: pictures.length - 1 }]
     : [first, { more: pictures.length - 2 }, { picture: pictures[pictures.length - 1] }]
 }
