@@ -262,6 +262,28 @@ async def test_a_file_saved_over_while_listening_gives_no_words(db_session, tmp_
         await speech_now(db_session, item.id)
 
 
+async def test_a_watched_file_saved_over_before_the_next_scan_keeps_no_words(db_session, tmp_path, ears):
+    import os
+
+    from database import StorageObject
+
+    async with db_session() as session:
+        item = await _sound(session, tmp_path, "watched.wav")
+        path = tmp_path / "watched.wav"
+        kept = StorageObject(kind="external", external_path=str(path), expected_hash="h")
+        session.add(kept)
+        await session.flush()
+        media = await session.get(MediaItem, item.id)
+        media.storage_object_id = kept.id
+        media.modified_date = datetime.utcfromtimestamp(path.stat().st_mtime)
+        await session.commit()
+    os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 60))
+    with pytest.raises(FileNotFoundError):
+        await speech_now(db_session, item.id)
+    os.utime(path, (path.stat().st_atime, path.stat().st_mtime - 60))
+    assert (await speech_now(db_session, item.id)).text == "Hello Siobhan."
+
+
 async def test_somebody_who_stops_waiting_still_gets_it_stored(db_session, tmp_path, monkeypatch):
     import threading
 

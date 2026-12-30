@@ -16,7 +16,7 @@ from sqlalchemy import and_, delete, not_, select, update
 from sqlalchemy.exc import OperationalError
 
 from core.logging import get_logger
-from database import SOUND_FORMATS, MediaItem, MediaSpeech
+from database import SOUND_FORMATS, MediaItem, MediaSpeech, StorageObject
 
 from .listen import ENGINE, ENGINE_VERSION, Speech, Word, listen_now, spoken_text
 
@@ -71,9 +71,28 @@ def from_row(row: MediaSpeech) -> Speech:
                   words=[Word(*w) for w in json.loads(row.words or "[]")])
 
 
+async def _saved_over(session, media_id: int) -> bool:
+    """Whether a watched file has changed since it was scanned, by the scan's own rule: the next scan
+    makes it another media, and what was heard belongs to that one."""
+    row = (await session.execute(
+        select(MediaItem.file_path, MediaItem.modified_date)
+        .join(StorageObject, StorageObject.id == MediaItem.storage_object_id)
+        .where(MediaItem.id == media_id, StorageObject.kind == "external"))).first()
+    if row is None or row.modified_date is None:
+        return False
+    try:
+        changed = datetime.utcfromtimestamp(Path(row.file_path).stat().st_mtime)
+    except OSError:
+        return True
+    return (changed - row.modified_date).total_seconds() > 1.0
+
+
 async def store_speech(session_maker, media_id: int, speech: Speech) -> bool:
     """Replace the media's words and mark it done, in one transaction. False, storing nothing, when the
-    media is gone or already has a result from this version."""
+    media is gone, its file is another one by now, or it already has a result from this version."""
+    async with session_maker() as session:  # its own: reading first would cost the write below its lock
+        if await _saved_over(session, media_id):
+            return False
     async with session_maker() as session:
         # First, because it takes SQLite's write lock: the check and the writes can't interleave
         # with the other process.
