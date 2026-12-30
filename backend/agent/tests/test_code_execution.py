@@ -6,10 +6,78 @@ from pathlib import Path
 
 import pytest
 
-from agent.v2.code_execution import SDKBridge
+from agent.v2.code_execution import SDKBridge, private_workspaces
 from agent.v2.code_runtime import StimmaSDK
 from agent.v2.tools.run_code import run_code
 from agent.v2.tools.run_file import run_file
+
+
+def test_concurrent_skill_imports_keep_their_own_helpers(tmp_path, monkeypatch):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from agent.v2.code_runtime import _make_safe_import
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    name = "concurrent_skill_helper"
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setitem(sys.modules, "_skill_import_gate", SimpleNamespace(entered=entered, release=release))
+    (first / f"{name}.py").write_text(
+        "from _skill_import_gate import entered, release\nentered.set()\nassert release.wait(3)\nvalue = 'first'\n")
+    (second / f"{name}.py").write_text("value = 'second'\n")
+    a, b = _make_safe_import({name: first}), _make_safe_import({name: second})
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(a, name)
+            assert entered.wait(2)
+            two = pool.submit(b, name)
+            try:
+                # The first module is being initialized. Removing it before
+                # importlib returns raises KeyError in the other chat.
+                with pytest.raises(TimeoutError):
+                    two.result(timeout=.05)
+                assert name in sys.modules
+            finally:
+                release.set()
+            assert one.result().value == "first" and two.result().value == "second"
+        assert a(name).value == "first" and b(name).value == "second"
+    finally:
+        sys.modules.pop(name, None)
+
+
+def test_a_host_that_denies_private_directories_uses_the_fallback(monkeypatch):
+    from agent.v2 import code_execution
+
+    original = Path.cwd()
+    caller = threading.get_ident()
+
+    def denied(_):
+        assert threading.get_ident() != caller
+        raise PermissionError("private working directory denied")
+
+    monkeypatch.setattr(code_execution, "_enter_workspace", denied)
+    assert not private_workspaces.__wrapped__()
+    assert Path.cwd() == original
+
+
+@pytest.mark.asyncio
+async def test_a_private_directory_setup_failure_never_runs_the_code_elsewhere(session, test_chat, tmp_path, monkeypatch):
+    from agent.v2 import code_execution
+
+    original = Path.cwd()
+
+    def denied(_):
+        raise PermissionError("workspace inaccessible")
+
+    monkeypatch.setattr(code_execution, "private_workspaces", lambda: True)
+    monkeypatch.setattr(code_execution, "_enter_workspace", denied)
+    result = await run_code(code="stimma.state['ran'] = True", session=session,
+                            chat_id=test_chat.id, workspace_dir=tmp_path)
+    assert "workspace inaccessible" in result
+    assert not (tmp_path / "_state.json").exists() and Path.cwd() == original
 
 
 @pytest.mark.asyncio
@@ -122,7 +190,7 @@ async def test_cancel_propagates_to_backend_sdk_call(session, test_chat, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_nested_sdk_code_reuses_workspace_lease(session, test_chat, tmp_path, monkeypatch):
+async def test_nested_sdk_code_reuses_workspace(session, test_chat, tmp_path, monkeypatch):
     async def nested(self, prompt, images=None):
         return await run_code(code="print('nested run')", session=self.session,
                               chat_id=self.chat_id, workspace_dir=self.workspace_dir)
@@ -143,6 +211,7 @@ async def test_cancel_native_call_keeps_workspace_until_worker_finishes(session,
     def native(*args):
         entered.set()
         assert release.wait(3)
+        assert Path.cwd() == tmp_path
 
     monkeypatch.setattr('numpy.linalg.det', native)
     task = asyncio.create_task(run_code(code='import numpy as np\nnp.linalg.det([[1]])',
@@ -156,7 +225,7 @@ async def test_cancel_native_call_keeps_workspace_until_worker_finishes(session,
         task.cancel()
         await asyncio.sleep(.05)
         assert not task.done()
-        assert Path.cwd() == tmp_path
+        assert Path.cwd() == (original if private_workspaces() else tmp_path)
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -315,8 +384,10 @@ async def test_stop_drains_active_sync_work_without_blocking_backend(session, te
     original = Path.cwd()
 
     def computation(*args):
+        assert Path.cwd() == tmp_path
         entered.set()
         assert release.wait(3)
+        assert Path.cwd() == tmp_path
 
     monkeypatch.setattr('numpy.linalg.det', computation)
     if execution == 'helper':
@@ -339,11 +410,11 @@ async def test_stop_drains_active_sync_work_without_blocking_backend(session, te
                 break
             await asyncio.sleep(.01)
         assert entered.is_set()
-        # Pass the Stop poll interval. Cancellation must not release cwd while
-        # synchronous code still uses it, but the backend remains responsive.
+        # Pass the Stop poll interval. The worker keeps its own directory
+        # until the synchronous call returns, even during cancellation.
         await asyncio.sleep(.6)
         assert not task.done()
-        assert Path.cwd() == tmp_path
+        assert Path.cwd() == (original if private_workspaces() else tmp_path)
         assert await session.get(type(test_chat), test_chat.id) is test_chat
     finally:
         release.set()

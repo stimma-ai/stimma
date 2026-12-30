@@ -9,6 +9,7 @@ import pytest
 import agent.v2.background as bg
 import agent.v2.code_runtime as code_runtime
 from agent.v2.background import GenerationCancelled, RunControl
+from agent.v2.code_execution import private_workspaces
 from agent.v2.code_runtime import StimmaSDK, _code_workspace
 from agent.v2.tools.run_code import run_code_detachable
 
@@ -386,6 +387,128 @@ async def test_stopping_a_whole_task_from_the_bar_does_not_wake_the_agent(sessio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["private", "fallback", "helpers"])
+async def test_busy_background_loop_does_not_hold_up_another_chat(session, test_chat, tmp_path, monkeypatch, mode):
+    """A different chat can edit files and use the SDK before anyone presses Stop."""
+    from database import Chat
+    from routes import chats
+    from agent.v2.tools.run_file import run_file
+
+    if mode != "private":
+        monkeypatch.setattr("agent.v2.code_execution.private_workspaces", lambda: False)
+    elif not private_workspaces():
+        pytest.skip("No private working directories on this host")
+
+    other = Chat(name="Independent work")
+    session.add(other)
+    await session.commit()
+    busy, mine = tmp_path / "busy", tmp_path / "mine"
+    for workspace in (busy, mine):
+        workspace.mkdir()
+        (workspace / "input.txt").write_text(workspace.name)
+    entered, release = threading.Event(), threading.Event()
+    original = Path.cwd()
+
+    def step(name):
+        entered.set()
+        delay = .001
+        if mode == "helpers":
+            # The two native calls return on alternating ticks, 120 ms
+            # apart. They cannot both reach a checkpoint immediately.
+            phase = .12 if name == "helper.txt" else 0
+            delay = (phase - time.monotonic()) % .24
+        if release.wait(delay):
+            raise RuntimeError("test released a stuck worker")
+        return Path("input.txt").read_text()
+
+    monkeypatch.setattr("numpy.linalg.det", step)
+    monkeypatch.setattr(bg, "EXPLICIT_DETACH_GRACE_SECONDS", 0)
+    (mine / "edit.py").write_text("""
+from pathlib import Path
+from PIL import Image
+import numpy as np, os
+def edit():
+    Image.new('RGB', (4, 3), 'blue').save('frame.png')
+    np.save('samples', np.arange(3))
+    return Path.cwd(), Path('input.txt').read_text()
+place, name = await asyncio.to_thread(edit)
+assert place == Path.cwd() == Path(os.getcwd())
+assert await asyncio.get_running_loop().run_in_executor(None, Path.cwd) == place
+assert Image.open('frame.png').size == (4, 3)
+assert list(np.load('samples.npy')) == [0, 1, 2]
+item = await stimma.library.save(Path('frame.png'))
+assert item['media_id']
+print(name, open('input.txt').read())
+""")
+    code = """
+import numpy as np
+def spin(name):
+    try:
+        for _ in range(100000):
+            assert np.linalg.det(name) == 'busy'
+    finally:
+        Path(name).write_text(Path('input.txt').read_text())
+"""
+    if mode == "helpers":
+        code += "await asyncio.gather(asyncio.to_thread(spin, 'finished.txt'), asyncio.to_thread(spin, 'helper.txt'))"
+    else:
+        code += "spin('finished.txt')"
+    await run_code_detachable(code, session=session, chat_id=test_chat.id, workspace_dir=busy, background=True)
+    await _until(entered.is_set)
+    run, = bg.list_runs(test_chat.id, include_finished=False)
+    try:
+        result = await asyncio.wait_for(run_file(file_path='edit.py', session=session, chat_id=other.id,
+                                                 workspace_dir=mine), timeout=3)
+        assert "mine mine" in result.splitlines(), result
+        assert not run.task.done() and not run.control.stop_requested
+        assert not (busy / "frame.png").exists() and not (busy / "samples.npy").exists()
+        assert (mine / "frame.png").is_file() and (mine / "samples.npy").is_file()
+        if mode == "private":
+            assert Path.cwd() == original
+    finally:
+        try:
+            await chats.cancel_background_task(test_chat.id, run.id)
+        finally:
+            release.set()
+            await asyncio.wait_for(run.finished.wait(), 3)
+    assert (busy / "finished.txt").read_text() == "busy"
+    assert not (mine / "finished.txt").exists()
+    if mode == "helpers":
+        assert (busy / "helper.txt").read_text() == "busy"
+        assert not (mine / "helper.txt").exists()
+    assert Path.cwd() == original
+
+
+@pytest.mark.asyncio
+async def test_shared_directory_stop_runs_cleanup_in_its_own_chat(session, test_chat, tmp_path, monkeypatch):
+    """Stop wakes a sleeping worker while a second worker is still using the process cwd."""
+    monkeypatch.setattr("agent.v2.code_execution.private_workspaces", lambda: False)
+    monkeypatch.setattr(bg, "EXPLICIT_DETACH_GRACE_SECONDS", 0)
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    await run_code_detachable("""
+try:
+    Path("started").touch()
+    await asyncio.sleep(30)
+finally:
+    Path("cleanup").write_text(Path.cwd().name)
+""", session=session, chat_id=test_chat.id, workspace_dir=first, background=True)
+    run, = bg.list_runs(test_chat.id, include_finished=False)
+    try:
+        await _until((first / "started").exists)
+        async with asyncio.timeout(4), _code_workspace(second):
+            await run.control.cancel()
+            done, _ = await asyncio.wait({run.task}, timeout=0.75)
+            assert not (second / "cleanup").exists()
+            assert not done
+    finally:
+        await run.control.cancel()
+        await asyncio.wait_for(run.finished.wait(), 3)
+    assert (first / "cleanup").read_text() == "first"
+
+
+@pytest.mark.asyncio
 async def test_stop_from_chat_interrupts_a_numerical_loop_with_no_generations(
     session, test_chat, tmp_path, monkeypatch,
 ):
@@ -450,15 +573,21 @@ finally:
 async def test_stop_reports_pending_while_a_native_call_still_owns_the_workspace(
     session, test_chat, tmp_path, monkeypatch,
 ):
+    from database import Chat
     from routes import chats
 
+    other_chat = Chat(name="Second chat")
+    session.add(other_chat)
+    await session.commit()
     entered, release = threading.Event(), threading.Event()
     monkeypatch.setattr(bg, "EXPLICIT_DETACH_GRACE_SECONDS", 0)
     original = Path.cwd()
 
     def blocked(_):
+        assert Path.cwd() == tmp_path
         entered.set()
         assert release.wait(6)
+        assert Path.cwd() == tmp_path
 
     monkeypatch.setattr("numpy.linalg.det", blocked)
     try:
@@ -468,7 +597,17 @@ async def test_stop_reports_pending_while_a_native_call_still_owns_the_workspace
         run, = bg.list_runs(test_chat.id, include_finished=False)
         snapshot = await chats.cancel_background_task(test_chat.id, run.id)
         assert snapshot["state"] == "running" and snapshot["stopping"]
-        assert Path.cwd() == tmp_path and not run.task.done()
+        assert not run.task.done()
+        if private_workspaces():
+            assert Path.cwd() == original
+            other = tmp_path / "other"
+            other.mkdir()
+            result = await asyncio.wait_for(run_code_detachable(
+                "print(Path.cwd().name)", session=session, chat_id=other_chat.id, workspace_dir=other,
+            ), timeout=2)
+            assert result == "other" and not run.task.done()
+        else:
+            assert Path.cwd() == tmp_path
     finally:
         release.set()
     await asyncio.wait_for(run.finished.wait(), 3)
@@ -707,6 +846,36 @@ async def test_code_waiting_for_the_user_lends_the_cwd_to_another_workspace(tmp_
 
 
 @pytest.mark.asyncio
+async def test_missing_workspace_cannot_strand_other_chats_during_handover(tmp_path):
+    original = Path.cwd()
+    waiting, ready = tmp_path / "waiting", tmp_path / "ready"
+    waiting.mkdir()
+    ready.mkdir()
+    lent, release = asyncio.Event(), asyncio.Event()
+
+    async def first_chat():
+        async with _code_workspace(waiting):
+            async with code_runtime.lend_working_directory():
+                lent.set()
+                await release.wait()
+            assert Path.cwd() == waiting.resolve()
+
+    run = asyncio.create_task(first_chat())
+    try:
+        await asyncio.wait_for(lent.wait(), 2)
+        with pytest.raises(FileNotFoundError):
+            async with _code_workspace(tmp_path / "missing"):
+                pytest.fail("entered a missing workspace")
+        # The first chat is still waiting. A third chat must be able to run.
+        async with asyncio.timeout(2), _code_workspace(ready):
+            assert Path.cwd() == ready.resolve()
+    finally:
+        release.set()
+        await asyncio.wait_for(run, 2)
+    assert Path.cwd() == original
+
+
+@pytest.mark.asyncio
 async def test_a_run_still_working_keeps_the_cwd(tmp_path):
     """Lending needs every holder waiting on the user: one still working keeps it."""
     from agent.v2.code_runtime import lend_working_directory
@@ -750,17 +919,17 @@ def _worker_in(workspace, code):
     async def run():
         async with _code_workspace(workspace):
             worker = CodeWorker(code, lender=rt._CwdLender(
-                rt._cwd_state(), rt._code_cwd_owner.get(), asyncio.get_running_loop(), lambda: False))
+                rt._cwd_state(), rt._code_cwd_owner.get(), asyncio.get_running_loop()))
             return await worker.start()
 
     return asyncio.create_task(run())
 
 
 @pytest.mark.asyncio
-async def test_waiting_for_a_clip_does_not_hold_up_another_chat(tmp_path):
-    """While all of a run's code waits for generations, another chat's code runs; then it goes on where it was."""
+@pytest.mark.parametrize("park", [code_runtime.park_for_generation, code_runtime.lend_working_directory])
+async def test_waiting_for_a_clip_or_approval_does_not_hold_up_another_chat(tmp_path, park):
+    """When a worker is parked for a generation or a card, another chat can use the directory."""
     from agent.v2.code_execution import SDKBridge
-    from agent.v2.code_runtime import park_for_generation
 
     original = Path.cwd()
     first, second = tmp_path / "a", tmp_path / "b"
@@ -770,7 +939,7 @@ async def test_waiting_for_a_clip_does_not_hold_up_another_chat(tmp_path):
 
     class Sdk:
         async def generate(self):
-            async with park_for_generation():
+            async with park():
                 await clip.wait()
             return Path.cwd()
 
@@ -796,10 +965,10 @@ async def test_waiting_for_a_clip_does_not_hold_up_another_chat(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_code_beside_a_waiting_clip_keeps_the_cwd(tmp_path):
-    """A helper thread, or an SDK call that is not waiting for a generation, keeps the directory."""
+@pytest.mark.parametrize("park", [code_runtime.park_for_generation, code_runtime.lend_working_directory])
+async def test_code_beside_a_waiting_clip_or_approval_keeps_the_cwd(tmp_path, park):
+    """A helper thread or a parallel SDK call still using the directory keeps it."""
     from agent.v2.code_execution import SDKBridge
-    from agent.v2.code_runtime import park_for_generation
 
     first, second = tmp_path / "a", tmp_path / "b"
     first.mkdir()
@@ -808,7 +977,7 @@ async def test_code_beside_a_waiting_clip_keeps_the_cwd(tmp_path):
 
     class Sdk:
         async def generate(self):
-            async with park_for_generation():
+            async with park():
                 await release.wait()
 
         async def save(self):

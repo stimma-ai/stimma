@@ -42,7 +42,7 @@ import zipfile as _zipfile_mod
 
 import aiohttp
 from collections import Counter, defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from weakref import WeakKeyDictionary
 from dataclasses import dataclass, field
@@ -65,8 +65,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-# Relative paths in third-party libraries use the process working directory.
-# Keep it stable across awaits, including calls from concurrent chats. Runs in
+# Only on hosts without per-thread working directories (e.g. Windows).
+# Keep the shared directory stable across awaits. Runs in
 # the same workspace share it: a chat's background run_code must not block the
 # agent's next run_code in that chat for as long as its generations take.
 _code_cwd_states = WeakKeyDictionary()
@@ -99,9 +99,9 @@ def _may_take(state: dict, workspace: Path) -> bool:
     if state["workspace"] in (None, workspace):
         return True
     return bool(state["leases"]) and all(
-        lease["lent"] > 0 or (lease["asleep"] and lease["calls"] == lease["parked"])
-        for lease in state["leases"]
-    )
+        (lease["lent"] > 0 and not lease["calls"] and lease["users"] == {None}) or
+        (not lease["users"] and lease["calls"] == lease["parked"] + lease["lent"])
+        for lease in state["leases"])
 
 
 async def _take_cwd(state: dict, lease: dict, *, should_stop=None, on_wait=None) -> None:
@@ -117,6 +117,13 @@ async def _take_cwd(state: dict, lease: dict, *, should_stop=None, on_wait=None)
                         return
                 if should_stop is not None and should_stop():
                     raise CodeRunStopped()
+                # A synchronous loop never sleeps in the selector. Ask for
+                # a turn at its next safe point. Give a newly admitted run
+                # time to work before asking it to yield the directory back.
+                if time.monotonic() - state["since"] >= 0.25:
+                    for other in state["leases"]:
+                        if other["users"]:
+                            other["yield_requested"] = True
                 if not waited:
                     waited = True
                     if on_wait is not None:
@@ -134,18 +141,21 @@ def _hand_over(state: dict, lease: dict) -> None:
     workspace = lease["workspace"]
     if lease["held"]:
         return  # another branch of the run took it back meanwhile
-    if state["workspace"] is None:
-        state["previous"] = Path.cwd()
-    elif state["workspace"] != workspace:
-        # Lent out: the runs that wait take it back when they go on.
+    if state["workspace"] != workspace:
+        # A missing or inaccessible target must leave the current holders
+        # intact. Clearing them first would strand every other workspace.
+        previous = Path.cwd() if state["workspace"] is None else state["previous"]
+        os.chdir(workspace)
+        state["previous"] = previous
         for other in state["leases"]:
             other["held"] = False
         state["leases"] = []
-    if state["workspace"] != workspace:
-        os.chdir(workspace)
         state["workspace"] = workspace
+        state["since"] = time.monotonic()
+        state["cond"].notify_all()
     state["leases"].append(lease)
     lease["held"] = True
+    lease["yield_requested"] = False
 
 
 async def _give_back_cwd(state: dict, lease: dict) -> None:
@@ -182,9 +192,9 @@ async def _code_workspace(workspace: Path, *, should_stop=None, on_wait=None):
     state = _cwd_state()
     lease = {
         "workspace": workspace, "active": True, "held": False, "lent": 0,
-        # SDK calls under way, how many of them only wait for generations, and
-        # whether the run's own thread has nothing to do until one is done.
-        "calls": 0, "parked": 0, "asleep": False,
+        # None is the worker itself. Each active helper uses its thread id.
+        # The directory can move only when all users and SDK calls are parked.
+        "calls": 0, "parked": 0, "users": {None},
     }
     await _take_cwd(state, lease, should_stop=should_stop, on_wait=on_wait)
     token = _code_cwd_owner.set(lease)
@@ -205,8 +215,8 @@ async def lend_working_directory():
     for as long as it stays open. Once every run holding the directory is
     waiting like this, a run in another workspace takes it; after the answer
     this run takes it back (waiting for that code like any other) before
-    its code goes on. Code in other branches of this run that keeps going
-    meanwhile (a gather beside the wait) may find the directory moved.
+    its code goes on. For a card inside an SDK call the worker and any
+    parallel branches must also be parked before the directory can move.
     """
     lease = _code_cwd_owner.get()
     state = _code_cwd_states.get(asyncio.get_running_loop())
@@ -270,23 +280,55 @@ async def park_for_generation():
 class _CwdLender:
     """Tells the working directory's holders when a run's thread has nothing to do, and has it back before it goes on."""
 
-    def __init__(self, state: dict, lease: dict, loop, should_stop):
-        self._state, self._lease, self._loop, self._should_stop = state, lease, loop, should_stop
+    def __init__(self, state: dict, lease: dict, loop):
+        self._state, self._lease, self._loop = state, lease, loop
 
-    def asleep(self) -> None:
-        self._lease["asleep"] = True
+    @property
+    def requested(self) -> bool:
+        return self._lease["yield_requested"]
 
-    def awake(self) -> None:
+    def give_turn(self, helper):
+        """Park one thread between iterations until it has its own cwd again."""
+        if helper in self._lease["users"]:
+            asyncio.run_coroutine_threadsafe(self._offer(helper), self._loop).result()
+
+    async def _offer(self, helper):
+        lease, state = self._lease, self._state
+        cond = state["cond"]
+        async with cond:
+            if not lease["held"] or lease["calls"] != lease["parked"] + lease["lent"]:
+                lease["yield_requested"] = False
+                return
+            # Leave the request visible to the other threads until they
+            # reach their own checkpoints. Never park a native call for them.
+            self.asleep(helper)
+            cond.notify_all()
+            try:
+                # Give staggered helpers one full workspace polling interval
+                # to finish their current calls. Bound the pause if another
+                # thread needs this one to make progress.
+                await asyncio.wait_for(cond.wait_for(lambda: not lease["held"]), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                lease["yield_requested"] = False
+                lease["users"].add(helper)
+        if not lease["held"]:
+            # Even a cancelled worker may run finally blocks that write files.
+            await _take_cwd(state, lease)
+
+    def asleep(self, helper=None) -> None:
+        self._lease["users"].discard(helper)
+
+    def awake(self, helper=None) -> None:
         lease = self._lease
         with _cwd_handover:
-            lease["asleep"] = False
+            lease["users"].add(helper)
             if lease["held"] or not lease["active"]:
                 return
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _take_cwd(self._state, lease, should_stop=self._should_stop), self._loop).result()
-        except CodeRunStopped:
-            pass  # its code only unwinds from here
+        # Only the initial wait is interruptible. A worker that already
+        # started can write relative paths while unwinding a cancellation.
+        asyncio.run_coroutine_threadsafe(_take_cwd(self._state, lease), self._loop).result()
 
 
 def _disabled_image_show(self, *args, **kwargs):
@@ -429,8 +471,8 @@ ALLOWED_MODULES_PROMPT_DESCRIPTION = (
 class _SafeTime:
     """``time`` for run_code: everything except a blocking ``sleep``.
 
-    Sandbox code runs on the backend event loop, so ``time.sleep`` would stall
-    every other chat. The module still has to be importable: datetime's C
+    A blocking sleep keeps the worker from handling Stop and can hold a
+    shared working directory. The module must still be importable: datetime's C
     implementation imports ``time`` (strftime, timetuple, now) and
     ``_strptime`` through the *calling frame's* ``__import__``, which is the
     sandbox's, so denying it broke ordinary datetime use.
@@ -439,7 +481,7 @@ class _SafeTime:
     def __getattr__(self, name: str):
         if name == "sleep":
             raise AttributeError(
-                "time.sleep would block the app; use `await asyncio.sleep(seconds)` in run_code."
+                "time.sleep blocks the worker. Use `await asyncio.sleep(seconds)` in run_code."
             )
         return getattr(time, name)
 
@@ -635,6 +677,12 @@ class _SafeShutil:
         raise AttributeError(f"shutil.{name} is not available in run_code. Available: copy, copyfile, copy2.")
 
 
+# Two chats can use different skill libraries with the same module name.
+# sys.path and sys.modules are still process-wide. Serialize only the load,
+# never calls to the imported functions or the rest of the code run.
+_stimpack_import_lock = threading.RLock()
+
+
 def _make_safe_import(
     stimpack_modules: dict[str, Path] | None = None,
     extra_modules: dict[str, Any] | None = None,
@@ -663,7 +711,7 @@ def _make_safe_import(
             raise ImportError(_import_denied_message(name))
         lib_dir_str = str(lib_dir)
         # Clear stale sys.modules entries for this stimpack module tree
-        stale_keys = [k for k in _sys.modules if k == top_level or k.startswith(top_level + ".")]
+        stale_keys = [k for k in list(_sys.modules) if k == top_level or k.startswith(top_level + ".")]
         for k in stale_keys:
             del _sys.modules[k]
         # Temporarily insert lib dir into sys.path
@@ -723,7 +771,8 @@ def _make_safe_import(
         if stimpack_modules:
             top_level = name.split(".")[0]
             if top_level in stimpack_modules:
-                return _load_stimpack_module(name)
+                with _stimpack_import_lock:
+                    return _load_stimpack_module(name)
         raise ImportError(_import_denied_message(name))
 
     return _safe_import
@@ -4000,9 +4049,9 @@ async def run_code_in_sandbox(
     owner_task = asyncio.current_task()
     initial_cancels = owner_task.cancelling()
 
-    # Coerce to Path since callers may pass strings
-    workspace_dir = Path(workspace_dir) if not isinstance(workspace_dir, Path) else workspace_dir
-    project_workspace_dir = Path(project_workspace_dir) if project_workspace_dir and not isinstance(project_workspace_dir, Path) else project_workspace_dir
+    # Both the backend and the worker use these roots, with different cwd.
+    workspace_dir = Path(workspace_dir).absolute()
+    project_workspace_dir = Path(project_workspace_dir).absolute() if project_workspace_dir else None
 
     def _printer(*args, **kwargs):
         py_builtins.print(*args, file=stdout, **kwargs)
@@ -4018,7 +4067,7 @@ async def run_code_in_sandbox(
         control=control,
     )
 
-    from .code_execution import SDKBridge, CodeWorker, add_loop_checkpoints
+    from .code_execution import SDKBridge, CodeWorker, add_loop_checkpoints, private_workspaces
     sdk_bridge = SDKBridge(asyncio.get_running_loop(),
                            (StimmaSDK, *StimmaSDK.NAMESPACES.values(), PackageDraft, ContactSheetDraft))
     worker_sdk = sdk_bridge.wrap(sdk_instance)
@@ -4091,7 +4140,7 @@ async def run_code_in_sandbox(
     globals_dict: dict[str, Any] = {
         "__builtins__": builtins,
         "__name__": "__stimma_run_code__",
-        "__stimma_cancel__": None,
+        "__stimma_checkpoint__": None,
         "stimma": worker_sdk,
         "ControlNetInput": ControlNetInput,
         "tqdm": _BoundTqdm,
@@ -4148,29 +4197,36 @@ async def run_code_in_sandbox(
                 if candidate is tree:
                     raise
         exec(compiled, globals_dict, globals_dict)
-        return globals_dict["__stimma_run__"]
+        return globals_dict["__stimma_run__"], private_workspaces()
 
     sdk = sdk_instance
     try:
-        fn = await asyncio.to_thread(_exec_wrapper)
+        fn, private = await asyncio.to_thread(_exec_wrapper)
 
         def _stop_while_waiting() -> bool:
             return sdk._control.stop_requested or bool(callable(interrupt_checker) and interrupt_checker())
 
-        async with _code_workspace(workspace_dir, should_stop=_stop_while_waiting,
-                                   on_wait=sdk._control.set_waiting_for_workspace):
+        # A private worker needs no process-wide lease, even during a long
+        # numerical loop, a native call or its cancellation cleanup.
+        shared = nullcontext() if private else _code_workspace(
+            workspace_dir, should_stop=_stop_while_waiting, on_wait=sdk._control.set_waiting_for_workspace)
+        async with shared:
             # The worker copies this context: images its code opens are tagged
             # with their source, and images it saves record theirs.
             from .source_tags import tracking
             with tracking(workspace_dir) as sdk._source_tracking:
-                worker = CodeWorker(fn, lender=_CwdLender(
-                    _cwd_state(), _code_cwd_owner.get(), asyncio.get_running_loop(), _stop_while_waiting))
+                if private:
+                    worker = CodeWorker(fn, workspace=workspace_dir)
+                else:
+                    worker = CodeWorker(fn, lender=_CwdLender(
+                        _cwd_state(), _code_cwd_owner.get(), asyncio.get_running_loop()))
+                    globals_dict["__stimma_checkpoint__"] = worker.yield_at_checkpoint
             task = worker.start()
 
             def stop_worker():
                 # The same globals are used by nested functions and code
                 # running in this worker's executor threads.
-                globals_dict["__stimma_cancel__"] = worker.cancel_at_checkpoint
+                globals_dict["__stimma_checkpoint__"] = worker.cancel_at_checkpoint
                 worker.stop()
 
             interrupted = False
@@ -4223,7 +4279,7 @@ async def run_code_in_sandbox(
                     task.exception()
                 raise
             finally:
-                globals_dict["__stimma_cancel__"] = None
+                globals_dict["__stimma_checkpoint__"] = None
 
         await sdk.flush()
         await sdk._finalize_progress("completed")

@@ -769,9 +769,11 @@ async def test_concurrent_code_keeps_relative_image_paths_in_its_workspace(sessi
 
 
 @pytest.mark.asyncio
-async def test_stop_reaches_code_still_waiting_for_another_chats_workspace(session, test_chat, tmp_path):
+async def test_stop_reaches_code_waiting_on_shared_directory_fallback(session, test_chat, tmp_path, monkeypatch):
     import asyncio
     from agent.v2.code_runtime import _code_workspace
+
+    monkeypatch.setattr("agent.v2.code_execution.private_workspaces", lambda: False)
 
     busy, mine = tmp_path / "busy", tmp_path / "mine"
     busy.mkdir()

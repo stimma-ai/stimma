@@ -9,14 +9,59 @@ import ast
 import asyncio
 import concurrent.futures
 import contextvars
+import ctypes
 import inspect
+import os
 import sys
 import threading
-from functools import wraps
+from functools import cache, wraps
+from pathlib import Path
+
+
+def _enter_workspace(path: Path) -> None:
+    """Run only on a dedicated thread. The directory dies with the thread.
+
+    File APIs in Pillow, NumPy and skill libraries use the OS working
+    directory even when the sandbox's open() resolves its own paths.
+    """
+    if sys.platform == "linux":
+        # CLONE_FS separates cwd and umask, without creating a namespace.
+        # Python 3.11 does not yet expose os.unshare.
+        if hasattr(os, "unshare"):
+            os.unshare(os.CLONE_FS)
+        elif ctypes.CDLL(None, use_errno=True).unshare(0x00000200) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        # Never chdir before successfully separating from the server.
+        os.chdir(path)
+    elif sys.platform == "darwin":
+        rc = ctypes.CDLL(None, use_errno=True).pthread_chdir_np(os.fsencode(path))
+        if rc:
+            err = rc if rc > 0 else ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+    else:
+        raise NotImplementedError
+
+
+@cache
+def private_workspaces() -> bool:
+    """Probe once on a disposable thread, never on the backend's shared pool.
+
+    Some containers deny unshare even for CLONE_FS. Decide before starting
+    any agent code, so an error in user code can never cause it to be rerun.
+    """
+    if sys.platform not in ("linux", "darwin"):
+        return False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as probe:
+        try:
+            probe.submit(_enter_workspace, Path(".")).result()
+        except (AttributeError, OSError):
+            return False
+    return True
 
 
 def add_loop_checkpoints(tree):
-    """Let synchronous agent code observe Stop between iterations.
+    """Let synchronous agent code observe Stop or yield between iterations.
 
     Task.cancel() needs a turn on the worker loop. A numerical search can
     run for minutes without yielding, even when every library call is short.
@@ -27,13 +72,13 @@ def add_loop_checkpoints(tree):
     for node in ast.walk(tree):
         if not isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.comprehension)):
             continue
-        stopping = ast.Name(id="__stimma_cancel__", ctx=ast.Load())
-        cancel = ast.Call(func=ast.Name(id="__stimma_cancel__", ctx=ast.Load()), args=[], keywords=[])
+        pending = ast.Name(id="__stimma_checkpoint__", ctx=ast.Load())
+        check = ast.Call(func=ast.Name(id="__stimma_checkpoint__", ctx=ast.Load()), args=[], keywords=[])
         if isinstance(node, ast.comprehension):
-            guard = ast.BoolOp(op=ast.Or(), values=[ast.UnaryOp(op=ast.Not(), operand=stopping), cancel])
+            guard = ast.BoolOp(op=ast.Or(), values=[ast.UnaryOp(op=ast.Not(), operand=pending), check])
             node.ifs.insert(0, ast.copy_location(guard, node.target))
         else:
-            guard = ast.If(test=stopping, body=[ast.Expr(value=cancel)], orelse=[])
+            guard = ast.If(test=pending, body=[ast.Expr(value=check)], orelse=[])
             node.body.insert(0, ast.copy_location(guard, node.body[0]))
 
 
@@ -157,34 +202,29 @@ class _CodeExecutor(concurrent.futures.ThreadPoolExecutor):
     """Private code pool: skip queued work after Stop, drain active jobs safely."""
 
     def __init__(self, worker):
-        super().__init__(thread_name_prefix='stimma-agent-helper')
+        # macOS helpers do not inherit the creating thread's directory.
+        workspace = worker._workspace
+        super().__init__(thread_name_prefix='stimma-agent-helper',
+                         initializer=_enter_workspace if workspace is not None else None,
+                         initargs=(workspace,))
         self._worker = worker
-        self._lock = threading.Lock()
-        self._busy = 0
-
-    @property
-    def busy(self):
-        return self._busy > 0
 
     def submit(self, function, /, *args, **kwargs):
         def execute():
-            if self._worker._stop.is_set():
-                raise asyncio.CancelledError()
-            return function(*args, **kwargs)
+            # Count only running helpers. Queued calls can start while the
+            # directory is lent out, so they too must get it back first.
+            lender = self._worker._lender
+            if lender is not None:
+                lender.awake(threading.get_ident())
+            try:
+                if self._worker._stop.is_set():
+                    raise asyncio.CancelledError()
+                return function(*args, **kwargs)
+            finally:
+                if lender is not None:
+                    lender.asleep(threading.get_ident())
 
-        with self._lock:
-            self._busy += 1
-        try:
-            future = super().submit(execute)
-        except BaseException:
-            self._done()
-            raise
-        future.add_done_callback(self._done)
-        return future
-
-    def _done(self, _future=None):
-        with self._lock:
-            self._busy -= 1
+        return super().submit(execute)
 
 
 class _RestingSelector:
@@ -196,8 +236,8 @@ class _RestingSelector:
 
     REST_AFTER = 0.25
 
-    def __init__(self, inner, executor, lender):
-        self._inner, self._executor, self._lender = inner, executor, lender
+    def __init__(self, inner, lender):
+        self._inner, self._lender = inner, lender
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -206,7 +246,7 @@ class _RestingSelector:
         if timeout is not None and timeout <= self.REST_AFTER:
             return self._inner.select(timeout)
         events = self._inner.select(self.REST_AFTER)
-        if events or self._executor.busy:
+        if events:
             return events
         self._lender.asleep()
         try:
@@ -232,9 +272,10 @@ class CodeWorker:
     We never inject exceptions into another thread or trace normal computation.
     """
 
-    def __init__(self, function, lender=None):
+    def __init__(self, function, lender=None, *, workspace: Path | None = None):
         self._function = function
         self._lender = lender
+        self._workspace = workspace
         self._stop = threading.Event()
         self._cancel_delivered = False
         self._loop = None
@@ -247,10 +288,9 @@ class CodeWorker:
     def _run(self):
         async def execute():
             self._loop = asyncio.get_running_loop()
-            executor = _CodeExecutor(self)
-            self._loop.set_default_executor(executor)
+            self._loop.set_default_executor(_CodeExecutor(self))
             if self._lender is not None and getattr(self._loop, '_selector', None) is not None:
-                self._loop._selector = _RestingSelector(self._loop._selector, executor, self._lender)
+                self._loop._selector = _RestingSelector(self._loop._selector, self._lender)
             self._task = asyncio.current_task()
 
             def task_factory(loop, coroutine, context=None):
@@ -276,6 +316,8 @@ class CodeWorker:
             return await _guard_code(self._function())
 
         try:
+            if self._workspace is not None:
+                _enter_workspace(self._workspace)
             result = asyncio.run(execute())
         except BaseException as error:
             if not isinstance(error, (Exception, asyncio.CancelledError)):
@@ -289,6 +331,16 @@ class CodeWorker:
     def start(self):
         self._thread.start()
         return asyncio.wrap_future(self._future)
+
+    def yield_at_checkpoint(self):
+        # The process cwd can move only with the worker parked and no
+        # helper threads still using it. The lender also checks SDK calls.
+        if self._lender.requested:
+            helper = None if threading.current_thread() is self._thread else threading.get_ident()
+            self._lender.give_turn(helper)
+            if self._stop.is_set():
+                return self.cancel_at_checkpoint()
+        return True  # a comprehension predicate must keep the item
 
     def cancel_at_checkpoint(self):
         # Loops in a finally block must be able to clean up. A helper
