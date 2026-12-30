@@ -41,13 +41,26 @@ function viewInput(input: ProvenanceInput, i: number): ViewInput {
     thumb: inputThumb(input),
     preview: inputPreview(input),
     deleted: input.deleted,
+    stepId: input.mediaId != null ? String(input.mediaId) : null,
     origin: input,
   }
+}
+
+/** Library media outside a step's inputs (what it made, what it was remixed from). */
+function viewMedia(mediaId: number | null, role: string): ViewInput | null {
+  if (mediaId == null) return null
+  return viewInput({
+    role: null, roleLabel: role, mediaId, hash: null, filePath: null, preprocessor: null,
+    preprocessorParams: null, preprocessorLabel: null, marks: [], deleted: false,
+  }, 0)
 }
 
 export function viewStepFromProvenance(step: ProvenanceStep): ViewStep {
   return {
     key: step.key,
+    id: step.mediaId != null ? String(step.mediaId) : null,
+    made: viewMedia(step.mediaId, step.tool),
+    remixOf: viewMedia(step.inspiredBy, 'Remix of'),
     tool: step.tool,
     icon: step.icon,
     date: step.date,

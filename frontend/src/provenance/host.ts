@@ -27,7 +27,8 @@ export interface ProvenanceHost {
   /**
    * Draws a thumbnail. Props: `thumbRef` (the opaque `thumb`/`preview`
    * reference), `fallbackRef` (drawn when `thumbRef` can't be, e.g. a preview
-   * still resolving), `alt`, `size` (CSS px of the tile).
+   * still resolving), `alt`, `size` (CSS px of the tile), `cover` (fill the
+   * tile; only asked for on hosts whose steps know what they made).
    */
   thumbnail: Component
   /** Hover label around a control. Props: `text`. Defaults to a `title`. */

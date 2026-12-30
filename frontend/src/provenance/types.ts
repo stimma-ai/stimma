@@ -40,6 +40,8 @@ export interface ViewInput {
   preview: unknown
   /** The source was purged; only a tombstone remains. */
   deleted: boolean
+  /** The `id` of the step that made this, when the host knows it. */
+  stepId?: string | null
   /** Host-only context (the app keeps the full input here). */
   origin?: unknown
 }
@@ -66,6 +68,12 @@ export interface ViewPromptPiece {
 
 export interface ViewStep {
   key: string
+  /** Names what the step made, so another step's input can point at it. */
+  id?: string | null
+  /** What the step made, drawn and opened like an input. Absent on the share page. */
+  made?: ViewInput | null
+  /** What the step was remixed from: its settings were reused, but it was not an input. */
+  remixOf?: ViewInput | null
   /** Display name of whatever made this step. Always set. */
   tool: string
   /** Task-type icon key; unknown keys draw the default glyph. */

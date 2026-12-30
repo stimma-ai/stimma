@@ -59,6 +59,8 @@ export interface LineageTraceEntry {
   generated_at?: string
   source_inputs?: GenerationSourceInput[]
   tool_id?: string
+  /** What the step was remixed from; a tombstone once that is deleted. */
+  inspired_by?: { media_id?: number; deleted?: boolean }
 }
 
 export interface GenerationMetadata {

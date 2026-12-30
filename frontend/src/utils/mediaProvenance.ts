@@ -117,6 +117,8 @@ export interface ProvenanceStep {
   key: string
   /** The media this step produced (the item itself for step 0). */
   mediaId: number | null
+  /** Media this step was remixed from: its settings were reused, but it was not an input. */
+  inspiredBy: number | null
   toolId: string | null
   taskType: string | null
   /** Task-type icon key (`provenance/format` iconKey), or null. */
@@ -166,8 +168,6 @@ export interface MediaProvenance {
   /** Newest first: the item's own step, then its ancestors. */
   steps: ProvenanceStep[]
   flow: ProvenanceFlowOrigin | null
-  /** Media this was remixed from. */
-  inspiredBy: number | null
   /** The item's own step is an import (A1111 metadata, a dropped file…). */
   imported: boolean
   /** No generation metadata at all: a plain file. */
@@ -644,6 +644,7 @@ interface StepSource {
   seed?: unknown
   generated_at?: string | null
   source_inputs?: GenerationSourceInput[]
+  inspired_by?: { media_id?: number }
   prompt_metadata?: GenerationMetadata['prompt_metadata']
   prompt_program?: unknown
   prompt_direct?: unknown
@@ -776,6 +777,7 @@ function buildStep(
   return {
     key: ctx.key,
     mediaId: ctx.mediaId,
+    inspiredBy: num(source.inspired_by?.media_id),
     toolId,
     taskType: str(source.task_type),
     icon: iconKey(source.task_type),
@@ -810,7 +812,7 @@ export function buildProvenance(media: MediaLike | null | undefined, opts: Prove
   const mediaId = media ? num(media.media_id) ?? num(media.id) : null
   const files = media && opts.fileFacts !== false ? fileFacts(media) : []
   if (!media) {
-    return { mediaId: null, steps: [], flow: null, inspiredBy: null, imported: false, raw: true, fileFacts: [] }
+    return { mediaId: null, steps: [], flow: null, imported: false, raw: true, fileFacts: [] }
   }
   const ownSize = media.width && media.height ? `${media.width}×${media.height}` : null
   const rawMetadata = str(media.raw_metadata)
@@ -825,7 +827,7 @@ export function buildProvenance(media: MediaLike | null | undefined, opts: Prove
       },
       { key: 'step-0', mediaId, imported: true, rawMetadata, toolName, filterLabel },
     )
-    return { mediaId, steps: [step], flow: null, inspiredBy: null, imported: true, raw: true, fileFacts: files }
+    return { mediaId, steps: [step], flow: null, imported: true, raw: true, fileFacts: files }
   }
 
   const imported = meta.source === 'external'
@@ -870,7 +872,6 @@ export function buildProvenance(media: MediaLike | null | undefined, opts: Prove
     mediaId,
     steps,
     flow,
-    inspiredBy: num(meta.inspired_by?.media_id),
     imported,
     raw: false,
     fileFacts: files,

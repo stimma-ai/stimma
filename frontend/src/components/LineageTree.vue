@@ -409,15 +409,16 @@ function selectNodeIfPresent(id) {
   if (node && !node.placeholder) selectedNodeId.value = id
 }
 
-// Parent nodes from lineage edges (not already shown as the node's own inputs)
+// Parent nodes from lineage edges (not already shown on the node's own step, as
+// an input or as what it was remixed from)
 const selectedParentNodes = computed(() => {
   if (!selectedNodeId.value) return []
   const meta = parseGenerationMetadata(selectedNode.value?.media?.generation_metadata)
-  const sourceInputIds = new Set((meta?.source_inputs || []).map(s => s?.media_id).filter(Boolean))
+  const shownIds = new Set([...(meta?.source_inputs || []).map(s => s?.media_id), meta?.inspired_by?.media_id].filter(Boolean))
   const parentEdges = edges.value.filter(e => e.target_id === selectedNodeId.value)
   const nodeMap = new Map(normalizedNodes.value.map(n => [n.id, n]))
   return parentEdges
-    .filter(e => !sourceInputIds.has(e.source_id) && nodeMap.has(e.source_id) && !nodeMap.get(e.source_id).placeholder)
+    .filter(e => !shownIds.has(e.source_id) && nodeMap.has(e.source_id) && !nodeMap.get(e.source_id).placeholder)
     .map(e => ({ ...nodeMap.get(e.source_id), inspired: e.relationship_type === 'inspired' }))
 })
 

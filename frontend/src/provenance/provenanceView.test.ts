@@ -4,6 +4,7 @@ import test from 'node:test'
 import { buildProvenance, toPublicProvenance, type PublicProvenance } from '../utils/mediaProvenance.ts'
 import { viewFromProvenance } from './fromProvenance.ts'
 import { publishedThumbnails, viewFromPublished } from './fromPublished.ts'
+import { branchStrip, buildRuns, indexSteps, type Branch } from './tree.ts'
 
 const tools = [{ full_tool_id: 'acme:klein', name: 'Flux.2 Klein 9B' }, { full_tool_id: 'acme:turbo', name: 'Z-Image Turbo' }]
 
@@ -147,4 +148,87 @@ test('the share page shows the same prompt stages as the app: typed, filled in, 
   const bad = viewFromPublished({ version: 3, steps: [{ tool: 'X', prompt: 'p', filledPrompt: [{ text: 'a' }, { kind: 'slot' }] }] })
   assert.equal(bad.steps[0].filledPrompt, null)
   assert.equal(bad.steps[0].improved, false)
+})
+
+// ---------------------------------------------------------------------------
+// Histories that fork
+// ---------------------------------------------------------------------------
+
+type Entry = Record<string, unknown>
+const made = (media_id: number, inputs: (number | Entry)[] = [], extra: Entry = {}): Entry => ({
+  media_id, task_type: 'image-to-image', tool_id: 'acme:klein', prompt: `makes ${media_id}`,
+  source_inputs: inputs.map(input => typeof input === 'number' ? { media_id: input, role: 'input_image' } : input), ...extra,
+})
+/** The item, then its trace oldest first, as the backend sends it. */
+function history(own: Entry, ...trace: Entry[]) {
+  const { media_id, ...meta } = own
+  const { steps } = viewFromProvenance(buildProvenance({ id: media_id as number, generation_metadata: { ...meta, lineage_trace: trace } }, { tools }))
+  const index = indexSteps(steps)
+  return { index, steps, runs: buildRuns(steps, index) }
+}
+const strip = (branch: Branch, index: ReturnType<typeof indexSteps>) =>
+  branchStrip(branch, index).map(item => 'more' in item ? `+${item.more}` : item.picture.stepId)
+const ids = (run: { nodes: { step: { id?: string | null } }[] }) => run.nodes.map(node => node.step.id)
+
+test('a straight history is one run, and each input is shown by the step below it', () => {
+  const { runs } = history(made(3, [2]), made(1), made(2, [1]))
+  assert.equal(runs.length, 1)
+  assert.deepEqual(ids(runs[0]), ['3', '2', '1'])
+  assert.deepEqual(runs[0].nodes.map(node => node.inputs.length), [0, 0, 0])
+  assert.equal(runs[0].fork.length, 0)
+})
+
+test('an input the tool saw changed stays on its step', () => {
+  const { runs } = history(made(2, [{ media_id: 1, role: 'start_image', crop: { x: 0 } }]), made(1))
+  assert.deepEqual(ids(runs[0]), ['2', '1'])
+  assert.equal(runs[0].nodes[0].inputs.length, 1)
+})
+
+test('several inputs fork, each named by its use, closed to their pictures', () => {
+  const { runs, index } = history(
+    made(9, [{ media_id: 5, role: 'input_video' }, { media_id: 7, role: 'input_video' }, { media_id: 8, role: 'input_video' }, { deleted: true, role: 'input_video' }]),
+    made(1), made(2), made(3, [2]), made(4, [3]), made(5, [4]), // a line of four
+    made(6), made(7, [{ media_id: 6, role: 'start_image' }, { media_id: 1, role: 'end_image' }]), // a fork of two
+    made(8, [6, 7]), // and one that forks further than three pictures
+  )
+  const { fork } = runs[0]
+  assert.equal(runs.length, 1)
+  assert.deepEqual(fork.map(branch => branch.label), ['Clip 1', 'Clip 2', 'Clip 3', 'Clip 4'])
+  assert.deepEqual(strip(fork[0], index), ['5', '+2', '2'])
+  assert.deepEqual(strip(fork[1], index), ['7', '6', '1'])
+  assert.deepEqual(strip(fork[2], index), ['8', '+3'])
+  assert.equal(fork[3].step, null)
+  assert.deepEqual(branchStrip(fork[3], index).map(item => 'picture' in item && item.picture.deleted), [true])
+})
+
+test('inputs with no history of their own stay as tiles', () => {
+  const { runs } = history(made(3, [1, 2]))
+  assert.equal(runs[0].fork.length, 0)
+  assert.equal(runs[0].nodes[0].inputs.length, 2)
+})
+
+test('steps past a deleted one follow on', () => {
+  const { runs } = history(made(3, [{ deleted: true, role: 'start_image' }]), made(1), { deleted: true, task_type: 'image-to-image' })
+  assert.deepEqual(ids(runs[0]), ['3', null, '1'])
+})
+
+test('a history that keeps reusing its last two pictures stays cheap to read', () => {
+  const trace = Array.from({ length: 60 }, (_, i) => made(i + 1, i < 2 ? [] : [i, i - 1]))
+  const { runs, index } = history(made(61, [60, 59]), ...trace)
+  assert.deepEqual(strip(runs[0].fork[0], index), ['60', '+59'])
+})
+
+test('a remix is named on its own step at any depth, and never published', () => {
+  const own = { id: 3, generation_metadata: { ...made(3, [2]), lineage_trace: [made(2, [], { inspired_by: { media_id: 1 } })] } }
+  const provenance = buildProvenance(own, { tools })
+  const view = viewFromProvenance(provenance)
+  assert.deepEqual(view.steps.map(step => step.remixOf?.stepId ?? null), [null, '1'])
+  assert.doesNotMatch(JSON.stringify(toPublicProvenance(provenance)), /inspired|remix/i)
+})
+
+test('the share page, whose steps carry no ids, keeps one line with its inputs', () => {
+  const { steps } = viewFromPublished(publish(toPublicProvenance(buildProvenance(media, { tools }))!))
+  const runs = buildRuns(steps, indexSteps(steps))
+  assert.equal(runs.length, 1)
+  assert.deepEqual(runs[0].nodes.map(node => node.inputs.length), steps.map(step => step.inputs.length))
 })

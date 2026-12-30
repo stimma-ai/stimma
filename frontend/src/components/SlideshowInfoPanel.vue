@@ -456,20 +456,6 @@
         </div>
       </div>
 
-      <!-- Remix of (the source this was remixed from) -->
-      <div v-if="provenance.inspiredBy" class="mb-6">
-        <h4 class="m-0 mb-3 text-xs font-semibold text-content-secondary">Remix of</h4>
-        <div class="flex flex-wrap gap-2">
-          <MediaImage
-            :media-id="provenance.inspiredBy"
-            :thumbnail-size="128"
-            :container-class="relationThumbClass"
-            img-class="w-full h-full object-cover"
-            @click="$emit('navigate-to-source-media', provenance.inspiredBy)"
-          />
-        </div>
-      </div>
-
       <!-- AI description -->
 
       <!-- File -->

@@ -50,6 +50,8 @@ def _history_step(mid: int, meta: dict, created_date) -> dict:
         step["negative_prompt"] = step["parameters"].get("negative_prompt")
     if not step["generated_at"] and created_date:
         step["generated_at"] = created_date.isoformat() + "Z"
+    if isinstance(meta.get("inspired_by"), dict):
+        step["inspired_by"] = meta["inspired_by"]
     step["source_inputs"] = meta["source_inputs"] if isinstance(meta.get("source_inputs"), list) else []
     return step
 

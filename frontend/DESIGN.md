@@ -909,6 +909,19 @@ The stress test for the depth budget. Rules (mock §9 is the reference):
 - The flow *graph* canvas keeps its own matte palette — these rules govern
   the run/trace panels, not the graph.
 
+### 3.1a Lineage (how something was made)
+
+The rail runs newest first, and one component draws it everywhere
+(`src/provenance`). Each earlier step leads with the 48px picture it made:
+click to view, drag, or right-click. The item on screen never repeats its own.
+A single input is not listed when the next step is that same picture; it stays
+when the tool saw a changed one (cropped, painted, preprocessed).
+
+A step that took several things in forks. Each input is a branch set in under
+the step, named by its use ("Start frame", "Image 2") and closed at first: its
+pictures in a row, all of them up to three, then a caret. Open, it is the same
+rail again. "Remix of" sits on the step that was the remix.
+
 ### 3.2 Settings grammar
 
 Settings had the loosest patterns in the audit; this is now the only way to

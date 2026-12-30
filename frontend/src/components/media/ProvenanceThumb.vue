@@ -7,14 +7,14 @@
     :file-path="drawn.filePath || undefined"
     :alt="alt"
     :thumbnail-size="size > 64 ? 256 : 128"
-    :contain="true"
+    :contain="!cover"
     container-class="w-full h-full"
   />
   <AppImage
     v-else-if="url"
     :src="url"
     :alt="alt"
-    :contain="true"
+    :contain="!cover"
     background-class="bg-matte"
     container-class="w-full h-full"
   />
@@ -32,6 +32,8 @@ const props = defineProps<{
   fallbackRef: AppThumbRef | null
   alt: string
   size: number
+  /** Fill the tile instead of fitting inside it. */
+  cover?: boolean
 }>()
 
 function urlFor(ref: AppThumbRef | null): string {
