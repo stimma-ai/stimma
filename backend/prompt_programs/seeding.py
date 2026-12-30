@@ -34,7 +34,7 @@ from prompt_programs import variants as V
 
 log = get_logger(__name__)
 
-SEEDS_VERSION = "seeds-11"   # seeds-11: a person's stated hair, any of its length, texture, color or style, draws no hair seed at all (a detail's group goes whole). seeds-10: scene-narrowed lists and scene givers see the full prompt (all lines and notes); opening person records mark pending banks/scene so early_job omits unnarrowed outfits. seeds-9: a person's stated look draws no seed (but age and descent, which narrow their lists as before), and stated skin with no stated descent narrows the heritage list. seeds-8: a named thing the user chose to vary (reader: kind_of) seeds no member lists: its writer names other members of that kind. seeds-7: a part naming one specific thing seeds no member of its kind (a person: only their age, for the minors rules). seeds-6: a person carries whether their role and place imply their dress (the typical share). seeds-5: a person is pinned child, teenager or adult by the natural reading of the whole prompt (ages.py), and one young flag holds for every slot of the prompt; a child or teenager draws their stage's ages, child words and no build. seeds-4: ages under 18 count only after the model says yes, the prompt's own words make this person a child or a teenager. seeds-3: kinds and their draw rules are vocabulary data; a heritage's place is its table's. seeds-2: groups, heritage, scene-narrowed clothes, hairstyle and light
+SEEDS_VERSION = "seeds-12"   # seeds-12: in a Fluent session a person's ages are the years their words say (ages.reading_batch), never every adult age for a stated one. seeds-11: a person's stated hair, any of its length, texture, color or style, draws no hair seed at all (a detail's group goes whole). seeds-10: scene-narrowed lists and scene givers see the full prompt (all lines and notes); opening person records mark pending banks/scene so early_job omits unnarrowed outfits. seeds-9: a person's stated look draws no seed (but age and descent, which narrow their lists as before), and stated skin with no stated descent narrows the heritage list. seeds-8: a named thing the user chose to vary (reader: kind_of) seeds no member lists: its writer names other members of that kind. seeds-7: a part naming one specific thing seeds no member of its kind (a person: only their age, for the minors rules). seeds-6: a person carries whether their role and place imply their dress (the typical share). seeds-5: a person is pinned child, teenager or adult by the natural reading of the whole prompt (ages.py), and one young flag holds for every slot of the prompt; a child or teenager draws their stage's ages, child words and no build. seeds-4: ages under 18 count only after the model says yes, the prompt's own words make this person a child or a teenager. seeds-3: kinds and their draw rules are vocabulary data; a heritage's place is its table's. seeds-2: groups, heritage, scene-narrowed clothes, hairstyle and light
 
 # A draw rule's role as the bank records it (the roles' older names, which stored records and the picker use).
 BANK_ROLE = {"heritage": "descent", "who": "gender", "age": "age", "core": "core", "each": "each", "idea": "idea"}
@@ -281,11 +281,12 @@ def age_basis(record: Optional[Dict[str, Any]]) -> Tuple[Optional[List[str]], Tu
     """(fits, minor) of a person's age from their narrowed plan: their ages (None while they aren't
     there or when the narrowing failed: every adult age) and their ages under 18 (record["minor"]:
     a child or a teenager by the reading). The same ages seeds_of gives the writer, so a picked
-    stage or year always has ages to seed."""
+    stage or year always has ages to seed. No ages at all where their words say one the reading
+    gave no years for, a child's too, though the writer still keeps to their stage's."""
     record = record if isinstance(record, dict) else {}
     age = next((b for b in record.get("banks") or [] if b.get("role") == "age"), None)
     fits = age.get("narrowed") if age is not None and isinstance(age.get("narrowed"), list) else None
-    return fits, tuple(record.get("minor") or ())
+    return fits, tuple(record.get("minor") or ()) if fits != [] else ()
 
 
 def age_choices(record: Optional[Dict[str, Any]]) -> Dict[str, List[str]]:
@@ -358,6 +359,11 @@ def stage_ages(stage: str, narrowed: Optional[Sequence[str]]) -> List[str]:
     if kept:
         return kept
     return [v.text for v in of if tag in (v.tags.get(V.STAGE) or ())] or [v.text for v in of]
+
+
+def _years_ages(span: Optional[Sequence[int]]) -> Optional[List[str]]:
+    """The age list's values from one age to another ([24, 24]: "24-year-old"); None for no span."""
+    return V.year_ages(range(span[0], min(span[1], 150) + 1)) if span else None
 
 
 def adult_ages(narrowed: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -470,12 +476,13 @@ async def narrow_seeds(entry: Dict[str, Any], cache: Any, ask: Any, project_id: 
     text = reading_text(entry)
     people = {sid: words[sid] for sid, p in plans.items() if _people_like(p["kind"])}
     if fold_narrowing:
+        years: Dict[str, Optional[List[int]]] = {}
         if ask is not None:
-            rd, any_, known = await A.reading_batch(people, text, cache, ask, project_id, timeout=seconds)
+            rd, any_, known = await A.reading_batch(people, text, cache, ask, project_id, timeout=seconds, years=years)
         else:
-            rd, any_, known = await A.reading_batch(people, text, cache, None, project_id)
+            rd, any_, known = await A.reading_batch(people, text, cache, None, project_id, years=years)
         entry["seeds"], entry["seeds_pending"], entry["ages"] = _folded_records(
-            plans, people, rd, any_, known, home
+            plans, people, rd, any_, known, home, years
         )
         return
     # The age reading, beside the narrowing (never after it): each person's and anyone in the
@@ -538,8 +545,10 @@ def _folded_records(
     any_: Optional[str],
     known: bool,
     home: Any,
+    years: Dict[str, Optional[List[int]]],
 ) -> Tuple[Dict[str, Any], List[str], Optional[Dict[str, Any]]]:
-    """Build `(seeds, pending, ages)` when seed narrowing is folded into the forked writer."""
+    """Build `(seeds, pending, ages)` when seed narrowing is folded into the forked writer. `years`:
+    each person's years as the age reading gives them (ages.parse_years), within their stage."""
     from prompt_programs import ages as A
     from prompt_programs.places import place_for
     from prompt_programs.vocab import tags_match, vocabulary
@@ -580,18 +589,23 @@ def _folded_records(
                 record["stage"] = stage
             kind = vocab.kind(p["kind"])
             i = next((idx for idx, b in enumerate(banks) if b["role"] == "age"), None)
+            span = years.get(sid)
+            fits = set(_years_ages(span) or ())
+            # The words say an age the reading gave no years for: they stand as written, with none
+            # to pick, never every age.
+            unsure = not span and (span == [] or bool((p.get("answers") or {}).get("stated_age")))
             if stage in A.YOUNG:
                 grown = {lid for r in getattr(kind, "draws", ()) if r.adults for lid in _rule_lists(r, kind, {}, [])}
                 banks = [b for b in banks if b["list"] not in grown]
                 i = next((idx for idx, b in enumerate(banks) if b["role"] == "age"), None)
                 if i is not None:
-                    got = stage_ages(stage, None)
-                    banks[i] = {**banks[i], "narrowed": got}
+                    got = stage_ages(stage, list(fits))
+                    banks[i] = {**banks[i], "narrowed": [] if unsure or (span and not fits & set(got)) else got}
                     record["minor"] = got
                 banks = [staged_who(b, kind, stage) if b["role"] == "gender" else b for b in banks]
-            elif i is not None and not (p.get("answers") or {}).get("stated_age"):
-                age_leaf = vocab.leaves[banks[i]["list"]]
-                banks[i] = {**banks[i], "narrowed": [v.text for v in age_leaf.values if not v.opt_in]}
+            elif i is not None:
+                adults = [v.text for v in vocab.leaves[banks[i]["list"]].values if not v.opt_in]
+                banks[i] = {**banks[i], "narrowed": [t for t in adults if t in fits] if span or unsure else adults}
         heritage = next((b["list"] for b in banks if b["role"] == "descent"), "")
         said = next(iter((p.get("said") or {}).values()), "")
         place = place_for(said, home, heritage) if heritage else None

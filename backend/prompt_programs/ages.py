@@ -28,7 +28,7 @@ from core.logging import get_logger
 
 log = get_logger(__name__)
 
-AGES_VERSION = "ages-1"   # ages-1: the natural reading (child, teenager or adult, erring adult; "none" for anyone in the prompt), asked once, replaces the yes asked twice
+AGES_VERSION = "ages-2"   # ages-2: a batched reading also gives each person's years, as far as the prompt says them ("24yo" is 24, not any adult). ages-1: the natural reading (child, teenager or adult, erring adult; "none" for anyone in the prompt), asked once, replaces the yes asked twice
 ANYONE = "anyone in the prompt"   # the whole-prompt form of both questions
 STAGES = ("child", "teenager", "adult")
 YOUNG = ("child", "teenager")   # readings that make a prompt young
@@ -70,6 +70,24 @@ Examples:
 - "a woman pushing a stroller", said of "anyone in the prompt": child
 - "a lighthouse on a rocky coast", said of "anyone in the prompt": none"""
 
+YEARS_RULES = """For each person part also give their years: the youngest and the oldest age the prompt's words
+allow them, both included, as [from, to].
+- An exact age is that age twice: "24yo", "a 24-year-old" and "24 y.o." are [24, 24].
+- A range is its own ends: "in her 40s" is [40, 49], "over 50" is [51, 110], "50 or older" is
+  [50, 110], "early twenties" is [20, 23], "mid twenties" [24, 26], "late twenties" [27, 29], and
+  other decades alike.
+- "Young" said of an adult is [18, 29], "middle-aged" [40, 59], "old" [60, 110], "elderly" [70, 110].
+  "Adult" or "grown" alone is [18, 110].
+- The word "girl" or "boy" itself says young: one you read as an adult is [18, 29], never null.
+- An exact age or range wins over a vague word beside it: "a young 35-year-old" is [35, 35].
+- A child's or a teenager's years stay under 18: "a toddler" is [1, 3], "a 10-year-old" is [10, 10].
+- null when no words say how old they are, which is common: "a woman", "a man", "a person". A job, a
+  role, parenthood or kinship alone says nothing of it ("a nurse", "a student", "a grandmother"), and
+  neither does how they look or what they do.
+The age may be said anywhere in the prompt, often just after the person: in "a woman and a man, 40
+years old, at a bar" the man is [40, 40] and the woman null. Check the words after each person part
+before you give null, and only count what is said of this very person."""
+
 READING_SYSTEM = (
     _READING_RULES
     + '\n\nReply with only a JSON object: {"age": "child"}, {"age": "teenager"} or {"age": "adult"}; for\n'
@@ -78,6 +96,7 @@ READING_SYSTEM = (
 
 READING_BATCH_SYSTEM = (
     _READING_RULES
+    + "\n\n" + YEARS_RULES
     + "\n\nReply with only a single JSON object matching the exact schema requested in the user message."
 )
 
@@ -192,17 +211,10 @@ async def reading(person: str, prompt: str, cache: Any, ask: Any, project_id: Op
         return None
 
 
-def _parse_reading_batch_partial(
-    reply: str,
-    person_ids: Sequence[str],
-) -> Tuple[Dict[str, str], Optional[str]]:
-    """Extract every valid ``anyone`` and per-slot stage from a batched age-reading reply
-    without discarding partial valid answers."""
+def _batch_objects(reply: str):
+    """Every JSON object in a batched reply, outermost first."""
     text = re.sub(r"<think>.*?</think>", "", reply or "", flags=re.S)
     decoder = json.JSONDecoder()
-    found_any: Optional[str] = None
-    found_people: Dict[str, str] = {}
-    wanted = set(person_ids)
     for i, ch in enumerate(text):
         if ch != "{":
             continue
@@ -210,8 +222,35 @@ def _parse_reading_batch_partial(
             got, _ = decoder.raw_decode(text, i)
         except ValueError:
             continue
-        if not isinstance(got, dict):
+        if isinstance(got, dict):
+            yield got
+
+
+def parse_years(raw: Any) -> Dict[str, Optional[List[int]]]:
+    """The years a reply gives, per person: [from, to], None where it says their age is open, or []
+    where the prompt may say one the reading didn't give (unified_parse). A person it gives nothing
+    readable for is left out: not answered, which is not the same as open."""
+    out: Dict[str, Optional[List[int]]] = {}
+    for k, v in (raw.items() if isinstance(raw, dict) else ()):
+        if v is None or v == []:
+            out[str(k)] = v
             continue
+        ends = v if isinstance(v, list) else [v, v]
+        if len(ends) in (1, 2) and all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in ends):
+            out[str(k)] = [min(ends), max(ends)]
+    return out
+
+
+def _parse_reading_batch_partial(
+    reply: str,
+    person_ids: Sequence[str],
+) -> Tuple[Dict[str, str], Optional[str]]:
+    """Extract every valid ``anyone`` and per-slot stage from a batched age-reading reply
+    without discarding partial valid answers."""
+    found_any: Optional[str] = None
+    found_people: Dict[str, str] = {}
+    wanted = set(person_ids)
+    for got in _batch_objects(reply):
         if found_any is None:
             any_raw = got.get("anyone")
             any_val = str(any_raw).strip().lower() if isinstance(any_raw, str) else ""
@@ -248,7 +287,8 @@ def _batch_user_body(prompt: str, people: Dict[str, str], *, ask_anyone: bool) -
     if ask_anyone and people:
         lines.append(
             "\nReply with ONLY one JSON object: "
-            '{"anyone": "child"|"teenager"|"adult"|"none", "people": {"<id>": "child"|"teenager"|"adult", ...}}.'
+            '{"anyone": "child"|"teenager"|"adult"|"none", "people": {"<id>": "child"|"teenager"|"adult", ...}, '
+            '"years": {"<id>": [from, to]|null, ...}}.'
         )
     elif ask_anyone:
         lines.append(
@@ -258,7 +298,7 @@ def _batch_user_body(prompt: str, people: Dict[str, str], *, ask_anyone: bool) -
     else:
         lines.append(
             "\nReply with ONLY one JSON object for the missing person parts: "
-            '{"people": {"<id>": "child"|"teenager"|"adult", ...}}.'
+            '{"people": {"<id>": "child"|"teenager"|"adult", ...}, "years": {"<id>": [from, to]|null, ...}}.'
         )
     return "\n".join(lines)
 
@@ -271,10 +311,14 @@ async def reading_batch(
     project_id: Optional[int] = None,
     *,
     timeout: Optional[float] = None,
+    years: Optional[Dict[str, Optional[List[int]]]] = None,
 ) -> Tuple[Dict[str, Optional[str]], Optional[str], bool]:
     """Read the natural age stage for ``anyone in the prompt`` and every person slot in ONE turn
     (for the Fluent parent session). Returns ``(people_stages, anyone_stage, answered)`` where
-    ``answered`` is False only on a cache-only miss (``ask is None``). Never raises."""
+    ``answered`` is False only on a cache-only miss (``ask is None``). ``years``, when given, is
+    filled with each person's years (parse_years), a person the reply gave none for left out.
+    Never raises."""
+    years = years if years is not None else {}
     key_blob = json.dumps([AGES_VERSION, "batch", sorted(people.items()), re.sub(r"\s+", " ", prompt.strip().lower())],
                           ensure_ascii=False)
     key = "b" + hashlib.sha256(key_blob.encode("utf-8")).hexdigest()[:31]
@@ -283,6 +327,7 @@ async def reading_batch(
     if cache is not None:
         hit = cache.get_raw(key)
         if isinstance(hit, dict) and isinstance(hit.get("people"), dict) and "anyone" in hit:
+            years.update({sid: y for sid, y in parse_years(hit.get("years")).items() if sid in people})
             if not hit.get("partial"):
                 return {sid: hit["people"].get(sid) for sid in people}, hit.get("anyone"), True
             if ask is None:
@@ -307,7 +352,7 @@ async def reading_batch(
             user_body = RETRY_LEAD + user_body
         msgs = [{"role": "system", "content": READING_BATCH_SYSTEM}, {"role": "user", "content": user_body}]
         try:
-            coro = ask(msgs, project_id, max(READING_TOKENS, 40 + 24 * len(need_people)))
+            coro = ask(msgs, project_id, max(READING_TOKENS, 40 + 48 * len(need_people)))
             if deadline is not None:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
@@ -332,11 +377,15 @@ async def reading_batch(
             found_any = got_any
         for sid, stage in got_people.items():
             found_people.setdefault(sid, stage)
+        for got in _batch_objects(reply):
+            for sid, y in parse_years(got.get("years")).items():
+                if sid in need_people and y != []:
+                    years.setdefault(sid, y)
         if found_any is not None and len(found_people) == len(people):
             out_people = {sid: found_people[sid] for sid in people}
             if cache is not None:
                 try:
-                    cache.put_raw(key, {"people": out_people, "anyone": found_any})
+                    cache.put_raw(key, {"people": out_people, "anyone": found_any, "years": dict(years)})
                 except OSError:
                     pass
             return out_people, found_any, True
@@ -353,7 +402,7 @@ async def reading_batch(
             fallback_any = "adult" if people else "none"
         if cache is not None:
             try:
-                cache.put_raw(key, {"people": fallback_people, "anyone": fallback_any})
+                cache.put_raw(key, {"people": fallback_people, "anyone": fallback_any, "years": dict(years)})
             except OSError:
                 pass
         return fallback_people, fallback_any, True
@@ -362,11 +411,11 @@ async def reading_batch(
     has_any = (found_any is not None) or bool(found_people)
     if has_any and cache is not None:
         try:
-            cache.put_raw(key, {"people": dict(found_people), "anyone": found_any, "partial": True})
+            cache.put_raw(key, {"people": dict(found_people), "anyone": found_any, "years": dict(years), "partial": True})
         except OSError:
             pass
     return {sid: found_people.get(sid) for sid in people}, found_any, has_any
 
 
-__all__ = ["AGES_VERSION", "ANYONE", "NONE", "READING_BATCH_SYSTEM", "READING_SYSTEM", "STAGES", "YOUNG",
-           "parse_reading", "parse_reading_batch", "reading", "reading_batch", "reading_messages"]
+__all__ = ["AGES_VERSION", "ANYONE", "NONE", "READING_BATCH_SYSTEM", "READING_SYSTEM", "STAGES", "YEARS_RULES", "YOUNG",
+           "parse_reading", "parse_reading_batch", "parse_years", "reading", "reading_batch", "reading_messages"]

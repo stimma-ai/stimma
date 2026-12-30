@@ -172,7 +172,7 @@ async def test_single_parent_turn_coalesces_prepare_and_suggest_and_preserves_st
                     },
                 },
                 "lists": {"l1": "weather"},
-                "ages": {"anyone": "adult", "slots": {"s1": "adult"}},
+                "ages": {"anyone": "adult", "slots": {"s1": "adult"}, "years": {"s1": [18, 29]}},
                 "suggest": {
                     "phrases": [
                         {"phrase": "streets", "way": "detail", "kind": "street", "names": "kind", "label": "streets"}
@@ -188,7 +188,7 @@ async def test_single_parent_turn_coalesces_prepare_and_suggest_and_preserves_st
                 },
             }) + "\n```"
         if "s3" in text and "jacket" in text:
-            # Delta turn: ONLY emit new slot s3, omit untouched s1, s2, l1, ages, suggest!
+            # Delta turn: ONLY emit new slot s3, omit untouched s1, s2, l1, suggest! (s1's years are given on every edit)
             return "```json\n" + json.dumps({
                 "slots": {
                     "s3": {
@@ -198,7 +198,8 @@ async def test_single_parent_turn_coalesces_prepare_and_suggest_and_preserves_st
                         "free": {"category": "jacket", "lists": []},
                         "lead": "a",
                     }
-                }
+                },
+                "ages": {"years": {"s1": [18, 29]}},
             }) + "\n```"
         # Custom phrase follow-up turn
         return '```json\n{"kind": "time of day"}\n```'
@@ -936,6 +937,7 @@ async def test_s2_edited_slot_and_list_preserve_stable_ids_and_enter_edited_ids(
                        "lead": "a"},
             },
             "lists": {"l1": "light color"},
+            "ages": {"anyone": "adult", "slots": {"s1": "adult"}, "years": {"s1": [18, 29]}},
         })
 
     monkeypatch.setattr(fluent_session, "live_session_id", fake_live_session_id)

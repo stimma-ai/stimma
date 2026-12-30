@@ -175,9 +175,11 @@ def _render_spec2_ages() -> str:
     return (
         "## Specification 2: Age & Minors Assessment (`ages`)\n\n"
         + _to_first_person(ages._READING_RULES)
+        + "\n\n" + _to_first_person(ages.YEARS_RULES)
         + "\n\nIn `ParsedPrompt`, report:\n"
         '- `"anyone"`: `"child"`, `"teenager"`, `"adult"`, or `"none"` (youngest person pictured anywhere in my template).\n'
-        '- `"slots"`: a map of each person slot\'s stable ID (e.g. `"s1"`) to `"child"`, `"teenager"`, or `"adult"`.'
+        '- `"slots"`: a map of each person slot\'s stable ID (e.g. `"s1"`) to `"child"`, `"teenager"`, or `"adult"`.\n'
+        '- `"years"`: a map of each person slot\'s stable ID to their years, `[from, to]` or `null` (`{"s1": [24, 24], "s2": null}`).'
     )
 
 
@@ -388,6 +390,7 @@ class ParseState:
     # Prompt-wide & per-slot age readings (keyed by stable slot ID)
     ages_anyone: Optional[str] = None
     ages_slots: Dict[str, str] = field(default_factory=dict)
+    ages_years: Dict[str, Optional[List[int]]] = field(default_factory=dict)   # ages.parse_years
     # Latest raw suggest dict (as returned by the model) & checked suggestions for active prompt
     raw_suggest: Dict[str, Any] = field(default_factory=dict)
     suggest_by_prompt: Dict[str, Dict[str, List[Dict[str, Any]]]] = field(default_factory=dict)
@@ -675,7 +678,8 @@ def build_initial_parse_prompt(
             '  },\n'
             '  "ages": {\n'
             '    "anyone": "child | teenager | adult | none",\n'
-            '    "slots": { "s1": "child | teenager | adult" }\n'
+            '    "slots": { "s1": "child | teenager | adult" },\n'
+            '    "years": { "s1": "[from, to] | null" }\n'
             '  },\n'
             '  "suggest": {\n'
             '    "phrases": [\n'
@@ -765,8 +769,9 @@ def build_delta_parse_prompt(
     broken_link_ids: Sequence[str] = (),
     input_image_count: int = 0,
     need_input_roles: bool = False,
+    years_due: Sequence[str] = (),
 ) -> str:
-    """Draft C: Turn 2+ incremental delta prompt (first/second person)."""
+    """Draft C: Turn 2+ incremental delta prompt (first/second person). `years_due`: _years_due."""
     diff_lines = list(
         difflib.unified_diff(
             old_tagged.splitlines(),
@@ -819,11 +824,21 @@ def build_delta_parse_prompt(
         "whose reading genuinely changes because of this edit — omit unchanged parts so my earlier readings stay locked in.\n"
         '- Keep each slot\'s top-level fields (`"kind"`, `"label"`, `"names"`, `"category"`, `"lead"`, `"wider_kind"`) '
         'alongside its sibling nested object named after `"kind"` (e.g. `"animal": {...}` with `"life_stage"` in `"vary"` when `"breed"` is `""`, `"person": {...}`, `"list": {...}`, or `"free": {"about": "...", "lists": []}`).\n'
-        '- Include `"ages"` or `"suggest"` only if they need to change; otherwise omit them.\n'
+        '- Include `"ages"` whenever a person slot is new or edited, or what my template says of a person\'s age changed: '
+        'give that slot\'s entry in both `"slots"` and `"years"`, even when it is still an adult.'
+        + ("" if years_due else " Otherwise omit it.") + "\n"
+        + '- Include `"suggest"` only if it needs to change; otherwise omit it.\n'
     )
     if need_input_roles:
         delta_rules += '- Include `"input_roles"` for all attached input images.\n'
-    delta_rules += "- Return `{}` if nothing in the analysis needs to change."
+    if years_due:
+        due = ", ".join(f'"{x}": [from, to]' for x in years_due)
+        delta_rules += (
+            f'- Your reply must always contain `"ages": {{"years": {{{due}}}}}`, read fresh from my current template '
+            "(I may say an age anywhere in it), even when it is the same as before and nothing else changes."
+        )
+    else:
+        delta_rules += "- Return `{}` if nothing in the analysis needs to change."
     parts.append(delta_rules)
     return "\n\n".join(parts)
 
@@ -1112,6 +1127,20 @@ def _parse_input_roles_field(got: Dict[str, Any], count: int) -> Optional[List[A
     return None
 
 
+def _stated_age(reading: Optional[Dict[str, Any]]) -> str:
+    """The words a reading says state its person's age ("24yo"); "" for none."""
+    r = reading or {}
+    own = r.get(r.get("kind")) if isinstance(r.get(r.get("kind")), dict) else {}
+    stated = own.get("stated") if isinstance(own.get("stated"), dict) else {}
+    return str(stated.get("age") or "").strip()
+
+
+def _years_due(state: ParseState) -> List[str]:
+    """The slots whose age the prompt says. It may say so anywhere ("a <woman>, 31 years old"), so any
+    edit may change it, and each edit's turn gives their years again."""
+    return [sid for sid, r in state.readings.items() if state.ages_years.get(sid) is not None or _stated_age(r)]
+
+
 def _validate_delta_response(
     got: Dict[str, Any],
     parsed: Any,
@@ -1125,6 +1154,8 @@ def _validate_delta_response(
     input_image_count: int = 0,
     require_input_roles: bool = False,
     strict_slot_ids: Optional[set] = None,
+    years_due: Sequence[str] = (),
+    before: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[
     Dict[str, Dict[str, Any]],
     Dict[str, str],
@@ -1136,6 +1167,7 @@ def _validate_delta_response(
     """Validate a model's ParsedPrompt (full or delta) payload.
 
     Returns ``(validated_slots_by_sid, validated_lists_by_lid, parsed_ages, raw_suggest, parsed_roles, errors)``.
+    ``years_due``: _years_due. ``before``: the readings slots left out of this reply keep.
     """
     from prompt_programs import ages as ages_mod
     from prompt_programs import reader
@@ -1206,9 +1238,26 @@ def _validate_delta_response(
                     slot_ages[key] = stage
                 elif key.isdigit() and int(key) in slot_ids:
                     slot_ages[slot_ids[int(key)]] = stage
-        parsed_ages = {"anyone": anyone, "slots": slot_ages}
+        slot_years: Dict[str, Optional[List[int]]] = {}
+        for k, span in ages_mod.parse_years(raw_ages.get("years")).items():
+            key = k.strip().lower()
+            if span == []:
+                continue   # no answer
+            if key in sid_to_n:
+                slot_years[key] = span
+            elif key.isdecimal() and int(key) in slot_ids:
+                slot_years[slot_ids[int(key)]] = span
+        parsed_ages = {"anyone": anyone, "slots": slot_ages, "years": slot_years}
     elif is_initial and strict:
-        errors.append('Missing `"ages"` object (`{"anyone": ..., "slots": {...}}`).')
+        errors.append('Missing `"ages"` object (`{"anyone": ..., "slots": {...}, "years": {...}}`).')
+    if strict and (parsed_ages is not None or not is_initial):
+        given = (parsed_ages or {}).get("years", {})
+        for sid in sorted(set(validated_slots) | (set(years_due) & set(sid_to_n))):
+            said = _stated_age(validated_slots.get(sid) or (before or {}).get(sid))
+            if said and not given.get(sid):
+                errors.append(f'`{sid}` states an age ("{said}") but has no `"ages"` -> `"years"`: give `[from, to]`, or, if my template no longer says it, `null` and the whole `{sid}` slot again without that age.')
+            elif sid in years_due and sid not in given:
+                errors.append(f'Missing `"ages"` -> `"years"` for `{sid}`: give `[from, to]` as my template reads now, or `null` if it no longer says their age.')
 
     # Suggest
     raw_suggest: Optional[Dict[str, Any]] = None
@@ -1234,6 +1283,7 @@ def _store_ages_in_cache(
     resolved_readings_by_sid: Dict[str, Dict[str, Any]],
     ages_anyone: Optional[str],
     ages_slots: Dict[str, str],
+    ages_years: Dict[str, Optional[List[int]]],
     ages_cache: Any,
 ) -> None:
     """Write validated age readings into ``ages_cache`` under the exact key ``ages.reading_batch`` reads.
@@ -1253,6 +1303,7 @@ def _store_ages_in_cache(
     marked = _marked_parts(parsed)
     people: Dict[str, str] = {}
     out_people: Dict[str, Optional[str]] = {}
+    out_years: Dict[str, Optional[List[int]]] = {}
 
     entry_slots: List[Dict[str, Any]] = []
     for idx, (kind, n, seg) in enumerate(marked):
@@ -1272,6 +1323,8 @@ def _store_ages_in_cache(
             people[entry_id] = seg.words
             stage = ages_slots.get(sid)
             out_people[entry_id] = stage if stage in ages_mod.STAGES else None
+            if sid in ages_years:
+                out_years[entry_id] = ages_years[sid]
 
     fake_entry = {"prompt": parsed.prompt, "slots": entry_slots}
     text = reading_text(fake_entry)
@@ -1285,7 +1338,7 @@ def _store_ages_in_cache(
         ensure_ascii=False,
     )
     key = "b" + hashlib.sha256(key_blob.encode("utf-8")).hexdigest()[:31]
-    payload: Dict[str, Any] = {"people": out_people, "anyone": anyone_stage}
+    payload: Dict[str, Any] = {"people": out_people, "anyone": anyone_stage, "years": out_years}
     if partial:
         payload["partial"] = True
     ages_cache.put_raw(key, payload)
@@ -1340,7 +1393,8 @@ def _sync_caches(
                 pk = reader.part_key(parsed, seg, key_model, vocab_ver)
                 reader_cache.put_raw(pk, lbl)
 
-    _store_ages_in_cache(parsed, slot_ids, resolved_by_sid, state.ages_anyone, state.ages_slots, ages_cache)
+    _store_ages_in_cache(parsed, slot_ids, resolved_by_sid, state.ages_anyone, state.ages_slots,
+                          state.ages_years, ages_cache)
 
     checked_suggest = (
         suggest_mod.check_suggestions(raw_prompt, state.raw_suggest, previous_suggest)
@@ -1698,6 +1752,7 @@ async def ensure_parsed(
                 broken_link_ids=broken_link_ids,
                 input_image_count=eff_img_count,
                 need_input_roles=need_input_roles,
+                years_due=[s_id for s_id in _years_due(cur_state) if s_id in active_sids],
             )
             op = "parse_prompt_delta"
             label = "Update parsed prompt (delta)"
@@ -1853,6 +1908,8 @@ async def ensure_parsed(
                 input_image_count=eff_img_count,
                 require_input_roles=(need_input_roles and acc_val_roles is None),
                 strict_slot_ids=(set(acc_val_slots.keys()) if attempt > 0 else None),
+                years_due=_years_due(cur_state) if not is_initial else (),
+                before=cur_state.readings if not is_initial else None,
             )
             raw_slots_for_wk, _ = _extract_raw_maps(got, slot_ids, list_ids)
             from prompt_programs import suggest as _suggest_mod
@@ -1886,7 +1943,9 @@ async def ensure_parsed(
                         **(acc_val_ages.get("slots") or {}),
                         **(cur_ages.get("slots") or {}),
                     }
-                    parsed_ages = {"anyone": merged_anyone, "slots": merged_age_slots}
+                    merged_years = dict(acc_val_ages.get("years") or {})
+                    merged_years.update({k: v for k, v in (cur_ages.get("years") or {}).items() if v or not merged_years.get(k)})
+                    parsed_ages = {"anyone": merged_anyone, "slots": merged_age_slots, "years": merged_years}
                 else:
                     parsed_ages = cur_ages if cur_ages is not None else acc_val_ages
                 raw_suggest = cur_suggest if cur_suggest is not None else acc_val_suggest
@@ -1901,6 +1960,8 @@ async def ensure_parsed(
         segs_by_slot_n = {n: seg for kind, n, seg in _marked_parts(parsed) if kind == "slot"}
         segs_by_list_n = {n: seg for kind, n, seg in _marked_parts(parsed) if kind == "list"}
         broken_set = set(broken_link_ids)
+        for s_id in _years_due(cur_state):
+            cur_state.ages_years[s_id] = []   # until this turn's own, below: never what the prompt said before
 
         for n, s_id in slot_ids.items():
             seg = segs_by_slot_n[n]
@@ -2005,6 +2066,7 @@ async def ensure_parsed(
                 cur_state.slot_modes.pop(dead, None)
                 cur_state.slot_wider_kinds.pop(dead, None)
                 cur_state.ages_slots.pop(dead, None)
+                cur_state.ages_years.pop(dead, None)
         for dead in list(cur_state.list_labels.keys()):
             if dead not in active_lids:
                 cur_state.list_labels.pop(dead, None)
@@ -2016,6 +2078,9 @@ async def ensure_parsed(
             for s_id, stage in (parsed_ages.get("slots") or {}).items():
                 if s_id in active_sids:
                     cur_state.ages_slots[s_id] = stage
+            for s_id, span in (parsed_ages.get("years") or {}).items():
+                if s_id in active_sids:
+                    cur_state.ages_years[s_id] = span
 
         if raw_suggest is not None:
             cur_state.raw_suggest = raw_suggest
