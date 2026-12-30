@@ -15,6 +15,7 @@ export interface EditorSession {
   /** The strip still fits the whole video in view: it fits again when its room changes, until a zoom. */
   fitted: boolean
   scrollLeft: number
+  scrollTop: number
   /** The editor is open, not only the player. */
   editing: boolean
   history: History
@@ -62,7 +63,7 @@ export function sessionKey(assetId: number | null | undefined, mediaId: number):
 export function sessionFor(key: string): EditorSession {
   let s = sessions.get(key)
   if (!s) {
-    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, unread: false, unsent: false, changes: 0, storing: null, written: null, saving: false, flatSeen: false, copied: [], copying: null, keyframes: false, quietBefore: new Map() }) as EditorSession
+    s = reactive({ t: 0, selected: null, focus: null, pps: null, fitted: true, scrollLeft: 0, scrollTop: 0, editing: false, history: emptyHistory(), transitionLengths: {}, draft: null, draftMedia: null, unread: false, unsent: false, changes: 0, storing: null, written: null, saving: false, flatSeen: false, copied: [], copying: null, keyframes: false, quietBefore: new Map() }) as EditorSession
     sessions.set(key, s)
   }
   return s

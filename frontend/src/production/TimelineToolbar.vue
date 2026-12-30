@@ -35,10 +35,10 @@
       >
         <svg viewBox="0 0 16 16" class="h-icon-inline w-icon-inline" aria-hidden="true"><path d="M8 2.5 13.5 8 8 13.5 2.5 8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" /></svg><span :class="wide ? '' : 'sr-only'">Keyframes</span>
       </Button>
-      <IconButton title="Zoom out" aria-label="Zoom out" :disabled="!canZoomOut" @click="emit('zoom', 1 / 1.6)">
+      <IconButton title="Zoom out (-, or Alt and scroll)" aria-label="Zoom out" :disabled="!canZoomOut" @click="emit('zoom', 1 / 1.6)">
         <MagnifyingGlassMinusIcon class="h-icon-nav w-icon-nav" />
       </IconButton>
-      <IconButton title="Zoom in" aria-label="Zoom in" :disabled="!canZoomIn" @click="emit('zoom', 1.6)">
+      <IconButton title="Zoom in (=, or Alt and scroll)" aria-label="Zoom in" :disabled="!canZoomIn" @click="emit('zoom', 1.6)">
         <MagnifyingGlassPlusIcon class="h-icon-nav w-icon-nav" />
       </IconButton>
       <Button variant="ghost" size="sm" title="Show the whole video" data-testid="production-fit" @click="emit('fit')">Fit</Button>

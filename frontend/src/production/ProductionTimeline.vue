@@ -1,102 +1,107 @@
 <template>
-  <div class="flex min-w-0 select-none gap-1.5" data-testid="production-timeline">
-    <!-- What each track holds. -->
-    <div class="flex flex-none flex-col items-center gap-1 text-content-tertiary" :class="session.keyframes ? 'w-[76px]' : 'w-6'">
-      <div class="flex-none" :style="{ height: RULER + 'px' }" />
-      <template v-for="lane in lanes" :key="lane.id">
-        <button
-          v-if="soundOf(lane).length"
-          type="button"
-          class="flex w-full flex-none flex-col items-center justify-center gap-1.5 rounded-md hover:bg-overlay-light hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-          :class="isSilent(lane) ? 'text-content' : ''"
-          :style="{ height: lane.height + 'px' }"
-          :title="muteLabel(lane)"
-          :aria-label="muteLabel(lane)"
-          :aria-pressed="isSilent(lane)"
-          :data-mute="lane.id"
-          @click="muteLane(lane)"
-        >
-          <FilmIcon v-if="lane.id === 'main'" class="h-icon-nav w-icon-nav" />
-          <component :is="isSilent(lane) ? SpeakerXMarkIcon : lane.id === 'main' ? SpeakerWaveIcon : lane.icon" class="h-icon-nav w-icon-nav" />
-        </button>
-        <div v-else class="flex w-full flex-none items-center justify-center" :style="{ height: lane.height + 'px' }" :title="lane.name">
-          <component :is="lane.icon" class="h-icon-nav w-icon-nav" />
-        </div>
-      </template>
-      <!-- The dope sheet's rows: each item, then what of it has keyframes. -->
-      <div
-        v-if="session.keyframes"
-        ref="labelsRef"
-        class="flex w-full flex-none flex-col gap-px overflow-hidden"
-        :style="{ maxHeight: sheetMax + 'px' }"
-        data-testid="production-dope-labels"
-        @wheel="onLabelsWheel"
-      >
-        <div v-if="!sheetRows.length" class="flex-none" :style="{ height: sheetRow + 'px' }" />
-        <div
-          v-for="row in sheetRows"
-          :key="row.key"
-          class="flex w-full flex-none items-center gap-0.5 overflow-hidden"
-          :style="{ height: sheetRow + 'px' }"
-          :data-sheet-label="row.key"
-        >
-          <span class="min-w-0 flex-1 truncate text-[11px]" :class="row.kind === 'item' ? 'font-medium text-content' : 'pl-1.5 text-content-secondary'" :title="row.label">{{ row.label }}</span>
+  <div class="flex min-w-0 select-none gap-1.5" data-testid="production-timeline" @wheel="onWheel">
+    <!-- What each track holds. It moves up and down with the tracks, and takes no room of its own: they decide the height. -->
+    <div class="relative flex-none text-content-tertiary" :class="session.keyframes ? 'w-[76px]' : 'w-6'">
+      <div ref="glyphsRef" class="absolute inset-x-0 top-0 flex flex-col items-center gap-1 overflow-hidden pb-1" :style="{ height: viewHeight + 'px' }" data-testid="production-glyphs" @scroll="alignSides">
+        <div class="sticky top-0 z-20 w-full flex-none bg-surface" :style="{ height: RULER + 'px' }" />
+        <div v-for="lane in lanes" :key="lane.id" class="w-full flex-none" :class="lane.id === 'main' && pinned ? 'z-10 bg-surface shadow-[0_0_0_4px_rgb(var(--color-surface-rgb))]' : ''" :style="[{ height: lane.height + 'px' }, pinOf(lane)]" @focusin="onRowFocus($event, lane)">
           <button
+            v-if="soundOf(lane).length"
             type="button"
-            class="flex h-4 w-4 flex-none items-center justify-center rounded text-content-tertiary hover:bg-overlay-strong hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-5 coarse:w-5"
-            :title="row.kind === 'item' ? 'Add a keyframe here' : `Add a keyframe here: ${row.label}`"
-            :aria-label="row.kind === 'item' ? `Add a keyframe to ${row.label}` : `Add a keyframe here: ${row.label}`"
-            :data-add-key="row.key"
-            @click.stop="row.kind === 'item' ? sheetRef?.addMenu(row.item.id, $event) : sheetRef?.addAtPlayhead(row.item.id, row.prop!)"
-          ><PlusIcon class="h-3 w-3" /></button>
+            class="flex h-full w-full flex-col items-center justify-center gap-1.5 rounded-md hover:bg-overlay-light hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+            :class="isSilent(lane) ? 'text-content' : ''"
+            :title="muteLabel(lane)"
+            :aria-label="muteLabel(lane)"
+            :aria-pressed="isSilent(lane)"
+            :data-mute="lane.id"
+            @click="muteLane(lane)"
+          >
+            <FilmIcon v-if="lane.id === 'main'" class="h-icon-nav w-icon-nav" />
+            <component :is="isSilent(lane) ? SpeakerXMarkIcon : lane.id === 'main' ? SpeakerWaveIcon : lane.icon" class="h-icon-nav w-icon-nav" />
+          </button>
+          <div v-else class="flex h-full w-full items-center justify-center" :title="lane.name">
+            <component :is="lane.icon" class="h-icon-nav w-icon-nav" />
+          </div>
+        </div>
+        <!-- The dope sheet's rows: each item, then what of it has keyframes. -->
+        <div
+          v-if="session.keyframes"
+          ref="labelsRef"
+          class="flex w-full flex-none flex-col gap-px overflow-hidden"
+          :class="pinned ? 'sticky bottom-0 z-10 bg-surface shadow-[0_0_0_4px_rgb(var(--color-surface-rgb))]' : ''"
+          :style="{ maxHeight: sheetMax + 'px' }"
+          data-testid="production-dope-labels"
+          @wheel="onLabelsWheel"
+        >
+          <div v-if="!sheetRows.length" class="flex-none" :style="{ height: sheetRow + 'px' }" />
+          <div
+            v-for="row in sheetRows"
+            :key="row.key"
+            class="flex w-full flex-none items-center gap-0.5 overflow-hidden"
+            :style="{ height: sheetRow + 'px' }"
+            :data-sheet-label="row.key"
+          >
+            <span class="min-w-0 flex-1 truncate text-[11px]" :class="row.kind === 'item' ? 'font-medium text-content' : 'pl-1.5 text-content-secondary'" :title="row.label">{{ row.label }}</span>
+            <button
+              type="button"
+              class="flex h-4 w-4 flex-none items-center justify-center rounded text-content-tertiary hover:bg-overlay-strong hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 coarse:h-5 coarse:w-5"
+              :title="row.kind === 'item' ? 'Add a keyframe here' : `Add a keyframe here: ${row.label}`"
+              :aria-label="row.kind === 'item' ? `Add a keyframe to ${row.label}` : `Add a keyframe here: ${row.label}`"
+              :data-add-key="row.key"
+              @click.stop="row.kind === 'item' ? sheetRef?.addMenu(row.item.id, $event) : sheetRef?.addAtPlayhead(row.item.id, row.prop!)"
+            ><PlusIcon class="h-3 w-3" /></button>
+          </div>
         </div>
       </div>
     </div>
 
     <div
       ref="scrollerRef"
-      class="custom-scrollbar min-w-0 flex-1 overflow-x-auto overflow-y-hidden pb-1"
+      class="custom-scrollbar min-w-0 flex-1 overflow-auto overscroll-y-contain pb-1"
       data-testid="production-strip"
       :class="dropAt ? 'rounded-md ring-2 ring-accent' : ''"
       @scroll="onScroll"
-      @wheel="onWheel"
       @dragover="onDragOver"
       @dragleave="dropAt = null"
       @drop="onDrop"
     >
       <div class="relative isolate flex flex-col gap-1 overflow-x-clip" :style="{ width: innerWidth + 'px' }">
-        <!-- Ruler: click or drag to move the playhead. -->
-        <div
-          class="relative flex-none cursor-ew-resize touch-none overflow-hidden rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
-          :style="{ height: RULER + 'px' }"
-          role="slider"
-          tabindex="0"
-          aria-label="Position"
-          :aria-valuemin="0"
-          :aria-valuemax="Math.round(duration * 10) / 10"
-          :aria-valuenow="Math.round(state.t * 10) / 10"
-          :aria-valuetext="formatClock(state.t)"
-          data-testid="production-ruler"
-          @pointerdown="onRulerDown"
-        >
-          <!-- What plays again and again, when that is not all of it. -->
-          <i v-if="editor.loopRange.value" class="absolute inset-y-0 rounded-sm border-x border-live bg-live/20" :style="{ left: x(editor.loopRange.value[0]) + 'px', width: (editor.loopRange.value[1] - editor.loopRange.value[0]) * pps + 'px' }" data-testid="production-loop-range" />
-          <i v-for="s in minorTicks" :key="'m' + s" class="absolute bottom-0 h-1 w-px bg-edge-strong/50" :style="{ left: x(s) + 'px' }" />
-          <span
-            v-for="tick in ticks"
-            :key="tick.s"
-            class="absolute bottom-0 top-0 whitespace-nowrap border-l border-edge-strong pl-1 font-mono text-[10.5px] leading-4 tabular-nums text-content-tertiary"
-            :style="{ left: x(tick.s) + 'px' }"
-          >{{ tick.label }}</span>
+        <!-- Ruler: click or drag to move the playhead. The tracks scroll away under it. -->
+        <div class="sticky top-0 flex-none bg-surface" :style="{ zIndex: 280 }">
+          <div
+            class="relative flex-none cursor-ew-resize touch-none overflow-hidden rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
+            :style="{ height: RULER + 'px' }"
+            role="slider"
+            tabindex="0"
+            aria-label="Position"
+            :aria-valuemin="0"
+            :aria-valuemax="Math.round(duration * 10) / 10"
+            :aria-valuenow="Math.round(state.t * 10) / 10"
+            :aria-valuetext="formatClock(state.t)"
+            data-testid="production-ruler"
+            @pointerdown="onRulerDown"
+          >
+            <!-- What plays again and again, when that is not all of it. -->
+            <i v-if="editor.loopRange.value" class="absolute inset-y-0 rounded-sm border-x border-live bg-live/20" :style="{ left: x(editor.loopRange.value[0]) + 'px', width: (editor.loopRange.value[1] - editor.loopRange.value[0]) * pps + 'px' }" data-testid="production-loop-range" />
+            <i v-for="s in minorTicks" :key="'m' + s" class="absolute bottom-0 h-1 w-px bg-edge-strong/50" :style="{ left: x(s) + 'px' }" />
+            <span
+              v-for="tick in ticks"
+              :key="tick.s"
+              class="absolute bottom-0 top-0 whitespace-nowrap border-l border-edge-strong pl-1 font-mono text-[10.5px] leading-4 tabular-nums text-content-tertiary"
+              :style="{ left: x(tick.s) + 'px' }"
+            >{{ tick.label }}</span>
+          </div>
         </div>
 
         <!-- One lane per track. An empty stretch of a lane moves the playhead, like the ruler. -->
         <div
           v-for="lane in lanes"
           :key="lane.id"
-          class="relative flex-none rounded-md bg-overlay-light"
-          :style="{ height: lane.height + 'px' }"
+          class="relative flex-none rounded-md"
+          :class="lane.id === 'main' && pinned ? 'bg-surface bg-[linear-gradient(var(--color-overlay-light),var(--color-overlay-light))] shadow-[0_0_0_4px_rgb(var(--color-surface-rgb))]' : 'bg-overlay-light'"
+          :style="[{ height: lane.height + 'px' }, pinOf(lane)]"
           :data-row="lane.id"
+          @focusin="onRowFocus($event, lane)"
           @pointerdown.self="onRulerDown"
         >
           <template v-if="lane.id === 'main'">
@@ -300,32 +305,37 @@
           </template>
         </div>
 
-        <DopeSheet v-if="session.keyframes" ref="sheetRef" :inert="state.making || undefined" :x="x" :pps="pps" :time-at="timeAt" :beats="beatStops" :snap-px="SNAP_PX" :max-height="sheetMax" @scrolled="onSheetScrolled" />
+        <div v-if="session.keyframes" class="flex-none" :class="pinned ? 'sticky bottom-0 bg-surface shadow-[0_0_0_4px_rgb(var(--color-surface-rgb))]' : ''" :style="{ zIndex: 270 }">
+          <DopeSheet ref="sheetRef" :inert="state.making || undefined" :x="x" :pps="pps" :time-at="timeAt" :beats="beatStops" :snap-px="SNAP_PX" :max-height="sheetMax" :covered="RULER" @scrolled="onSheetScrolled" />
+        </div>
 
         <!-- The playhead: a flag in the ruler and a line down every track. -->
         <div class="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 bg-content shadow-[0_0_0_1px_rgb(var(--color-matte-rgb)/0.7)]" :style="{ left: x(state.t) + 'px', zIndex: 300 }" data-testid="production-playhead">
-          <svg viewBox="0 0 12 14" class="absolute left-1/2 top-0 h-3.5 w-3 -translate-x-1/2 text-content" aria-hidden="true"><path d="M1 0h10a1 1 0 0 1 1 1v7l-6 6-6-6V1a1 1 0 0 1 1-1z" fill="currentColor" /></svg>
+          <svg viewBox="0 0 12 14" class="sticky top-0 -ml-[5px] block h-3.5 w-3 max-w-none text-content" aria-hidden="true"><path d="M1 0h10a1 1 0 0 1 1 1v7l-6 6-6-6V1a1 1 0 0 1 1-1z" fill="currentColor" /></svg>
         </div>
       </div>
     </div>
 
     <!-- Always in reach, past the last shot. -->
-    <div class="flex w-8 flex-none flex-col gap-1">
-      <div class="flex-none" :style="{ height: RULER + 'px' }" />
-      <template v-for="lane in lanes" :key="lane.id">
-        <button
-          v-if="lane.id === 'main'"
-          type="button"
-          class="flex w-full flex-none items-center justify-center rounded-md bg-overlay-light text-content-secondary transition-colors duration-150 hover:bg-overlay-strong hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-          :style="{ height: lane.height + 'px' }"
-          title="Add clips, words or sound"
-          aria-label="Add clips, words or sound"
-          data-testid="production-add-end"
-          @click.stop="emit('add', $event.currentTarget as HTMLElement)"
-        ><PlusIcon class="h-icon-nav w-icon-nav" /></button>
-        <div v-else class="flex-none" :style="{ height: lane.height + 'px' }" />
-      </template>
-      <div v-if="session.keyframes" class="flex-none" :style="{ height: Math.min(sheetMax, Math.max(1, sheetRows.length) * (sheetRow + 1) - 1) + 'px' }" />
+    <div class="relative w-8 flex-none">
+      <div ref="addRef" class="absolute inset-x-0 top-0 flex flex-col gap-1 overflow-hidden pb-1" :style="{ height: viewHeight + 'px' }" @scroll="alignSides">
+        <div class="sticky top-0 z-20 flex-none bg-surface" :style="{ height: RULER + 'px' }" />
+        <template v-for="lane in lanes" :key="lane.id">
+          <button
+            v-if="lane.id === 'main'"
+            type="button"
+            class="flex w-full flex-none items-center justify-center rounded-md bg-overlay-light text-content-secondary transition-colors duration-150 hover:bg-overlay-strong hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+            :style="[{ height: lane.height + 'px' }, pinOf(lane)]"
+            title="Add clips, words or sound"
+            aria-label="Add clips, words or sound"
+            data-testid="production-add-end"
+          @focusin="onRowFocus($event, lane)"
+            @click.stop="emit('add', $event.currentTarget as HTMLElement)"
+          ><PlusIcon class="h-icon-nav w-icon-nav" /></button>
+          <div v-else class="flex-none" :style="{ height: lane.height + 'px' }" />
+        </template>
+        <div v-if="session.keyframes" class="flex-none" :style="{ height: sheetShown + 'px' }" />
+      </div>
     </div>
   </div>
 </template>
@@ -380,15 +390,19 @@ const sheetRows = computed(() => sheetRef.value?.rows ?? [])
 const sheetRow = computed(() => sheetRef.value?.ROW ?? 22)
 /** At least three rows, whatever the room. */
 const sheetMax = computed(() => Math.max(3 * 23 - 1, props.sheetHeight))
+/** The room its rows take now. */
+const sheetShown = computed(() => Math.min(sheetMax.value, Math.max(1, sheetRows.value.length) * (sheetRow.value + 1) - 1))
 const labelsRef = ref<HTMLElement | null>(null)
 function onSheetScrolled(top: number) {
   if (labelsRef.value) labelsRef.value.scrollTop = top
 }
 function onLabelsWheel(e: WheelEvent) {
-  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
-  sheetRef.value?.scrollBy(e.deltaY)
+  if (!sheetRef.value?.takesWheel(e)) return
+  e.stopPropagation()
+  sheetRef.value.scrollBy(e.deltaY)
 }
 const viewWidth = ref(300)
+const viewHeight = ref(0)
 const rows = computed(() => rowsOf(state.timeline))
 const frameHeight = computed(() => (props.tall ? 64 : 44))
 /** The tracks in use, top layer first, as they are stacked in the picture; sound last. */
@@ -407,6 +421,50 @@ const lanes = computed(() => {
   ]
 })
 type Lane = (typeof lanes.value)[number]
+
+// ---- more rows than there is room for --------------------------------------------------
+// The tracks scroll up and down under the ruler. The shots and the dope sheet
+// stay in view, as long as that leaves room for a row to scroll past them.
+
+const GAP = 4
+const glyphsRef = ref<HTMLElement | null>(null)
+const addRef = ref<HTMLElement | null>(null)
+const mainRoom = computed(() => (rows.value.main.length ? BAR + frameHeight.value + GAP : 0))
+const sheetRoom = computed(() => (session.keyframes ? sheetShown.value + GAP : 0))
+const pinned = computed(() => viewHeight.value >= RULER + GAP + mainRoom.value + sheetRoom.value + 30)
+const pinOf = (lane: Lane) => (lane.id === 'main' && pinned.value ? { position: 'sticky' as const, top: `${RULER + GAP}px`, bottom: `${sheetRoom.value}px`, zIndex: 270 } : {})
+/** The glyphs and the button for more are beside what they belong to. */
+function alignSides() {
+  for (const side of [glyphsRef.value, addRef.value]) if (side && scrollerRef.value) side.scrollTop = scrollerRef.value.scrollTop
+}
+/** Scrolls to a row whose middle is out of sight, or, to see the `whole` of it, any part. */
+function showRow(id: string, whole = false) {
+  const el = scrollerRef.value
+  const row = el?.querySelector<HTMLElement>(`[data-row="${id}"]`)
+  if (!el || !row || (id === 'main' && pinned.value)) return
+  const main = lanes.value.findIndex(l => l.id === 'main')
+  const under = lanes.value.findIndex(l => l.id === id) > main
+  const above = RULER + GAP + (pinned.value && under ? mainRoom.value : 0)
+  const below = pinned.value ? sheetRoom.value + (under ? 0 : mainRoom.value) : 0
+  const middle = row.offsetTop + row.offsetHeight / 2 - el.scrollTop
+  const room = el.clientHeight - above - below
+  const tight = row.offsetHeight > room
+  // Of a row taller than the room, at least what is drawn in its middle.
+  const margin = tight ? 10 : whole ? row.offsetHeight / 2 : 0
+  if (middle >= above + margin && middle <= above + room - margin) return
+  if (tight) el.scrollTop += middle - above - room / 2
+  else if (middle < above + margin) el.scrollTop = row.offsetTop - above
+  else el.scrollTop = row.offsetTop + row.offsetHeight + GAP + below - el.clientHeight
+}
+function onRowFocus(e: FocusEvent, lane: Lane) {
+  if ((e.target as HTMLElement).matches(':focus-visible')) showRow(lane.id, true)
+}
+// What is picked elsewhere, or just added, is in view here too.
+watch([() => state.selected, () => lanes.value.find(l => l.items.some(i => i.id === state.selected))?.id], ([, id]) => {
+  if (id && !state.playing) showRow(id)
+}, { flush: 'post' })
+watch([viewHeight, () => lanes.value.length], alignSides, { flush: 'post' })
+
 /** What is heard of a track: its sounds, or the shots' own. */
 const soundOf = (lane: Lane) => lane.items.filter((i): i is AudioItem | VisualItem => i.kind === 'audio' || (lane.id === 'main' && i.kind === 'clip' && !!i.has_audio && !i.hold))
 const isSilent = (lane: Lane) => soundOf(lane).every(i => i.mute)
@@ -441,9 +499,10 @@ onMounted(() => {
   const el = scrollerRef.value
   if (!el) return
   viewWidth.value = el.clientWidth || viewWidth.value
+  viewHeight.value = el.clientHeight
   if (typeof ResizeObserver !== 'undefined') {
-    // Out of sight it has no width, which says nothing about the room it will have.
-    observer = new ResizeObserver(() => { if (el.clientWidth > 0) viewWidth.value = el.clientWidth })
+    // Out of sight it has no size, which says nothing about the room it will have.
+    observer = new ResizeObserver(() => { if (el.clientWidth > 0) { viewWidth.value = el.clientWidth; viewHeight.value = el.clientHeight } })
     observer.observe(el)
   }
 })
@@ -459,9 +518,10 @@ async function start() {
   restored = true
   viewWidth.value = el.clientWidth || viewWidth.value
   if (session.pps == null || session.fitted) session.pps = fitPps.value
-  const left = session.scrollLeft
+  const { scrollLeft, scrollTop } = session
   await nextTick()
-  el.scrollLeft = left
+  el.scrollLeft = scrollLeft
+  el.scrollTop = scrollTop
 }
 onMounted(start)
 watch(() => !!state.timeline, start, { flush: 'post' })
@@ -478,7 +538,8 @@ watch(() => rows.value.main.length, () => {
 
 function onScroll() {
   const el = scrollerRef.value
-  if (el && restored) session.scrollLeft = el.scrollLeft
+  alignSides()
+  if (el && restored) { session.scrollLeft = el.scrollLeft; session.scrollTop = el.scrollTop }
 }
 
 async function setPps(next: number, anchor: { t: number; px: number } | null = null) {
@@ -503,14 +564,22 @@ async function fitAll() {
 function onWheel(e: WheelEvent) {
   const el = scrollerRef.value
   if (!el) return
-  if (e.ctrlKey || e.metaKey) {
+  if (e.ctrlKey || e.metaKey || e.altKey) {
     e.preventDefault()
-    const r = el.getBoundingClientRect()
-    const px = e.clientX - r.left
-    setPps(pps.value * Math.exp(-e.deltaY * 0.0025), { t: timeAt(e.clientX), px })
+    // Beside the strip, over the glyphs: toward its near end.
+    const left = el.getBoundingClientRect().left
+    const px = Math.min(el.clientWidth, Math.max(0, e.clientX - left))
+    setPps(pps.value * Math.exp(-e.deltaY * 0.0025), { t: timeAt(left + px), px })
     return
   }
-  // A plain wheel scrolls the strip sideways, when there is somewhere to go.
+  const sideways = e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)
+  // A plain wheel scrolls the tracks when they don't all fit.
+  if (!sideways && el.scrollHeight > el.clientHeight + 1) {
+    e.preventDefault()
+    el.scrollTop += e.deltaY
+    return
+  }
+  // Else it goes along the video, when there is somewhere to go.
   const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
   const room = el.scrollWidth - el.clientWidth
   if (room <= 0 || !delta) return

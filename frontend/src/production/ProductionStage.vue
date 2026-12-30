@@ -28,7 +28,8 @@
       </div>
     </Teleport>
 
-    <div class="flex min-h-[120px] min-w-0 flex-1">
+    <!-- It keeps a good part of the height: with many tracks they scroll, and only on a small screen does it give way further. -->
+    <div class="flex min-w-0 flex-[1_1_auto]" :style="{ flexBasis: `${pictureRoom}px`, minHeight: `${pictureLeast}px` }">
       <ProductionViewer class="flex-1" />
       <div v-if="panel === 'beside'" ref="panelRef" class="custom-scrollbar w-80 flex-none overflow-y-auto overflow-x-hidden border-l border-edge-subtle bg-surface" data-testid="production-panel">
         <PanelHead :tab="tab" :tabs="tabs" @tab="wantedTab = $event" @close="setPanel(false)" />
@@ -37,15 +38,16 @@
       </div>
     </div>
 
-    <div class="flex-none bg-surface">
+    <div ref="middleRef" class="flex-none bg-surface">
       <ProductionTransport v-show="!cramped" :class="tall ? 'py-1.5' : 'py-0.5'" :scrubber="!editing || panel === 'below'" />
       <template v-if="editing">
-        <div v-if="flat" class="flex items-center gap-2 border-t border-edge-subtle px-3 py-1.5 text-xs text-content-secondary" data-testid="production-flat">
+        <!-- It is in the shot's menu too: it leaves the room to an error, and on a small screen to the picture. -->
+        <div v-if="flat && !state.error && !state.failure && box.height >= 360" class="flex items-center gap-2 border-t border-edge-subtle px-3 py-1.5 text-xs text-content-secondary" data-testid="production-flat">
           <span class="min-w-0 flex-1 truncate">This clip has {{ flat.cuts.length + 1 }} shots in it.</span>
           <Button variant="secondary" size="sm" @click="editor.splitAtCuts(flat.id, flat.cuts)">Split into shots</Button>
           <IconButton title="Dismiss" aria-label="Dismiss" @click="session.flatSeen = true"><XMarkIcon class="h-icon-inline w-icon-inline" /></IconButton>
         </div>
-        <div v-if="state.error || state.failure || orphans.length" class="space-y-2 border-t border-edge-subtle px-3 py-2">
+        <div v-if="state.error || state.failure || orphans.length" class="space-y-2 overflow-y-auto border-t border-edge-subtle px-3 py-2" :style="{ maxHeight: `${Math.max(36, box.height * 0.15)}px` }">
           <div v-if="state.error" class="space-y-0.5 text-xs" role="alert" data-testid="production-error" :title="state.error.line ? `Line ${state.error.line}` : undefined">
             <div class="font-medium text-red-400">Couldn't update the video</div>
             <div class="break-words font-mono text-[11px] text-content-secondary">{{ state.error.error }}</div>
@@ -60,21 +62,26 @@
         <div v-if="panel === 'closed'" ref="barRef" class="border-t border-edge-subtle" @focusin="typingInBar = ($event.target as HTMLElement).tagName === 'TEXTAREA'" @focusout="typingInBar = false">
           <ShotBar :inert="state.making || undefined" :class="state.making ? 'opacity-50 transition-opacity delay-150' : ''" :open="group" :narrow="box.width < 460" @open="openGroup" @panel="setPanel(true)" @refer="refer" @ask="askAbout" @say="sayCaption" @menu="menu = $event" />
         </div>
-        <div v-if="panel !== 'below'" v-show="!cramped" class="border-t border-edge-subtle px-2 pb-1" :class="tall ? 'space-y-1.5 pt-1.5' : 'space-y-0.5 pt-0.5'">
-          <ProductionTimeline ref="stripRef" :tall="tall" :sheet-height="Math.round(box.height * 0.3)" @menu="menu = $event" @add="openAdd" @open="openPart" />
-          <TimelineToolbar
-            :can-zoom-in="stripRef?.canZoomIn ?? false"
-            :can-zoom-out="stripRef?.canZoomOut ?? false"
-            :narrow="box.width < (isCoarsePointer ? 640 : 500)"
-            :wide="box.width >= (isCoarsePointer ? 1000 : 920)"
-            @add="openAdd"
-            @swap="swapSelected"
-            @zoom="stripRef?.zoomBy($event)"
-            @fit="stripRef?.fitAll()"
-          />
-        </div>
       </template>
     </div>
+    <template v-if="editing && panel !== 'below'">
+      <!-- The one part that gets smaller when there is no room for all of it. -->
+      <div v-show="!cramped" class="flex min-w-0 shrink-[1000] border-t border-edge-subtle bg-surface px-2" :class="tall ? 'pt-1.5' : 'pt-0.5'" :style="{ minHeight: `${tracksLeast}px` }">
+        <ProductionTimeline ref="stripRef" class="flex-1" :tall="tall" :sheet-height="sheetHeight" @menu="menu = $event" @add="openAdd" @open="openPart" />
+      </div>
+      <div v-show="!cramped" class="flex-none bg-surface px-2 pb-1" :class="tall ? 'pt-1.5' : 'pt-0.5'">
+        <TimelineToolbar
+          :can-zoom-in="stripRef?.canZoomIn ?? false"
+          :can-zoom-out="stripRef?.canZoomOut ?? false"
+          :narrow="box.width < (isCoarsePointer ? 640 : 500)"
+          :wide="box.width >= (isCoarsePointer ? 1000 : 920)"
+          @add="openAdd"
+          @swap="swapSelected"
+          @zoom="stripRef?.zoomBy($event)"
+          @fit="stripRef?.fitAll()"
+        />
+      </div>
+    </template>
 
     <!-- With no room beside the picture, the panel takes the strip's place and the picture stays in view. -->
     <div v-if="panel === 'below'" ref="panelRef" class="custom-scrollbar h-1/2 flex-none overflow-y-auto overflow-x-hidden border-t border-edge-subtle bg-surface" data-testid="production-panel">
@@ -222,20 +229,32 @@ async function takeOutPauses(id: string) {
 const PANEL = 320
 const rootRef = ref<HTMLElement | null>(null)
 const stripRef = ref<InstanceType<typeof ProductionTimeline> | null>(null)
-const box = reactive({ width: 0, height: 0 })
+const middleRef = ref<HTMLElement | null>(null)
+/** The stage, and what is between the picture and the tracks. */
+const box = reactive({ width: 0, height: 0, middle: 0 })
 const tall = computed(() => box.height >= 780)
 let observer: ResizeObserver | null = null
 onMounted(() => {
   const measure = () => {
     box.width = rootRef.value?.clientWidth || 0
     box.height = rootRef.value?.clientHeight || 0
+    box.middle = middleRef.value?.offsetHeight || 0
   }
   measure()
   if (typeof ResizeObserver === 'undefined' || !rootRef.value) return
   observer = new ResizeObserver(measure)
   observer.observe(rootRef.value)
+  if (middleRef.value) observer.observe(middleRef.value)
 })
 onBeforeUnmount(() => observer?.disconnect())
+
+/** What the picture keeps when there are more tracks than fit; less with the keyframes open. */
+const pictureRoom = computed(() => Math.round(box.height * (session.keyframes ? 0.28 : 0.35)))
+/** The least of each on a small screen. The bar under the tracks (52 px) is always there, before any of the picture. */
+const tracksLeast = computed(() => Math.min(tall.value ? 120 : 97, box.height * 0.22))
+const pictureLeast = computed(() => Math.max(0, Math.min(120, box.height * 0.18, box.height - box.middle - tracksLeast.value - 52)))
+/** The most the dope sheet takes: the ruler, the shots, a row and the bar under them (195 px) are in view with it. */
+const sheetHeight = computed(() => Math.round(Math.min(box.height * 0.3, box.height - pictureRoom.value - box.middle - 195)))
 
 const aspect = computed(() => {
   const doc = state.timeline

@@ -68,6 +68,8 @@ const PLAIN = { font: 'Inter', weight: 700, italic: false, caps: false, tracking
 // The frame: landscape unless a test asks for a portrait video.
 let W = 320
 let H = 180
+/** Words that overlap in time, each on a row of its own. */
+let LAYERS = 0
 const SLOTS = {
   arrive: { kind: 'clip', takes: [
     { id: 'a1', media_id: 11, media_hash: 'h11', label: 'Take 1', duration: 3, width: 320, height: 180, fps: 24, has_audio: true },
@@ -223,6 +225,7 @@ function makeTimeline(edits) {
       line, ov: o, edited: keys(o), base: { text: words } }
   }
   const text = [textItem('title', 'Night market', 'title-card', 7), textItem('caption', 'Every stall', 'stalls', 8)].filter(Boolean)
+  for (let i = 0; i < LAYERS; i++) text.push({ ...textItem('title', `Layer ${i + 1}`, 'title-card', 7), id: `layer-${i + 1}`, label: `Layer ${i + 1}`, start: 0, duration: 7 })
   const mo = ov('music')
   const audio = music ? [{ id: 'music', label: 'Music', kind: 'audio', track: 'audio', slot: 'music', take: 'm1', media_id: 15, media_hash: 'h15', src_in: 0, src_out: r6(now),
     gain_db: mo.gain_db ?? -8, fade_in: mo.fade_in ?? 0.5, fade_out: mo.fade_out ?? 1, envelope: [], media_duration: 10, start: 0, duration: r6(now), line: 15, ov: mo, edited: keys(mo) }] : []
@@ -254,8 +257,9 @@ const icon = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>'
 const catalog = ['Favorite', 'Star'].map((name, i) => ({ id: i + 1, name, color: '#f43f5e', icon_svg: icon }))
 let media = null
 
-async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true, saved = null, touch = false, draft = null, unread = false, strips = null } = {}) {
+async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true, saved = null, touch = false, draft = null, unread = false, strips = null, layers = 0 } = {}) {
   media ??= makeMedia()
+  LAYERS = layers
   ;[W, H] = portrait ? [180, 320] : [320, 180]
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
   t.after(() => browser.close())
@@ -690,7 +694,7 @@ for (const width of [296, 320, 560, 1100]) {
     const report = await page.evaluate(() => {
       const root = document.querySelector('[data-testid="artifact-stage"]')
       const edge = root.getBoundingClientRect().right
-      const strip = document.querySelector('[data-testid="production-timeline"] .overflow-x-auto')
+      const strip = document.querySelector('[data-testid="production-strip"]')
       const over = [...root.querySelectorAll('*')].filter(el => {
         if (strip.contains(el) && el !== strip) return false
         const r = el.getBoundingClientRect()
@@ -1186,30 +1190,138 @@ test('the picture and the words can be dragged into place in the viewer', { time
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
 })
 
-test('the wheel scrolls the strip, and zooms toward the pointer with Ctrl', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+test('the wheel scrolls the strip, and zooms toward the pointer with Ctrl or Alt', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
   const { page } = await boot(t)
   const strip = page.getByTestId('production-strip')
-  const stalls0 = await box(page, 'stalls')
   const sb = await strip.boundingBox()
-  const px = stalls0.x + stalls0.width / 2
-  await page.mouse.move(px, stalls0.y + 10)
-  await page.keyboard.down('Control')
-  await page.mouse.wheel(0, -300)
-  await page.keyboard.up('Control')
-  await expect.poll(async () => (await box(page, 'stalls')).width).toBeGreaterThan(stalls0.width * 1.5)
-  // The time under the pointer stays under it.
-  const stalls1 = await box(page, 'stalls')
-  const frac0 = (px - stalls0.x) / stalls0.width
-  const frac1 = (px - stalls1.x) / stalls1.width
-  assert.ok(Math.abs(frac0 - frac1) < 0.03, `${frac0} vs ${frac1}`)
+  for (const key of ['Alt', 'Control']) {
+    await page.getByTestId('production-fit').click()
+    await expect.poll(() => strip.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    const stalls0 = await box(page, 'stalls')
+    const px = stalls0.x + stalls0.width / 2
+    await page.mouse.move(px, stalls0.y + 10)
+    await page.keyboard.down(key)
+    await page.mouse.wheel(0, -300)
+    await page.keyboard.up(key)
+    await expect.poll(async () => (await box(page, 'stalls')).width).toBeGreaterThan(stalls0.width * 1.5)
+    // The time under the pointer stays under it.
+    const stalls1 = await box(page, 'stalls')
+    const frac0 = (px - stalls0.x) / stalls0.width
+    const frac1 = (px - stalls1.x) / stalls1.width
+    assert.ok(Math.abs(frac0 - frac1) < 0.03, `${key}: ${frac0} vs ${frac1}`)
+  }
   // A plain wheel scrolls sideways.
   const scroll = await strip.evaluate(el => el.scrollLeft)
   await page.mouse.move(sb.x + 40, sb.y + 40)
   await page.mouse.wheel(0, 120)
   await expect.poll(() => strip.evaluate(el => el.scrollLeft)).toBeGreaterThan(scroll)
+  // Alt zooms over the glyphs and the dope sheet too.
+  await page.getByTestId('production-keyframes').click()
+  for (const over of [page.locator('[data-mute="main"]'), page.getByTestId('production-dope-labels'), page.getByTestId('production-dope-empty')]) {
+    const { width } = await box(page, 'stalls')
+    const at = await over.boundingBox()
+    await page.mouse.move(Math.max(at.x, 0) + 60, at.y + 10)
+    await page.keyboard.down('Alt')
+    await page.mouse.wheel(0, -40)
+    await page.keyboard.up('Alt')
+    await expect.poll(async () => (await box(page, 'stalls')).width).toBeGreaterThan(width * 1.05)
+  }
   // Fit shows the whole video again.
   await page.getByTestId('production-fit').click()
   await expect.poll(() => strip.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+})
+
+test('with more tracks than fit they scroll, and the bar under them stays on screen', { timeout: 120000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  for (const height of [700, 480]) {
+    const { page, calls } = await boot(t, { height, layers: 16 })
+    const strip = page.getByTestId('production-strip')
+    const rect = locator => locator.evaluate(el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height } })
+    const row = id => rect(page.locator(`[data-row="${id}"]`))
+    const barFits = async () => {
+      const [bar, stage, tracks, picture] = await Promise.all(['production-toolbar', 'production-stage', 'production-strip', 'production-viewer'].map(id => rect(page.getByTestId(id))))
+      assert.ok(bar.bottom <= stage.bottom && bar.top >= tracks.bottom - 0.5, `${height}: ${JSON.stringify({ bar, stage, tracks })}`)
+      assert.ok(picture.height > stage.height * 0.25, `${height}: ${JSON.stringify({ picture, stage })}`)
+    }
+    await barFits()
+    const [ruler, shots] = [await rect(page.getByTestId('production-ruler')), await row('main')]
+    const inView = async id => { const r = await row(id); return r.top >= ruler.bottom - 1 && r.bottom <= (await rect(strip)).bottom + 1 }
+    assert.equal(await inView('main'), true)
+    assert.equal(await inView('voice'), false)
+
+    // A plain wheel scrolls the tracks to the last one, over the glyphs as well; the ruler and the shots stay in view.
+    await page.locator('[data-item="layer-1"]').hover()
+    await page.mouse.wheel(0, 60)
+    await expect.poll(() => strip.evaluate(el => el.scrollTop)).toBe(60)
+    assert.deepEqual(await row('main'), shots)
+    const glyphs = await page.getByTestId('production-glyphs').boundingBox()
+    await page.mouse.move(glyphs.x + 8, glyphs.y + 40)
+    await page.mouse.wheel(0, 2000)
+    await expect.poll(() => inView('voice')).toBe(true)
+    assert.equal(await inView('main'), true)
+    assert.deepEqual(await rect(page.getByTestId('production-ruler')), ruler)
+    // Each glyph is beside its track.
+    for (const id of ['main', 'voice']) await expect.poll(async () => Math.abs((await rect(page.locator(`[data-mute="${id}"]`))).top - (await row(id)).top)).toBeLessThan(1)
+
+    // What is taken hold of there is what moves.
+    await dragBy(page, page.locator('[data-item="music"]'), 60, 0)
+    await expect.poll(() => Object.keys(lastEdits(calls)?.overrides || {})).toEqual(['music'])
+
+    // Zoom works, and Shift and scroll goes along the video.
+    const { width } = await box(page, 'arrive')
+    await page.getByRole('button', { name: 'Zoom in' }).click()
+    await expect.poll(async () => (await box(page, 'arrive')).width).toBeGreaterThan(width * 1.4)
+    await strip.evaluate(el => { el.scrollLeft = 0 })
+    const down = await strip.evaluate(el => el.scrollTop)
+    await page.locator('[data-item="arrive"]').hover()
+    await page.keyboard.down('Shift')
+    await page.mouse.wheel(0, 120)
+    await page.keyboard.up('Shift')
+    await expect.poll(() => strip.evaluate(el => el.scrollLeft)).toBeGreaterThan(50)
+    assert.equal(await strip.evaluate(el => el.scrollTop), down)
+
+    await page.getByTestId('production-keyframes').click()
+    await expect(page.getByTestId('production-dope-sheet')).toBeVisible()
+    await barFits()
+  }
+})
+
+test('on a phone held sideways the bar stays on screen, an error and all, and what is not in view is scrolled to only when picked', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { width: 840, height: 330, touch: true, layers: 12 })
+  const strip = page.getByTestId('production-strip')
+  const top = () => strip.evaluate(el => el.scrollTop)
+  const over = () => page.evaluate(() => document.querySelector('[data-testid="production-toolbar"]').getBoundingClientRect().bottom - document.querySelector('[data-testid="production-stage"]').getBoundingClientRect().bottom)
+  await page.getByTestId('production-panel-close').click()
+  await expect.poll(over).toBeLessThanOrEqual(0)
+
+  // Muting a track does not go back to the part that is selected.
+  await strip.evaluate(el => { el.scrollTop = el.scrollHeight })
+  const end = await top()
+  assert.ok(end > 100)
+  const asked = calls.timeline.length
+  await page.locator('[data-mute="voice"]').click()
+  await expect.poll(() => calls.timeline.length).toBeGreaterThan(asked)
+  await page.waitForTimeout(300)
+  assert.equal(await top(), end)
+  // The way to more, reached by key, comes into view with the shots.
+  await page.getByTestId('production-keyframes').click()
+  const glyph = () => page.getByTestId('production-add-end').locator('svg').evaluate(el => { const r = el.getBoundingClientRect(); return [r.top + 1, r.bottom - 1].every(y => el.parentElement.contains(document.elementFromPoint((r.left + r.right) / 2, y))) })
+  // Whether there is room for all of the shots or not, from where their middle is exactly at the lower edge, or at the ruler.
+  for (const [height, edge] of [[435, 1], [435, 0], [330, 1]]) {
+    await page.evaluate(height => { window.stage.height.value = height }, height)
+    await expect.poll(() => page.getByTestId('production-stage').evaluate(el => el.clientHeight)).toBe(height - 61)
+    await page.getByTestId('production-undo').focus()
+    await strip.evaluate((el, edge) => { const row = el.querySelector('[data-row="main"]'); el.scrollTop = row.offsetTop + row.offsetHeight / 2 - (edge ? el.clientHeight : 28) }, edge)
+    await expect.poll(glyph).toBe(false)
+    await page.keyboard.press('Shift')
+    await page.getByTestId('production-add-end').focus()
+    await expect.poll(glyph).toBe(true)
+  }
+
+  await page.route('**/timeline', route => route.fulfill({ json: { ok: false, error: 'The timeline could not be made from this program. '.repeat(8), line: 3 } }))
+  await page.locator('[data-mute="main"]').click()
+  await expect(page.getByTestId('production-error')).toBeVisible()
+  if (SHOTS) await page.screenshot({ path: join(SHOTS, 'stage-sideways-error.png') })
+  await expect.poll(over).toBeLessThanOrEqual(0)
 })
 
 test('a transition keeps its length through a cut and back, and says when it was shortened', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {

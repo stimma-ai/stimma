@@ -621,7 +621,8 @@ test('a box takes only the rows in view', { timeout: 120000 }, async t => {
   await sheet.hover()
   await page.keyboard.press('Delete')
   await expect.poll(() => lastKeys(calls, 'opacity')).toEqual([])
-  for (const p of unseen) assert.equal(lastKeys(calls, p).length, 2)
+  // The rest is as it was: two keys where they were set by hand, the program's own elsewhere.
+  for (const p of unseen) assert.equal(lastKeys(calls, p)?.length, keys[p]?.length)
 })
 
 /** Keys without where they came from: what the program wrote is the copy's own in a copy. */

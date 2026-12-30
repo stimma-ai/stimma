@@ -111,6 +111,8 @@ const props = defineProps<{
   snapPx: number
   /** The most room the rows take; past it they scroll. */
   maxHeight: number
+  /** How much of the top of the strip the ruler covers. */
+  covered: number
 }>()
 const emit = defineEmits<{ scrolled: [top: number] }>()
 const ROW = 22
@@ -132,13 +134,15 @@ const rows = computed<Row[]>(() => items.value.flatMap(it => [
   { key: `${it.id}`, kind: 'item' as const, item: it, label: rowName(it) },
   ...keyedProps(it).map(p => ({ key: `${it.id}:${p}`, kind: 'prop' as const, item: it, prop: p, label: PROP_LABELS[p] || p })),
 ]))
-defineExpose({ rows, addMenu, addAtPlayhead, ROW, scrollBy: (dy: number) => { if (rootRef.value) rootRef.value.scrollTop += dy } })
+defineExpose({ rows, addMenu, addAtPlayhead, ROW, takesWheel, scrollBy: (dy: number) => { if (rootRef.value) rootRef.value.scrollTop += dy } })
 
-/** Up and down over rows that run past their room scrolls them, not the strip sideways. */
-function onWheel(e: WheelEvent) {
+/** Up and down over rows that run past their room scrolls them, not the tracks or the strip. */
+function takesWheel(e: WheelEvent) {
   const el = rootRef.value
-  if (!el || e.ctrlKey || e.metaKey || el.scrollHeight <= el.clientHeight + 1 || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
-  e.stopPropagation()
+  return !!el && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && el.scrollHeight > el.clientHeight + 1 && Math.abs(e.deltaY) > Math.abs(e.deltaX)
+}
+function onWheel(e: WheelEvent) {
+  if (takesWheel(e)) e.stopPropagation()
 }
 
 /** Its keys are on their way: those shown are not to be taken hold of. */
@@ -341,11 +345,11 @@ const readout = computed(() => {
 // A box over empty space picks the keys inside it; a click there lets go of them and moves the playhead.
 const box = shallowRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null)
 
-/** The part of the sheet on screen: the strip cuts it off at the sides, its own room above and below. */
+/** The part of the sheet on screen: the strip cuts it off, and its own room above and below. */
 function visible() {
   const rows = rootRef.value!.getBoundingClientRect()
   const strip = scroller()?.getBoundingClientRect() || rows
-  return { left: Math.max(rows.left, strip.left), right: Math.min(rows.right, strip.right), top: rows.top, bottom: rows.bottom }
+  return { left: Math.max(rows.left, strip.left), right: Math.min(rows.right, strip.right), top: Math.max(rows.top, strip.top + props.covered), bottom: Math.min(rows.bottom, strip.bottom) }
 }
 
 function localPoint(e: { clientX: number; clientY: number }) {
