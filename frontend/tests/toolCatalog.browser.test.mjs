@@ -551,7 +551,7 @@ for (const action of ['close', 'Escape', 'outside']) {
     await expect(hint).toBeVisible()
     await expect(hint).toHaveCSS('z-index', '30')
     await app.push('/tools/p:paint')
-    await expect(page.getByTestId('tool-run-button')).toBeVisible()
+    await expect(page.locator('#tool-header-slot').getByTestId('tool-run-button')).toBeVisible()
     await expect(hint).toHaveCount(0)
     await app.push('/')
     await expect(hint).toBeVisible()
