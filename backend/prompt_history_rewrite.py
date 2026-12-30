@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
 import piexif
+import yaml
 from filelock import FileLock, Timeout
 from rich.console import Console
 from rich.markup import escape as rich_escape
@@ -1447,6 +1448,225 @@ def discover_databases(data_dir: Path) -> list[Path]:
         path for path in candidates
         if path.resolve() == path and path.is_file() and _is_sqlite(path)
     )
+
+
+def _database_profile_id(database: Path, data_dir: Path) -> str | None:
+    """Return the owning profile directory ID for a discovered DB, or None for root-level DBs."""
+    try:
+        parts = database.relative_to(data_dir).parts
+    except ValueError:
+        return None
+    if len(parts) <= 1:
+        return None
+    if parts == ("equation_store", "equations.db"):
+        return None
+    return parts[0]
+
+
+def _load_configured_profiles(data_dir: Path, *, strict: bool = False) -> dict[str, str]:
+    """Read profile id -> display name mapping from data_dir/config.yaml if present."""
+    config_path = data_dir / "config.yaml"
+    if not config_path.is_file():
+        return {}
+    try:
+        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        if strict:
+            raise RewriteError(
+                f"Could not read config.yaml to resolve profile names: {type(exc).__name__}"
+            ) from exc
+        return {}
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        if strict:
+            raise RewriteError("Could not read config.yaml to resolve profile names: invalid root format")
+        return {}
+    raw_profiles = loaded.get("profiles")
+    if raw_profiles is None:
+        return {}
+    if not isinstance(raw_profiles, list):
+        if strict:
+            raise RewriteError("Could not read config.yaml to resolve profile names: 'profiles' is not a list")
+        return {}
+    configured: dict[str, str] = {}
+    for entry in raw_profiles:
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            continue
+        name = entry.get("name")
+        configured[pid] = name if isinstance(name, str) else ""
+    return configured
+
+
+def _format_profile_label(profile_id: str, configured_names: dict[str, str]) -> str:
+    name = configured_names.get(profile_id, "").strip()
+    if name and name != profile_id:
+        return f"{profile_id} ({name})"
+    return profile_id
+
+
+def _lookup_profile_selector(
+    selector: str,
+    known_ids: set[str],
+    configured_names: dict[str, str],
+) -> str | None:
+    """Resolve a single selector to a profile ID, or None if unmatched; raises on ambiguity."""
+    if selector in known_ids:
+        return selector
+    exact_matches = [
+        pid for pid, name in configured_names.items() if name and name == selector
+    ]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        joined = ", ".join(sorted(exact_matches))
+        raise RewriteError(
+            f"Ambiguous profile name {selector!r} matches multiple profiles: {joined}. "
+            "Specify the profile ID instead."
+        )
+    folded = selector.casefold()
+    ci_matches = [
+        pid for pid, name in configured_names.items() if name and name.casefold() == folded
+    ]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    if len(ci_matches) > 1:
+        joined = ", ".join(sorted(ci_matches))
+        raise RewriteError(
+            f"Ambiguous profile name {selector!r} matches multiple profiles: {joined}. "
+            "Specify the profile ID instead."
+        )
+    return None
+
+
+def _resolve_profile_selector(
+    selector: str,
+    known_ids: set[str],
+    configured_names: dict[str, str],
+) -> str:
+    matched = _lookup_profile_selector(selector, known_ids, configured_names)
+    if matched is not None:
+        return matched
+    available = ", ".join(
+        _format_profile_label(pid, configured_names) for pid in sorted(known_ids)
+    )
+    raise RewriteError(
+        f"Unknown profile {selector!r}. Available profiles: {available or '(none)'}"
+    )
+
+
+def _parse_profile_selectors(
+    raw_values: Sequence[str] | None,
+    known_ids: set[str],
+    configured_names: dict[str, str],
+) -> list[str]:
+    resolved: list[str] = []
+    for raw in raw_values or ():
+        if not raw or not raw.strip():
+            raise RewriteError("Profile selector cannot be empty")
+        direct = _lookup_profile_selector(raw, known_ids, configured_names)
+        if direct is not None:
+            resolved.append(direct)
+            continue
+        stripped = raw.strip()
+        if stripped != raw:
+            direct = _lookup_profile_selector(stripped, known_ids, configured_names)
+            if direct is not None:
+                resolved.append(direct)
+                continue
+        if "," in raw:
+            parts = [part.strip() for part in raw.split(",")]
+            if any(not part for part in parts):
+                raise RewriteError(f"Empty profile selector in {raw!r}")
+            for part in parts:
+                resolved.append(_resolve_profile_selector(part, known_ids, configured_names))
+        else:
+            resolved.append(_resolve_profile_selector(stripped, known_ids, configured_names))
+    return list(dict.fromkeys(resolved))
+
+
+def filter_databases_by_profiles(
+    databases: Sequence[Path],
+    data_dir: Path,
+    *,
+    profiles: Sequence[str] | None = None,
+    exclude_profiles: Sequence[str] | None = None,
+) -> tuple[list[Path], list[str], list[str]]:
+    """Filter discovered databases by included/excluded profile IDs or names.
+
+    Returns (selected_databases, selected_profile_labels, skipped_profile_labels).
+    """
+    include_raw = list(profiles) if profiles else []
+    exclude_raw = list(exclude_profiles) if exclude_profiles else []
+    filtering = bool(include_raw or exclude_raw)
+    discovered_ids = sorted(
+        {
+            pid
+            for db in databases
+            if (pid := _database_profile_id(db, data_dir)) is not None
+        }
+    )
+    configured_names = _load_configured_profiles(data_dir, strict=filtering)
+    if not filtering:
+        return (
+            list(databases),
+            [_format_profile_label(pid, configured_names) for pid in discovered_ids],
+            [],
+        )
+
+    known_ids = set(discovered_ids) | set(configured_names.keys())
+    include_ids = (
+        set(_parse_profile_selectors(include_raw, known_ids, configured_names))
+        if include_raw
+        else None
+    )
+    exclude_ids = (
+        set(_parse_profile_selectors(exclude_raw, known_ids, configured_names))
+        if exclude_raw
+        else set()
+    )
+
+    selected_dbs: list[Path] = []
+    selected_profile_ids: set[str] = set()
+    skipped_profile_ids: set[str] = set()
+    for db in databases:
+        pid = _database_profile_id(db, data_dir)
+        if pid is None:
+            if include_ids is None:
+                selected_dbs.append(db)
+            continue
+        if include_ids is not None and pid not in include_ids:
+            skipped_profile_ids.add(pid)
+            continue
+        if pid in exclude_ids:
+            skipped_profile_ids.add(pid)
+            continue
+        selected_dbs.append(db)
+        selected_profile_ids.add(pid)
+
+    if not selected_dbs:
+        if include_ids is not None:
+            remaining = include_ids - exclude_ids
+            if not remaining:
+                raise RewriteError(
+                    "No profiles remain after applying --profile and --exclude-profile filters"
+                )
+            labels = ", ".join(
+                _format_profile_label(pid, configured_names) for pid in sorted(remaining)
+            )
+            raise RewriteError(f"No databases found for selected profile(s): {labels}")
+        raise RewriteError("No databases remain after applying --exclude-profile")
+
+    selected_labels = [
+        _format_profile_label(pid, configured_names) for pid in sorted(selected_profile_ids)
+    ]
+    skipped_labels = [
+        _format_profile_label(pid, configured_names) for pid in sorted(skipped_profile_ids)
+    ]
+    return selected_dbs, selected_labels, skipped_labels
 
 
 def _check_constrained_columns(
@@ -3641,6 +3861,8 @@ class RewriteSummary:
     database_report: ScanReport = field(default_factory=ScanReport)
     file_report: ScanReport = field(default_factory=ScanReport)
     preflight_blockers: list[str] = field(default_factory=list)
+    selected_profiles: list[str] = field(default_factory=list)
+    skipped_profiles: list[str] = field(default_factory=list)
 
     @property
     def occurrences(self) -> int:
@@ -5342,13 +5564,21 @@ def run_rewrite(
     backup_dir: Path | None = None,
     console: Console | None = None,
     workers: int = DEFAULT_SCAN_WORKERS,
+    profiles: Sequence[str] | None = None,
+    exclude_profiles: Sequence[str] | None = None,
 ) -> RewriteSummary:
     console = console or Console()
     data_dir = data_dir.expanduser().resolve()
     cache_dir = cache_dir.expanduser().resolve() if cache_dir else None
-    databases = discover_databases(data_dir)
-    if not databases:
+    all_databases = discover_databases(data_dir)
+    if not all_databases:
         raise RewriteError("No profile databases found")
+    databases, selected_profiles, skipped_profiles = filter_databases_by_profiles(
+        all_databases,
+        data_dir,
+        profiles=profiles,
+        exclude_profiles=exclude_profiles,
+    )
     if workers < 1:
         raise RewriteError("--workers must be at least 1")
     if backup_dir is not None:
@@ -5369,7 +5599,10 @@ def run_rewrite(
         *(ScanJob("database", db, f"Scanning {db.name}") for db in databases),
         *(ScanJob("file", obj.path, f"Scanning {obj.path.name}") for obj in objects),
     ]
-    summary = RewriteSummary()
+    summary = RewriteSummary(
+        selected_profiles=selected_profiles,
+        skipped_profiles=skipped_profiles,
+    )
     with _new_progress(console) as progress:
         db_task = progress.add_task("Scanning databases", total=len(databases))
         file_task = (
@@ -5533,6 +5766,18 @@ def _print_summary(
     if not summary.occurrences:
         table.add_row("—", "No matches", "—", "0", "0")
     console.print(table)
+    if summary.selected_profiles or summary.skipped_profiles:
+        selected_text = (
+            ", ".join(summary.selected_profiles) if summary.selected_profiles else "(root only)"
+        )
+        if summary.skipped_profiles:
+            skipped_text = ", ".join(summary.skipped_profiles)
+            console.print(
+                f"Profiles: {rich_escape(selected_text)} "
+                f"[dim](skipped: {rich_escape(skipped_text)})[/dim]"
+            )
+        else:
+            console.print(f"Profiles: {rich_escape(selected_text)}")
     verb = "Replaced" if apply else "Would replace"
     console.print(f"{verb} [bold]{summary.occurrences}[/bold] occurrences.")
     warnings = sorted(set(summary.database_report.errors + summary.file_report.errors))
@@ -5579,6 +5824,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--replace", nargs=2, action="append", metavar=("OLD", "NEW"), required=True,
         help="Literal replacement pair; repeat for multiple terms",
     )
+    parser.add_argument(
+        "--profile",
+        action="append",
+        dest="profiles",
+        metavar="PROFILE",
+        help=(
+            "Only rewrite the given profile (ID or name from config.yaml); "
+            "repeat or comma-separate for multiple (default: all profiles)"
+        ),
+    )
+    parser.add_argument(
+        "--exclude-profile",
+        action="append",
+        dest="exclude_profiles",
+        metavar="PROFILE",
+        help=(
+            "Skip the given profile (ID or name from config.yaml); "
+            "repeat or comma-separate for multiple"
+        ),
+    )
     parser.add_argument("--ignore-case", action="store_true", help="Match OLD terms case-insensitively")
     parser.add_argument(
         "--word-boundary",
@@ -5618,8 +5883,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         data_dir = args.data_dir.expanduser().resolve()
         rewrite_options = {
-            "apply": args.apply, "cache_dir": args.cache_dir, "backup_dir": args.backup_dir,
-            "console": console, "workers": args.workers,
+            "apply": args.apply,
+            "cache_dir": args.cache_dir,
+            "backup_dir": args.backup_dir,
+            "console": console,
+            "workers": args.workers,
+            "profiles": args.profiles,
+            "exclude_profiles": args.exclude_profiles,
         }
         if args.apply:
             lock = data_dir / ".prompt-rewrite.lock"

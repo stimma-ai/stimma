@@ -662,6 +662,7 @@ Commands:
                   Dry-run normalization of retained Stimma-created payloads;
                   add --apply --yes after backing up and stopping Stimma
   rewrite prompts --replace OLD NEW [--replace OLD NEW ...]
+                  [--profile PROFILE ...] [--exclude-profile PROFILE ...]
                   Dry-run a prompt/history rewrite across SQLite and managed media metadata;
                   add --apply --yes to write
   tag beta [X.Y.Z]    Tag HEAD as the next beta (train = next production version)
@@ -2788,6 +2789,12 @@ async function main(): Promise<void> {
         if (arg === "--replace") {
           rewriteFlags.push(...rest.slice(i, i + 3));
           i += 2;
+        } else if (arg === "--profile" || arg === "--exclude-profile") {
+          if (i + 1 < rest.length) {
+            rewriteFlags.push(arg, rest[++i]);
+          } else {
+            rewriteFlags.push(arg);
+          }
         } else if (arg === "--data-dir" || arg === "--cache-dir" ||
                    arg.startsWith("--data-dir=") || arg.startsWith("--cache-dir=")) {
           const equals = arg.indexOf("=");

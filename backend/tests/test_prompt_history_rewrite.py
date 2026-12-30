@@ -2253,3 +2253,268 @@ def test_canonical_round3_edge_cases(tmp_path):
     # S19 (repeated fullwidth matches scale linearly via advancing segment cursor):
     many_fw = ("\uff57\uff45\uff4c\uff4c\uff0d\uff4b\uff4e\uff4f\uff57\uff4e " * 1500)
     assert len(plan.find_matches(many_fw)) == 1500
+
+
+def _create_simple_profile_db(path: Path, prompt: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE prompts (id INTEGER PRIMARY KEY, body TEXT)")
+        conn.execute("INSERT INTO prompts(body) VALUES (?)", (prompt,))
+
+
+def _read_simple_prompts(path: Path) -> list[str]:
+    with closing(sqlite3.connect(path)) as conn:
+        return [row[0] for row in conn.execute("SELECT body FROM prompts ORDER BY id")]
+
+
+def test_profile_selection_and_exclusion_by_id_and_name(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "config.yaml").write_text(
+        "\n".join(
+            [
+                "profiles:",
+                "  - id: profile-aaa",
+                "    name: Personal",
+                "  - id: profile-bbb",
+                "    name: Work",
+                "  - id: profile-ccc",
+                '    name: "Art, 2026 [beta]"',
+                "  - id: profile-empty",
+                "    name: EmptyProfile",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    db_a = data_dir / "profile-aaa" / "stimma_v1.db"
+    flow_a = data_dir / "profile-aaa" / "flows" / "f1" / "state.db"
+    eq_a = data_dir / "profile-aaa" / "equation_store" / "equations.db"
+    db_b = data_dir / "profile-bbb" / "stimma_v1.db"
+    db_c = data_dir / "profile-ccc" / "stimma_v1.db"
+    db_orphan = data_dir / "profile-orphan" / "stimma_v1.db"
+    db_root = data_dir / "stimma_v1.db"
+    eq_root = data_dir / "equation_store" / "equations.db"
+
+    for db in (db_a, flow_a, eq_a, db_b, db_c, db_orphan, db_root, eq_root):
+        _create_simple_profile_db(db, "secret phrase")
+
+    plan = ReplacementPlan([Rule("secret", "clean")])
+
+    # Dry-run default selects all profiles + root DBs.
+    dry_all = run_rewrite(data_dir, plan, apply=False, console=_quiet_console())
+    assert dry_all.occurrences == 8
+    assert dry_all.selected_profiles == [
+        "profile-aaa (Personal)",
+        "profile-bbb (Work)",
+        "profile-ccc (Art, 2026 [beta])",
+        "profile-orphan",
+    ]
+    assert dry_all.skipped_profiles == []
+
+    # Restrict by profile name (case-insensitive) + name containing comma; backup only selected.
+    backup_dir = tmp_path / "backup"
+    res_include = run_rewrite(
+        data_dir,
+        plan,
+        apply=True,
+        backup_dir=backup_dir,
+        profiles=["personal", "Art, 2026 [beta]"],
+        console=_quiet_console(),
+    )
+    assert res_include.occurrences == 4  # db_a, flow_a, eq_a, db_c
+    assert res_include.selected_profiles == [
+        "profile-aaa (Personal)",
+        "profile-ccc (Art, 2026 [beta])",
+    ]
+    assert res_include.skipped_profiles == [
+        "profile-bbb (Work)",
+        "profile-orphan",
+    ]
+    for db in (db_a, flow_a, eq_a, db_c):
+        assert _read_simple_prompts(db) == ["clean phrase"]
+    # Unselected profiles and root DBs remain completely untouched.
+    for db in (db_b, db_orphan, db_root, eq_root):
+        assert _read_simple_prompts(db) == ["secret phrase"]
+    assert (backup_dir / "sandbox" / "profile-aaa" / "stimma_v1.db").is_file()
+    assert not (backup_dir / "sandbox" / "profile-bbb").exists()
+    assert not (backup_dir / "sandbox" / "stimma_v1.db").exists()
+
+    # Summary rendering includes selected & skipped profiles and escapes Rich brackets.
+    buf = io.StringIO()
+    con = Console(file=buf, width=200, force_terminal=False)
+    prompt_history_rewrite._print_summary(con, res_include, apply=True, plan=plan)
+    rendered = buf.getvalue()
+    assert "profile-aaa (Personal)" in rendered
+    assert "profile-ccc (Art, 2026 [beta])" in rendered
+    assert "skipped: profile-bbb (Work), profile-orphan" in rendered
+
+    # Exclude by comma-separated profile IDs/names + empty configured profile:
+    # remaining profiles (profile-orphan) + root DBs are rewritten; profile-bbb stays untouched.
+    res_exclude = run_rewrite(
+        data_dir,
+        plan,
+        apply=True,
+        exclude_profiles=["Work,EmptyProfile"],
+        console=_quiet_console(),
+    )
+    assert res_exclude.occurrences == 3  # db_orphan, db_root, eq_root
+    assert _read_simple_prompts(db_b) == ["secret phrase"]
+    for db in (db_orphan, db_root, eq_root):
+        assert _read_simple_prompts(db) == ["clean phrase"]
+
+    # Combine --profile and --exclude-profile (include - exclude).
+    _create_simple_profile_db(data_dir / "profile-ddd" / "stimma_v1.db", "secret phrase")
+    res_combo = run_rewrite(
+        data_dir,
+        plan,
+        apply=True,
+        profiles=["profile-bbb,profile-ddd"],
+        exclude_profiles=["profile-ddd"],
+        console=_quiet_console(),
+    )
+    assert res_combo.occurrences == 1
+    assert res_combo.selected_profiles == ["profile-bbb (Work)"]
+    assert _read_simple_prompts(db_b) == ["clean phrase"]
+    assert _read_simple_prompts(data_dir / "profile-ddd" / "stimma_v1.db") == ["secret phrase"]
+
+
+def test_excluded_profile_blockers_and_recovery_do_not_block_selected_profile(tmp_path):
+    data_dir = tmp_path / "data"
+    db_good = data_dir / "profile-good" / "stimma_v1.db"
+    db_bad = data_dir / "profile-bad" / "stimma_v1.db"
+    _create_simple_profile_db(db_good, "secret prompt")
+    db_bad.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db_bad)) as conn, conn:
+        # Structural column match that would block apply on profile-bad
+        conn.execute("CREATE TABLE cached_provider_tools (id INTEGER PRIMARY KEY, tool_id TEXT)")
+        conn.execute("INSERT INTO cached_provider_tools(tool_id) VALUES (?)", ("secret-tool",))
+    # Also simulate an interrupted recovery marker on profile-bad
+    prompt_history_rewrite.recovery_path(db_bad).write_text("{}", encoding="utf-8")
+
+    plan = ReplacementPlan([Rule("secret", "clean")])
+
+    # Without exclusion, dry run fails on profile-bad's interrupted recovery marker.
+    with pytest.raises(RewriteError, match="interrupted"):
+        run_rewrite(data_dir, plan, apply=False, console=_quiet_console())
+
+    # Excluding profile-bad lets dry run and apply succeed cleanly on profile-good.
+    dry = run_rewrite(
+        data_dir, plan, apply=False, exclude_profiles=["profile-bad"], console=_quiet_console()
+    )
+    assert dry.occurrences == 1
+    assert dry.preflight_blockers == []
+
+    applied = run_rewrite(
+        data_dir, plan, apply=True, exclude_profiles=["profile-bad"], console=_quiet_console()
+    )
+    assert applied.occurrences == 1
+    assert _read_simple_prompts(db_good) == ["clean prompt"]
+    # profile-bad was never touched
+    assert prompt_history_rewrite.recovery_path(db_bad).exists()
+
+
+def test_profile_filter_validation_errors_and_cli_parsing(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "config.yaml").write_text(
+        "\n".join(
+            [
+                "profiles:",
+                "  - id: profile-1",
+                "    name: SharedName",
+                "  - id: profile-2",
+                "    name: SharedName",
+                "  - id: profile-empty",
+                "    name: NoDbYet",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    _create_simple_profile_db(data_dir / "profile-1" / "stimma_v1.db", "secret one")
+    _create_simple_profile_db(data_dir / "profile-2" / "stimma_v1.db", "secret two")
+    plan = ReplacementPlan([Rule("secret", "clean")])
+
+    # Unknown profile fails fast and lists available profiles.
+    with pytest.raises(RewriteError, match="Unknown profile 'typo'.*profile-1.*profile-2"):
+        run_rewrite(data_dir, plan, apply=False, profiles=["typo"], console=_quiet_console())
+    with pytest.raises(RewriteError, match="Unknown profile 'typo'"):
+        run_rewrite(
+            data_dir, plan, apply=False, exclude_profiles=["typo"], console=_quiet_console()
+        )
+
+    # Ambiguous duplicate name fails fast and asks for profile ID.
+    with pytest.raises(RewriteError, match="Ambiguous profile name 'SharedName'.*profile-1, profile-2"):
+        run_rewrite(
+            data_dir, plan, apply=False, profiles=["SharedName"], console=_quiet_console()
+        )
+
+    # Empty selector / trailing comma.
+    with pytest.raises(RewriteError, match="empty"):
+        run_rewrite(data_dir, plan, apply=False, profiles=["  "], console=_quiet_console())
+    with pytest.raises(RewriteError, match="Empty profile selector"):
+        run_rewrite(
+            data_dir, plan, apply=False, profiles=["profile-1,"], console=_quiet_console()
+        )
+
+    # Configured profile with no databases on disk fails when explicitly selected.
+    with pytest.raises(RewriteError, match="No databases found for selected profile"):
+        run_rewrite(data_dir, plan, apply=False, profiles=["NoDbYet"], console=_quiet_console())
+
+    # Include and exclude cancelling out.
+    with pytest.raises(RewriteError, match="No profiles remain"):
+        run_rewrite(
+            data_dir,
+            plan,
+            apply=False,
+            profiles=["profile-1"],
+            exclude_profiles=["profile-1"],
+            console=_quiet_console(),
+        )
+
+    # Excluding every discovered profile leaves no databases.
+    with pytest.raises(RewriteError, match="No databases remain"):
+        run_rewrite(
+            data_dir,
+            plan,
+            apply=False,
+            exclude_profiles=["profile-1", "profile-2"],
+            console=_quiet_console(),
+        )
+
+    # CLI main() accepts repeatable --profile and --exclude-profile flags and returns 0/1 properly.
+    assert (
+        prompt_history_rewrite.main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--replace",
+                "secret",
+                "clean",
+                "--profile",
+                "profile-1",
+            ]
+        )
+        == 0
+    )
+    assert (
+        prompt_history_rewrite.main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--replace",
+                "secret",
+                "clean",
+                "--exclude-profile",
+                "does-not-exist",
+            ]
+        )
+        == 1
+    )
+
+    # Broken config.yaml raises when filtering, but is tolerated when not filtering.
+    (data_dir / "config.yaml").write_text("profiles: [unterminated", encoding="utf-8")
+    assert run_rewrite(data_dir, plan, apply=False, console=_quiet_console()).occurrences == 2
+    with pytest.raises(RewriteError, match="Could not read config.yaml"):
+        run_rewrite(
+            data_dir, plan, apply=False, profiles=["profile-1"], console=_quiet_console()
+        )
