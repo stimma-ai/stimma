@@ -81,7 +81,7 @@ const removed = computed(() => {
   }
   return rows
 })
-const endFade = computed(() => Math.round((editor.state.timeline?.end_fade || 0) * 100) / 100)
+const endFade = computed(() => Math.round((Number(editor.paramNow(END_FADE)) || 0) * 100) / 100)
 const warnings = computed(() => readableWarnings(editor.state.timeline))
 
 const code = reactive({ loading: false, failed: false, source: '' })

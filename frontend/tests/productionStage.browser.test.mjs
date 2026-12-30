@@ -129,7 +129,7 @@ function makeTimeline(edits) {
   const resolved = {}
   for (const d of program) {
     const o = ov(d.id)
-    const base = { transition: d.tr }
+    const base = { transition: d.tr, ...(d.kind === 'clip' ? { volume_db: 0, mute: false } : {}) }
     let it
     if (d.kind === 'card') {
       it = { id: d.id, label: d.label, kind: 'card', color: d.color, duration: snap(d.dur + (o.dur_delta || 0)) }
@@ -228,11 +228,11 @@ function makeTimeline(edits) {
   for (let i = 0; i < LAYERS; i++) text.push({ ...textItem('title', `Layer ${i + 1}`, 'title-card', 7), id: `layer-${i + 1}`, label: `Layer ${i + 1}`, start: 0, duration: 7 })
   const mo = ov('music')
   const audio = music ? [{ id: 'music', label: 'Music', kind: 'audio', track: 'audio', slot: 'music', take: 'm1', media_id: 15, media_hash: 'h15', src_in: 0, src_out: r6(now),
-    gain_db: mo.gain_db ?? -8, fade_in: mo.fade_in ?? 0.5, fade_out: mo.fade_out ?? 1, envelope: [], media_duration: 10, start: 0, duration: r6(now), line: 15, ov: mo, edited: keys(mo) }] : []
+    gain_db: mo.gain_db ?? -8, fade_in: mo.fade_in ?? 0.5, fade_out: mo.fade_out ?? 1, envelope: [], media_duration: 10, start: 0, duration: r6(now), line: 15, ov: mo, edited: keys(mo), base: { gain_db: -8, fade_in: 0.5, fade_out: 1 } }] : []
   const slots = Object.fromEntries(Object.entries(SLOTS).map(([k, s]) => [k, { ...s, chosen: chosen(k) }]))
   const programOrder = program.map(d => d.id)
   return {
-    width: W, height: H, fps: FPS, background: '#000000', duration: r6(now), frames_token: 'stage',
+    width: W, height: H, fps: FPS, background: '#000000', duration: r6(now), end_fade: value('@end_fade', 0), frames_token: 'stage',
     params: [
       { name: 'pace', kind: 'number', label: 'Pace', default: 1, value: pace, min: 0.6, max: 1.6, step: 0.05, line: 3 },
       { name: 'music', kind: 'toggle', label: 'Music', default: true, value: music, line: 4 },
@@ -665,25 +665,91 @@ test('while playing, a picked take plays from its start', { timeout: 60000, skip
   assert.equal(calls.timeline.length, n)
 })
 
-test('a slider in the panel edits, and undo works right after it', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+for (const latency of [0, 700]) {
+  test(`a slider in the panel edits, and undo works right after it, with ${latency} ms to the server`, { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+    const { page, calls } = await boot(t)
+    const db = () => lastEdits(calls).overrides.arrive?.volume_db ?? null
+    await page.locator('[data-item="arrive"]').click()
+    await openTab(page, 'sound')
+    const volume = page.getByTestId('production-sound').locator('input[type="range"]')
+    await volume.scrollIntoViewIfNeeded()
+    const vb = await steadyBox(volume)
+    calls.delay = latency
+    await page.mouse.click(vb.x + vb.width * 0.25, vb.y + vb.height / 2)
+    await expect.poll(db).toBeLessThan(-20)
+    const at = await timeNow(page)
+    const clicked = db()
+    // The arrows go on from there, however long the video takes to be laid out again.
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(db).toBe(clicked + 1)
+    assert.equal(await timeNow(page), at)
+    await page.getByRole('button', { name: 'Back to the original volume' }).click()
+    await expect.poll(db).toBe(null)
+    await volume.focus()
+    await page.keyboard.press('Control+z')
+    await expect.poll(db).toBe(clicked + 1)
+    // Taken back, the next step is from what it is again.
+    await page.keyboard.press('Control+z')
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(db).toBe(0.5)
+  })
+}
+
+for (const [stored, key, next] of [[-20, 'ArrowRight', 0.5], [-0.5, 'ArrowLeft', -0.5]]) {
+  test(`a volume of ${stored} dB stored earlier is let go of at once`, { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+    const { page, calls } = await boot(t, { draft: { overrides: { arrive: { volume_db: stored } }, takes: {}, params: {} } })
+    await page.locator('[data-item="arrive"]').click()
+    await openTab(page, 'sound')
+    const volume = page.getByTestId('production-sound').getByRole('slider', { name: 'Volume' })
+    await expect(volume).toHaveAttribute('aria-valuetext', `−${-stored} dB`)
+    calls.delay = 700
+    await page.getByRole('button', { name: 'Back to the original volume' }).click()
+    await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db ?? null, { intervals: [20] }).toBe(null)
+    await volume.focus()
+    await page.keyboard.press(key)
+    await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db).toBe(next)
+  })
+}
+
+test('steps in the panel add up while the server is still at the first', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
   const { page, calls } = await boot(t)
+  const panel = page.getByTestId('production-panel')
+  const press = async (name, times, key = 'ArrowRight') => {
+    const slider = panel.getByRole('slider', { name, exact: true })
+    await slider.focus()
+    for (let i = 0; i < times; i++) await page.keyboard.press(key)
+    return slider
+  }
+  const of = id => lastEdits(calls).overrides[id] || {}
+  calls.delay = 700
   await page.locator('[data-item="arrive"]').click()
+  const speed = await press('Speed', 3)
+  await expect(speed).toHaveAttribute('aria-valuetext', '1.15×')
+  await expect.poll(() => of('arrive').speed).toBe(1.15)
+  await openTab(page, 'look')
+  await press('Saturation', 4)
+  await expect.poll(() => of('arrive').adjust?.saturation).toBe(0.04)
+  await press('Zoom', 3)
+  await expect.poll(() => of('arrive').frame?.zoom).toBe(1.15)
+  // Dragged out and back to where it was, all before an answer: it is where it was.
   await openTab(page, 'sound')
-  const volume = page.getByTestId('production-sound').locator('input[type="range"]')
-  await volume.scrollIntoViewIfNeeded()
-  const vb = await steadyBox(volume)
-  await page.mouse.click(vb.x + vb.width * 0.25, vb.y + vb.height / 2)
-  await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db < -20).toBe(true)
-  // The slider follows once the video is laid out again.
-  await expect.poll(async () => Number(await volume.inputValue())).toBeLessThan(0.4)
-  const at = await timeNow(page)
-  await page.keyboard.press('ArrowRight')
-  assert.equal(await timeNow(page), at)
-  await page.getByRole('button', { name: 'Back to the original volume' }).click()
-  await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db ?? null).toBe(null)
-  await volume.focus()
-  await page.keyboard.press('Control+z')
-  await expect.poll(() => lastEdits(calls).overrides.arrive?.volume_db < -20).toBe(true)
+  const volume = panel.getByRole('slider', { name: 'Volume' })
+  await press('Volume', 2, 'ArrowLeft')
+  await expect.poll(() => of('arrive').volume_db, { intervals: [20] }).toBe(-1)
+  await press('Volume', 2)
+  await expect.poll(() => of('arrive').volume_db).toBe(0)
+  await expect(volume).toHaveAttribute('aria-valuetext', /^0/)
+
+  // A sound's fade, and the whole video's own controls.
+  await page.locator('[data-item="music"]').click()
+  await press('Fade in', 3)
+  await expect.poll(() => of('music').fade_in).toBe(0.65)
+  await openTab(page, 'video')
+  await press('Pace', 3)
+  await expect.poll(() => lastEdits(calls).params.pace).toBe(1.15)
+  await press('Fade out at end', 3)
+  await expect.poll(() => lastEdits(calls).params['@end_fade']).toBe(0.3)
 })
 
 for (const width of [296, 320, 560, 1100]) {

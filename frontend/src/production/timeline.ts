@@ -381,7 +381,7 @@ function carriedOut(item: VisualItem): number {
 }
 
 /** The trims stored on an item, as long as they belong to the take it shows. */
-function ownTrims(item: TimelineItem) {
+export function ownTrims(item: TimelineItem) {
   const ov = item.ov || {}
   const other = isClip(item) && ov.trim_take && ov.trim_take !== item.take
   return {
@@ -556,7 +556,7 @@ export function planSoundTrim(item: AudioItem, side: Side, dt: number, fps: numb
   return { start: item.start + d, duration: item.duration - d, changed: Math.abs(d) > 0.5 / fps, edits: { in_delta: r6(trims.in + d), trim_take: item.take } }
 }
 
-function ownSoundTrims(item: AudioItem) {
+export function ownSoundTrims(item: AudioItem) {
   const ov = item.ov || {}
   const other = ov.trim_take && ov.trim_take !== item.take
   return { in: other ? 0 : Number(ov.in_delta) || 0, out: other ? 0 : Number(ov.out_delta) || 0 }

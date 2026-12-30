@@ -1,9 +1,10 @@
-// Words and graphics as they are right now: what the program made of them,
-// with every change by hand the video is not back from yet laid over it.
-// The panels, the dope sheet, copying and duplicating all read this one item.
-import type { GraphicItem, Motion, Override, OverrideKey, TextItem } from './types'
+// Every part as it is right now: what the program made of it, with every
+// change by hand the video is not back from yet laid over it. The panels, the
+// dope sheet and the keys all read this one item: a step is counted from it.
+import type { AudioItem, CardItem, GraphicItem, Motion, Override, OverrideKey, TextItem, Timeline, VisualItem } from './types'
 import { mergeStyle } from './textStyle.ts'
 import { presetKeys, presetLength } from './dopeSheet.ts'
+import { ownSoundTrims, ownTrims, snapToFrame } from './timeline.ts'
 
 export type Drawn = TextItem | GraphicItem
 export type Effective<T extends Drawn = Drawn> = T & {
@@ -105,4 +106,56 @@ export function effective<T extends Drawn>(it: T, hand: Hand): Effective<T> {
     if (waited.length) out.pending = waited
   }
   return out
+}
+
+// ---- shots, cards, pictures on top and sounds ------------------------------------------------
+
+export type Part = VisualItem | CardItem | AudioItem
+/** Values the program is given back when the hand lets go of them: they are in `base`. */
+const VALUES = ['volume_db', 'gain_db', 'mute', 'opacity', 'fade_in', 'fade_out', 'adjust', 'move', 'transition', 'color'] as const
+const TIMES = ['in_delta', 'out_delta', 'dur_delta', 'from_delta', 'to_delta', 'shift', 'freeze', 'speed', 'trim_take'] as const
+const PART_KEYS = [...VALUES, 'frame', 'duck', ...TIMES] as const
+
+/** The same for a part that is not drawn: its settings, and how long it is with the trims and the speed it has by now. Where the parts after it start only the program knows. */
+export function effectivePart<T extends Part>(it: T, hand: Hand, doc: Pick<Timeline, 'fps' | 'duration'>): T {
+  const was = (it.ov || {}) as Override
+  const now: Record<string, any> = {}
+  for (const k of PART_KEYS) if (!same(hand(k), was[k])) now[k] = hand(k) ?? null
+  if (!Object.keys(now).length) return it
+  const base = (it.base || {}) as Record<string, any>
+  const out: any = { ...it, ov: { ...was, ...now } }
+  for (const k of VALUES) if (k in now) out[k] = now[k] ?? base[k] ?? (k === 'mute' ? false : k === 'adjust' || k === 'move' ? null : out[k])
+  if (out.adjust && !Object.keys(out.adjust).length) out.adjust = null
+  // The program frames a picture without zooming in.
+  if ('frame' in now) out.frame = { ...out.frame, zoom: 1, x: 0, y: 0, ...now.frame }
+  if (TIMES.some(k => k in now)) Object.assign(out, timesNow(it, out, now, doc))
+  return out
+}
+
+function timesNow(it: Part, out: Part, now: Record<string, any>, { fps, duration }: Pick<Timeline, 'fps' | 'duration'>): Partial<VisualItem> {
+  const base = (it.base || {}) as Record<string, number>
+  const by = (k: 'dur_delta' | 'from_delta' | 'to_delta' | 'shift') => (k in now ? (Number(now[k]) || 0) - (Number(it.ov?.[k]) || 0) : 0)
+  if (it.kind === 'audio') {
+    const [a, b] = [ownSoundTrims(it), ownSoundTrims(out as AudioItem)]
+    const start = Math.max(0, it.start + by('shift') + b.in - a.in)
+    const src_in = it.src_in + b.in - a.in
+    // One the end of the video cuts off goes on past what is heard of it.
+    const cut = it.start + it.duration > duration - 1.5 / fps && base.src_out + a.out > it.src_out
+    const length = Math.max(0, Math.min((cut ? base.src_out + a.out : it.src_out) + b.out - a.out - src_in, duration - start))
+    return { start, duration: length, src_in, src_out: src_in + length }
+  }
+  if (it.track === 'V2') return { start: it.start + by('from_delta'), duration: Math.max(0, it.duration + by('to_delta') - by('from_delta')) }
+  if (it.kind !== 'clip' || it.hold) return { duration: Math.max(1 / fps, it.duration + by('dur_delta')) }
+  const [a, b] = [ownTrims(it), ownTrims(out)]
+  const old = it.speed || 1
+  const speed = !('speed' in now) ? old : now.speed ?? ((base.src_out - base.src_in) / base.duration || 1)
+  const held = Number(it.freeze) || 0
+  const freeze = 'freeze' in now ? Number(now.freeze) || 0 : held
+  const src_in = it.src_in + b.inDelta - a.inDelta
+  // One that ends at a time of the video plays more or less of its clip at another speed, and stays as long.
+  const window = it.until && speed !== old
+    ? it.duration - held + (b.outDelta - b.inDelta - (a.outDelta - a.inDelta) * (speed / old)) / speed
+    : (it.src_out + b.outDelta - a.outDelta - src_in) / speed
+  const length = Math.max(1 / fps, snapToFrame(window, fps))
+  return { speed, freeze, src_in, src_out: src_in + length * speed, duration: length + freeze }
 }

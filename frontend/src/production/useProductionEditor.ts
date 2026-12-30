@@ -6,11 +6,11 @@
 // outlast this editor.
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, GraphicItem, Override, OverrideKey, Take, TextItem, Timeline, TimelineItem, VisualItem } from './types'
-import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, pathKey, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
+import { END_FADE, SHAPE, chooseTake, emptyEdits, getPath, rebaseEdits, hasEdits, mergeEdits, pathKey, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
 import { allItems, frameFloor, holdsTime, isBed, isLayer, isOnPicture, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, thingOf, transitionOf, valueInEffect, wholeTemplate, type Side } from './timeline'
 import { closeStep, emptyHistory, heldAfter, record, redoStep, rebaseHistory, undoStep, type Held } from './history'
 import { moveSession, sessionFor, sessionKey } from './session'
-import { effective, type Effective } from './effective'
+import { effective, effectivePart, type Effective } from './effective'
 import * as api from './api'
 import * as adding from './adding'
 import type { Player } from './player'
@@ -77,7 +77,10 @@ export function createProductionEditor(opts: EditorOptions) {
   const items = computed(() => allItems(state.timeline))
   /** The words and graphics as they are right now, the changes on their way included: what is read, copied and changed. */
   const live = computed(() => items.value.filter((i): i is TextItem | GraphicItem => i.kind === 'text' || i.kind === 'graphic').map(it => effective(it, key => handNow(state.draft, it.id, key))) as Array<Effective & Animated>)
-  const liveItem = (id: string | null) => live.value.find(i => i.id === id) || items.value.find(i => i.id === id) || null
+  const liveItem = (id: string | null) => {
+    const it = live.value.find(i => i.id === id) || items.value.find(i => i.id === id) || null
+    return !it || it.kind === 'text' || it.kind === 'graphic' ? it : effectivePart(it, key => handNow(state.draft, it.id, key), state.timeline!)
+  }
   const selectedItem = computed<TimelineItem | null>(() => liveItem(state.selected))
   /** Everything a change in the panel applies to: the selected part, or all that were picked with it. */
   const selectedItems = computed<TimelineItem[]>(() => {
@@ -118,6 +121,8 @@ export function createProductionEditor(opts: EditorOptions) {
 
   let inFlight = false
   let again = false
+  /** The changes the timeline in view was made with. */
+  let shown = emptyEdits()
   let disposed = false
   /** Set while typing holds the next refresh back. */
   let typingTimer: ReturnType<typeof setTimeout> | null = null
@@ -143,6 +148,7 @@ export function createProductionEditor(opts: EditorOptions) {
           if (again || typingTimer) continue
           if (res.ok) {
             state.error = null
+            shown = sent
             accept(res.timeline)
           } else {
             letCome()
@@ -371,10 +377,21 @@ export function createProductionEditor(opts: EditorOptions) {
   function handNow<K extends OverrideKey>(e: Edits, id: string, key: K): Override[K] | null {
     const drafted = e.overrides[id]?.[key]
     if (drafted !== undefined) return drafted
-    // Taken out of the draft again, it is what it was before; the timeline still shows the change.
-    const path: EditPath = ['o', id, key]
+    return beforeDraft(['o', id, key]) as Override[K] | null
+  }
+  /** What is in effect for a path the draft does not hold. Taken out of it again, that is what it was before: the timeline still shows the change. */
+  function beforeDraft(path: EditPath): unknown {
     const base = session.history.base
-    return (state.updating && pathKey(path) in base ? base[pathKey(path)] : valueOf(path)) as Override[K] | null
+    if (state.updating && pathKey(path) in base) return base[pathKey(path)]
+    // A change stored before this editor was opened: nobody knows what was there before it, and it is the program's as a rule.
+    return state.updating && getPath(shown, path) !== undefined ? null : valueOf(path)
+  }
+  /** One of the whole video's own settings right now; null for the program's. */
+  function paramNow(name: string): unknown {
+    // The video has every change: what it made of this one is what it is.
+    if (!state.updating && !state.error && !state.failure) return valueOf(['p', name])
+    const drafted = state.draft.params[name]
+    return drafted !== undefined ? drafted : beforeDraft(['p', name])
   }
 
   /**
@@ -392,10 +409,10 @@ export function createProductionEditor(opts: EditorOptions) {
     const wanted = adding.rehomed(state.timeline, before, change(before))
     if (sameEdits(before, wanted)) return
     // Put back to how it was, it is no change: nothing is left to save.
-    const { base } = record(session.history, before, wanted, { valueOf })
+    const { base } = record(session.history, before, wanted, { valueOf: beforeDraft })
     const next = tidyEdits(wanted, base)
     if (sameEdits(before, next)) return
-    session.history = { ...record(session.history, before, next, { group: opts.group, valueOf }), base }
+    session.history = { ...record(session.history, before, next, { group: opts.group }), base }
     commit(next, opts.typing)
     if (opts.reveal) reveal = opts.reveal
     if (opts.replay) replay = opts.replay
@@ -733,7 +750,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   function repeatToEnd(id: string) {
-    const it = allItems(state.timeline).find(i => i.id === id)
+    const it = liveItem(id)
     if (state.timeline && it?.kind === 'audio') edit(adding.repeatToEnd(state.timeline, it))
   }
 
@@ -1088,7 +1105,7 @@ export function createProductionEditor(opts: EditorOptions) {
 
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickThing, pickThingAlso, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
-    handNow, keyDrag, live, goesOn, locked, editing, allHere, savedMedia, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
+    handNow, paramNow, keyDrag, live, goesOn, locked, editing, allHere, savedMedia, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
     load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek, visit,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,

@@ -59,7 +59,8 @@ import { setParam } from './edits'
 import { useEditor } from './useProductionEditor'
 
 const editor = useEditor()
-const params = computed<Param[]>(() => editor.state.timeline?.params || [])
+/** Each with the value it has by now: the video may not be back from the last change yet. */
+const params = computed<Param[]>(() => (editor.state.timeline?.params || []).map(p => ({ ...p, value: editor.paramNow(p.name) ?? p.default })))
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
@@ -74,9 +75,7 @@ function inSubset(p: Param, value: unknown) {
   return Array.isArray(p.value) && p.value.some(v => same(v, value))
 }
 function toggleOption(p: Param, value: unknown) {
-  // The video may not be back from the last one yet.
-  const now = editor.state.draft.params[p.name] ?? p.value
-  const current = Array.isArray(now) ? [...now] : []
+  const current = Array.isArray(p.value) ? [...p.value] : []
   const i = current.findIndex(v => same(v, value))
   if (i >= 0) current.splice(i, 1)
   else current.push(value)
