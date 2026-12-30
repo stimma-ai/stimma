@@ -240,8 +240,26 @@ async def test_a_file_saved_over_is_not_taken_for_the_old_one(db_session, tmp_pa
     with pytest.raises(FileNotFoundError):
         await speech_now(db_session, item.id)
     assert not ears.calls
-    # Nor when it was saved over while the listening was under way.
     assert not await store_speech(db_session, item.id, HELLO)
+
+
+async def test_a_file_saved_over_while_listening_gives_no_words(db_session, tmp_path, monkeypatch):
+    loop = asyncio.get_running_loop()
+    async with db_session() as session:
+        item = await _sound(session, tmp_path, "swap.wav")
+
+    async def scan():
+        async with db_session() as session:
+            (await session.get(MediaItem, item.id)).file_unavailable = True
+            await session.commit()
+
+    def ears(path, *, text=None):
+        asyncio.run_coroutine_threadsafe(scan(), loop).result(10)
+        return HELLO
+
+    monkeypatch.setattr(speech.listen, "get_listener", lambda: ears)
+    with pytest.raises(FileNotFoundError):
+        await speech_now(db_session, item.id)
 
 
 async def test_somebody_who_stops_waiting_still_gets_it_stored(db_session, tmp_path, monkeypatch):

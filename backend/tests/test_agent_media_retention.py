@@ -182,19 +182,18 @@ def test_upgrade_reconciles_only_evidenced_owners(tmp_path):
     command.upgrade(config, "retirestp01")
     engine = create_engine(f"sqlite:///{dbfile}")
     with Session(engine) as s:
-        # Chats go in as plain rows: the model may have columns added after this revision.
+        # Chats and media go in as plain rows: the models may have columns added after this revision.
         def add_chat(name):
             return s.execute(sa_text("INSERT INTO chats (name, created_at, updated_at) "
                                      "VALUES (:name, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"),
                              {"name": name}).lastrowid
         chat_id = add_chat("Historical")
         def media(name, source, **meta):
-            item = MediaItem(file_path=str(tmp_path / name), file_hash=name, file_size=1, file_format="png",
-                             width=1, height=1, megapixels=0.000001,
-                             generation_metadata=json.dumps({"source": source, **meta}))
-            s.add(item)
-            s.flush()
-            return item.id
+            return s.execute(sa_text(
+                "INSERT INTO media_items (file_path, file_hash, file_size, file_format, width, height, megapixels,"
+                " indexed_date, file_unavailable, generation_metadata)"
+                " VALUES (:path, :name, 1, 'png', 1, 1, 0.000001, CURRENT_TIMESTAMP, 0, :meta)"),
+                {"path": str(tmp_path / name), "name": name, "meta": json.dumps({"source": source, **meta})}).lastrowid
         source = media("input", "agent_v2_tool_input")
         result = media("result", "generated", source_inputs=[{"media_id": source}])
         implicit = media("ambiguous-input", "agent_v2_tool_input")

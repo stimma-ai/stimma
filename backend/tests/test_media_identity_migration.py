@@ -1,7 +1,9 @@
 """Exercise the migrated schema: ORM create_all can hide lost AUTOINCREMENT."""
+from datetime import datetime
+
 from alembic import command
 import pytest
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import MetaData, Table, create_engine, inspect
 
 from database import (
     Base, CachedProviderTool, Chat, ChatItem, DeleteOperation, DeleteOperationItem,
@@ -10,7 +12,7 @@ from database import (
 from utils.migrations import get_alembic_config
 
 # Indexes created by migrations after the identity repair.
-ADDED_LATER = {"idx_chat_items_chat_id", "idx_chat_items_chat_type"}
+ADDED_LATER = {"idx_chat_items_chat_id", "idx_chat_items_chat_type", "ix_media_items_speech_status"}
 # These columns were deliberately removed by retirevlm01; all other fields,
 # indexes, identities, and references must survive the full migration chain.
 RETIRED_MEDIA_COLUMNS = {
@@ -76,7 +78,9 @@ def test_identity_repair_preserves_existing_data_and_high_water(tmp_path, alread
     try:
         with engine.begin() as connection:
             connection.execute(Preset.__table__.insert().values(id=3, name="Saved", tool_id="test:tool"))
-            connection.execute(MediaItem.__table__.insert().values(id=7, preset_id=3, **values))
+            # The table as it was at this revision, without the columns added since.
+            media_then = Table("media_items", MetaData(), autoload_with=connection)
+            connection.execute(media_then.insert().values(id=7, preset_id=3, indexed_date=datetime(2026, 1, 1), **values))
             connection.execute(GenerationJob.__table__.insert().values(
                 id=11, result_media_id=7, preset_id=3, status="completed", generator_type="test",
                 generator_name="test", model_name="test", parameters="{}", folder_path="staging",

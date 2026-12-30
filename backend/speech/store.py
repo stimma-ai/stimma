@@ -142,10 +142,17 @@ async def speech_now(session_maker, media_id: int, *, timeout: float | None = No
         if row.speech_status == "skipped" or row.ephemeral_run_id is not None or row.deleted_at is not None:
             return found  # a run's own file, or on its way out: not kept
         try:
-            await store_speech(session_maker, media_id, found)
+            if await store_speech(session_maker, media_id, found):
+                return found
         except OperationalError as exc:  # busy database: the words are still good
             log.warning(f"Could not store what is said in media {media_id}: {exc}")
-        return found
+            return found
+        # The other process was first, or the media went away while this was listening.
+        async with session_maker() as session:
+            stored = await stored_speech(session, media_id)
+        if stored is None:
+            raise FileNotFoundError(f"The file for media {media_id} was replaced or removed while it was listened to.")
+        return stored
 
     key = (where, media_id)
     task = _listening.get(key)
