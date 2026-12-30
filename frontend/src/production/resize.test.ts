@@ -83,6 +83,10 @@ test('words keep their lines however large they are pulled', () => {
   assert.deepEqual([less.size, less.style], [0.5, { wrap: 0.44 }])
   const back = wholeChange({ ...lower, size: 0.5, font_size: 20, look_style: { wrap: 0.44 } } as GraphicItem, small, big, frame)
   assert.deepEqual([back.size, back.style], [1, { wrap: 0.88 }])
+  // Drawn in whole pixels, a line as wide as it may be still fits: 43 px halved is 22.
+  const wide = { x: 60, y: 380, w: 870, h: 60 }
+  const half = wholeChange({ ...lower, font_size: 43 } as GraphicItem, wide, { ...wide, w: 435, h: 30 }, frame)
+  assert.ok(half.style!.wrap! > 0.87 * (22 / 43))
   assert.deepEqual(heldInFrame({ x: 900, y: 0, w: 400, h: 100 }, frame), { x: 800, y: 0, w: 400, h: 100 })
 })
 

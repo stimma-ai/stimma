@@ -151,7 +151,7 @@ function wrapFor(it: TextItem | GraphicItem, from: Rect, k: number, frame: Frame
   const size = sizeOf(it)
   const need = it.kind === 'graphic'
     // How many lines its words are on cannot be told: below its own size they are narrowed with it, and widened again on the way back.
-    ? Math.max((wrap / Math.min(1, size)) * Math.min(1, size * k), k > 1 ? least : 0)
+    ? Math.max((wrap / Math.min(1, size)) * Math.min(1, size * k), least)
     : from.h > px * 1.9 ? wrap * real * 1.002 : Math.max(wrap, least)
   const next = Math.round(Math.min(3, Math.max(0.05, need)) * 1e4) / 1e4
   return Math.abs(next - wrap) < 1e-4 ? null : next
