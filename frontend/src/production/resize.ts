@@ -146,10 +146,13 @@ function wrapFor(it: TextItem | GraphicItem, from: Rect, k: number, frame: Frame
   const px = it.font_size
   if (!wrap || !px) return null
   // Words are drawn in whole pixels.
-  const real = Math.max(k, Math.round(px * k) / px)
-  // How many lines a graphic's words are on cannot be told: smaller, they are kept as they are.
-  const lines = it.kind === 'text' ? from.h > px * 1.9 : k < 1
-  const need = lines ? wrap * (Math.round(px * k) / px) * 1.002 : Math.max(wrap, ((from.w * real) / frame.width) * 1.02)
+  const real = Math.round(px * k) / px
+  const least = ((from.w * Math.max(k, real)) / frame.width) * 1.02
+  const size = sizeOf(it)
+  const need = it.kind === 'graphic'
+    // How many lines its words are on cannot be told: below its own size they are narrowed with it, and widened again on the way back.
+    ? Math.max((wrap / Math.min(1, size)) * Math.min(1, size * k), k > 1 ? least : 0)
+    : from.h > px * 1.9 ? wrap * real * 1.002 : Math.max(wrap, least)
   const next = Math.round(Math.min(3, Math.max(0.05, need)) * 1e4) / 1e4
   return Math.abs(next - wrap) < 1e-4 ? null : next
 }

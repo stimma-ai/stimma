@@ -76,6 +76,13 @@ test('words keep their lines however large they are pulled', () => {
   assert.ok(wrap(50, 700, 1.5)! > 1.05)
   // On several lines, they break where they did: larger or smaller.
   assert.ok(Math.abs(wrap(100, 800, 1.5)! - 1.32) < 0.01 && Math.abs(wrap(100, 800, 0.5)! - 0.44) < 0.01)
+  // A lower third made smaller and then as large as it was has the lines it had.
+  const lower = graphic({ type: 'lower_third', box: [0.06, 0.74, 0.5, 0.14] }, { font_size: 40, look_style: { wrap: 0.88 } })
+  const [big, small] = [{ x: 60, y: 380, w: 200, h: 60 }, { x: 60, y: 410, w: 100, h: 30 }]
+  const less = wholeChange(lower, big, small, frame)
+  assert.deepEqual([less.size, less.style], [0.5, { wrap: 0.44 }])
+  const back = wholeChange({ ...lower, size: 0.5, font_size: 20, look_style: { wrap: 0.44 } } as GraphicItem, small, big, frame)
+  assert.deepEqual([back.size, back.style], [1, { wrap: 0.88 }])
   assert.deepEqual(heldInFrame({ x: 900, y: 0, w: 400, h: 100 }, frame), { x: 800, y: 0, w: 400, h: 100 })
 })
 
