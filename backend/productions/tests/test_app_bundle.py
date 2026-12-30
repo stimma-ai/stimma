@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -84,6 +86,63 @@ async def test_take_ids_are_stable_when_appending_and_replacing(db_session, tmp_
         edits = {"takes": {"s": "t1", "other": "t9"}}
         B.drop_stale_take_choices(edits, {"s": slot})
         assert edits["takes"] == {"other": "t9"}
+
+
+@pytest.mark.asyncio
+async def test_a_voice_comes_with_the_times_of_its_words(db_session, tmp_path, monkeypatch):
+    import speech.listen
+    from speech.listen import Speech, Word
+    from tests.helpers.media import create_media_item
+
+    asked = []
+    sure = [True]
+
+    def listen(path, *, text=None):
+        asked.append(text)
+        return Speech("words", [Word("Good", 0.12, 0.4, 0.9, sure[0]), Word("morning.", 0.41, 0.9, 0.9, False)])
+
+    monkeypatch.setattr(speech.listen, "get_listener", lambda: listen)
+
+    async def voice(session, name):
+        path = tmp_path / f"{name}.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", str(path)], check=True)
+        return await create_media_item(session, file_path=path, file_hash=name, file_format="wav", duration=1.0,
+                                       generation_metadata=json.dumps({"task_type": "text-to-speech", "prompt": "Good morning."}))
+
+    async with db_session() as session:
+        clip, first, second = await clip_media(session, tmp_path, "clip"), await voice(session, "one"), await voice(session, "two")
+        await session.commit()
+        # Put in by hand it does not wait; made by the agent it is listened to first.
+        assert "words" not in await B.take_record(first, take_id="t1", label=None, marks=None, session=session)
+        slot = await B.add_takes(None, [(first, None, None), (clip, None, None)], session=session)
+        assert slot["takes"][0]["words"] == [["Good", 0.12, 0.4], ["morning.", 0.41, 0.9]]
+        assert "words" not in slot["takes"][1] and asked == ["Good morning."]
+        # It is known from then on.
+        assert (await B.take_record(first, take_id="t1", label=None, marks=None, session=session))["words"]
+        # A take that is in a video stays as it came in.
+        kept = await B.add_takes({"kind": "audio", "takes": [{"id": "t1", "media_id": first.id}]}, [(first, None, None)], session=session)
+        assert kept["takes"] == [{"id": "t1", "media_id": first.id}]
+        # Slow to come, it is waited for so long and no longer; the next save listens again.
+        monkeypatch.setattr(speech.listen, "get_listener", lambda: lambda path, *, text=None: time.sleep(0.5) or listen(path, text=text))
+        monkeypatch.setattr(B, "LISTEN_SECONDS", 0.1)
+        third = await voice(session, "three")
+        await session.commit()
+        assert "words" not in (await B.add_takes(None, [(third, None, None)], session=session))["takes"][0]
+        monkeypatch.setattr(B, "LISTEN_SECONDS", 15.0)
+        assert (await B.add_takes(None, [(third, None, None)], session=session))["takes"][0]["words"]
+        # A recording saved before anybody listened to it has its words from when they are known; a voice made from words stays.
+        saved = {"id": "t1", "kind": "audio", "media_id": first.id}
+        slots = {"mine": {"kind": "audio", "takes": [saved]}, "made": {"kind": "audio", "takes": [{**saved, "said": "Good morning."}]}}
+        laid = await B.with_hand_clips(session, slots, {"clips": {"put in": [third.id]}})
+        assert laid["mine"]["takes"][0]["words"] and "words" not in laid["made"]["takes"][0] and laid["put in"]["takes"][0]["words"]
+        assert "words" not in saved
+        # Laying it out never waits for anybody to listen.
+        slots = {"mine": {"kind": "audio", "takes": [{**saved, "media_id": second.id}]}}
+        calls = len(asked)
+        assert await B.with_hand_clips(session, slots, {}) == slots and len(asked) == calls
+        # Words that could not be put on the sound are none.
+        sure[0] = False
+        assert "words" not in (await B.add_takes(None, [(second, None, None)], session=session))["takes"][0]
 
 
 @pytest.mark.asyncio

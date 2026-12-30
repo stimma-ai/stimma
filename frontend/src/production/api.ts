@@ -7,6 +7,7 @@ import { getCurrentProfileId } from '../composables/useProfile'
 import { getCachedPin } from '../composables/usePinLock'
 import type { Edits, TimelineResult } from './types'
 import { normalizeEdits } from './edits'
+import type { Speech } from './words'
 
 const base = () => `${getApiBase()}/productions`
 
@@ -44,6 +45,15 @@ export async function fetchPeaks(mediaId: number): Promise<Float32Array | null> 
 export async function fetchBeats(mediaId: number): Promise<number[]> {
   const { data } = await axios.get(`${base()}/media/${mediaId}/beats`)
   return Array.isArray(data?.beats) ? data.beats.map(Number) : []
+}
+
+/** The words of a recording and when each is said; "pending" until the server has listened to it. */
+export async function fetchSpeech(mediaId: number): Promise<Speech> {
+  const { data } = await axios.get(`${getApiBase()}/media/${mediaId}/speech`)
+  const words = ((data?.words || []) as Array<[string, number, number, number, boolean]>).map(([text, start, end, , sure]) => ({ text, start, end, sure }))
+  // Words of which no time is sure (a language it does not know) have no place on a timeline.
+  const lost = data?.state === 'words' && !words.some(w => w.sure)
+  return lost ? { state: 'unclear', words: [] } : { state: data?.state || 'none', words }
 }
 
 /** Media made in the same chats as this video's clips, newest first. */

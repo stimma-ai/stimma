@@ -62,10 +62,12 @@ Steps
      picks the moments).
      Everything you need to know about clips, levels and the result comes from
      look, check, save and frames. Do not run ffprobe or ffmpeg in a shell for
-     it: that stops the person with a question, and takes longer. You cannot
-     hear what is said in a clip: go by its label, the prompt it was made from
-     and when it is heard, and tell the person what to listen for. Never start a
-     speech recognizer or another model on their computer to find out.
+     it: that stops the person with a question, and takes longer.
+     What is said in a clip, and when: await stimma.transcript(<media id or
+     path>) gives every word with its start and end in seconds of the file. Do
+     not cut on a word whose time_sure is False. Never start a speech recognizer
+     or another model on their computer for it. You cannot hear how something
+     sounds, so tell the person what to listen for.
   5. stimma.show(r, role="final", artifact=True, title="Night market") shows
      it the first time.
      For every later version: stimma.show(r, role="final", revises=<asset id>,
@@ -350,8 +352,9 @@ Above the main track
       falls while `of` is shown, and settle again within length.
   p.word_times(line)
       (word, start, end) for each word of a voice line made from words, in
-      seconds of the video. Spread over its speech by the words' lengths, so
-      close, not exact.
+      seconds of the video: as heard in the recording. Where that is not known
+      yet they are spread over its speech by the words' lengths, so close, not
+      exact. A recorded voice works too, once its words are known.
 
 Graphics
   Shapes, arrows, callouts, lower thirds, icons, counters, progress bars and
@@ -407,7 +410,8 @@ Graphics
   p.captions(id, line, *, place=(0.5, 0.86), group=4, mode="highlight",
              accent="#FFD84D", look="bold_condensed", ...)
       what a voice line says (what p.audio returned for a voice made from
-      words), group words at a time, the word being said picked out:
+      words, or for a recorded voice whose words are known), group words at a
+      time, each picked out as it is heard (see p.word_times):
       "highlight" (a marker behind it), "color", "pop" (bolder) or "plain".
       It lasts as long as the line.
 

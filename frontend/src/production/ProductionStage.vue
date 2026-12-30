@@ -564,7 +564,7 @@ const sheetShown = computed(() => editing.value && session.keyframes && panel.va
 
 function ours(e: KeyboardEvent): boolean {
   const root = rootRef.value
-  if (!root || e.defaultPrevented || e.altKey || hasEscapeLayer()) return false
+  if (!root || e.defaultPrevented || (e.altKey && !/^Arrow(Left|Right)$/.test(e.key)) || hasEscapeLayer()) return false
   const target = e.target as HTMLElement | null
   if (target?.closest?.(FIELD)) { typedAway.on = false; return false }
   if (typedAway.on) return false
@@ -600,6 +600,11 @@ function onKeydown(e: KeyboardEvent) {
   if (!editing.value && (mod || key === 'Delete' || key === 'Backspace')) return
   // What is typed is meant for what is on its way, and nothing is to be done to what was picked before.
   if (state.making && (!mod || /^[dxc]$/.test(key))) return take()
+  // From word to word, as in text.
+  if ((mod || e.altKey) && (key === 'ArrowLeft' || key === 'ArrowRight')) {
+    if (stripRef.value?.toWord(key === 'ArrowRight' ? 1 : -1)) take()
+    return
+  }
   if (mod) {
     if (key === 'z') { take(); if (e.shiftKey) editor.redo(); else editor.undo() }
     else if (key === 'y' && e.ctrlKey) { take(); editor.redo() }

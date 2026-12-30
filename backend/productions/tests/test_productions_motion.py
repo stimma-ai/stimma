@@ -113,7 +113,7 @@ p.move(t, scale=p.pulse(p.beats("music"), of=t))
     assert len(times) == 5 and times[0] == pytest.approx(0.5) and times == sorted(times) and times[-1] < 3.5
     sc = it["t"]["motion"]["keys"]["scale"]
     assert sc[0] == [0.0, 1.08, "snappy"] and sc[1] == [0.25, 1.0, "smooth"] and len(sc) == 16
-    with pytest.raises(ProductionProgramError, match="not a voice made from words"):
+    with pytest.raises(ProductionProgramError, match="it is not a voice made from words"):
         await run('a = p.card("a", dur=4)\nm = p.audio("m", "music", at=0)\np.text("w", "x", over=a, enter={"kind": "words", "follow": m})')
 
 

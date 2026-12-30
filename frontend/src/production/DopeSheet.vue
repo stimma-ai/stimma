@@ -94,6 +94,7 @@ import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
 import ActionMenu from '../components/ActionMenu.vue'
 import type { TimelineItem } from './types'
 import { formatClock, itemLabel } from './timeline'
+import type { Stop } from './words'
 import { useEditor } from './useProductionEditor'
 import {
   ADDABLE, EASES, PROP_LABELS, addedKey, easedKeys, joined, keyedProps, keysOf, moments, moveRange, movedKeys, parseRef, reach, refName, snapDt, stackOf,
@@ -106,8 +107,8 @@ const props = defineProps<{
   pps: number
   /** The time under a point on the screen. */
   timeAt: (clientX: number) => number
-  /** The beats a key can catch on. */
-  beats: readonly number[]
+  /** What a key at a time catches on besides the other keys: the playhead, words, beats. `free` for nothing. */
+  catchOn: (t: number, free: boolean) => Stop | null
   snapPx: number
   /** The most room the rows take; past it they scroll. */
   maxHeight: number
@@ -134,7 +135,9 @@ const rows = computed<Row[]>(() => items.value.flatMap(it => [
   { key: `${it.id}`, kind: 'item' as const, item: it, label: rowName(it) },
   ...keyedProps(it).map(p => ({ key: `${it.id}:${p}`, kind: 'prop' as const, item: it, prop: p, label: PROP_LABELS[p] || p })),
 ]))
-defineExpose({ rows, addMenu, addAtPlayhead, ROW, takesWheel, scrollBy: (dy: number) => { if (rootRef.value) rootRef.value.scrollTop += dy } })
+/** The key being dragged, and what it is caught on. */
+const edge = shallowRef<{ t: number; stop: Stop | null } | null>(null)
+defineExpose({ edge, rows, addMenu, addAtPlayhead, ROW, takesWheel, scrollBy: (dy: number) => { if (rootRef.value) rootRef.value.scrollTop += dy } })
 
 /** Up and down over rows that run past their room scrolls them, not the tracks or the strip. */
 function takesWheel(e: WheelEvent) {
@@ -297,8 +300,10 @@ function onKeyDown(e: PointerEvent, pressed: Mark, row: Row) {
     if (ev.clientX > r.right - 24) el.scrollLeft += 8
     else if (ev.clientX < r.left + 24) el.scrollLeft -= 8
     const raw = (ev.clientX + el.scrollLeft - x0) / props.pps
-    const dt = snapDt(m.at, raw, { stops: [state.t, ...others, ...props.beats], pps: props.pps, snapPx: props.snapPx, fps: fps.value, free: ev.altKey })
+    const stop = props.catchOn(m.at + raw, ev.altKey)
+    const dt = snapDt(m.at, raw, { stops: stop?.kind === 'playhead' ? [stop.t] : [...(stop ? [stop.t] : []), ...others], pps: props.pps, snapPx: props.snapPx, fps: fps.value, free: ev.altKey })
     dragDt.value = Math.min(hi, Math.max(lo, reach(m, dt)))
+    edge.value = { t: m.at + dragDt.value, stop }
     grabbed.value = { from: m.at, at: dragDt.value ? Math.min(m.item.start + m.item.duration, Math.max(m.item.start, m.real + dragDt.value)) : m.at }
   }
   const done = (cancelled = false) => {
@@ -310,6 +315,7 @@ function onKeyDown(e: PointerEvent, pressed: Mark, row: Row) {
     const dt = dragDt.value
     const was = dragging.value
     dragging.value = false
+    edge.value = null
     dragDt.value = 0
     if (cancelled || held) return
     if (was) {

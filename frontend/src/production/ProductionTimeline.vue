@@ -147,6 +147,10 @@
                     <span v-for="(tile, j) in tiles(it)" :key="j" class="h-full flex-none" :style="tile" />
                   </span>
                 </Transition>
+                <!-- What is said in it, over its own sound. -->
+                <span v-if="words.blocks.value[it.id]" class="absolute inset-x-0 z-10 bg-black/60 text-white" :style="{ height: '15px', bottom: (tall && shotWave(it) ? WAVE : 0) + 'px' }">
+                  <BlockWords :block="words.blocks.value[it.id]" :now="words.now.value[it.id]" :on="onWord" shot light />
+                </span>
                 <!-- Its own sound, to cut by. -->
                 <svg v-if="shotWave(it)" class="pointer-events-none absolute inset-x-0 bottom-0 w-full bg-black/45 text-white/85" :style="{ height: WAVE + 'px' }" :viewBox="`0 0 ${shotWave(it)!.w} ${WAVE}`" preserveAspectRatio="none" aria-hidden="true" data-shot-wave>
                   <path :d="shotWave(it)!.d" fill="currentColor" />
@@ -253,7 +257,9 @@
               @dblclick="emit('open', it.id)"
               @contextmenu.prevent.stop="openMenu($event, it)"
             >
-              <svg v-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/50' : 'text-accent/60'" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
+              <!-- A voice shows its words where they are said, in place of its name. -->
+              <BlockWords v-if="words.blocks.value[it.id]" :block="words.blocks.value[it.id]" :now="words.now.value[it.id]" :on="onWord" :light="isSelected(it)" />
+              <svg v-else-if="wave(it)" class="pointer-events-none absolute inset-0 h-full w-full" :class="isSelected(it) ? 'text-accent-on/50' : 'text-accent/60'" :viewBox="`0 0 ${wave(it)!.w} 28`" preserveAspectRatio="none" aria-hidden="true" data-wave>
                 <path :d="wave(it)!.d" stroke="currentColor" stroke-width="1.5" fill="none" />
               </svg>
               <!-- Its beats, for cuts to land on. -->
@@ -268,7 +274,7 @@
               <span
                 v-if="it.kind === 'audio' && isSelected(it) && !state.picked.length"
                 class="absolute inset-x-2 z-10 h-3 -translate-y-1/2 cursor-ns-resize touch-none coarse:hidden"
-                :style="{ top: levelY(gainNow(it), lane.height) + 'px' }"
+                :style="{ top: volumeY(it, lane.height) + 'px' }"
                 title="Drag for volume"
                 data-volume-line
                 @pointerdown.stop.prevent="onVolumeDown($event, it as AudioItem, lane.height)"
@@ -282,7 +288,7 @@
                 title="Getting ready to play"
                 data-drawing
               />
-              <span class="relative flex h-full items-center gap-1.5 px-2 text-[11px] font-medium">
+              <span v-if="!words.blocks.value[it.id]" class="relative flex h-full items-center gap-1.5 px-2 text-[11px] font-medium">
                 <span class="truncate">{{ label(it) }}</span>
                 <i v-if="isEdited(it)" class="h-1.5 w-1.5 flex-none rounded-full" :class="isSelected(it) ? 'bg-accent-on' : 'bg-accent-hi'" title="Changed by hand" />
               </span>
@@ -306,7 +312,18 @@
         </div>
 
         <div v-if="session.keyframes" class="flex-none" :class="pinned ? 'sticky bottom-0 bg-surface shadow-[0_0_0_4px_rgb(var(--color-surface-rgb))]' : ''" :style="{ zIndex: 270 }">
-          <DopeSheet ref="sheetRef" :inert="state.making || undefined" :x="x" :pps="pps" :time-at="timeAt" :beats="beatStops" :snap-px="SNAP_PX" :max-height="sheetMax" :covered="RULER" @scrolled="onSheetScrolled" />
+          <DopeSheet ref="sheetRef" :inert="state.making || undefined" :x="x" :pps="pps" :time-at="timeAt" :catch-on="words.catchKey" :snap-px="SNAP_PX" :max-height="sheetMax" :covered="RULER" @scrolled="onSheetScrolled" />
+        </div>
+
+        <!-- What the dragged edge is caught on: a line down every track, and its name where no close-up says it. -->
+        <div v-if="caught" class="pointer-events-none absolute inset-y-0" :style="{ left: x(caught.t) + 'px', zIndex: 310 }" data-testid="production-caught">
+          <i v-if="caught.stop" class="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-selection" />
+          <span
+            v-if="!words.closeUp.value && words.label.value"
+            class="sticky top-0.5 block w-max whitespace-nowrap rounded px-1.5 text-[11.5px] font-medium leading-5"
+            :class="[caught.stop ? 'bg-selection text-accent-on' : 'bg-matte text-content', x(caught.t) - session.scrollLeft > viewWidth - 170 ? '-translate-x-full -ml-1.5' : 'ml-1.5']"
+            data-testid="production-words-label"
+          >{{ words.label.value }}</span>
         </div>
 
         <!-- The playhead: a flag in the ruler and a line down every track. -->
@@ -315,6 +332,7 @@
         </div>
       </div>
     </div>
+    <WordsCloseUp v-if="words.closeUp.value" v-bind="words.closeUp.value" />
 
     <!-- Always in reach, past the last shot. -->
     <div class="relative w-8 flex-none">
@@ -352,9 +370,13 @@ import { getDroppedMediaIds } from '../composables/useDragPreview'
 import { draggedMediaType } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import DopeSheet from './DopeSheet.vue'
+import BlockWords from './BlockWords.vue'
+import WordsCloseUp from './WordsCloseUp.vue'
+import { useWords } from './useWords'
+import { CATCH_PX } from './words'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  beatTimes, canSlide, dropIndex, formatClock, formatDb, formatSeconds, frameFloor, isEdited, isLayer, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, cutPoints, rulerLabel, rulerStep,
+  beatTimes, canSlide, dropIndex, formatClock, formatDb, formatSeconds, frameFloor, isEdited, isLayer, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, rulerLabel, rulerStep,
   isBed, sourceTime, transitionOf, type Layout, type RollPlan, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
@@ -378,7 +400,7 @@ const HANDLE = 10
 const RULER = 24
 /** The bar with a shot's name, over its frames. */
 const BAR = 18
-const SNAP_PX = 6
+const SNAP_PX = CATCH_PX
 const editor = useEditor()
 const state = editor.state
 const session = editor.session
@@ -410,7 +432,7 @@ const lanes = computed(() => {
   const { text, overlay, main, audio } = rows.value
   // What overlaps gets a row each, so nothing hides behind something else.
   const packed = (id: 'text' | 'overlay' | 'audio' | 'voice', name: string, icon: Component, height: number, items: TimelineItem[]) =>
-    packRows(items).map((row, i, all) => ({ id: i ? `${id}-${i + 1}` : id, kind: id === 'voice' ? 'audio' : id as string, name, icon, height: all.length > 1 ? Math.min(height, 22) : height, items: row }))
+    packRows(items).map((row, i, all) => ({ id: i ? `${id}-${i + 1}` : id, kind: id === 'voice' ? 'audio' : id as string, name, icon, height: all.length > 1 ? Math.min(height, row.some(i => words.blocks.value[i.id]) ? 28 : 22) : height, items: row }))
   return [
     ...packed('text', 'Text', TextIcon, props.tall ? 26 : 22, text),
     ...packed('overlay', 'Picture-in-picture', Square3Stack3DIcon, props.tall ? 26 : 22, overlay),
@@ -459,11 +481,6 @@ function showRow(id: string, whole = false) {
 function onRowFocus(e: FocusEvent, lane: Lane) {
   if ((e.target as HTMLElement).matches(':focus-visible')) showRow(lane.id, true)
 }
-// What is picked elsewhere, or just added, is in view here too.
-watch([() => state.selected, () => lanes.value.find(l => l.items.some(i => i.id === state.selected))?.id], ([, id]) => {
-  if (id && !state.playing) showRow(id)
-}, { flush: 'post' })
-watch([viewHeight, () => lanes.value.length], alignSides, { flush: 'post' })
 
 /** What is heard of a track: its sounds, or the shots' own. */
 const soundOf = (lane: Lane) => lane.items.filter((i): i is AudioItem | VisualItem => i.kind === 'audio' || (lane.id === 'main' && i.kind === 'clip' && !!i.has_audio && !i.hold))
@@ -566,6 +583,8 @@ function onWheel(e: WheelEvent) {
   if (!el) return
   if (e.ctrlKey || e.metaKey || e.altKey) {
     e.preventDefault()
+    // Not under something being dragged (Alt is held to drag freely).
+    if (release || sheetRef.value?.edge) return
     // Beside the strip, over the glyphs: toward its near end.
     const left = el.getBoundingClientRect().left
     const px = Math.min(el.clientWidth, Math.max(0, e.clientX - left))
@@ -617,6 +636,7 @@ defineExpose({
   zoomBy, fitAll,
   canZoomIn: computed(() => pps.value < maxPps.value - 1e-6),
   canZoomOut: computed(() => pps.value > minPps.value + 1e-6),
+  toWord: (way: 1 | -1) => words.step(way),
 })
 
 // Keep the playhead in view while playing.
@@ -638,9 +658,10 @@ function onRulerDown(e: PointerEvent) {
   if (e.button !== 0) return
   const target = e.currentTarget as HTMLElement
   target.setPointerCapture?.(e.pointerId)
-  editor.seek(timeAt(e.clientX))
-  const move = (ev: PointerEvent) => editor.seek(timeAt(ev.clientX))
+  const move = (ev: PointerEvent) => { editor.seek(timeAt(ev.clientX)); words.scrub(timeAt(ev.clientX)) }
+  move(e)
   const up = () => {
+    words.clear()
     target.removeEventListener('pointermove', move)
     target.removeEventListener('pointerup', up)
     target.removeEventListener('pointercancel', up)
@@ -673,9 +694,9 @@ function pick(it: TimelineItem | undefined, focus: 'transition' | null = null) {
 
 // ---- dragging: trims and moves --------------------------------------------------------
 
-interface TrimDrag { kind: 'trim'; id: string; side: Side; plan: TrimPlan; layout: Layout; roll?: boolean }
+interface TrimDrag { kind: 'trim'; id: string; side: Side; plan: TrimPlan; layout: Layout; roll?: boolean; into?: { id: string; plan: TrimPlan } | null }
 interface MoveDrag { kind: 'move'; id: string; dt: number; order: string[] | null; index: number; layout: Layout }
-interface SlideDrag { kind: 'slide'; id: string; plan: SlidePlan; layout: Layout }
+interface SlideDrag { kind: 'slide'; id: string; side: Side | null; plan: SlidePlan; layout: Layout }
 const drag = shallowRef<TrimDrag | MoveDrag | SlideDrag | null>(null)
 let release: (() => void) | null = null
 
@@ -705,6 +726,7 @@ function listen(el: HTMLElement, pointerId: number, move: (e: PointerEvent) => v
 function endDrag() {
   release?.()
   drag.value = null
+  words.clear()
   volumeDrag.value = null
   editor.player.value?.setPreview(null)
 }
@@ -726,17 +748,22 @@ function onTrimDown(e: PointerEvent, id: string, side: Side) {
   const el = scrollerRef.value!
   const x0 = e.clientX + el.scrollLeft
   const edge0 = side === 'end' ? it.start + it.duration : it.start
-  const update = (clientX: number) => {
+  const stops = words.stopsForTrim(it, side)
+  const update = (clientX: number, free = false) => {
     const dx = clientX + el.scrollLeft - x0
     let dt = dx / pps.value
-    // Once it moves, the edge snaps to the playhead within a few pixels, and an end to the beats of the music.
-    if (Math.abs(dx) >= 1) dt = snapped(edge0 + dt, side === 'end' ? [state.t, ...beatStops.value] : [state.t]) - edge0
+    // Once it moves, the edge catches on the playhead and on what is said within a few pixels, and an end on the beats of the music.
+    const stop = Math.abs(dx) >= 1 ? words.catchAt(edge0 + dt, stops, free) : null
+    if (stop) dt = stop.t - edge0
     const plan = planTrim(it, side, dt, doc.fps)
     drag.value = { kind: 'trim', id, side, plan, layout: previewLayout(doc, { durations: { [id]: plan.duration } }) }
+    const now = drag.value.layout.at[id]
+    // A start stays where it is, and the shot moves under it.
+    words.show(side === 'end' ? now.start + now.duration : now.start, stop, dt - (side === 'end' ? 1 : -1) * (plan.duration - it.duration))
     showEdge(it, side, plan)
   }
   update(e.clientX)
-  listen(e.currentTarget as HTMLElement, e.pointerId, ev => update(ev.clientX), () => {
+  listen(e.currentTarget as HTMLElement, e.pointerId, ev => update(ev.clientX, ev.altKey), () => {
     const d = drag.value
     endDrag()
     swallowClick()
@@ -770,14 +797,17 @@ function onJoinDown(e: PointerEvent, id: string) {
   const [out, into] = [main[i - 1], main[i]]
   const x0 = e.clientX + el.scrollLeft
   let roll: RollPlan | null = null
+  const stops = words.stopsForCut()
   listen(e.currentTarget as HTMLElement, e.pointerId, ev => {
     const dx = ev.clientX + el.scrollLeft - x0
     if (!drag.value && Math.abs(dx) < 4) return
     if (!drag.value) editor.player.value?.pause()
-    const dt = snapped(into.start + dx / pps.value, [state.t, ...beatStops.value]) - into.start
+    const stop = words.catchAt(into.start + dx / pps.value, stops, ev.altKey)
+    const dt = stop ? stop.t - into.start : dx / pps.value
     roll = planRoll(out, into, dt, doc.fps)
     const durations = { [out.id]: roll.out.duration, [into.id]: roll.into ? roll.into.duration : into.duration - roll.moved }
-    drag.value = { kind: 'trim', id: out.id, side: 'end', plan: roll.out, layout: previewLayout(doc, { durations }), roll: true }
+    drag.value = { kind: 'trim', id: out.id, side: 'end', plan: roll.out, layout: previewLayout(doc, { durations }), roll: true, into: roll.into && { id: into.id, plan: roll.into } }
+    words.show(into.start + roll.moved, stop)
     showEdge(out, 'end', roll.out)
   }, () => {
     const d = drag.value
@@ -797,11 +827,6 @@ function onJoinDown(e: PointerEvent, id: string) {
 function onJoinClick(id: string) {
   if (suppressClick) { suppressClick = false; return }
   pick(byId.value[id], 'transition')
-}
-
-/** `t`, or the first of `stops` close to it on the strip. The playhead comes first; beats catch where they are far enough apart. */
-function snapped(t: number, stops: readonly number[]) {
-  return stops.find(s => Math.abs(t - s) * pps.value < SNAP_PX) ?? t
 }
 
 /** While an edge is dragged, the picture shows the frame at it. */
@@ -864,23 +889,20 @@ function onSlideDown(e: PointerEvent, it: TimelineItem, side: Side | null = null
   if (!doc || !el) return
   if (side) { e.preventDefault(); e.stopPropagation() }
   const x0 = e.clientX + el.scrollLeft
-  const edges = side === 'end' ? [it.start + it.duration] : side ? [it.start] : [it.start, it.start + it.duration]
+  const ends = words.endsForSlide(it, side)
   listen(e.currentTarget as HTMLElement, e.pointerId, ev => {
     const dx = ev.clientX + el.scrollLeft - x0
     if (!drag.value && Math.abs(dx) < 4) return
     if (!drag.value) editor.select(it.id)
     let dt = dx / pps.value
-    // Its ends catch on the playhead and on the cuts.
-    const stops = [state.t, ...cutPoints(doc), ...(it.kind !== 'audio' || !isBed(it) ? beatStops.value : [])]
-    for (const edge of edges) {
-      const near = stops.find(s => Math.abs(edge + dt - s) * pps.value < SNAP_PX)
-      if (near != null) { dt = near - edge; break }
-    }
+    const on = words.catchEnds(ends, dt, ev.altKey)
+    if (on) dt = on.stop.t - on.end.t
     const plan = !side ? planSlide(it, dt, doc.fps, doc.duration)
       : it.kind === 'text' || it.kind === 'graphic' || isLayer(it) ? planTextTrim(it, side, dt, doc.fps, doc.duration) : planSoundTrim(it as AudioItem, side, dt, doc.fps)
     const layout = previewLayout(doc, {})
     layout.at[it.id] = { start: plan.start, duration: plan.duration }
-    drag.value = { kind: 'slide', id: it.id, plan, layout }
+    drag.value = { kind: 'slide', id: it.id, side, plan, layout }
+    words.show(plan.start + ((on?.end ?? ends[0]).atEnd ? plan.duration : 0), on?.stop ?? null)
   }, () => {
     const d = drag.value
     endDrag()
@@ -923,7 +945,10 @@ function onDrop(e: DragEvent) {
 /** With Shift, everything up to it; with Ctrl or Cmd, it as well. */
 function onBodyClick(it: TimelineItem, e: MouseEvent) {
   if (suppressClick) { suppressClick = false; return }
-  if (e.shiftKey || e.ctrlKey || e.metaKey) editor.pickAlso(it.id, e.shiftKey)
+  if (e.shiftKey || e.ctrlKey || e.metaKey) return editor.pickAlso(it.id, e.shiftKey)
+  // A word takes the playhead to it, and what is selected stays so.
+  const word = words.pressed(e)
+  if (word) words.goTo(word)
   else pick(it)
 }
 
@@ -1090,7 +1115,7 @@ const shotWaves = computed(() => {
     if (data) for (const v of data) if (v > top) top = v
     if (!data || top < 0.02) continue
     const d = drag.value
-    const plan = d?.kind === 'trim' && d.id === it.id ? d.plan : null
+    const plan = d?.kind !== 'trim' ? null : d.id === it.id ? d.plan : d.into?.id === it.id ? d.into.plan : null
     const at = place(it)
     const from = plan ? plan.srcIn : it.src_in
     const to = plan ? plan.srcOut : it.src_out
@@ -1155,6 +1180,24 @@ function beatMarks(it: TimelineItem): { w: number; d: string } | null {
   return d ? { w: Math.max(1, Math.round(at.duration * pps.value)), d } : null
 }
 
+// ---- what is said -----------------------------------------------------------------------
+
+const words = useWords({
+  scroller: scrollerRef, pps, x, drag, place, isSelected, beats: beatStops,
+  peaks: it => (it.kind === 'audio' ? peaks : shotPeaks).value[it.media_id],
+  beatsOf: id => beats.value[id],
+})
+const caught = computed(() => (words.edge.value?.scrub ? null : words.edge.value))
+const onWord = computed(() => (caught.value?.stop?.kind === 'word' ? caught.value.stop.word!.key : null))
+watch(() => sheetRef.value?.edge, edge => { if (edge) words.show(edge.t, edge.stop); else words.clear() })
+
+// These read the tracks at once, whose heights depend on what is said: so not before `words`.
+// What is picked elsewhere, or just added, is in view here too.
+watch([() => state.selected, () => lanes.value.find(l => l.items.some(i => i.id === state.selected))?.id], ([, id]) => {
+  if (id && !state.playing) showRow(id)
+}, { flush: 'post' })
+watch([viewHeight, () => lanes.value.length], alignSides, { flush: 'post' })
+
 /** The line of a sound's level along it, when it changes: at the top at full, near the bottom at 24 dB down. */
 function levelLine(it: TimelineItem): { w: number; d: string } | null {
   if (it.kind !== 'audio' || !it.envelope?.some(p => p.db < -0.5)) return null
@@ -1169,6 +1212,8 @@ function levelLine(it: TimelineItem): { w: number; d: string } | null {
 const QUIETEST = -40
 const LOUDEST = 12
 const levelY = (db: number, height: number) => 3 + ((LOUDEST - Math.max(QUIETEST, Math.min(LOUDEST, db))) / (LOUDEST - QUIETEST)) * (height - 6)
+/** Under the words of a voice, which take the top of its block. */
+const volumeY = (it: TimelineItem, height: number) => (words.blocks.value[it.id] ? 15 + levelY(gainNow(it), height - 15) : levelY(gainNow(it), height))
 const volumeDrag = ref<{ id: string; db: number } | null>(null)
 const gainNow = (it: TimelineItem) => (volumeDrag.value?.id === it.id ? volumeDrag.value.db : (it as AudioItem).gain_db || 0)
 function onVolumeDown(e: PointerEvent, it: AudioItem, height: number) {
