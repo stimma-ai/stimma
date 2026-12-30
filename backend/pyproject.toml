@@ -38,6 +38,11 @@ dependencies = [
     "tokenizers>=0.21,<1",  # fast tokenizer for small ONNX text models (Fluent judge)
     "scikit-image>=0.23.2,<0.27",
     "onnx-clip",
+    # What is said in audio and video: the recognizer and the word times. Both run on the
+    # onnxruntime above. Exact versions: speech/recognizer.py extends onnx-asr's Parakeet class,
+    # and other word times mean listening again (speech/listen.py ENGINE_VERSION).
+    "onnx-asr==0.13.0",
+    "fairforth-align==0.2.0",
     "osam>=0.2.5",
     # Video processing
     "ffmpeg-python==0.2.0",
@@ -85,7 +90,9 @@ cv2-parity = [
 
 [tool.uv]
 # onnx-clip 4.0.1 caps Pillow <11; its PIL preprocessing matches on Pillow 12/13.
-override-dependencies = ["pillow>=12.2"]
+# fairforth-align reads files with soundfile and soxr; speech/ hands it samples ffmpeg already
+# read, so neither (nor libsndfile's codecs) is ever imported or shipped.
+override-dependencies = ["pillow>=12.2", "soundfile ; sys_platform == 'never'", "soxr ; sys_platform == 'never'"]
 # The claude-agent-sdk wheels bundle a Claude Code binary. Stimma runs the user's
 # own (or a managed) copy through cli_path instead, so build it from the sdist.
 no-binary-package = ["claude-agent-sdk"]

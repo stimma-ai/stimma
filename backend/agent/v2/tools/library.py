@@ -1441,6 +1441,9 @@ async def get_media_for_workspace(
             f"await stimma.detect_faces({item.id}) scans it now."
         )
 
+    from ..speech import at_a_glance
+    result_data.update(await at_a_glance(session, item))
+
     return json.dumps(result_data, default=str)
 
 

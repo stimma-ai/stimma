@@ -11,10 +11,12 @@ import sys
 RUNTIME_IMPORTS = (
     "alembic",
     "cmap",
+    "fairforth_align",
     "imgviz",
     "lxml",
     "numpy",
     "onnx",
+    "onnx_asr",
     "onnxruntime",
     "osam",
     "PIL",

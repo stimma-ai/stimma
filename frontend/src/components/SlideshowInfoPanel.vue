@@ -504,6 +504,10 @@
             <StatusDot :bucket="processingStatusBucket(currentItem.face_detection_status)" :pulse="isProcessingStatusPulsing(currentItem.face_detection_status)" />
             <span class="text-xs text-content-tertiary">Face analysis</span>
           </div>
+          <div v-if="hasSpeechStatus" class="flex items-center gap-2 py-1.5">
+            <StatusDot :bucket="processingStatusBucket(currentItem.speech_status)" :pulse="isProcessingStatusPulsing(currentItem.speech_status)" />
+            <span class="text-xs text-content-tertiary">Speech</span>
+          </div>
 
         </div>
       </div>
@@ -1182,17 +1186,22 @@ function isProcessingStatusPulsing(status) {
   return status === 'processing' || status === 'reprocessing'
 }
 
+// Only video can hold speech here; anything else is skipped.
+const hasSpeechStatus = computed(() => !['skipped', null, undefined].includes(props.currentItem?.speech_status))
+
 // All-clear check for the collapsed one-line footer.
 const allProcessingDone = computed(() => {
   const m = props.currentItem
   if (!m) return false
   const statuses = [m.clip_status, m.face_detection_status]
+  if (hasSpeechStatus.value) statuses.push(m.speech_status)
 
   return statuses.every(s => s === 'completed')
 })
 
 const processingSummary = computed(() => {
   const parts = ['indexed', 'faces analyzed']
+  if (hasSpeechStatus.value) parts.push('speech written down')
 
   return parts.join(' · ')
 })

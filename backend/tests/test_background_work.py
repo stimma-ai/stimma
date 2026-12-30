@@ -25,6 +25,7 @@ async def test_processing_stats_preserve_backlog_and_report_live_enabled_flags(d
     settings = SimpleNamespace(
         clip=SimpleNamespace(enabled=False),
         face_detection=SimpleNamespace(enabled=False),
+        speech=SimpleNamespace(enabled=False),
     )
     async with db_session() as session:
         await create_media_item(session, clip_status="pending", face_detection_status="pending")
@@ -56,6 +57,7 @@ async def test_processing_monitor_broadcasts_enabled_changes_without_counter_cha
         profiles=[SimpleNamespace(id="alpha")],
         clip=SimpleNamespace(enabled=False),
         face_detection=SimpleNamespace(enabled=False),
+        speech=SimpleNamespace(enabled=False),
     )
 
     class Row:
@@ -110,6 +112,7 @@ async def test_processing_monitor_sends_each_profile_its_own_snapshot():
         profiles=[SimpleNamespace(id="alpha"), SimpleNamespace(id="beta"), SimpleNamespace(id="gone")],
         clip=SimpleNamespace(enabled=True),
         face_detection=SimpleNamespace(enabled=False),
+        speech=SimpleNamespace(enabled=False),
     )
 
     class Row:
@@ -254,12 +257,14 @@ class TestEnabledFlagChecks:
         worker._has_pending_metadata = AsyncMock(return_value=True)
         worker._process_clip = AsyncMock(return_value=4)
         worker._process_face_detection = AsyncMock(return_value=2)
+        worker._process_speech = AsyncMock(return_value=1)
 
         worked = await ingestion.MediaIngestion._process_pending_items(worker)
 
         assert worked is True
         worker._process_clip.assert_not_awaited()
         worker._process_face_detection.assert_not_awaited()
+        worker._process_speech.assert_not_awaited()
 
     async def test_processing_starts_analysis_after_metadata_is_materialized(self):
         import ingestion
@@ -269,12 +274,14 @@ class TestEnabledFlagChecks:
         worker._has_pending_metadata = AsyncMock(return_value=False)
         worker._process_clip = AsyncMock(return_value=4)
         worker._process_face_detection = AsyncMock(return_value=2)
+        worker._process_speech = AsyncMock(return_value=1)
 
         worked = await ingestion.MediaIngestion._process_pending_items(worker)
 
         assert worked is True
         worker._process_clip.assert_awaited_once()
         worker._process_face_detection.assert_awaited_once()
+        worker._process_speech.assert_awaited_once()
 
 class TestBackgroundWorkSettingsAPI:
     """Tests for the background work settings API endpoint.

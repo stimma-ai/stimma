@@ -67,6 +67,11 @@ face_detection:
   parallelism: 2
   similarity_threshold: 0.65
 
+# ============ SPEECH ============
+# Writes down what is said in audio and video, with a time for each word.
+speech:
+  enabled: true
+
 # ============ TELEMETRY ============
 # Anonymous usage telemetry (official builds only). `enabled` is tri-state:
 # unset = consent undetermined (onboarding asks), true = consented,

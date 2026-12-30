@@ -57,7 +57,7 @@ const PARAKEET_TDT_06B_V3_FILES: &[ModelFile] = &[
         download_url:
             "https://models.stimma.ai/parakeet/parakeet-tdt-0.6b-v3-int8/encoder.int8.onnx",
         fallback_url: Some(
-            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/encoder.int8.onnx",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/encoder.int8.onnx",
         ),
         size: Some(652_184_281),
     },
@@ -66,7 +66,7 @@ const PARAKEET_TDT_06B_V3_FILES: &[ModelFile] = &[
         download_url:
             "https://models.stimma.ai/parakeet/parakeet-tdt-0.6b-v3-int8/decoder.int8.onnx",
         fallback_url: Some(
-            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/decoder.int8.onnx",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/decoder.int8.onnx",
         ),
         size: Some(11_845_275),
     },
@@ -75,7 +75,7 @@ const PARAKEET_TDT_06B_V3_FILES: &[ModelFile] = &[
         download_url:
             "https://models.stimma.ai/parakeet/parakeet-tdt-0.6b-v3-int8/joiner.int8.onnx",
         fallback_url: Some(
-            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/joiner.int8.onnx",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/joiner.int8.onnx",
         ),
         size: Some(6_355_277),
     },
@@ -83,7 +83,7 @@ const PARAKEET_TDT_06B_V3_FILES: &[ModelFile] = &[
         relative_path: "parakeet-tdt-0.6b-v3-int8/tokens.txt",
         download_url: "https://models.stimma.ai/parakeet/parakeet-tdt-0.6b-v3-int8/tokens.txt",
         fallback_url: Some(
-            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/tokens.txt",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/tokens.txt",
         ),
         size: Some(93_939),
     },

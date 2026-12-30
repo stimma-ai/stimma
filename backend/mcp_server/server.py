@@ -452,13 +452,14 @@ content_variants.append(obj({
 }, ["format", "html", "request_key"]))
 TOOLS["content_get"] = (
     "Read an Element's instructions, media and outputs, a contact sheet's HTML and review, or a print's source and controls. Use print_help for drawing operations. "
-    "Inspect editable videos, sets, labeled grids, package manifests/covers, layouts and documents. Use video_help for the program API, video_check to check a timeline without rendering, recipes for package recipe schemas, revisions for saved versions.",
+    "Inspect editable videos, sets, labeled grids, package manifests/covers, layouts and documents. Use video_help for the program API, video_check to check a timeline without rendering, recipes for package recipe schemas, revisions for saved versions. "
+    "Use transcript for what is said in an audio or video asset, with a start and end in seconds for each word.",
     {"type": "object", "oneOf": [
         obj({"action": {"const": "recipes"}}, ["action"]),
         obj({"action": {"const": "print_help"}, "topic": string(maxLength=200)}, ["action"]),
         obj({"action": {"const": "video_help"}}, ["action"]),
         obj({"action": {"const": "video_check"}, "source_ref": REF, **video_fields}, ["action"]),
-        obj({"action": {"enum": ["inspect", "revisions"]}, "ref": REF}, ["ref"]),
+        obj({"action": {"enum": ["inspect", "revisions", "transcript"]}, "ref": REF}, ["ref"]),
     ]}, False)
 
 TOOLS["content_update"] = (

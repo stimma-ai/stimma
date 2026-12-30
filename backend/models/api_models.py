@@ -66,6 +66,7 @@ class MediaItemResponse(BaseModel):
     metadata_status: Optional[str] = None
     clip_status: Optional[str] = None
     face_detection_status: Optional[str] = None
+    speech_status: Optional[str] = None
     # Structured media (sets/grids) member count and title
     member_count: Optional[int] = None
     title: Optional[str] = None

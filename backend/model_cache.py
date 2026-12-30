@@ -30,6 +30,7 @@ import re
 import shutil
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional, Sequence
@@ -251,11 +252,11 @@ def bundle_path(prefix: str) -> Path:
     return models_root() / _check_rel(prefix, "bundle")
 
 
-def bundle_is_present(prefix: str, manifest: Dict[str, Any]) -> bool:
+def bundle_is_present(prefix: str, manifest: Dict[str, Any], *, directory: Optional[Path] = None) -> bool:
     """Whether the bundle is cached and verified: its marker holds this manifest's
     digest and every file has its listed size. Never hashes the files (that was done
     once, as they arrived) and never touches the network."""
-    d = bundle_path(prefix)
+    d = directory or bundle_path(prefix)
     try:
         if (d / VERIFIED).read_text().strip() != manifest_digest(manifest):
             return False
@@ -359,7 +360,8 @@ def _bytes_on_disk(d: Path, files: Sequence[Dict[str, Any]]) -> int:
 
 
 def ensure_bundle(prefix: str, manifest: Dict[str, Any], *, progress: Optional[Progress] = None,
-                  tries: int = BUNDLE_TRIES) -> Path:
+                  tries: int = BUNDLE_TRIES, directory: Optional[Path] = None,
+                  mirrors: Sequence[str] = ()) -> Path:
     """Return the local directory of bundle `prefix` (e.g. "pick-judge/2026-11-10.1"),
     downloading what's missing on first use. Blocking: call it off the event loop.
 
@@ -373,17 +375,20 @@ def ensure_bundle(prefix: str, manifest: Dict[str, Any], *, progress: Optional[P
     bundle still loads. Each file gets `tries` attempts with backoff; the error of the
     last one is raised (URLError, TimeoutError, BundleError, PrivacyLockdownError).
     `progress` may raise Cancelled to stop at once (no retry). Another process
-    fetching the same bundle is waited for (a file lock), not duplicated."""
+    fetching the same bundle is waited for (a file lock), not duplicated.
+    `directory` keeps the files somewhere other than the models cache, to share a copy
+    with a program that has its own place for them. `mirrors` are folders elsewhere
+    holding the same files, tried in turn when Stimma's host doesn't have one."""
     files = bundle_files(manifest)
-    d = bundle_path(prefix)
+    d = directory or bundle_path(prefix)
     total = sum(f["size"] for f in files)
-    if bundle_is_present(prefix, manifest):
+    if bundle_is_present(prefix, manifest, directory=directory):
         if progress:
             progress(total, total)
         return d
 
     with _key_lock(f"bundle:{prefix}"), _bundle_file_lock(d, files, total, progress):
-        if bundle_is_present(prefix, manifest):
+        if bundle_is_present(prefix, manifest, directory=directory):
             if progress:
                 progress(total, total)
             return d
@@ -411,7 +416,7 @@ def ensure_bundle(prefix: str, manifest: Dict[str, Any], *, progress: Optional[P
             log.info(f"Downloading model bundle {prefix} from {root} ({len(todo)} files, "
                      f"{sum(f['size'] for f in todo) / 1024 / 1024:.1f} MB)")
         for f in todo:
-            url = f"{root}/{prefix}/{f['path']}"
+            urls = [f"{root}/{prefix}/{f['path']}", *(f"{m.rstrip('/')}/{f['path']}" for m in mirrors)]
             for attempt in range(max(1, tries)):
                 moved = 0
 
@@ -422,7 +427,16 @@ def ensure_bundle(prefix: str, manifest: Dict[str, Any], *, progress: Optional[P
                         progress(done + moved, total)
 
                 try:
-                    _fetch_verified(url, d / f["path"], f["size"], f["sha256"], on_bytes)
+                    while True:
+                        try:
+                            _fetch_verified(urls[0], d / f["path"], f["size"], f["sha256"], on_bytes)
+                            break
+                        except urllib.error.HTTPError as e:
+                            if e.code not in (403, 404) or len(urls) == 1:
+                                raise
+                            # It isn't there, and asking again won't help: the next place has it.
+                            log.info(f"Model bundle {prefix}: {f['path']} isn't at {urls.pop(0)}")
+                            moved = 0
                     break
                 except Cancelled:
                     raise

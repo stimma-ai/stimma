@@ -56,6 +56,10 @@ class ConfigVersionManager:
 
         self._compute_face_detection_version()
 
+        # Speech version: which models and which release of them; no setting changes the result.
+        from speech.store import version as speech_version
+        self._version_cache['speech'] = speech_version()
+
         log.info(f"Config versions computed:")
         for phase, version in self._version_cache.items():
             log.info(f"  {phase}: {version}")

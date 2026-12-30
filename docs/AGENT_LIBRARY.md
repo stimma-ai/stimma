@@ -127,6 +127,38 @@ the project memory available. It is refused while the chat has background
 work running, since that work still writes to the old workspace. A server
 restart before the turn ends drops the move.
 
+## What is said
+
+Background work listens to every audio file and every video with sound and stores
+the words with a time for each (`speech/`, table `media_speech`, phase `speech`).
+`stimma.transcript(target)` in `run_code` returns them for a media id or a workspace
+path; `library.get` shows the state and the first words under `speech`, or null with
+a `speech_note` when nobody has listened yet. The HTTP API has
+`GET /api/media/{id}/speech`, MCP has `content_get` with `action: "transcript"`.
+
+- **Models.** Parakeet TDT 0.6B v3 (through onnx-asr) writes down the words,
+  Fairforth Align places them. The recognizer's files are the ones the desktop app
+  dictates with, kept once in `<cache>/voice-models/`.
+- **On demand.** Media background work hasn't reached is listened to in the app
+  process during the call and stored; first result wins (`speech/store.py`), as with
+  faces. Workspace files and run intermediates are not stored.
+- **Voices made from text** keep that text (`words_from: "text"`); only the times
+  come from the sound.
+- **States.** `words`, `none`, or `unclear` when the recognizer isn't sure enough
+  over a stretch of sound (`speech/listen.py` `CLEAR`): stray noises and languages it
+  doesn't know. Japanese, Chinese and Korean mostly come back as `none`; Norwegian
+  can pass as wrong Swedish or Danish.
+- **`time_sure`** is false where the two models disagree on a word's time.
+
+Measured on hand-labeled recordings, a word's start against the label:
+
+| | Median | Within 42 ms | Bias |
+|---|---|---|---|
+| Read speech (TIMIT, 2,051 words) | 12 ms | 90% | -5 ms |
+| Conversation (Buckeye, 4,205 words) | 14 ms | 83% | -1 ms |
+| Read speech, music 10 dB under it | 16 ms | 82% | -2 ms |
+| Read speech, music 3 dB under it | 18 ms | 76% | 0 ms |
+
 ## Similarity and embeddings
 
 Background indexing stores a CLIP embedding for every library image and an

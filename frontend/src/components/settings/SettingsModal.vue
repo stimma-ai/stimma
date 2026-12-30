@@ -687,6 +687,9 @@ async function handleBackgroundWorkUpdate(data) {
     if (data.clip) {
       bgWork.clip = { ...bgWork.clip, ...data.clip }
     }
+    if (data.speech) {
+      bgWork.speech = { ...bgWork.speech, ...data.speech }
+    }
 
     settings.value = { ...settings.value, background_work: bgWork }
   }

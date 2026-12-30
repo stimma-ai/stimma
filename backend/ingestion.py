@@ -42,7 +42,7 @@ METADATA_IO_WORKERS = 16
 _io_executor = ThreadPoolExecutor(max_workers=METADATA_IO_WORKERS, thread_name_prefix="file_io")
 
 # Processing phases (metadata must come first - others depend on it)
-PHASES = ['metadata', 'clip', 'face_detection']
+PHASES = ['metadata', 'clip', 'face_detection', 'speech']
 
 # Retry policy
 MAX_RETRIES = 5
@@ -201,6 +201,7 @@ class IngestionProgress:
             'metadata': {'pending': 0, 'processing': 0, 'completed': 0, 'failed': 0},
             'clip': {'pending': 0, 'processing': 0, 'completed': 0, 'failed': 0},
             'face_detection': {'pending': 0, 'processing': 0, 'completed': 0, 'failed': 0},
+            'speech': {'pending': 0, 'processing': 0, 'completed': 0, 'failed': 0},
         }
         self.current_operation = "Idle"
         self.current_file = ""
@@ -315,6 +316,7 @@ class MediaIngestion:
             'metadata': set(),
             'clip': set(),
             'face_detection': set(),
+            'speech': set(),
         }
         self._worker_profiles: dict[asyncio.Task, str] = {}
 
@@ -323,6 +325,7 @@ class MediaIngestion:
             'metadata': 16,                                     # Increased for parallel I/O
             'clip': 4,                                          # ThreadPool workers
             'face_detection': self.settings.face_detection.parallelism,  # GPU workers
+            'speech': 1,                                        # One file at a time; the model is the limit
         }
 
         # Semaphore to limit concurrent SQLite writes (SQLite only allows one writer at a time)
@@ -1218,17 +1221,18 @@ class MediaIngestion:
             self._process_metadata(), return_exceptions=True
         )
         if await self._has_pending_metadata():
-            results = [metadata_result[0], 0, 0]
+            results = [metadata_result[0], 0, 0, 0]
         else:
             analysis_results = await asyncio.gather(
                 self._process_clip(),
                 self._process_face_detection(),
+                self._process_speech(),
                 return_exceptions=True,
             )
             results = [metadata_result[0], *analysis_results]
 
         # Count total processed and log any exceptions
-        phase_names = ['metadata', 'clip', 'face_detection']
+        phase_names = PHASES
         total_processed = 0
         phase_results = []
         for i, result in enumerate(results):
@@ -1918,6 +1922,126 @@ class MediaIngestion:
                         face_detection_error=str(e),
                         face_detection_retry_count=MediaItem.face_detection_retry_count + 1,
                         face_detection_processed_at=datetime.utcnow(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
+
+    async def _process_speech(self):
+        """Write down what is said in audio and video, newest first, across all profiles."""
+        if not self.settings.speech.enabled:
+            return 0
+
+        available_slots = self.slots['speech'] - len(self.active_workers['speech'])
+        if available_slots <= 0:
+            return 0
+
+        current_version = self.config_mgr.get_version('speech')
+        backoff_time = await self._get_backoff_time(0)
+        total_processed = 0
+
+        for profile in self.settings.profiles:
+            if available_slots <= 0:
+                break
+
+            db = await self._get_profile_db(profile.id)
+            async with db.async_session_maker() as session:
+                items = (await session.execute(
+                    select(MediaItem.id, MediaItem.file_path).where(
+                        MediaItem.metadata_status == 'completed',
+                        media_eligible_for_background_work(),
+                        MediaItem.ephemeral_run_id.is_(None),  # Skip ephemeral one-shot-run media
+                        or_(
+                            MediaItem.speech_status == 'pending',
+                            and_(
+                                MediaItem.speech_status == 'failed',
+                                MediaItem.speech_retry_count < MAX_RETRIES,
+                                or_(
+                                    MediaItem.speech_processed_at == None,
+                                    MediaItem.speech_processed_at < backoff_time
+                                )
+                            ),
+                            # Listen again when the models changed
+                            and_(
+                                MediaItem.speech_status == 'completed',
+                                or_(
+                                    MediaItem.speech_config_version != current_version,
+                                    MediaItem.speech_config_version == None
+                                )
+                            )
+                        ),
+                    ).order_by(MediaItem.indexed_date.desc()).limit(available_slots)
+                )).all()
+
+            if not items:
+                continue
+
+            profile_progress = self.get_progress(profile.id)
+            profile_progress.current_operation = "Processing"
+            for item in items:
+                profile_progress.current_file = Path(item.file_path).name
+                task = asyncio.create_task(self._process_one_speech(profile.id, item.id))
+                self.active_workers['speech'].add(task)
+                self._worker_profiles[task] = profile.id
+                task.add_done_callback(self._on_task_complete('speech'))
+
+            available_slots -= len(items)
+            total_processed += len(items)
+
+        return total_processed
+
+    async def _process_one_speech(self, profile_id: str, item_id: int):
+        """Listen to a single audio or video file."""
+        from speech.listen import get_listener
+        from speech.store import made_from, needs_speech, store_speech
+
+        try:
+            db = await self._get_profile_db(profile_id)
+        except ValueError:
+            # Profile was removed while task was queued - expected during config reload
+            log.debug(f"SPEECH: Skipping item {item_id}, profile '{profile_id}' was removed")
+            return
+
+        file_path = None
+        try:
+            async with db.async_session_maker() as session:
+                item = await session.get(MediaItem, item_id)
+                if not item or item.speech_status == 'processing':
+                    return  # Already being processed or deleted
+                file_path, text = item.file_path, made_from(item.generation_metadata)
+
+                # Conditional, because the app may have listened to this one since the read
+                claimed = await session.execute(
+                    update(MediaItem)
+                    .where(needs_speech(item_id))
+                    .values(speech_status='processing', speech_processed_at=datetime.utcnow())
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
+                if not claimed.rowcount:
+                    return
+
+            # Outside the session, to avoid holding locks
+            speech = await asyncio.get_running_loop().run_in_executor(
+                _io_executor, functools.partial(get_listener(), Path(file_path), text=text))
+
+            if await store_speech(db.async_session_maker, item_id, speech):
+                log.debug(f"SPEECH: ✓ {file_path} ({speech.outcome}, {len(speech.words)} words)")
+            else:
+                log.debug(f"SPEECH: {file_path} was already done or removed")
+
+        except Exception as e:
+            log.error(f"SPEECH: ✗ {file_path}: {e}")
+            async with db.async_session_maker() as session:
+                # Only while it isn't done: the app may have stored the words meanwhile
+                await session.execute(
+                    update(MediaItem)
+                    .where(MediaItem.id == item_id, MediaItem.speech_status != 'completed')
+                    .values(
+                        speech_status='failed',
+                        speech_error=str(e),
+                        speech_retry_count=MediaItem.speech_retry_count + 1,
+                        speech_processed_at=datetime.utcnow(),
                     )
                     .execution_options(synchronize_session=False)
                 )

@@ -50,7 +50,7 @@ async def test_retired_routes_fields_and_facets_are_absent(client):
     from ingestion import PHASES
     import pytest
 
-    assert PHASES == ["metadata", "clip", "face_detection"]
+    assert PHASES == ["metadata", "clip", "face_detection", "speech"]
     for route in ("/api/keywords/top", "/api/assets/keywords/top"):
         assert (await client.get(route)).status_code == 404
     assert (await client.post("/api/admin/reset-keywords")).status_code == 404

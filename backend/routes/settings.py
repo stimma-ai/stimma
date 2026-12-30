@@ -120,10 +120,15 @@ class ClipResponse(BaseModel):
     """CLIP settings response."""
     enabled: bool
 
+class SpeechResponse(BaseModel):
+    """Speech settings response."""
+    enabled: bool
+
 class BackgroundWorkResponse(BaseModel):
     """Background work settings response."""
     face_detection: FaceDetectionResponse
     clip: ClipResponse
+    speech: SpeechResponse
 
 class ToolProviderResponse(BaseModel):
     """Tool provider response (for settings UI)."""
@@ -433,6 +438,7 @@ class UpdateBackgroundWorkRequest(BaseModel):
     """Request to update background work settings."""
     face_detection: Optional[Dict[str, Any]] = None
     clip: Optional[Dict[str, Any]] = None
+    speech: Optional[Dict[str, Any]] = None
 
 class CreateProfileRequest(BaseModel):
     """Request to create a new profile."""
@@ -615,6 +621,9 @@ async def get_settings_all():
         ),
         clip=ClipResponse(
             enabled=settings.clip.enabled,
+        ),
+        speech=SpeechResponse(
+            enabled=settings.speech.enabled,
         ),
     )
 
@@ -1636,7 +1645,7 @@ async def delete_tool_provider_endpoint(provider_id: str):
 
 @router.patch("/background-work")
 async def update_background_work(request: UpdateBackgroundWorkRequest):
-    """Update background work settings (face detection and CLIP).
+    """Update background work settings (face detection, CLIP and speech).
 
     After updating settings, signals the ingestion worker to reload its config
     so the new enabled flags take effect immediately.
@@ -1682,6 +1691,16 @@ async def update_background_work(request: UpdateBackgroundWorkRequest):
                 clip_data["enabled"] = bool(value)
 
         patch_global_section("clip", clip_data)
+
+    # Update speech
+    if request.speech is not None:
+        speech_data = settings.speech.model_dump()
+
+        for key, value in request.speech.items():
+            if key == "enabled":
+                speech_data["enabled"] = bool(value)
+
+        patch_global_section("speech", speech_data)
 
     # Signal ingestion worker to reload config so new settings take effect
     reload_event = get_reload_config_event()
