@@ -1204,7 +1204,7 @@ async def library(
 
 async def _search(
     session: AsyncSession,
-    query: Optional[str],
+    query: str | list[str] | None,
     search_fields: Optional[str],
     limit: int,
     project_id: Optional[int] = None,
@@ -1234,6 +1234,58 @@ async def _search(
     return json.dumps(page["items"], default=str) if page["items"] else "No results found."
 
 
+def _prompt_snippet(item: MediaItem, terms: list[str]) -> str:
+    """Show the match even when it is late in a long prompt or only in the original wording."""
+    gen = _parse_generation_metadata(item) or {}
+    prompts = [_best_prompt(item, gen), _original_prompt(gen), item.extracted_prompt]
+    fallback = ""
+    for prompt in prompts:
+        if not isinstance(prompt, str) or not prompt.strip():
+            continue
+        text = " ".join(prompt.split())
+        if not fallback:
+            fallback = text[:160] + ("…" if len(text) > 160 else "")
+        lower = text.lower()
+        pos = min((i for t in terms if (i := lower.find(t.lower())) >= 0), default=-1)
+        if pos >= 0:
+            start = max(0, min(pos - 48, len(text) - 160))
+            return ("…" if start else "") + text[start:start + 160] + ("…" if start + 160 < len(text) else "")
+    return fallback
+
+
+async def _inventory_rows(session, pairs, filters):
+    """Fetch markers and direct parents once per page, without walking each item's history."""
+    from ..library_graph import live_media
+
+    markers, parents = {}, {}
+    assets = {asset_id for _, asset_id in pairs if asset_id is not None}
+    if assets:
+        rows = await session.execute(
+            select(AssetMarker.asset_id, Marker.name).join(Marker, Marker.id == AssetMarker.marker_id)
+            .where(AssetMarker.asset_id.in_(assets), AssetMarker.deleted_at.is_(None),
+                   AssetMarker.source != "suppressed").order_by(Marker.name)
+        )
+        for asset_id, name in rows:
+            markers.setdefault(asset_id, []).append(name)
+    rows = await session.execute(
+        select(MediaLineage.media_id, MediaLineage.source_media_id)
+        .join(MediaItem, MediaItem.id == MediaLineage.source_media_id)
+        .where(MediaLineage.media_id.in_([item.id for item, _ in pairs]),
+               MediaLineage.relationship_type == "derived", *live_media())
+        .order_by(MediaLineage.source_order, MediaLineage.id)
+    )
+    for output, source in rows:
+        parents.setdefault(output, []).append(source)
+    terms = [t for key in ("query", "prompt_query") for t in filters.get(key, {}).get("include", [])]
+    return [
+        {"media_id": item.id, "asset_id": asset_id, "file_format": item.file_format,
+         "width": item.width, "height": item.height, "duration": item.duration,
+         "snippet": _prompt_snippet(item, terms), "markers": markers.get(asset_id, []),
+         "parent_ids": list(dict.fromkeys(parents.get(item.id, []))), "file_unavailable": bool(item.file_unavailable)}
+        for item, asset_id in pairs
+    ]
+
+
 async def _browse(
     session: AsyncSession,
     query: Optional[str],
@@ -1246,6 +1298,7 @@ async def _browse(
     project_id: Optional[int] = None,
     scope: str = "assets",
     chat_id: Optional[int] = None,
+    inventory: bool = False,
 ) -> str:
     _validate_page(limit, offset)
     normalized_filters = _normalize_filters(filters)
@@ -1270,28 +1323,21 @@ async def _browse(
     )
     total_stmt = select(func.count()).select_from(stmt.order_by(None).subquery())
     total = (await session.execute(total_stmt)).scalar() or 0
-    result = await session.execute(stmt.limit(limit).offset(offset))
-    items = result.scalars().all()
-
-    if not items:
-        return json.dumps({
-            "items": [],
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "has_more": False,
-            "applied_filters": normalized_filters,
-            "sort": sort_spec,
-        }, default=str)
-
-    asset_ids = await _asset_ids_for_media(session, [item.id for item in items])
-    summaries = [_media_summary(item, asset_ids.get(item.id)) for item in items]
+    if inventory:
+        # Keep exactly the asset that matched the project and marker filters.
+        stmt = stmt.add_columns(Asset.id if scope == "assets" else literal(None))
+        pairs = (await session.execute(stmt.limit(limit).offset(offset))).all()
+        summaries = await _inventory_rows(session, pairs, normalized_filters) if pairs else []
+    else:
+        items = (await session.scalars(stmt.limit(limit).offset(offset))).all()
+        asset_ids = await _asset_ids_for_media(session, [item.id for item in items])
+        summaries = [_media_summary(item, asset_ids.get(item.id)) for item in items]
     return json.dumps({
         "items": summaries,
         "total": total,
         "limit": limit,
         "offset": offset,
-        "has_more": offset + len(summaries) < total,
+        "has_more": bool(summaries) and offset + len(summaries) < total,
         "applied_filters": normalized_filters,
         "sort": sort_spec,
     }, default=str)

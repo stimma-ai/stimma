@@ -171,6 +171,26 @@ def test_trim_keeps_parallel_results_with_their_batch():
     _assert_pairs_valid([m for m in trimmed if m.get("role")])
 
 
+def test_background_results_can_age_out_without_displacing_a_correction_or_the_latest_call():
+    from agent.v2.conversation import _estimate_tokens, _item_to_message
+
+    notices = [
+        _item_to_message(ChatItem(item_type="user_message", item_metadata=json.dumps({"background_task": f"bg-{i}"}),
+                                  message_text=f"Task {i} finished. " + "x" * 2000))
+        for i in range(50)
+    ]
+    messages = [
+        {"role": "system", "content": "s"}, {"role": "user", "content": "Make a video"},
+        *notices[:20], {"role": "user", "content": "Leave out the first scene."},
+        *[_item_to_message(i) for i in _step(1, 4, result_chars=100)], *notices[20:],
+    ]
+    trimmed = _trim_run_steps(messages, budget=3000)
+    assert _estimate_tokens(trimmed)["history"] <= 3000
+    assert "runtime reports" in str(trimmed) and "Leave out the first scene." in str(trimmed)
+    assert "Task 49 finished" in str(trimmed) and "output 4" in str(trimmed)
+    _assert_pairs_valid(trimmed)
+
+
 def test_context_tokens_does_not_double_count_cached_tokens():
     assert Usage(prompt_tokens=100, cache_read_input_tokens=900).context_tokens == 1000
     assert Usage(prompt_tokens=1000, cache_read_input_tokens=900, cached_tokens_in_prompt=True).context_tokens == 1000

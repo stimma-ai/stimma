@@ -114,6 +114,10 @@ REPEAT_NUDGE = (
 REPEAT_STOP_TEXT = ("I've repeated the same step {n} times in a row, so I've paused here in case I'm stuck. "
                     "Tell me to keep going, or point me in a different direction, and I'll pick up from where "
                     "I left off.")
+# A run can also circle through different calls without showing anything.
+# A single slow generation never qualifies. This reminder never stops work.
+QUIET_STEPS = 20
+QUIET_SECONDS = 120
 _FINISH = {"stop": "stop", "length": "length", "tool_calls": "tool_call", "content_filter": "content_filter",
            "error": "error"}
 # Context windows a provider reported enforcing (a local server started with a smaller
@@ -468,6 +472,8 @@ class _TurnTotals:
     note: Optional[str] = None  # a reminder for the next step
     stuck: bool = False
     last_text: str = ""
+    checkpoint_step: int = 0
+    checkpoint_time: float = field(default_factory=time.monotonic)
 
     def batch(self, calls: list[ToolCallPart]) -> None:
         signature = [(c.tool_name, json.dumps(c.args_as_dict(), sort_keys=True, default=str)) for c in calls]
@@ -479,6 +485,25 @@ class _TurnTotals:
 
     def steered(self) -> None:
         self.last_batch, self.repeats = None, 0
+        self.checkpoint()
+
+    def checkpoint(self) -> None:
+        self.checkpoint_step = self.steps
+        self.checkpoint_time = time.monotonic()
+
+    def progress_reminder(self) -> Optional[str]:
+        steps = self.steps - self.checkpoint_step
+        seconds = time.monotonic() - self.checkpoint_time
+        if steps < QUIET_STEPS or seconds < QUIET_SECONDS:
+            return None
+        self.checkpoint()
+        return (
+            f"<system-reminder>You've spent {int(seconds // 60)} minutes and {steps} steps without "
+            "a visible update. If a first version is ready, show it now and refine it as a revision. "
+            "Otherwise tell the user briefly what remains. Reuse saved work (stimma.state, "
+            "await stimma.recall() for prior Python output) and cancel background tasks you no longer "
+            "need with await stimma.tasks.cancel(id).</system-reminder>"
+        )
 
     def add(self, response: ModelResponse) -> None:
         usage = response.usage
@@ -578,6 +603,7 @@ class PydanticSession:
         # A long run's oldest tool output, replaced to fit the window: call id -> replacement.
         self._squeezed: dict[str, str] = {}
         self._squeezed_code: dict[str, str] = {}
+        self._python_runs: dict[str, int] = {}
         self.last_config = None  # the endpoint the last request resolved to (telemetry)
         self._turn_config = None  # pinned LLM config for the duration of a single turn (S5)
         self.thinking = True  # a scoped chat's kind may turn it off (the tool screen: off, as it always ran)
@@ -612,6 +638,7 @@ class PydanticSession:
         self._states.clear()
         self._squeezed.clear()
         self._squeezed_code.clear()
+        self._python_runs.clear()
         self._context_texts.clear()
 
     async def turn_check(self) -> None:
@@ -789,7 +816,10 @@ class PydanticSession:
                     if steers:
                         totals.steered()
                         node.request.parts.extend(self._steer_parts(steers))
+                    if not totals.note and not self.scoped and not self.ephemeral:
+                        totals.note = totals.progress_reminder()
                     if totals.note:
+                        self._context_texts.add(totals.note)
                         node.request.parts.append(UserPromptPart(content=totals.note))
                         totals.note = None
                 elif isinstance(node, CallToolsNode):
@@ -800,6 +830,7 @@ class PydanticSession:
                     text = repair.text_of(last)
                     if text.strip():
                         totals.last_text = text
+                        totals.checkpoint()
                     calls = repair.calls_of(last)
                     self._keep_state(last, calls)
                     if calls:
@@ -926,7 +957,7 @@ class PydanticSession:
             return self._prefix
         from sqlalchemy import select
 
-        from agent.v2.conversation import _compress_stale_items, _items_to_messages, _read_prior_correction
+        from agent.v2.conversation import _compress_stale_items, _items_to_messages, _python_run_id, _read_prior_correction
         from database import ChatItem
 
         if self._upto is None:
@@ -939,6 +970,10 @@ class PydanticSession:
                 if item.id not in self._exclude]
             if not self.ephemeral:
                 await _compress_stale_items(items, session)
+                self._python_runs.update({
+                    item.tool_call_id: run_id for item in items
+                    if item.item_type == "tool_call" and item.tool_call_id and (run_id := _python_run_id(item)) is not None
+                })
             self._correction = _read_prior_correction(items)
             self._prefix = _items_to_messages(items, self._system_prompt)
         return self._prefix
@@ -989,6 +1024,7 @@ class PydanticSession:
             RUN_KEEP_RECENT_RESULTS,
             RUN_PRESSURE_CHUNK,
             TRUNCATION_MIN_CHARS,
+            _code_placeholder,
             _stale_result_placeholder,
             _tokens_over_budget,
         )
@@ -1046,7 +1082,7 @@ class PydanticSession:
                         or len(content) <= TRUNCATION_MIN_CHARS):
                     continue
                 saved += len(content) // 3
-                results_plan[call_id] = _stale_result_placeholder(name, content)
+                results_plan[call_id] = _stale_result_placeholder(name, content, self._python_runs.get(call_id))
             elif message.get("role") == "assistant" and not message.get("_stimma_provider_state"):
                 # (A provider's own copy replays the call as issued, so editing it would save nothing.)
                 for call in message.get("tool_calls") or []:
@@ -1063,7 +1099,7 @@ class PydanticSession:
                     code = args.get("code", "") if isinstance(args, dict) else ""
                     if code and not code.startswith("[Python"):
                         saved += len(code) // 4
-                        args["code"] = f"[Python — {code.count(chr(10)) + 1} lines — superseded by later code]"
+                        args["code"] = _code_placeholder(code.count("\n") + 1)
                         code_plan[call["id"]] = json.dumps(args)
         if not (results_plan or code_plan) or saved < worth:
             return applied
@@ -1264,8 +1300,12 @@ class PydanticSession:
             self._unfinished = True
         if injected:
             self._injections.extend(injected)
-        if name == "show" and not receipt.is_error:
+        if name in ("run_code", "run_file") and receipt.job_id is not None:
+            self._python_runs[tool_use_id] = receipt.job_id
+        if receipt.showed_media or (name == "show" and not receipt.is_error):
             self._shown = True
+            if self._totals:
+                self._totals.checkpoint()
         await self._stamp_state(tool_use_id)
         self._emit(ToolResultCommitted(tool_use_id=tool_use_id, is_error=receipt.is_error,
                                        text=receipt.summary(400)))

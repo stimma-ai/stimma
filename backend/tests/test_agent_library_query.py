@@ -8,7 +8,7 @@ import pytest
 
 from agent.v2.code_runtime import StimmaLibraryAPI
 from agent.v2.tools.library import library
-from database import MediaLineage, Project, ProjectAsset
+from database import AssetMarker, Chat, ChatItem, Marker, MediaLineage, Project, ProjectAsset
 from asset_service import create_asset_from_media
 from tests.helpers.media import create_media_item
 
@@ -340,6 +340,58 @@ async def test_search_filters_and_sdk_tags_are_not_ignored(db_session):
         )
 
 
+async def test_inventory_matches_terms_with_markers_and_direct_live_inputs(db_session):
+    async with db_session() as session:
+        a, b, removed = [await media(session, asset=False) for _ in range(3)]
+        removed.deleted_at = datetime.utcnow()
+        movie = await media(session, asset=False, file_format="mp4", prompt="blue sky " * 80 + "paper lantern")
+        movie.duration = 3.5
+        other = await media(session, prompt="scene", prompt_metadata={"original_prompt": "market at night"})
+        await link(session, a, movie, order=1)
+        await link(session, b, movie, order=0)
+        await link(session, removed, movie, order=2)
+        await link(session, other, movie, relationship="inspired", order=3)
+        asset = await create_asset_from_media(session, media_id=movie.id)
+        for name, source in (("picks", "manual"), ("unused", "suppressed"), ("removed", "manual")):
+            marker = Marker(name=name, icon_svg="<svg/>", color="#ffffff")
+            session.add(marker)
+            await session.flush()
+            session.add(AssetMarker(asset_id=asset.id, marker_id=marker.id, source=source,
+                                    deleted_at=datetime.utcnow() if name == "removed" else None))
+        chat = Chat(name="Building a reel")
+        session.add(chat)
+        await session.flush()
+        session.add(ChatItem(chat_id=chat.id, item_type="user_message", media_id=movie.id))
+        await session.commit()
+        sdk = StimmaLibraryAPI(SimpleNamespace(session=session, project_id=None, chat_id=chat.id))
+        terms = ["lantern", "market", "paper"]
+        filters = {"media_ids": [movie.id, other.id]}
+        page = await sdk.inventory(terms, filters=filters)
+        assert page["total"] == 2 and not page["has_more"]
+        rows = {row.media_id: row for row in page["items"]}
+        assert rows[other.id].snippet == "market at night"
+        row = rows[movie.id]
+        assert len(row.snippet) <= 162 and row.snippet.endswith("paper lantern")
+        assert row.parent_ids == [b.id, a.id] and row.markers == ["picks"]
+        assert row.duration == 3.5 and row.asset_id == asset.id
+        with pytest.raises(KeyError, match="media_id"):
+            _ = row["id"]
+        assert (await sdk.inventory(terms, filters=filters, markers=["picks"]))["items"] == [row]
+        assert [i.media_id for i in await sdk.search(terms, markers=["picks"])] == [movie.id]
+        assert (await sdk.inventory(terms, markers=["unused"]))["total"] == 0
+        assert "schema" in (await sdk.inventory(terms, markers=["unknown"]))["hint"]
+        assert (await sdk.inventory(terms, filters=filters, limit=1))["has_more"]
+        chat_page = await sdk.inventory(scope="chat")
+        assert [i.media_id for i in chat_page["items"]] == [movie.id]
+        assert chat_page["items"][0].markers == [] and chat_page["items"][0].asset_id is None
+        with pytest.raises(ValueError, match="markers require"):
+            await sdk.inventory(terms, scope="chat", markers=["picks"])
+        with pytest.raises(ValueError, match="once"):
+            await sdk.search(terms, markers=["picks"], filters={"markers": ["hidden"]})
+        with pytest.raises(ValueError, match="supply include"):
+            await sdk.inventory([])
+
+
 async def test_project_facets_match_browse_and_metadata_scope_is_explicit(db_session):
     async with db_session() as session:
         inside = await media(session, asset=False, model="inside-model")
@@ -353,6 +405,7 @@ async def test_project_facets_match_browse_and_metadata_scope_is_explicit(db_ses
         sdk = StimmaLibraryAPI(SimpleNamespace(session=session, project_id=project.id, chat_id=None))
         filters = {"media_ids": [inside.id, outside.id]}
         assert (await sdk.query(filters))["total"] == 1
+        assert [row.media_id for row in (await sdk.inventory(filters=filters))["items"]] == [inside.id]
         assert [
             row["id"] for row in (await sdk.options("models", filters=filters))["items"]
         ] == ["inside-model"]

@@ -1066,6 +1066,9 @@ class MediaRecord(dict):
     spellings instead of failing the intuitive one.
     """
 
+    def __missing__(self, key):
+        raise KeyError(f"{key!r} — available fields: {', '.join(sorted(self.keys()))}")
+
     def __getattr__(self, name: str):
         try:
             return self[name]
@@ -1079,13 +1082,22 @@ class StimmaLibraryAPI:
     def __init__(self, sdk: "StimmaSDK"):
         self._sdk = sdk
 
+    @staticmethod
+    def _with_markers(filters, markers):
+        if markers is None:
+            return filters
+        if filters and "markers" in filters:
+            raise ValueError("Pass markers or filters.markers only once")
+        return {**(filters or {}), "markers": markers}
+
     async def search(
         self,
-        query: str,
+        query: str | list[str],
         limit: int = 20,
         tags: list[str] | None = None,
         *,
         search_fields: str = "prompt",
+        markers: list[str | int] | None = None,
         filters: dict | None = None,
         offset: int = 0,
         scope: str = "assets",
@@ -1095,11 +1107,35 @@ class StimmaLibraryAPI:
         raw = await _search(
             self._sdk.session, query=query, search_fields=search_fields, limit=limit,
             project_id=self._sdk.project_id,
-            filters=filters, tags=tags, offset=offset, scope=scope, chat_id=self._sdk.chat_id,
+            filters=self._with_markers(filters, markers), tags=tags, offset=offset, scope=scope, chat_id=self._sdk.chat_id,
         )
         if raw.startswith("Error:"):
             raise ValueError(raw)
         return [] if raw == "No results found." else [MediaRecord(i) for i in json.loads(raw)]
+
+    async def inventory(self, query: str | list[str] | None = None, *, markers: list[str | int] | None = None,
+                        filters: dict | None = None, limit: int = 40, offset: int = 0,
+                        scope: str = "assets") -> dict[str, Any]:
+        """A shortlist with prompt snippets, markers and direct source IDs in one page."""
+        from .tools.library import _browse
+
+        filters = self._with_markers(filters, markers)
+        if query is not None:
+            if filters and "prompt_query" in filters:
+                raise ValueError("Pass query or filters.prompt_query only once")
+            filters = {**(filters or {}), "prompt_query": query}
+        page = json.loads(await _browse(
+            self._sdk.session, query=None, tags=None, filters=filters, sort_by=None, random_seed=None,
+            limit=limit, offset=offset, project_id=self._sdk.project_id, scope=scope,
+            chat_id=self._sdk.chat_id, inventory=True,
+        ))
+        page["items"] = [MediaRecord(item) for item in page["items"]]
+        if not page["total"] or page["has_more"]:
+            page["hint"] = (
+                "Search matches any listed prompt term. Use filters for media_types, filenames or models. "
+                "See await stimma.library.schema() and await stimma.library.options('models')."
+            )
+        return page
 
     async def browse(
         self,
@@ -2808,6 +2844,19 @@ class StimmaSDK:
                 f"[gather] {len(results) - len(kept)} cancelled call(s) are left out of the results."
             )
         return kept
+
+    @property
+    def state(self):
+        """Chat-local JSON snapshots. Assign the key again after editing a value."""
+        from .working_state import WorkingState
+
+        return WorkingState(self.workspace_dir)
+
+    async def recall(self, match: str | int | None = None, *, limit: int = 12, offset: int = 0):
+        """List this chat's Python runs by label, or recover one run's output by id."""
+        from .working_state import recall
+
+        return await recall(self.session, self.chat_id, match, limit=limit, offset=offset)
 
     def help(self, topic: str | None = None) -> str:
         """The SDK's manual: topics, then exact calls for one (sync)."""

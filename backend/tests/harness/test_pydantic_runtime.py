@@ -767,6 +767,13 @@ async def test_s04_s05_long_run_code_detaches_and_its_finish_wakes_the_chat(clie
     await events.wait(lambda: "The background step finished." in replies(events, local_chat), 30)
     assert len(events.of("agent_started", local_chat)) == 2
     assert "slept 4" in fake.main_requests()[-1].raw
+    from agent.v2.working_state import recall
+
+    async with db_session() as session:
+        records = await recall(session, local_chat, job.bg_id, limit=10, offset=0)
+        assert records[0]["id"] == job.id and records[0]["task_id"] == job.bg_id
+        output = await recall(session, local_chat, job.id, limit=10, offset=0)
+        assert "slept 4" in output and "still running" not in output
 
 
 async def test_work_that_ends_while_the_agent_is_busy_is_told_at_its_next_step(client, db_session, local_chat, events,
@@ -1016,6 +1023,65 @@ async def test_the_same_call_repeated_is_nudged_then_paused(client, db_session, 
     nudged = [r for r in fake.main_requests() if "same tool call with the same arguments 5 times" in r.raw]
     assert nudged, "the fifth repeat was nudged"
     assert len([j for j in await jobs(db_session, local_chat) if j.tool_name == "glob"]) == 15
+
+
+async def test_different_calls_without_visible_progress_get_one_reminder_and_continue(
+    client, local_chat, events, fake, monkeypatch,
+):
+    from agent_runtime.drivers import pydantic_ai as driver
+
+    monkeypatch.setattr(driver, "QUIET_STEPS", 3)
+    monkeypatch.setattr(driver, "QUIET_SECONDS", 0)
+    before = len(fake.main_requests())
+    fake.script(*[Reply(tool_calls=[ToolCall("glob", {"pattern": f"clip-{i}*"})]) for i in range(5)],
+                Reply(text="Finished the cut."))
+    await send(client, local_chat, "Find the clips")
+    await turn_ends(events, local_chat)
+    requests = fake.main_requests()[before:]
+    assert len(requests) == 6 and "without a visible update" not in requests[2].raw
+    assert "without a visible update" in requests[3].raw
+    assert requests[-1].raw.count("without a visible update") == 1
+    assert replies(events, local_chat)[-1] == "Finished the cut."
+
+
+async def test_slow_single_step_and_a_new_steer_do_not_trigger_progress_reminders():
+    from agent_runtime.drivers.pydantic_ai import QUIET_STEPS, _TurnTotals
+
+    totals = _TurnTotals(steps=1, checkpoint_time=0)
+    assert totals.progress_reminder() is None
+    totals.steps = QUIET_STEPS
+    totals.steered()
+    assert totals.progress_reminder() is None
+
+
+async def test_sdk_display_is_visible_progress_but_printed_words_are_not(client, local_chat, events, fake, monkeypatch):
+    from agent_runtime.drivers import pydantic_ai as driver
+
+    monkeypatch.setattr(driver, "QUIET_STEPS", 1)
+    monkeypatch.setattr(driver, "QUIET_SECONDS", 0)
+    _pictures(local_chat, ["candidate.png"])
+    before = len(fake.main_requests())
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": "stimma.show('candidate.png', role='intermediate')"})]),
+                Reply(tool_calls=[ToolCall("run_code", {"code": "print('items to user via stimma.show()')"})]),
+                Reply(text="Done."))
+    await send(client, local_chat, "Preview the first clip")
+    await turn_ends(events, local_chat)
+    requests = fake.main_requests()[before:]
+    assert "without a visible update" not in requests[1].raw
+    assert "without a visible update" in requests[2].raw
+
+
+async def test_later_code_recovers_a_real_receipt_from_this_turn(client, db_session, local_chat, events, fake):
+    fake.script(Reply(tool_calls=[ToolCall("run_code", {"label": "Choosing clips", "code":
+                    "stimma.state['trim'] = 1.25\nprint('candidate', 7 * 13)"})]),
+                Reply(tool_calls=[ToolCall("run_code", {"label": "Cutting video", "code":
+                    "runs = await stimma.recall('choosing')\n"
+                    "print(await stimma.recall(runs[0]['id']), stimma.state['trim'])"})]),
+                Reply(text="Done."))
+    await send(client, local_chat, "Choose shots")
+    await turn_ends(events, local_chat)
+    results = await items(db_session, local_chat, "tool_result")
+    assert results[-1].tool_result == "candidate 91 1.25"
 
 
 async def test_turn_telemetry_is_reported(client, db_session, local_chat, events, fake, monkeypatch):
@@ -1566,12 +1632,15 @@ async def test_a_long_run_sheds_old_tool_output_before_dropping_steps(client, db
         steps = 24
         for i in range(steps):
             (workspace / f"part{i}.txt").write_text("\n".join(f"part {i} line {n} " + "x" * 60 for n in range(50)))
-        fake.script(*[Reply(tool_calls=[ToolCall("read_file", {"file_path": f"part{i}.txt"})]) for i in range(steps)],
+        fake.script(Reply(tool_calls=[ToolCall("run_code", {"code": "print('first shortlist ' * 230)"})]),
+                    *[Reply(tool_calls=[ToolCall("read_file", {"file_path": f"part{i}.txt"})]) for i in range(steps)],
                     Reply(text="Read them all."))
         await send(client, chat_id, "read every part")
         await turn_ends(events, chat_id, timeout=120)
         raw = fake.main_requests()[-1].raw
         assert "[read_file result:" in raw, "old tool output wasn't compressed"
+        original = next(j for j in await jobs(db_session, chat_id) if j.tool_name == "run_code")
+        assert f"await stimma.recall({original.id})" in raw
         assert "were removed to fit the context window" not in raw, "whole steps were dropped first"
         assert f"part {steps - 1} line 0" in raw, "the newest result was compressed"
         assert replies(events, chat_id)[-1] == "Read them all."

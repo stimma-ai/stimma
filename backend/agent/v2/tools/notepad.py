@@ -83,14 +83,19 @@ def _summary(tasks_data: dict, scratchpad: str) -> str:
 
 def format_notepad_for_prompt(workspace_dir: str) -> str:
     """Format the current notepad for an appended conversation reminder."""
+    from ..working_state import state_reminder
+
     tasks_data = _read_tasks(workspace_dir)
     scratchpad = _read_scratchpad(workspace_dir)
     tasks = tasks_data.get("tasks", [])
+    state = state_reminder(workspace_dir)
 
-    if not tasks and not scratchpad:
+    if not tasks and not scratchpad and not state:
         return "\n## Your Notepad\n(empty)"
 
     lines = ["\n## Your Notepad\n"]
+    if state:
+        lines.append(state)
 
     if tasks:
         lines.append("### Tasks")

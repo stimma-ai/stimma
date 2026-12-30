@@ -540,6 +540,8 @@ def _item_to_message(item: ChatItem) -> Dict[str, Any] | None:
             text += f"\n\n{metadata['media_actions']}"
         if metadata and metadata.get("prompt_timestamp"):
             text = f"{metadata['prompt_timestamp']}\n\n{text}"
+        if metadata and is_notice(metadata):
+            return {"role": "user", "content": text, "_stimma_notice": True}
         return {"role": "user", "content": text}
 
     if item.item_type == "system_reminder":
@@ -822,8 +824,19 @@ def _estimate_tokens(messages: List[Dict[str, Any]]) -> Dict[str, int]:
 
 
 def _find_user_turn_boundaries(messages: List[Dict[str, Any]]) -> List[int]:
-    """Return human-turn boundaries, excluding runtime reminder messages."""
-    return [i for i, m in enumerate(messages) if m.get("role") == "user" and not m.get("_stimma_reminder")]
+    """A task finishing, a loaded skill or a reminder isn't a new request."""
+    return [i for i, m in enumerate(messages) if m.get("role") == "user"
+            and not m.get("_stimma_reminder") and not m.get("_stimma_notice")
+            and m.get("name") != "_stimma_context"]
+
+
+def _python_run_id(item: ChatItem | None) -> int | None:
+    """A stable way back to a result even if many calls have the same label."""
+    if item is not None and item.tool_name in ("run_code", "run_file"):
+        run_id = _item_metadata(item).get("runtime_job")
+        if type(run_id) is int:
+            return run_id
+    return None
 
 
 async def _compress_stale_items(
@@ -845,7 +858,8 @@ async def _compress_stale_items(
     Returns whether anything changed.
     """
     # Find user turn boundaries in the items list
-    user_turn_indices = [i for i, item in enumerate(items) if item.item_type == "user_message"]
+    user_turn_indices = [i for i, item in enumerate(items)
+                         if item.item_type == "user_message" and not is_notice(_item_metadata(item))]
     cutoff_idx = (
         user_turn_indices[-STALE_TURN_THRESHOLD]
         if len(user_turn_indices) > STALE_TURN_THRESHOLD
@@ -864,12 +878,11 @@ async def _compress_stale_items(
             view_image_indices.append(i)
     retained_image_indices = set(view_image_indices[-MAX_ACTIVE_VIEW_IMAGES:])
 
-    # Build tool_call_id -> tool_name mapping and find the last run_code call
-    call_id_to_name: Dict[str, str] = {}
+    calls: dict[str, ChatItem] = {}
     last_run_code_call_id: str | None = None
     for item in items:
         if item.item_type == "tool_call" and item.tool_call_id:
-            call_id_to_name[item.tool_call_id] = item.tool_name or "tool"
+            calls[item.tool_call_id] = item
             if item.tool_name == "run_code":
                 last_run_code_call_id = item.tool_call_id
 
@@ -903,7 +916,7 @@ async def _compress_stale_items(
                         dirty = True
                     continue
 
-            if i < cutoff_idx and _compress_tool_result(item, call_id_to_name):
+            if i < cutoff_idx and _compress_tool_result(item, calls):
                 dirty = True
 
         # Compress superseded run_code arguments
@@ -916,18 +929,21 @@ async def _compress_stale_items(
     return dirty
 
 
-def _compress_tool_result(item: "ChatItem", call_id_to_name: Dict[str, str]) -> int:
+def _compress_tool_result(item: "ChatItem", calls: dict[str, ChatItem]) -> int:
     """Replace a large tool result with its placeholder. Returns the chars saved."""
     content = item.tool_result or item.tool_error or ""
     if not isinstance(content, str) or len(content) <= TRUNCATION_MIN_CHARS:
         return 0
-    tool_name = call_id_to_name.get(item.tool_call_id or "", "tool")
-    placeholder = _stale_result_placeholder(tool_name, content)
+    call = calls.get(item.tool_call_id or "")
+    tool_name = (call.tool_name if call else None) or "tool"
+    placeholder = _stale_result_placeholder(tool_name, content, _python_run_id(call))
+    if len(placeholder) >= len(content):
+        return 0
     if item.tool_result:
         item.tool_result = placeholder
     else:
         item.tool_error = placeholder
-    return max(len(content) - len(placeholder), 0)
+    return len(content) - len(placeholder)
 
 
 def _compress_run_code_args(item: "ChatItem") -> int:
@@ -940,9 +956,13 @@ def _compress_run_code_args(item: "ChatItem") -> int:
     if not code or code.startswith("[Python"):
         return 0
     line_count = code.count("\n") + 1
-    args["code"] = f"[Python — {line_count} lines — superseded by later code]"
+    args["code"] = _code_placeholder(line_count)
     item.tool_args = json.dumps(args)
     return max(len(code) - len(args["code"]), 0)
+
+
+def _code_placeholder(line_count: int) -> str:
+    return f"[Python — {line_count} lines omitted for space]"
 
 
 def _tokens_over_budget(messages: List[Dict[str, Any]], budget: int, correction: float) -> int:
@@ -974,8 +994,8 @@ async def _compress_run_under_pressure(
         return False
     protected_from = result_indices[-RUN_KEEP_RECENT_RESULTS]
 
-    call_id_to_name = {
-        item.tool_call_id: item.tool_name or "tool"
+    calls = {
+        item.tool_call_id: item
         for item in items
         if item.item_type == "tool_call" and item.tool_call_id
     }
@@ -991,7 +1011,8 @@ async def _compress_run_under_pressure(
         if saved >= target_overage:
             break
         if item.item_type == "tool_result":
-            tool_name = call_id_to_name.get(item.tool_call_id or "", "tool")
+            call = calls.get(item.tool_call_id or "")
+            tool_name = call.tool_name if call else None
             content = item.tool_result or item.tool_error or ""
             if tool_name in RUN_COMPRESSION_EXEMPT_TOOLS or len(content) <= TRUNCATION_MIN_CHARS:
                 continue
@@ -1018,7 +1039,7 @@ async def _compress_run_under_pressure(
 
     for item in planned:
         if item.item_type == "tool_result":
-            _compress_tool_result(item, call_id_to_name)
+            _compress_tool_result(item, calls)
         else:
             _compress_run_code_args(item)
     await session.commit()
@@ -1047,10 +1068,16 @@ def _trim_run_steps(
         return messages
 
     steps: List[List[int]] = []
+    notices: List[List[int]] = []
     open_step = False
     for i, message in enumerate(messages):
         role = message.get("role")
-        if role == "assistant":
+        if message.get("_stimma_notice"):
+            # Standalone background reports can fill a window even when no
+            # assistant calls remain. Keep the newest one and any human input.
+            notices.append([i])
+            open_step = False
+        elif role == "assistant":
             steps.append([i])
             open_step = True
         elif (role == "tool" or message.get("_stimma_reminder")) and open_step:
@@ -1064,7 +1091,7 @@ def _trim_run_steps(
             for call in messages[step[0]].get("tool_calls") or []
         )
 
-    droppable = [step for step in steps[:-1] if not asks_user(step)]
+    droppable = sorted(notices[:-1] + [step for step in steps[:-1] if not asks_user(step)])
     chunk = max(budget // RUN_PRESSURE_CHUNK, 1)
     dropped: set[int] = set()
     pending: List[int] = []
@@ -1082,13 +1109,15 @@ def _trim_run_steps(
     if not dropped:
         return messages
     dropped_tool_calls = sum(len(messages[i].get("tool_calls") or []) for i in dropped)
+    dropped_notices = sum(bool(messages[i].get("_stimma_notice")) for i in dropped)
+    reports = f" and {dropped_notices} runtime reports" if dropped_notices else ""
 
     placeholder = {
         "role": "user",
         "content": (
-            f"[{dropped_tool_calls} earlier tool calls and their results from this work were removed "
-            "to fit the context window. What they produced still exists: check your notepad, your "
-            "workspace files and library(action='browse', scope='chat') rather than redoing it.]"
+            f"[{dropped_tool_calls} earlier tool calls and their results{reports} from this work were removed "
+            "to fit the context window. Check stimma.state, await stimma.recall() for Python outputs, "
+            "your notepad, workspace files and library(action='browse', scope='chat') for existing work.]"
         ),
     }
     first_dropped = min(dropped)
@@ -1103,7 +1132,7 @@ _MEDIA_ID_RE = re.compile(r"""media_ids?["']?\s*[=:\s]\s*\[?\s*(\d+(?:\s*,\s*\d+
 MAX_PLACEHOLDER_MEDIA_IDS = 50
 
 
-def _stale_result_placeholder(tool_name: str, content: str) -> str:
+def _stale_result_placeholder(tool_name: str, content: str, run_id: int | None = None) -> str:
     """Placeholder for a compressed tool result that keeps its media handles.
 
     Generation results are not reproducible by "using the tool again" — the
@@ -1114,11 +1143,22 @@ def _stale_result_placeholder(tool_name: str, content: str) -> str:
         for mid in re.split(r"\s*,\s*", match.group(1)):
             if mid not in ids:
                 ids.append(mid)
-    placeholder = f"[{tool_name} result: {len(content)} chars — use the tool again if you need this data"
+    placeholder = f"[{tool_name} result: {len(content)} chars omitted"
+    if run_id is not None:
+        placeholder += f" — await stimma.recall({run_id})"
+    elif tool_name in ("run_code", "run_file"):
+        placeholder += " — await stimma.recall() lists saved outputs by label"
     if ids:
-        shown = ", ".join(ids[:MAX_PLACEHOLDER_MEDIA_IDS])
-        more = f" (+{len(ids) - MAX_PLACEHOLDER_MEDIA_IDS} more)" if len(ids) > MAX_PLACEHOLDER_MEDIA_IDS else ""
-        placeholder += f". Media it referenced: media_id {shown}{more}"
+        # A long list of ids must not trigger another round of compression.
+        prefix = ". Media it referenced: media_id "
+        shown = ids[:MAX_PLACEHOLDER_MEDIA_IDS]
+        while shown:
+            more = f" (+{len(ids) - len(shown)} more)" if len(ids) > len(shown) else ""
+            listing = prefix + ", ".join(shown) + more
+            if len(placeholder) + len(listing) + 1 <= TRUNCATION_MIN_CHARS:
+                placeholder += listing
+                break
+            shown.pop()
     return placeholder + "]"
 
 
@@ -1159,6 +1199,35 @@ def _read_prior_correction(items: List["ChatItem"]) -> float:
     return 1.0
 
 
+def _earlier_requests(messages: List[Dict[str, Any]], chars: int) -> str:
+    """Keep short course corrections with the media they refer to when dropping whole turns.
+
+    Use only the person's words and attachment ids. Older turns may have
+    carried an entire context block, tool notifications or image data.
+    """
+    lines = []
+    for i in reversed(_find_user_turn_boundaries(messages)):
+        text = messages[i].get("content")
+        if isinstance(text, list):
+            text = "\n".join(b.get("text", "") for b in text if isinstance(b, dict) and b.get("type") == "text")
+        if not isinstance(text, str):
+            continue
+        text = re.sub(r"^\s*<stimma-context\b[^>]*>.*?</stimma-context>", "", text, flags=re.S).strip()
+        text = re.sub(r"\n+<system-reminder>[^<]*</system-reminder>\s*$", "", text).strip()
+        if text.startswith(("<task-notification>", "[Message from the agent in chat ")):
+            continue
+        text, _, attached = text.partition("\n\n[Attached files in workspace: ")
+        ids = re.findall(r"\b(?:media|asset)_id=\d+", attached)
+        if ids:
+            text += " [" + ", ".join(ids) + "]"
+        # Never turn a truncated instruction into a different instruction.
+        if not text or len(text) > min(1000, chars):
+            continue
+        lines.append(text)
+        chars -= len(text) + 3
+    return "\n- " + "\n- ".join(reversed(lines)) if lines else ""
+
+
 def _apply_token_budget(
     messages: List[Dict[str, Any]],
     *,
@@ -1196,20 +1265,16 @@ def _apply_token_budget(
     middle_section = messages[second_user_idx:recent_cutoff_idx]
     end_section = messages[recent_cutoff_idx:]
 
-    middle_user_count = sum(1 for m in middle_section if m.get("role") == "user")
-    first_user_text = ""
-    for m in messages:
-        if m.get("role") == "user":
-            first_user_text = (m.get("content") or "")[:200]
-            break
-
+    middle_user_count = len(user_turns) - RECENT_TURNS_TO_KEEP - 1
+    # Spend at most about 5% of history on otherwise lost instructions.
+    requests = _earlier_requests(middle_section, min(6000, int(budget / correction / 5)))
     placeholder = {
         "role": "user",
         "content": (
             f"[{len(middle_section)} earlier messages covering {middle_user_count} turns "
-            f"were condensed. The conversation began with: \"{first_user_text}\". "
-            f"Use tools to re-fetch any data you need; library(action='browse', scope='chat') "
-            f"lists the media from this chat.]"
+            "were condensed. Saved work is in stimma.state, await stimma.recall() and "
+            "library(action='browse', scope='chat').]"
+            + ("\nEarlier requests in order (newer messages take precedence):" + requests if requests else "")
         ),
     }
 

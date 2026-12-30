@@ -54,6 +54,10 @@ class Receipt:
     content: list[dict]
     is_error: bool = False
     delivered: bool = False
+    # In-process only. A replay doesn't display media again. The id already
+    # lives on the job row and chat item, so it needn't be stored here too.
+    showed_media: bool = False
+    job_id: Optional[int] = None
 
     def to_json(self) -> str:
         return json.dumps({"content": self.content, "is_error": self.is_error, "delivered": self.delivered})

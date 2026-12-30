@@ -11,7 +11,8 @@ from ..tools_registry import tool, ToolParameter
     name="run_code",
     description=(
         "Execute Python code in a restricted workspace sandbox with a pre-injected `stimma` SDK. "
-        "Each call has a fresh Python scope: persist work in files/scripts, not variables from a previous call. "
+        "Each call has a fresh Python scope. Keep JSON data across calls with `stimma.state['shots'] = rows`. "
+        "`await stimma.recall('label')` finds earlier runs and `await stimma.recall(id)` reads their output. "
         "Code already runs inside `async def`: use `await` directly at the top level, with no `async def main()` or `asyncio.run()`. "
         "`stimma` needs no import; .stimma/help/ is its manual. "
         "Import generation tools by the real name you read in .stimma/tools/<category>/: `from stimma.tools.<category> import <name>`. "

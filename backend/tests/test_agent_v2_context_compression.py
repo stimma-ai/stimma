@@ -6,7 +6,10 @@ from agent.v2.conversation import (
     MAX_ACTIVE_VIEW_IMAGES,
     STALE_TURN_THRESHOLD,
     TRUNCATION_MIN_CHARS,
+    _apply_token_budget,
     _compress_stale_items,
+    _find_user_turn_boundaries,
+    _item_to_message,
 )
 from database import ChatItem
 
@@ -95,6 +98,55 @@ async def test_view_image_budget_applies_within_one_user_turn():
         )
     for image in images[-MAX_ACTIVE_VIEW_IMAGES:]:
         assert json.loads(image.tool_result)["__view_image__"] is True
+
+
+async def test_background_receipts_do_not_age_the_users_work():
+    call, result = _big_text_result("beat", "run_code")
+    notices = [
+        ChatItem(item_type="user_message", item_metadata=json.dumps({"background_task": None}),
+                 message_text="A job completed") for _ in range(8)
+    ]
+    items = [_user_turn(), call, result, *notices, _user_turn()]
+    assert not await _compress_stale_items(items, _NoopSession())
+    assert result.tool_result.startswith("xxx")
+    assert _find_user_turn_boundaries([_item_to_message(i) for i in items]) == [0, len(items) - 1]
+
+
+async def test_compressed_batch_keeps_an_exact_recovery_call_and_stops_shrinking():
+    call, result = _big_text_result("c", "run_file")
+    call.item_metadata = json.dumps({"runtime_job": 1234})
+    result.tool_result = "\n".join(f"media_id={i}" for i in range(1023456789, 1023456889))
+    items = [call, result] + [_user_turn() for _ in range(STALE_TURN_THRESHOLD + 1)]
+    assert await _compress_stale_items(items, _NoopSession())
+    saved = result.tool_result
+    assert "await stimma.recall(1234)" in saved and "media_id 1023456789" in saved
+    assert " more)" in saved and len(saved) <= TRUNCATION_MIN_CHARS
+    assert not await _compress_stale_items(items, _NoopSession())
+    assert result.tool_result == saved
+
+
+def test_middle_turns_preserve_corrections_with_media_without_replaying_context():
+    messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "Edit a video"}]
+    messages.extend([
+        _item_to_message(ChatItem(item_type="user_message", message_text="Drop this take.",
+                                  item_metadata=json.dumps({"workspace_files": [
+                                      {"filename": "a.mp4", "media_id": 41},
+                                      {"filename": "b.mp4", "media_id": 42, "deleted": True},
+                                  ]}))),
+        {"role": "assistant", "content": "redundant output " * 4000},
+        {"role": "user", "content": "<stimma-context v=4>Old setup</stimma-context>\nKeep shot 7."
+                                    "\n<system-reminder>From a steer</system-reminder>"},
+        {"role": "user", "name": "_stimma_context", "content": "Skill contents"},
+        {"role": "user", "_stimma_notice": True, "content": "Background receipt"},
+        {"role": "user", "content": "Oversized " * 2000},
+        *[{"role": "user", "content": f"Next {i}"} for i in range(5)],
+    ])
+    trimmed = _apply_token_budget(messages, budget=4000)
+    text = json.dumps(trimmed)
+    assert "Drop this take. [media_id=41]" in text and "42" not in text
+    assert text.index("Drop this") < text.index("Keep shot 7") < text.index("Next 0")
+    for excluded in ("Old setup", "From a steer", "Background receipt", "Skill contents", "redundant", "Oversized"):
+        assert excluded not in text
 
 
 class TestToolCallArgsSanitized:

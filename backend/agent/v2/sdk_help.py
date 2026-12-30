@@ -16,6 +16,28 @@ class SDKMethodHelp:
 
 
 SDK_HELP: dict[str, SDKMethodHelp] = {
+    "state": SDKMethodHelp(
+        name="state", signature="stimma.state[key] = value",
+        summary="Save a JSON snapshot for later run_code and run_file calls in this chat.",
+        details="""Use a string key for each piece of work. Save choices, IDs, measurements and
+rejections as you go. Read with rows = stimma.state['shots'], edit rows, then
+assign stimma.state['shots'] = rows again to save the changes. list(stimma.state)
+lists keys. del stimma.state['shots'] removes one. Keys appear beside your notepad.
+Store media IDs or paths instead of live objects. The workspace file _state.json
+holds up to 256 KiB. Use separate files for larger data.""",
+        group="core", is_async=False,
+    ),
+    "recall": SDKMethodHelp(
+        name="recall", signature="await stimma.recall(match=None, *, limit=12, offset=0)",
+        summary="Recover earlier Python output from this chat after it leaves context.",
+        details="""With no argument, list recent saved run_code and run_file outputs, newest
+first. A string filters by part of the label, filename or a task id like "bg-2".
+Each row has id, label and chars. Background runs also have task_id. Pass the
+integer id to read the original text (the completion report for background
+work). Slice it or parse it in Python. For running tasks see stimma.tasks.
+For generated media use stimma.library.inventory(scope='chat').""",
+        group="core", is_async=True,
+    ),
     "long-work": SDKMethodHelp(
         name="long-work",
         signature="Long-running work: loops, open-ended runs, and changing course",
@@ -386,15 +408,31 @@ Example:
         group="display",
         is_async=False,
     ),
+    "library.inventory": SDKMethodHelp(
+        name="library.inventory",
+        signature="await stimma.library.inventory(query=None, *, markers=None, filters=None, limit=40, offset=0, scope='assets')",
+        summary="Shortlist media matching any of several terms, with sources, markers and prompt excerpts.",
+        details="""Pass a string or list of prompt terms in one call. The page contains
+items, total and has_more. Each row has media_id, asset_id, file_format,
+width, height, duration, markers, snippet, parent_ids (direct source media ids
+in input order) and file_unavailable. Only scope='assets' includes markers
+and asset ids. Use scope='chat' to recover this chat's clips and their inputs.
+  page = await stimma.library.inventory(["market", "lantern"], markers=["collect"],
+      filters={"media_types": ["images"]})
+  stimma.state["picks"] = page["items"]
+  for row in page["items"]:
+      print(row.media_id, row.snippet, row.parent_ids)
+For full prompts use search or query. For more ancestry use lineage.""",
+        group="library", is_async=True,
+    ),
     "library.search": SDKMethodHelp(
         name="library.search",
-        signature="await stimma.library.search(query: str, *, limit=20)",
-        summary="Literal prompt text search; accepts structured filters and pagination.",
+        signature="await stimma.library.search(query, limit=20, tags=None, *, search_fields='prompt', markers=None, filters=None, offset=0, scope='assets')",
+        summary="Literal prompt text search. Pass a list of terms to match any of them in a single call.",
         details="""\
-Find existing media before generating or editing.
-
-Example:
-  cats = await stimma.library.search("cats", limit=10)""",
+Find existing media before generating or editing. Returns full prompts.
+  cats = await stimma.library.search(["cat", "kitten"], markers=["collect"])
+Use inventory for shorter rows with markers, sources and total count.""",
         group="library",
         is_async=True,
     ),
@@ -1070,10 +1108,11 @@ _GROUP_LABELS = {
     "similarity": "Similarity",
 }
 _GROUP_DESCRIPTIONS = {
-    "core": "generated tools, parallel batches, progress, run times, shared project paths, transcript (what is said in audio and video)",
+    "core": "state across calls, recall past output, generated tools, parallel batches, progress, run times, "
+            "shared project paths, transcript (what is said in audio and video)",
     "display": "show, show_grid",
     "draw": "preview, render, rerender, fetch, palette_ideas, fonts, help for prints (.py programs)",
-    "library": "search, browse, get, by_hash, save, export, lineage, regeneration",
+    "library": "inventory (shortlist with sources), search, browse, get, by_hash, save, export, lineage, regeneration",
     "contact_sheets": "present work for review in the chat's panel and read the user's review",
     "packages": "assemble, preview, edit and save deliverable packages",
     "image": "adjust, filters, rasterize, ffmpeg",

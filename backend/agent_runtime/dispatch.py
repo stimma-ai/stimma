@@ -447,6 +447,7 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
         db = get_database_registry().get_database(grant.profile_id)
         token = intents.current_job.set(intents.JobContext(grant.profile_id, grant.chat_id, job_id))
         written: list[Receipt] = []
+        shown_media_ids: set[int] = set()
 
         async def record(session, result: str) -> None:
             # In the transaction that saves the tool_result item: the receipt
@@ -475,7 +476,7 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
                         result = await execute_tool(
                             name, args_json, tool_use_id, grant.chat_id, workspace_dir,
                             str(project_dir) if project_dir else None, session, _ws(),
-                            chat=chat, call_item_id=call_item_id, shown_media_ids=set(),
+                            chat=chat, call_item_id=call_item_id, shown_media_ids=shown_media_ids,
                             enabled_stimpacks=enabled or None, effective_model_slug=model_slug,
                             native_shell_approved=approved, has_pending_input=lambda: False,
                             on_background_finished=_on_background_finished,
@@ -499,6 +500,8 @@ def _work(grant: ChatGrant, job_id: int, tool_use_id: str, name: str, args_json:
                                 await fresh.commit()
                         raise
                     if written:
+                        written[-1].showed_media = bool(shown_media_ids)
+                        written[-1].job_id = job_id
                         return written[-1]
                     # The tool saved no result item (it shouldn't happen): the receipt alone.
                     receipt, state, bg_id = _settle(name, result, grant.chat_id)

@@ -1,7 +1,7 @@
 """Execute a workspace Python file in the run_code sandbox.
 
-Two execution paths, same runtime: run_code for ephemeral one-liners and
-exploration (nothing persists), run_file for substantial, reusable scripts you
+Two execution paths, same runtime: run_code for one-liners and
+exploration, run_file for substantial, reusable scripts you
 authored with write_file. Both run in-process with the live `stimma` SDK and the
 `from stimma.tools.<task> import <tool>` namespace injected — a bash subprocess
 would have neither.
