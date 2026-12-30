@@ -264,11 +264,11 @@ function onCorner(e: PointerEvent, corner: typeof CORNERS[number]) {
 // ---- words and graphics: moved, and pulled to their size ------------------------------------
 
 const { isCoarsePointer } = useViewport()
-/** Where its keyframes have it now; too small to take hold of, it is shown at its full size. */
+/** Where its keyframes have it now; while there is nothing to see of it, it is shown at its full size. */
 function poseOf(it: TextItem): Moved {
   const d = doc.value!
   const m = movedAt(it.motion, Math.max(0, editor.state.t - it.start), it.duration, d.width, d.height)
-  return m.scale < 0.15 ? { ...m, scale: 1 } : m
+  return m.scale < 0.02 ? { ...m, scale: 1 } : m
 }
 /** Where what is dragged is by now, until the new timeline has it there: its box before its keyframes, an arrow's ends as they are seen. */
 const drawnTo = shallowRef<{ id: string; box?: Rect; ends?: [Point, Point] } | null>(null)
@@ -399,10 +399,11 @@ function onGrip(e: PointerEvent, grip: Grip) {
     show({ box: to })
   }
   const up = (ev: PointerEvent) => {
+    if (ev.pointerId !== e.pointerId) return
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
     el.removeEventListener('pointercancel', up)
-    el.removeEventListener('lostpointercapture', up)
+    document.removeEventListener('lostpointercapture', up)
     if (!to && !tips) return
     // Taken away from under the pointer, or from the pointer, it goes back.
     if (ev.type !== 'pointerup' || drawn.value?.item.id !== item.id) return dropDrawn(item.id)
@@ -412,7 +413,8 @@ function onGrip(e: PointerEvent, grip: Grip) {
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', up)
   el.addEventListener('pointercancel', up)
-  el.addEventListener('lostpointercapture', up)
+  // A grip that is gone by then hears nothing of it: the document does.
+  document.addEventListener('lostpointercapture', up)
 }
 
 /** The words under the pointer: the selected ones first, else the topmost. */

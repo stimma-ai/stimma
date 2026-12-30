@@ -614,6 +614,16 @@ test('graphics and words are pulled to their size on the picture', { timeout: 18
   await expect.poll(() => drawnItem('ring').element.box[2] > 0.25 && drawnItem('point').element.start[0] > 0.19, { timeout: 15000 }).toBe(true)
   await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 20000 })
   await expect.poll(async () => (await drawnAt(page, 'point')).some(p => drawnItem('point').frames.full.includes(p.key))).toBe(true)
+  // Gone from the picture while it is pulled, it goes back and nothing is changed.
+  await select('bar')
+  const quiet = calls.timeline.length
+  await drag(page, grip('right'), 60, 0, async () => { await page.keyboard.press('Home'); await expect(page.locator('[data-grip]')).toHaveCount(0) })
+  // Back at it, it is as it was.
+  await page.locator('[data-item="explain"]').click()
+  await select('bar')
+  await page.waitForTimeout(200)
+  assert.equal(calls.timeline.length, quiet)
+  assert.ok(await page.evaluate(() => ![...document.querySelectorAll('[data-testid="production-viewer"] img')].some(i => /scale\((?!1, 1\))/.test(i.parentElement.style.transform))))
   // Moved, it goes where it is dragged and no further.
   await select('who')
   const at = { ...drawnItem('who').image.bbox }
