@@ -81,7 +81,7 @@ async def _saved_over(session, media_id: int) -> bool:
     if row is None or row.modified_date is None:
         return False
     try:
-        changed = datetime.utcfromtimestamp(Path(row.file_path).stat().st_mtime)
+        changed = datetime.utcfromtimestamp((await asyncio.to_thread(Path(row.file_path).stat)).st_mtime)
     except OSError:
         return True
     return (changed - row.modified_date).total_seconds() > 1.0
@@ -153,7 +153,7 @@ async def speech_now(session_maker, media_id: int, *, timeout: float | None = No
         return None
     path = Path(row.file_path)
     # Marked unavailable: gone, or a watched file saved over, where the path now holds something else.
-    if row.file_unavailable or not path.is_file():
+    if row.file_unavailable or not await asyncio.to_thread(path.is_file):
         raise FileNotFoundError(f"The file for media {media_id} is missing, so it can't be listened to.")
 
     async def listen() -> Speech:
