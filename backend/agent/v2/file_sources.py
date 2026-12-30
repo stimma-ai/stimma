@@ -152,6 +152,56 @@ async def library_ids_by_hash(session, digests: Sequence[str], *, available: boo
     return found
 
 
+async def library_item_for_file(session, path: Path, project_id: int | None = None) -> int | None:
+    """The library item a workspace file is a copy of, whatever its name: code
+    copies tool results to paths of its own. Showing such a file shows that
+    item, with its history, and never makes a second one."""
+    digest = await asyncio.to_thread(file_digest, Path(path))
+    if not digest:
+        return None
+    existing = (await library_ids_by_hash(session, [digest], available=True)).get(digest)
+    if existing is not None and project_id is not None:
+        from project_service import attach_media_to_project
+        await attach_media_to_project(session, project_id, existing)
+        # As a save would: a card is written through another session.
+        await session.commit()
+    return existing
+
+
+async def _original_record(session, path: Path) -> dict[str, Any] | None:
+    """How the library item this file is a copy of was made, for a save that
+    makes a new item of it: the copy says what the original says. An item with
+    no record of its own is an import. None when the library has no such item."""
+    from utils.lineage import decode_metadata
+
+    digest = await asyncio.to_thread(file_digest, Path(path))
+    if not digest:
+        return None
+    rows = await session.execute(select(MediaItem.generation_metadata).where(
+        MediaItem.file_hash == digest,
+        MediaItem.deleted_at.is_(None),
+        MediaItem.deletion_pending_at.is_(None),
+    ).order_by(MediaItem.id))
+    imported = None
+    for raw in rows.scalars():
+        meta = decode_metadata(raw)
+        task_type = meta.get("task_type")
+        if task_type == "code" and not meta.get("tool_id") and not meta.get("source_inputs"):
+            continue  # Written in code with nothing recorded.
+        if not task_type or task_type == "imported":
+            imported = {"task_type": "imported"}
+            continue
+        return {
+            **{key: meta.get(key) for key in (
+                "tool_id", "generator", "model", "prompt", "negative_prompt", "prompt_metadata", "seed")},
+            "task_type": task_type,
+            "parameters": meta.get("parameters") if isinstance(meta.get("parameters"), dict) else {},
+            "source_inputs": meta.get("source_inputs") or [],
+            "lineage_trace": meta.get("lineage_trace") or [],
+        }
+    return imported
+
+
 async def _resolve(session, workspace_dir: Path | str | None, keys: Sequence[Any]) -> list[int]:
     """Source keys as library media ids, in order. A media id is itself; a
     content hash is the library item with those bytes, else the sources recorded
@@ -395,11 +445,15 @@ async def provenance_for_saved_file(session, workspace_dir: Path | str | None, p
                                     explicit: Sequence[int] | None = None,
                                     based_on: int | None = None) -> dict[str, Any] | None:
     """Provenance for ``library save`` of a workspace file: recorded sources plus
-    any the caller declared (declared first). None when there are none."""
+    any the caller declared (declared first). None when there are none. An
+    untouched copy of a library item keeps that item's own record."""
+    original = await _original_record(session, path) if not explicit and based_on is None else None
+    if original is not None and original["task_type"] != "imported":
+        return original
     recorded, recorded_base = await _saved_file_sources(session, workspace_dir, path)
     sources = _dedupe([*([based_on] if based_on is not None else []), *(explicit or []), *recorded])
     if not sources:
-        return None
+        return original
     fmt = Path(path).suffix.lstrip(".").lower()
     base = await build_edit_provenance(session, sources, output_format=fmt,
                                        base=based_on if based_on is not None else recorded_base)

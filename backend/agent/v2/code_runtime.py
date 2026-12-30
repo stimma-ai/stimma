@@ -1502,8 +1502,9 @@ class StimmaLibraryAPI:
             path = Path(item)
             full = self._sdk._resolve_path(path)
             if not sources and based_on is None and full.is_file():
-                from .file_sources import sources_for_file
-                if not await sources_for_file(self._sdk.session, self._sdk.workspace_dir, full):
+                from .file_sources import library_item_for_file, sources_for_file
+                if (not await sources_for_file(self._sdk.session, self._sdk.workspace_dir, full)
+                        and await library_item_for_file(self._sdk.session, full) is None):
                     self._sdk._note_unsourced(full)
 
         if not materialize_asset and self._sdk.chat_id is None:
@@ -3706,23 +3707,17 @@ class StimmaSDK:
         (an untouched tool result, a copy) is that item, not a new one."""
         if not paths:
             return []
-        from .file_sources import file_digest, library_ids_by_hash, sources_for_file
+        from .file_sources import library_item_for_file, sources_for_file
 
         session = session or self.session
         saved_ids: list[int] = []
         for path in paths:
             full = Path(path) if Path(path).is_absolute() else Path(self.workspace_dir) / path
-            digest = await asyncio.to_thread(file_digest, full)
-            existing = (await library_ids_by_hash(session, [digest], available=True)).get(digest) if digest else None
+            existing = await library_item_for_file(session, full, self.project_id)
             if existing is not None:
-                if self.project_id is not None:
-                    from project_service import attach_media_to_project
-                    await attach_media_to_project(session, self.project_id, existing)
-                    # As a save would: the card is written through another session.
-                    await session.commit()
                 saved_ids.append(existing)
                 continue
-            if digest and not await sources_for_file(session, self.workspace_dir, full):
+            if full.is_file() and not await sources_for_file(session, self.workspace_dir, full):
                 self._note_unsourced(full)
             if self.chat_id is None:
                 raise ValueError("Agent draft requires a chat")

@@ -587,7 +587,7 @@ async def _auto_save_path(
     from .library import save_workspace_file
 
     try:
-        from ..file_sources import file_digest, library_ids_by_hash
+        from ..file_sources import library_item_for_file
 
         project_id = None
         if chat_id and session:
@@ -596,14 +596,9 @@ async def _auto_save_path(
             project_id = chat.project_id if chat is not None else None
 
         full = Path(path) if Path(path).is_absolute() else Path(workspace_dir or ".") / path
-        digest = await asyncio.to_thread(file_digest, full)
-        if digest and session:
-            existing = (await library_ids_by_hash(session, [digest], available=True)).get(digest)
+        if session:
+            existing = await library_item_for_file(session, full, project_id)
             if existing is not None:
-                if project_id is not None:
-                    from project_service import attach_media_to_project
-                    await attach_media_to_project(session, project_id, existing)
-                    await session.commit()
                 return existing
 
         raw = await save_workspace_file(

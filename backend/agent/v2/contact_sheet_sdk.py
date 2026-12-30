@@ -217,6 +217,11 @@ class ContactSheetDraft:
             raise SheetError(f"not a media id, asset:<id>, or a workspace file ({exc})") from exc
         if not path.is_file():
             raise SheetError("not a media id, asset:<id>, or a file in the workspace")
+        from .file_sources import library_item_for_file
+
+        existing = await library_item_for_file(session, path, self._sdk.project_id)
+        if existing is not None:
+            return await self._resolve_ref(f"media:{existing}")
         saved = await self._sdk.library._save_payload(text)
         return int(saved["media_id"])
 

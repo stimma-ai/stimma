@@ -210,3 +210,50 @@ async def test_a_seamkit_join_saves_with_its_clips_as_lineage(db_session, tmp_pa
         report = await seamkit.join(sdk, ["a.mp4", "b.mp4"], "take.mp4", repair=False)
         saved = await sdk.library.save(report["out"])
         assert await _lineage(session, saved["media_id"]) == [(a, "derived"), (b, "derived")]
+
+
+async def _generated_clip(sdk, session, name):
+    """A clip a tool made from a start frame, as its workspace copy and library item."""
+    from PIL import Image
+    from generation_metadata import dump_generation_metadata
+    frame_path = sdk.workspace_dir / "library-frame.png"
+    Image.new("RGB", (8, 8), "white").save(frame_path)
+    frame = await create_media_item(session, file_path=frame_path, file_format="png")
+    path, media_id = await _clip(sdk, session, name)
+    media = await session.get(MediaItem, media_id)
+    media.tool_id = "acme:video"
+    media.generation_metadata = dump_generation_metadata(
+        task_type="image-to-video", source="generation", tool_id="acme:video", model="Acme Video",
+        prompt="a boat at dawn", parameters={"seed": 7, "duration": 5},
+        source_inputs=[{"media_id": frame.id, "role": "start_frame"}])
+    await session.commit()
+    return path, media_id, frame.id
+
+
+async def test_saving_a_renamed_copy_of_a_tool_result_keeps_how_it_was_made(db_session, tmp_path):
+    async with db_session() as session:
+        sdk = _sdk(session, tmp_path)
+        path, original, frame = await _generated_clip(sdk, session, "result.mp4")
+        shutil.copyfile(path, tmp_path / "v01_boat.mp4")
+        saved = await sdk.library.save("v01_boat.mp4")
+        meta, source = await _meta(session, saved["media_id"]), await _meta(session, original)
+        for key in ("task_type", "tool_id", "model", "prompt", "parameters", "source_inputs"):
+            assert meta[key] == source[key]
+        assert (await session.get(MediaItem, saved["media_id"])).tool_id == "acme:video"
+        assert await _lineage(session, saved["media_id"]) == [(frame, "derived")]
+
+
+async def test_a_contact_sheet_shows_the_result_a_copied_file_came_from(db_session, tmp_path):
+    from sqlalchemy import func
+    from agent.v2.contact_sheet_sdk import StimmaContactSheetsAPI
+    async with db_session() as session:
+        sdk = _sdk(session, tmp_path)
+        path, original, _ = await _generated_clip(sdk, session, "result.mp4")
+        (tmp_path / "clips").mkdir()
+        shutil.copyfile(path, tmp_path / "clips" / "v01_boat.mp4")
+        before = await session.scalar(select(func.count(MediaItem.id)))
+        sheet = StimmaContactSheetsAPI(sdk).new("Boats")
+        # Once per publish: a second version must not import them again either.
+        for _ in range(2):
+            assert await sheet._resolve_ref("clips/v01_boat.mp4") == original
+        assert await session.scalar(select(func.count(MediaItem.id))) == before

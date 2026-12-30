@@ -194,9 +194,12 @@ async def test_a_file_whose_sources_were_lost_says_so_on_the_runs_output(studio)
     photo = studio["results"][0]
     result = await studio["run"](
         f"im = Image.open((await stimma.library.get({photo})).path)\n"
-        "Image.frombytes(im.mode, im.size, im.tobytes()).save('raw.png')\n"
+        "raw = Image.frombytes(im.mode, im.size, im.tobytes())\n"
+        "raw.putpixel((0, 0), (1, 2, 3))\n"
+        "raw.save('raw.png')\n"
         "first = await stimma.library.save('raw.png')\n"
-        "Image.frombytes(im.mode, im.size, im.tobytes()).rotate(90).save('raw2.png')\n"
+        "raw.putpixel((1, 1), (1, 2, 3))\n"
+        "raw.save('raw2.png')\n"
         f"await stimma.record_sources('raw2.png', [{photo}])\n"
         "second = await stimma.library.save('raw2.png')\n"
         "print(json.dumps([first['media_id'], second['media_id']]))\n"
