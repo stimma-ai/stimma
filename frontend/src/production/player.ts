@@ -78,7 +78,7 @@ export class Player {
   private _volume = 1
   private preview: { id: string; src: number; until?: number | null } | null = null
   private boxes = new Map<string, Rect>()
-  private textShift = new Map<string, [number, number]>()
+  private drawnBoxes = new Map<string, { from: Rect; to: Rect } | null>()
   playing = false
   loop = false
   /** The stretch that plays again and again, in seconds; null for none. */
@@ -236,11 +236,9 @@ export class Player {
     for (const L of this.layers.values()) if (L.owner.endsWith(`|${id}`)) L.sig = ''
   }
 
-  /** Move a text item's picture by a fraction of the frame while it is dragged. */
-  setTextShift(id: string, shift: [number, number] | null) {
-    if (shift) this.textShift.set(id, shift)
-    else this.textShift.delete(id)
-  }
+  /** Show drawn words or a graphic moved and stretched from one box to another (output pixels) while it is dragged; `null` leaves it out. */
+  setDrawnBox(id: string, box: { from: Rect; to: Rect } | null) { this.drawnBoxes.set(id, box) }
+  dropDrawnBox(id: string) { this.drawnBoxes.delete(id) }
 
   /** The loudness outline of a take, `PEAKS_PER_SECOND` values a second, 0..1. */
   peaks(mediaId: number): Promise<Float32Array | null> {
@@ -605,21 +603,26 @@ export class Player {
       let o = tv >= it.start && !preview ? 1 : 0
       if (o && it.fade_in && it.fade_in > 0) o = Math.min(o, clamp((tv - it.start) / it.fade_in, 0, 1))
       if (o && it.fade_out && it.fade_out > 0) o = Math.min(o, clamp((end - tv) / it.fade_out, 0, 1))
-      const shift = this.textShift.get(it.id)
       const fr = it.frames
-      // A drag's shift is a fraction of the frame; a drawn layer is only its rect, so it is scaled to that.
-      const sx = fr && this.doc ? this.doc.width / fr.rect.w : 1
-      const sy = fr && this.doc ? this.doc.height / fr.rect.h : 1
-      let transform = shift ? `translate(${pct(shift[0] * sx)}, ${pct(shift[1] * sy)})` : ''
+      let transform = ''
+      let [ox, oy] = [50, 50]
       if (fr?.moves && this.doc) {
         // Keyframed position, turn, size and opacity: the exporter moves the same frame with the same numbers.
         const m = movedAt(it.motion, Math.max(0, tv - it.start), it.duration, this.doc.width, this.doc.height)
         const b = it.image?.bbox || fr.rect
-        const ox = ((b.x + b.w / 2 - fr.rect.x) / fr.rect.w) * 100
-        const oy = ((b.y + b.h / 2 - fr.rect.y) / fr.rect.h) * 100
-        L.el.style.transformOrigin = `${ox}% ${oy}%`
-        transform += ` translate(${(m.dx / fr.rect.w) * 100}%, ${(m.dy / fr.rect.h) * 100}%) rotate(${m.rotation}deg) scale(${m.scale})`
+        ox = ((b.x + b.w / 2 - fr.rect.x) / fr.rect.w) * 100
+        oy = ((b.y + b.h / 2 - fr.rect.y) / fr.rect.h) * 100
+        transform = `translate(${(m.dx / fr.rect.w) * 100}%, ${(m.dy / fr.rect.h) * 100}%) rotate(${m.rotation}deg) scale(${m.scale})`
         o *= m.opacity
+      }
+      L.el.style.transformOrigin = `${ox}% ${oy}%`
+      const drag = this.drawnBoxes.get(it.id)
+      if (drag === null) o = 0
+      if (drag && fr) {
+        // About the same origin as the motion, which it goes over.
+        const [kx, ky] = [drag.to.w / drag.from.w, drag.to.h / drag.from.h]
+        const by = (to: number, from: number, k: number, at: number, len: number, origin: number) => ((to - at + (at - from) * k) / len) * 100 + (k - 1) * origin
+        transform = `translate(${by(drag.to.x, drag.from.x, kx, fr.rect.x, fr.rect.w, ox)}%, ${by(drag.to.y, drag.from.y, ky, fr.rect.y, fr.rect.h, oy)}%) scale(${kx}, ${ky}) ${transform}`
       }
       // Without a frame yet it is an empty picture, and the browser draws a box round those.
       L.el.style.opacity = String(L.ready ? o : 0)

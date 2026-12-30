@@ -1468,7 +1468,7 @@ class Production:
             look_, style, _align = self._text_look(id, ov, look, given, "left", edited)
         if ef - sf < 1:
             self._warnings.append(f"{what} is shown for less than a frame")
-        d = {"id": id, "label": label or _elements.TYPE_NAMES[type_], "kind": "graphic", "track": "text",
+        d = {"id": id, "label": label or _elements.name_of(el), "kind": "graphic", "track": "text",
              "element": el, "draw": "doodla", "start": self._sec(sf), "duration": self._sec(_bmax(0, ef - sf)),
              "over": over_ids, "fade_in": 0.0, "fade_out": 0.0, "size": mult, "position": base_center,
              "placed": position, "_fade": fade, "_at": at, "_sf": sf, "_nf": _bmax(0, ef - sf), "edited": edited,

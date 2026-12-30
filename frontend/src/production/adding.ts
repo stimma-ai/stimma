@@ -261,7 +261,7 @@ export function addLayer(mediaId: number, over: string): { id: string; change: C
   const id = newId('top')
   return {
     id,
-    change: e => withItem(setAdded(e, 'clips', id, [mediaId]), id, { kind: 'layer', slot: id, over, label: 'Picture on top' }, { place: { x: 0.79, y: 0.2, w: 0.34 } }),
+    change: e => withItem(setAdded(e, 'clips', id, [mediaId]), id, { kind: 'layer', slot: id, over, label: 'Picture-in-picture' }, { place: { x: 0.79, y: 0.2, w: 0.34 } }),
   }
 }
 
@@ -339,7 +339,7 @@ export function matchTexts(doc: Timeline, like: TextItem): Change {
 }
 
 /** Words over a shot, drawn like the last ones of their kind before it. */
-export function addWords(doc: Timeline, over: string, style: 'title' | 'caption', text = style === 'title' ? 'Title' : 'Caption'): { id: string; change: Change } {
+export function addWords(doc: Timeline, over: string, style: 'title' | 'caption', text = style === 'title' ? 'Text' : 'Caption'): { id: string; change: Change } {
   const id = newId(style)
   const at = rowsOf(doc).main.find(m => m.id === over)?.start ?? 0
   const kin = (rowsOf(doc).text as TextItem[]).filter(t => (t.style || 'caption') === style)

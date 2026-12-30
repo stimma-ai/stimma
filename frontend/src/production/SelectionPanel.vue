@@ -71,7 +71,9 @@
           <ElementPanel :item="it" />
           <TextLook v-if="it.look_style" :item="(it as any)" class="pt-2" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
-          <InspectorRow label="Size" ratio :value="it.size || 1" :min="0.2" :max="5" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="undo('size')" />
+          <!-- Pulled to its size on the picture; there are no grips for several at once. -->
+          <InspectorRow v-if="many" label="Size" ratio :value="it.size || 1" :min="0.2" :max="5" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size') || pulledBox" @update="setKey('size', round2($event))" @reset="resetSize" />
+          <InspectorRow v-else-if="hasChange('size') || pulledBox" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
           <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <MotionPanel :item="(it as any)" class="pt-3" />
         </div>
@@ -87,7 +89,8 @@
           </template>
           <TextLook :item="it" class="pb-1" :class="noWords ? '' : 'pt-2'" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
-          <InspectorRow label="Size" ratio :value="textSize" :min="0.4" :max="3" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="undo('size')" />
+          <InspectorRow v-if="many" label="Size" ratio :value="textSize" :min="0.4" :max="3" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="undo('size')" />
+          <InspectorRow v-else-if="hasChange('size')" label="Size" changed @reset="undo('size')"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
           <InspectorRow label="Fade" :value="textFade" :min="0" :max="2" :step="0.05" :format="formatSeconds" :changed="hasChange('fade')" @update="setKey('fade', round2($event))" @reset="undo('fade')" />
           <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <Button v-if="alike && !many" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-match" @click="editor.matchTexts(it.id)">{{ alike }}</Button>
@@ -127,7 +130,6 @@
           <div class="grid grid-cols-3 gap-1.5" role="group" aria-label="Place">
             <button v-for="c in PLACES" :key="c.value" type="button" :class="[CHOICE, 'bg-overlay-subtle text-content-secondary hover:text-content']" @click="setPlace(c.value)">{{ c.label }}</button>
           </div>
-          <InspectorRow v-if="layerWidth != null" label="Size" ratio :value="layerWidth" :min="3" :max="200" :step="1" :format="formatPercent" @update="setLayerWidth" />
           <InspectorRow label="Opacity" :value="Math.round((layer.opacity ?? 1) * 100)" :min="0" :max="100" :step="1" :format="formatPercent" :changed="hasChange('opacity')" @update="setKey('opacity', round2($event / 100))" @reset="undo('opacity')" />
           <InspectorRow v-if="layer.added" label="Shown over">
             <SegmentedControl :model-value="layer.through ? 'all' : 'one'" :options="SPANS" aria-label="Shown over" @update:model-value="($event === 'all') !== !!layer!.through && editor.layerThrough(layer!.id, $event === 'all')" />
@@ -217,7 +219,7 @@ import { kindOf } from './kind'
 import { tabOf, type PanelTab } from './panelTabs'
 import type { Adjust, Edits, Framing, Move, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, isWholeFrame, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, layerRect, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
+  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
@@ -450,21 +452,9 @@ function setMove(change: Partial<Move>) {
 }
 
 const layer = computed(() => (isLayer(it.value) ? it.value : null))
-/** Its width in the frame; none while it fills all of it. */
-const layerWidth = computed(() => {
-  const i = layer.value
-  const r = i && layerRect(i)
-  return r && state.timeline && !isWholeFrame(i) ? round2((r.w / state.timeline.width) * 100) : null
-})
 function setPlace(where: typeof PLACES[number]['value']) {
   if (layer.value && state.timeline) setKey('place', where === 'full' ? { full: true } : cornerPlace(state.timeline, layer.value, where))
 }
-function setLayerWidth(percent: number) {
-  const r = layer.value && layerRect(layer.value)
-  const d = state.timeline
-  if (r && d) setKey('place', { x: round4((r.x + r.w / 2) / d.width), y: round4((r.y + r.h / 2) / d.height), w: round4(percent / 100) })
-}
-const round4 = (v: number) => Math.round(v * 1e4) / 1e4
 const isPictureItem = (i: TimelineItem): i is VisualItem => i.kind === 'clip' || i.kind === 'still'
 const adjust = computed<Adjust>(() => (it.value as VisualItem | null)?.adjust || {})
 const withAdjust = (e: Edits, i: TimelineItem, now: Adjust) =>
@@ -534,6 +524,16 @@ function undoChange(keys: readonly string[]) {
 /** Take the named properties back to what the video's program says. */
 function undo(...names: string[]) {
   undoChange(changes.value.filter(c => names.includes(c.name)).flatMap(c => c.keys))
+}
+/** Whether a graphic's own box was pulled on the picture. */
+const pulledBox = computed(() => it.value?.kind === 'graphic' && !!it.value.ov?.element?.box)
+/** The size the program gave it, by the slider and by its box. */
+function resetSize() {
+  editAll((e, i) => {
+    const { box: _, ...rest } = editor.handNow(e, i.id, 'element') || {}
+    const next = undoOverride(e, i.id, Object.keys(rest).length ? ['size'] : ['size', 'element'])
+    return Object.keys(rest).length ? setOverride(next, i.id, 'element', rest) : next
+  })
 }
 function undoTake() {
   const s = draftTake.value

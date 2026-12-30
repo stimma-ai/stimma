@@ -67,6 +67,14 @@ TYPE_NAMES = {"shape": "Shape", "arrow": "Arrow", "callout": "Callout", "lower_t
               "counter": "Counter", "progress": "Progress bar", "captions": "Captions", "program": "Drawing"}
 
 
+CALLOUT_NAMES = {"circle": "Circle", "highlight": "Highlight", "underline": "Underline", "bracket": "Brackets", "spotlight": "Spotlight"}
+
+
+def name_of(el):
+    """What an element is called: a callout by what it does."""
+    return CALLOUT_NAMES[el["kind"]] if el["type"] == "callout" else TYPE_NAMES[el["type"]]
+
+
 class ElementError(ValueError):
     pass
 

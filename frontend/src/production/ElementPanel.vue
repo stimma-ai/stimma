@@ -11,7 +11,7 @@
       <InspectorRow v-if="el.shape === 'rounded'" label="Rounded" :value="Math.round(el.radius * 100)" :min="0" :max="100" :step="1" :format="pct" @update="set({ radius: $event / 100 })" />
       <InspectorRow v-if="el.shape === 'polygon' || el.shape === 'star'" label="Points" :value="el.sides" :min="3" :max="24" :step="1" :format="v => String(Math.round(v))" @update="set({ sides: Math.round($event) })" />
       <TextPart title="Outline" :on="!!el.stroke" @toggle="set({ stroke: $event ? {} : false })">
-        <InspectorRow label="Width" :value="thick(el.stroke?.width)" :min="1" :max="40" :step="1" :format="px" @update="set({ stroke: { width: $event / 1000 } })" />
+        <InspectorRow label="Thickness" :value="thick(el.stroke?.width)" :min="1" :max="40" :step="1" :format="px" @update="set({ stroke: { width: $event / 1000 } })" />
         <InspectorRow label="Color"><PaintPicker small :paint="el.stroke?.paint ?? '#FFFFFF'" aria-label="Outline color" @update="set({ stroke: { paint: $event } })" /></InspectorRow>
       </TextPart>
       <InspectorRow label="Hand-drawn"><Toggle :model-value="el.hand" label="Hand-drawn" @update:model-value="set({ hand: $event })" /></InspectorRow>
@@ -19,7 +19,7 @@
 
     <template v-else-if="el.type === 'arrow'">
       <InspectorRow label="Color"><PaintPicker small :paint="el.color" aria-label="Arrow color" @update="set({ color: $event })" /></InspectorRow>
-      <InspectorRow label="Width" :value="thick(el.width)" :min="1" :max="40" :step="1" :format="px" @update="set({ width: $event / 1000 })" />
+      <InspectorRow label="Thickness" :value="thick(el.width)" :min="1" :max="40" :step="1" :format="px" @update="set({ width: $event / 1000 })" />
       <InspectorRow label="Curve" :value="Math.round(el.bend * 100)" :min="-100" :max="100" :step="1" :format="pct" :default-value="0" @update="set({ bend: $event / 100 })" />
       <InspectorRow label="Point">
         <select :class="SELECT" :value="el.head" aria-label="Its point" @change="set({ head: ($event.target as HTMLSelectElement).value })">
@@ -42,7 +42,7 @@
         <button v-for="o in CALLOUTS" :key="o.value" type="button" :class="[CHOICE, el.kind === o.value ? ON : OFF]" :aria-pressed="el.kind === o.value" :data-callout="o.value" @click="set({ kind: o.value })">{{ o.label }}</button>
       </div>
       <InspectorRow v-if="el.kind !== 'spotlight'" label="Color"><PaintPicker small :paint="el.color" aria-label="Callout color" @update="set({ color: $event })" /></InspectorRow>
-      <InspectorRow v-if="el.kind !== 'spotlight' && el.kind !== 'highlight'" label="Width" :value="thick(el.width)" :min="1" :max="40" :step="1" :format="px" @update="set({ width: $event / 1000 })" />
+      <InspectorRow v-if="el.kind !== 'spotlight' && el.kind !== 'highlight'" label="Thickness" :value="thick(el.width)" :min="1" :max="40" :step="1" :format="px" @update="set({ width: $event / 1000 })" />
       <InspectorRow v-if="el.kind === 'spotlight'" label="Darkness" :value="Math.round(el.dim * 100)" :min="0" :max="100" :step="1" :format="pct" @update="set({ dim: $event / 100 })" />
       <InspectorRow v-if="el.kind === 'circle' || el.kind === 'underline'" label="Hand-drawn"><Toggle :model-value="el.hand" label="Hand-drawn" @update:model-value="set({ hand: $event })" /></InspectorRow>
     </template>

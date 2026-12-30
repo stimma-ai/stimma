@@ -387,7 +387,7 @@ const lanes = computed(() => {
     packRows(items).map((row, i, all) => ({ id: i ? `${id}-${i + 1}` : id, kind: id === 'voice' ? 'audio' : id as string, name, icon, height: all.length > 1 ? Math.min(height, 22) : height, items: row }))
   return [
     ...packed('text', 'Text', TextIcon, props.tall ? 26 : 22, text),
-    ...packed('overlay', 'Picture on top', Square3Stack3DIcon, props.tall ? 26 : 22, overlay),
+    ...packed('overlay', 'Picture-in-picture', Square3Stack3DIcon, props.tall ? 26 : 22, overlay),
     ...(main.length ? [{ id: 'main', kind: 'main', name: 'Shots', icon: FilmIcon as Component, height: BAR + frameHeight.value, items: main as TimelineItem[] }] : []),
     // Music and lines keep rows of their own, so a row goes on meaning the same thing.
     ...packed('audio', 'Music', MusicalNoteIcon, props.tall ? 34 : 28, audio.filter(isBed)),
