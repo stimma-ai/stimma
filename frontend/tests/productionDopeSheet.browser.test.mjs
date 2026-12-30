@@ -685,10 +685,11 @@ test('of close keys the nearest is taken hold of, by a finger too', { timeout: 1
     assert.deepEqual(await pickedNames(page), [`title|opacity|${i}`])
   }
   await finger(page, at[0], [{ dx: 40 }])
-  await expect.poll(() => lastKeys(calls, 'opacity')?.length).toBeLessThan(4)
-  // The first moved; the second is where it was.
-  assert.ok(lastKeys(calls, 'opacity').some(k => k[0] === 0.25 && k[1] === 1), JSON.stringify(lastKeys(calls, 'opacity')))
-  assert.ok(!lastKeys(calls, 'opacity').some(k => k[0] === 0), JSON.stringify(lastKeys(calls, 'opacity')))
+  // The starting draft already has three keys. Wait for the first to move past the other two.
+  await expect.poll(() => lastKeys(calls, 'opacity')?.find(([, value]) => value === 0)?.[0]).toBeGreaterThan(0.5)
+  const keys = lastKeys(calls, 'opacity')
+  assert.equal(keys.length, 3)
+  assert.deepEqual(keys.filter(([, value]) => value !== 0).map(k => k.slice(0, 3)), [[0.25, 1, 'out'], [0.5, 0.4, 'smooth']])
 })
 
 test('a finger held on a key opens its menu, and lifting it chooses nothing, on a phone and unfolded', { timeout: 120000 }, async t => {
