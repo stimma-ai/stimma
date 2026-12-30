@@ -348,9 +348,13 @@ async def _resolve_input_media_ref(img: Any, label: str, kwargs: dict, metadata_
         try:
             from database_registry import get_database_registry
             from pathlib import Path as _Path
+            from ..file_sources import unrecorded_note
             from .library import resolve_or_import_input_file
             import_db = get_database_registry().get_database(get_current_profile())
             async with import_db.async_session_maker() as import_session:
+                note = await unrecorded_note(import_session, workspace_dir, _Path(abs_candidate))
+                if note and note not in kwargs.setdefault("_source_notes", []):
+                    kwargs["_source_notes"].append(note)
                 imported_id = await resolve_or_import_input_file(
                     import_session,
                     abs_candidate,
@@ -1032,6 +1036,8 @@ async def execute_call_tool(
         "shape_note": shape_note,
         # A pinned input whose stored state couldn't be used (the result still stands).
         "input_note": input_note,
+        # Input files nothing is known about, so this result's history stops there.
+        "source_notes": kwargs.get("_source_notes") or [],
         # With vary: what this image drew, and the seed that repeats it.
         "choices": prepared.choices,
         "draw_seed": prepared.draw_seed,
@@ -1142,6 +1148,8 @@ async def call_tool(
         parts.append(f"\n{result['prompt_note']}")
     if result.get("input_note"):
         parts.append(f"\n{result['input_note']}")
+    for note in result.get("source_notes") or []:
+        parts.append(f"\n{note}")
     if result.get("sent_prompt"):
         parts.append(f"\nPrompt sent to the model:\n{result['sent_prompt']}")
     return "".join(parts)

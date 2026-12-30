@@ -107,6 +107,9 @@ async def create_svg(
         return f"Error: {e}"
 
     notes: list[str] = []
+    # Read before the cleaned document is written, perhaps over this very file.
+    from ..file_sources import source_key
+    authored = source_key(workspace_dir, resolved) if file else None
     if doc.removed:
         notes.append(
             "Removed (an SVG document here must be self-contained): "
@@ -140,6 +143,9 @@ async def create_svg(
             height=doc.height,
             project_id=kwargs.get("project_id"),
             chat_id=kwargs.get("chat_id"),
+            workspace_dir=workspace_dir,
+            authored=authored,
+            written_in=resolved if file else None,
         )
     except Exception as e:
         await session.rollback()
@@ -286,6 +292,9 @@ async def _save_to_library(
     height: int,
     project_id: int | None = None,
     chat_id: int | None = None,
+    workspace_dir: Path | str | None = None,
+    authored: str | None = None,
+    written_in: Path | None = None,
 ) -> int:
     """Save the SVG document to the library and return the media_id."""
     import hashlib
@@ -311,9 +320,15 @@ async def _save_to_library(
     dest_path = Path(dest)
 
     file_bytes = dest_path.read_bytes()
+    # Made of the images inside it, and of what the file it was written to is
+    # known to be made from: an edited drawing comes from the one before.
+    from ..file_sources import build_edit_provenance, note_saved_as, sources_for_drawing
+    made = await build_edit_provenance(session, await sources_for_drawing(session, workspace_dir, svg_path, authored))
     gen_meta = build_generation_metadata(
         task_type="vector",
         source="agent_v2_create_svg",
+        source_inputs=made.get("source_inputs"),
+        lineage_trace=made.get("lineage_trace"),
     )
 
     media_item = MediaItem(
@@ -342,6 +357,10 @@ async def _save_to_library(
     from agent_media_retention import retain_chat_draft
     await retain_chat_draft(session, media_item.id, chat_id)
 
+    from utils.lineage import propagate_tool_lineage, record_lineage_from_inputs
+    if made.get("source_inputs"):
+        await record_lineage_from_inputs(session, media_item.id, made["source_inputs"], "vector")
+        await propagate_tool_lineage(session, media_item.id, made["source_media_ids"])
     from storage_service import stage_managed_media
 
     await stage_managed_media(
@@ -357,6 +376,9 @@ async def _save_to_library(
         log.info(f"[create_svg] Attached media {media_item.id} to project {project_id}")
 
     await session.commit()
+    note_saved_as(workspace_dir, media_item.file_hash, media_item.id, svg_path)
+    if written_in is not None:
+        note_saved_as(workspace_dir, authored, media_item.id, written_in)
 
     from storage_service import cleanup_staged_source
 

@@ -149,8 +149,8 @@ async def test_a_clip_loaded_with_library_get_is_its_library_item(db_session, tm
         path, clip = await _clip(sdk, session, "teal.mp4", color="teal", frames=13)
         path.unlink()
         record = await sdk.library.get(clip)
-        await sdk.ffmpeg("-v", "error", "-y", "-i", Path(record.path).name, "-vf", "vflip", "flipped.mp4")
-        saved = await sdk.library.save("flipped.mp4")
+        await sdk.ffmpeg("-v", "error", "-y", "-i", Path(record.path).name, "-vf", "negate", "inverted.mp4")
+        saved = await sdk.library.save("inverted.mp4")
         assert await _lineage(session, saved["media_id"]) == [(clip, "derived")]
         assert [s["role"] for s in (await _meta(session, saved["media_id"]))["source_inputs"]] == ["input_video"]
 
@@ -160,7 +160,7 @@ async def test_parallel_ffmpeg_calls_each_record_their_sources(db_session, tmp_p
     async with db_session() as session:
         sdk = _sdk(session, tmp_path)
         clips = [await _clip(sdk, session, f"p{i}.mp4", color=c, frames=11) for i, c in enumerate(["navy", "olive", "maroon"])]
-        await asyncio.gather(*(sdk.ffmpeg("-v", "error", "-y", "-i", p.name, "-vf", "hflip", f"q{i}.mp4")
+        await asyncio.gather(*(sdk.ffmpeg("-v", "error", "-y", "-i", p.name, "-vf", "negate", f"q{i}.mp4")
                                for i, (p, _) in enumerate(clips)))
         for i, (_, clip) in enumerate(clips):
             saved = await sdk.library.save(f"q{i}.mp4")
@@ -260,7 +260,7 @@ async def test_a_contact_sheet_shows_the_result_a_copied_file_came_from(db_sessi
         assert await session.scalar(select(func.count(MediaItem.id))) == before
 
 
-shell_only = pytest.mark.skipif(sys.platform == "win32", reason="commands run in PowerShell there, untraced")
+shell_only = pytest.mark.skipif(sys.platform == "win32", reason="bash syntax; PowerShell has a test of its own")
 
 
 @shell_only
@@ -316,10 +316,128 @@ async def test_a_large_input_is_hashed_once_across_ffmpeg_runs(tmp_path, monkeyp
         source_ledger.write_ledger(tmp_path, {}, remember)
         return inputs
 
-    assert run() == run() == ["hash-1"]
+    assert run() == run() == {video: "hash-1"}
     # Another file of the same size and date, moved into its place.
     other = tmp_path / "other.mp4"
     other.write_bytes(b"other")
     shutil.copystat(video, other)
     other.replace(video)
-    assert run() == ["hash-2"]
+    assert run() == {video: "hash-2"}
+
+
+async def test_ffmpeg_reads_files_named_in_its_filters(tmp_path):
+    from agent.v2.source_ledger import ffmpeg_inputs
+    (tmp_path / "graph.txt").write_text("amovie='music bed.wav'[a]")
+    got = ffmpeg_inputs(["-i", "a.mp4", "-vf", "movie=logo.png:loop=1[wm];[in][wm]overlay", "-filter_complex_script",
+                         "graph.txt", "out.mp4"], tmp_path)
+    assert [p.name for p in got] == ["a.mp4", "logo.png", "music bed.wav"]
+
+
+def _recorded(folder):
+    """name -> names of the files it was made from, for every recorded file still there."""
+    from agent.v2.source_ledger import file_digest, read_ledger
+    files = read_ledger(folder)["files"]
+    names = {file_digest(p): p.relative_to(folder).as_posix() for p in sorted(folder.rglob("*")) if p.is_file()}
+    return {names[d]: [names.get(k, "?") for k in e["sources"]] for d, e in files.items() if d in names}
+
+
+@shell_only
+@pytest.mark.skipif(not shutil.which("magick"), reason="ImageMagick required")
+async def test_images_made_by_imagemagick_in_a_shell_command_keep_their_sources(tmp_path):
+    from PIL import Image
+    from agent.v2.tools.bash import bash
+    for name in ("a", "b", "c", "old"):
+        Image.effect_noise((40, 30), 60).save(tmp_path / f"{name}.png")
+    shutil.copy(tmp_path / "c.png", tmp_path / "c_before.png")
+    out = await bash(
+        "set -e\n"
+        "for n in a b; do magick $n.png -resize 50% small_$n.png & done; wait\n"
+        "magick a.png b.png +append joined.png\n"
+        "magick a.png -negate old.png\n"                       # over a file it has nothing to do with
+        "mogrify -rotate 90 c.png\n"                          # in place
+        "mkdir jpg && mogrify -path jpg -format jpg a.png b.png\n"
+        "magick a.png b.png page.png\n"                       # writes page-0.png and page-1.png
+        "magick a.png -flip png:- > flipped.png\n"
+        "magick b.png -flop png:- | magick - -blur 0x1 png:- | magick - -crop 9x9+0+0 +repage piped.png\n"
+        "ls *_b.png | xargs -I{} magick {} -negate {}.neg.png\n"
+        "magick -size 9x9 gradient: blank.png\n"
+        "magick a.png -solarize 40% -write midway.png b.png -append after.png\n"
+        "magick a.png c.png -solarize 30% -write early.png b.png -append late.png\n"
+        "magick a.png c.png -solarize 20% -write part-%02d.png b.png -append whole.png\n"
+        "cat b.png | magick - a.png -append png:- | magick - -rotate 90 through.png\n"
+        "head -c 9999999 b.png | magick - a.png +append half_known.png\n",
+        workspace_dir=tmp_path)
+    assert "no output" in out, out
+    made = _recorded(tmp_path)
+    expected = {
+        "small_a.png": ["a.png"], "small_b.png": ["b.png"], "joined.png": ["a.png", "b.png"], "old.png": ["a.png"],
+        "c.png": ["c_before.png"], "jpg/a.jpg": ["a.png"], "jpg/b.jpg": ["b.png"],
+        "page-0.png": ["a.png", "b.png"], "page-1.png": ["a.png", "b.png"], "flipped.png": ["a.png"],
+        "piped.png": ["b.png"], "small_b.png.neg.png": ["small_b.png"], "blank.png": [],
+        "midway.png": ["a.png"], "after.png": ["a.png", "b.png"],
+        "early-0.png": ["a.png", "c.png"], "early-1.png": ["a.png", "c.png"], "half_known.png": ["a.png"],
+        "part-00.png": ["a.png", "c.png"], "part-01.png": ["a.png", "c.png"], "through.png": ["a.png"],
+    }
+    assert {name: made.get(name) for name in expected} == expected
+    from agent.v2.source_ledger import file_digest, read_ledger
+    files = read_ledger(tmp_path)["files"]
+    for name in ("half_known.png", "through.png"):
+        assert files[file_digest(tmp_path / name)]["incomplete"], name
+    assert not files[file_digest(tmp_path / "piped.png")].get("incomplete")
+
+
+@shell_only
+async def test_a_video_frame_piped_from_ffmpeg_keeps_its_source(tmp_path):
+    from agent.v2.tools.bash import bash
+    out = await bash(
+        "ffmpeg -v error -f lavfi -i testsrc=size=64x48:rate=5 -frames:v 5 clip.mp4 && "
+        "ffmpeg -v error -i clip.mp4 -frames:v 1 -f image2pipe -c:v png - | ffmpeg -v error -f png_pipe -i - -vf hflip frame.png && "
+        "ffmpeg -v error -i clip.mp4 -frames:v 1 -f image2pipe -c:v png - > redirected.png && "
+        "echo clip.mp4 | while read f; do ffmpeg -v error -i $f -vf negate -frames:v 1 -f image2pipe -c:v png - > looped.png; done",
+        workspace_dir=tmp_path)
+    assert "no output" in out, out
+    made = _recorded(tmp_path)
+    assert (made["frame.png"], made["redirected.png"], made["clip.mp4"]) == (["clip.mp4"], ["clip.mp4"], [])
+    from agent.v2.source_ledger import read_ledger
+    assert not any(entry.get("incomplete") for entry in read_ledger(tmp_path)["files"].values())
+
+
+@shell_only
+@pytest.mark.skipif(not shutil.which("curl"), reason="curl required")
+async def test_a_file_downloaded_in_a_shell_command_is_an_import(db_session, tmp_path):
+    from agent.v2.tools.bash import bash
+    from agent.v2.tools.library import library
+    outside = tmp_path / "server"
+    outside.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (outside / "a.wav").write_bytes(b"RIFF sound")
+    (outside / "b.wav").write_bytes(b"RIFF other")
+    (outside / "my clip.wav").write_bytes(b"RIFF spaced")
+    # Nothing else written meanwhile is taken for the download.
+    out = await bash(f"(sleep 0.1; echo other > made_here.wav) & sleep 0.2 | curl -sS -O file://{outside}/a.wav -K - && wait && curl -sS -O file://{outside}/my%20clip.wav && curl -sS file://{outside}/b.wav > b.wav", workspace_dir=workspace)
+    assert "no output" in out, out
+    async with db_session() as session:
+        assert set(_recorded(workspace)) == {"a.wav", "b.wav", "my%20clip.wav"}
+        for name in ("a.wav", "b.wav", "my%20clip.wav"):
+            saved = json.loads(await library(action="save", path=name, session=session, workspace_dir=workspace))
+            assert "note" not in saved
+            assert (await _meta(session, saved["media_id"]))["task_type"] == "imported"
+
+
+async def test_only_installed_programs_get_a_stand_in(tmp_path, monkeypatch):
+    from agent.v2 import command_tracing
+    monkeypatch.setattr(command_tracing, "_folder", None)
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    for name in ("magick", "sox"):
+        (folder / name).write_text("#!/bin/sh\n")
+        (folder / name).chmod(0o755)
+    env = {"PATH": str(folder)}
+    first = Path(command_tracing.traced_environment(tmp_path, env)["PATH"].split(":")[0])
+    assert {p.name for p in first.iterdir() if not p.name.startswith(".")} == {"magick", "sox"}
+    (folder / "sox").unlink()
+    command_tracing.traced_environment(tmp_path, env)
+    assert {p.name for p in first.iterdir() if not p.name.startswith(".")} == {"magick"}
+    shutil.rmtree(first)  # as a cleaner of temporary folders does
+    assert command_tracing.traced_environment(tmp_path, env)["PATH"].split(":")[0] != str(first)

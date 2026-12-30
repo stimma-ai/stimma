@@ -1055,7 +1055,7 @@ async def resolve_params_from(
         ToolParameter("cursor", "string", "Opaque cursor for browse_options pagination", required=False),
         ToolParameter("path", "string", "Workspace filename to save (save action)", required=False),
         ToolParameter("save_tags", "array", "Tags to apply on save — only when the user explicitly requests tagging", required=False, items={"type": "string"}),
-        ToolParameter("sources", "array", "Save: media this file was made from, so its history shows them. Images made with PIL or numpy and files made with stimma.ffmpeg or join_video already list theirs; add any that could not be seen.", required=False, items={"type": "integer"}),
+        ToolParameter("sources", "array", "Save: media this file was made from, so its history shows them. Files made with PIL, numpy, the SDK or a media program in bash already list theirs; add any that could not be seen.", required=False, items={"type": "integer"}),
         ToolParameter("marker_name", "string", "Marker name (marker action). Markers are a FIXED, curated set (typically 'favorite' and 'library' — the saved-for-later flag) — you cannot create new ones. Use operation='list' if unsure which names exist; 'add' only applies an existing marker.", required=False),
         ToolParameter("collection_name", "string", "Collection name (collection action)", required=False),
         ToolParameter("collection_id", "integer", "Collection ID (collection action)", required=False),
@@ -1435,6 +1435,8 @@ async def get_media_for_workspace(
                 if os.path.exists(dest):
                     shutil.rmtree(dest)
                 shutil.copytree(item.file_path, dest, copy_function=copy_workspace_file)
+                from ..file_sources import note_saved_as, source_key
+                note_saved_as(workspace_dir, source_key(workspace_dir, Path(dest)), item.id, Path(dest))
             else:
                 copy_workspace_file(item.file_path, dest)
         except FileNotFoundError:
@@ -1574,7 +1576,7 @@ async def save_workspace_file(
         sources = _validate_source_ids(sources)
     except ValueError as e:
         return f"Error: {e}"
-    if provenance is None and source_bytes is None and not source.is_dir():
+    if provenance is None and source_bytes is None and not source.name.lower().endswith(".stimmapackage"):
         from ..file_sources import provenance_for_saved_file
         if based_on is not None and (isinstance(based_on, bool) or not isinstance(based_on, int)):
             return "Error: based_on must be a library media id"
@@ -1955,6 +1957,11 @@ async def save_workspace_file(
     finally:
         _staged_object_keys_var.reset(tracker_token)
 
+    if source_bytes is None and not is_package_bundle and workspace_dir is not None:
+        from ..file_sources import note_saved_as, source_key
+        await asyncio.to_thread(
+            lambda: note_saved_as(workspace_dir, source_key(workspace_dir, source), media_item.id, source))
+
     if media_item.storage_object_id is not None:
         try:
             from storage_service import cleanup_staged_source
@@ -2027,7 +2034,10 @@ async def resolve_or_import_input_file(
         (MediaItem.file_unavailable == False) | MediaItem.file_unavailable.is_(None),
     ))
     if existing is None:
-        existing = await session.scalar(available.where(MediaItem.file_hash == _compute_file_hash(Path(abs_path))))
+        from ..file_sources import library_ids_by_hash
+        digest = _compute_file_hash(Path(abs_path))
+        found = (await library_ids_by_hash(session, [digest])).get(digest)
+        existing = await session.get(MediaItem, found) if found is not None else None
     if existing is not None:
         if (_parse_generation_metadata(existing) or {}).get("source") == "agent_v2_tool_input":
             await retain_call_input(session, existing.id)
@@ -2072,7 +2082,11 @@ async def _save(
     project_id: Optional[int] = None,
     sources: Optional[List[int]] = None,
 ) -> str:
-    return await save_workspace_file(
+    note = None
+    if path and workspace_dir and not sources:
+        from ..file_sources import unrecorded_note
+        note = await unrecorded_note(session, workspace_dir, _normalize_source_path(path, workspace_dir))
+    saved = await save_workspace_file(
         session,
         path,
         workspace_dir,
@@ -2081,6 +2095,7 @@ async def _save(
         materialize_asset=True,
         sources=sources,
     )
+    return saved if note is None or saved.startswith("Error:") else json.dumps({**json.loads(saved), "note": note})
 
 
 async def _generation_params(session: AsyncSession, media_id: Optional[int]) -> str:

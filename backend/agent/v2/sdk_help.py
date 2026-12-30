@@ -495,8 +495,8 @@ Asset, while `role="intermediate"` only retains Media in the chat for viewing
 (work-in-progress, downloaded reference material).
 Use save when the user asks to keep something without presenting it.
 `item` accepts a ToolResult, a PIL Image, or a workspace path. What a file was
-made from is followed for you: images you open and change with PIL or numpy,
-and stimma.ffmpeg and join_video outputs, already know their sources. A file
+made from is followed for you: images you open and change with PIL or numpy, and
+files made by the SDK, stimma.ffmpeg or a media program in bash. A file
 made from one thing shows as an edit of it; made from several, as a new thing
 with those as inputs. sources=[media_id, ...] adds any that could not be seen
 (the run's output says when a file has none). based_on=media_id names the one
@@ -527,7 +527,7 @@ grid-sheet, strips, stills, gif, webp, apng, mp4. Options: animations=[...],
 directions=[...], trim=, padding=, extrude=, scale=, power_of_two=, background=,
 image_format=, walk=, sizes=[...]. Files land in the workspace (zips unpacked
 into a folder with manifest.json) and the paths are returned — save them with
-library.save(path=..., sources=[sprite_media_id]) when the user wants to keep them.
+library.save(path=...) when the user wants to keep them.
 Example:
   paths = await stimma.library.export(sprite.media_id, "godot")
 
@@ -942,9 +942,10 @@ Example:
         signature="await stimma.record_sources(out, inputs, based_on=None) -> list[int]",
         summary="Note which inputs a workspace file was made from, so saving it keeps that history.",
         details="""\
-Images opened and saved with PIL or numpy, and stimma.ffmpeg and join_video
-outputs, already know their sources. Call this for a file built some other way
-(raw frames or bytes, your own encoder). inputs is an ordered list of workspace
+Images opened and saved with PIL or numpy, and files made by the SDK,
+stimma.ffmpeg or a media program in bash, already know their sources. Call this
+for a file built some other way (raw frames or bytes, your own encoder, a Python
+script run in bash). It also completes an item already saved from out. inputs is an ordered list of workspace
 paths, ToolResults or media ids; a path counts as its library item, or as the
 sources already noted for it. Showing or saving out then lists them in its
 history. based_on names the one input out is a changed version of, when there

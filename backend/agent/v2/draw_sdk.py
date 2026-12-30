@@ -320,21 +320,12 @@ async def _resolve_single_image_ref(
 
 
 async def _ingest_input_file(sdk, path: Path) -> int:
-    raw = await save_workspace_file(
-        session=sdk.session,
-        path=str(path),
-        workspace_dir=sdk.workspace_dir,
-        save_tags=None,
-        provenance=None,
-        project_id=sdk.project_id,
-        metadata_source="agent_v2_tool_input",
-        materialize_asset=False,
-        chat_id=sdk.chat_id,
-    )
-    if raw.startswith("Error:"):
-        raise RuntimeError(raw)
-    parsed = json.loads(raw)
-    return int(parsed["media_id"])
+    from .tools.library import resolve_or_import_input_file
+
+    media_id = await resolve_or_import_input_file(sdk.session, str(path), sdk.workspace_dir, sdk.project_id)
+    if media_id is None:
+        raise RuntimeError(f"Could not add {path.name} to the library")
+    return media_id
 
 
 def _looks_like_image_value(sdk, value: Any) -> bool:

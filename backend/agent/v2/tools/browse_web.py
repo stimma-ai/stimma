@@ -188,6 +188,8 @@ async def _download(url: str, path: str, workspace_dir: str | None) -> str:
 
     resolved.parent.mkdir(parents=True, exist_ok=True)
     resolved.write_bytes(data)
+    from ..file_sources import note_download
+    note_download(workspace_dir, resolved)
 
     size_kb = len(data) / 1024
     size_str = f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.0f} KB"

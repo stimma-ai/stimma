@@ -40,8 +40,9 @@ async def join_video(sdk, segments, out="joined.mp4"):
             sdk._contain_av_token("ffmpeg", str(source))
             # Workspace copies are bound by exact render hash, never ancestor lineage.
             digest = hashlib.sha256(await asyncio.to_thread(source.read_bytes)).hexdigest()
-            media = await sdk.session.scalar(select(MediaItem).where(
-                MediaItem.file_hash == digest, MediaItem.deleted_at.is_(None), MediaItem.deletion_pending_at.is_(None)).order_by(MediaItem.id.desc()).limit(1))
+            from agent.v2.file_sources import library_ids_by_hash
+            found = (await library_ids_by_hash(sdk.session, [digest])).get(digest)
+            media = await sdk.session.get(MediaItem, found) if found is not None else None
         if media is not None:
             source_ids.append(media.id)
         else:

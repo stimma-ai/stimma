@@ -12,21 +12,28 @@ sources recorded for those bytes, so chains flatten: a file made from a file mad
 from library clips lists the clips. The ledger lives in the chat workspace.
 
 Images saved from Pillow record the sources their data carried
-(``source_tags``); ffmpeg runs, through ``stimma.ffmpeg`` or a shell command,
-record theirs from the command (``source_ledger``). Anything else
-(raw frames, an external encoder) is declared with
-``stimma.record_sources(out, inputs)`` or with ``sources=`` on save.
+(``source_tags``); ``stimma.ffmpeg`` and media programs a shell command runs
+record theirs from the command (``source_ledger``); an SVG or HTML file is made
+of the media inside it. Anything else (raw frames, an external encoder) is
+declared with ``stimma.record_sources(out, inputs)`` or with ``sources=`` on
+save, and a file nothing is known about says so when it is saved
+(``unrecorded_note``).
 """
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import hashlib
+import json
+import re
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from sqlalchemy import select
 
 from core.logging import get_logger
-from database import MediaItem
+from database import MediaItem, MediaLineage
 
 from .source_ledger import FfmpegTrace, ffmpeg_inputs, file_digest, read_ledger, write_ledger  # noqa: F401
 
@@ -53,14 +60,95 @@ def _entry(sources: Iterable[Any], base: Any = None) -> dict[str, Any]:
     return entry
 
 
+def note_bytes(workspace_dir: Path | str, digest: str | None, keys: Iterable[int | str]) -> None:
+    """Content with this hash was made from these source keys (media ids or
+    content hashes of files; see ``source_tags``), or, with no keys, from
+    nothing. Synchronous: called from inside the save."""
+    given = list(dict.fromkeys(keys))
+    kept = [k for k in given if k != digest]
+    if digest and (kept or not given):
+        _write_ledger(workspace_dir, {digest: _entry(kept)})
+
+
 def note_written(workspace_dir: Path | str, path: Path, keys: Iterable[int | str]) -> None:
-    """A file was just written from data carrying these source keys (media ids
-    or content hashes of files; see ``source_tags``). Synchronous: called from
-    inside the save."""
+    """``note_bytes`` for a file just written."""
+    note_bytes(workspace_dir, file_digest(Path(path)), keys)
+
+
+def note_download(workspace_dir: Path | str, path: Path) -> None:
+    """A file came from the web: saved as is, it is an import."""
     digest = file_digest(Path(path))
-    keys = [k for k in dict.fromkeys(keys) if k != digest]
-    if digest and keys:
-        _write_ledger(workspace_dir, {digest: _entry(keys)})
+    if digest:
+        _write_ledger(workspace_dir, {digest: {"sources": [], "imported": True}})
+
+
+def note_saved_as(workspace_dir: Path | str | None, digest: str | None, media_id: int, path: Path) -> None:
+    """A file was saved as this library item, which may have other bytes (an
+    SVG is cleaned as it is saved): what is made from the file is made from the
+    item, and what is learned about the file later belongs to the item."""
+    if workspace_dir is not None and digest:
+        entry = read_ledger(workspace_dir)["files"].get(digest) or {"sources": []}
+        # Files with the same bytes can be saved as different items.
+        items = {**(entry.get("items") or {}), str(Path(path).resolve()): media_id}
+        _write_ledger(workspace_dir, {digest: {**entry, "item": media_id, "items": items}})
+
+
+_DOCUMENTS = {".svg", ".html", ".htm"}
+_EMBEDDED = re.compile(r"data:(?:image|video|audio)/[\w.+-]+;base64,([A-Za-z0-9+/=\s]+)")
+_SVG_REFERENCE = re.compile(r"""\bhref\s*=\s*["']([^"'#]+)["']""")
+
+
+def embedded_keys(text: str) -> list[str]:
+    """Content hashes of the media embedded in an SVG or HTML document."""
+    keys = []
+    for data in _EMBEDDED.findall(text):
+        try:
+            keys.append(hashlib.sha256(base64.b64decode(data)).hexdigest())
+        except (binascii.Error, ValueError):
+            continue
+    return list(dict.fromkeys(keys))
+
+
+def _document_key(workspace_dir: Path | str, path: Path) -> str | None:
+    """The key of an SVG or HTML file, recorded as made of the media it embeds
+    or shows on top of anything already known about it. One that shows files
+    beside it is keyed by those too: the same page with another picture in
+    photo.png is another page."""
+    from flow_runtime.layout_bundle import extract_all_refs
+
+    digest = file_digest(path)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return digest
+    refs = [*extract_all_refs(text), *(_SVG_REFERENCE.findall(text) if path.suffix.lower() == ".svg" else [])]
+    shown = [path.parent / ref for ref in dict.fromkeys(refs) if "://" not in ref and not ref.startswith("data:")]
+    beside = [d for p in shown if p.suffix and (d := file_digest(p))]
+    key = hashlib.sha256("\n".join([digest, *beside]).encode()).hexdigest() if digest and beside else digest
+    files = read_ledger(workspace_dir)["files"]
+    known = [k for d in dict.fromkeys((key, digest)) for k in (files.get(d) or {}).get("sources") or []]
+    sources = list(dict.fromkeys([*known, *embedded_keys(text), *beside]))
+    if key and sources != ((files.get(key) or {}).get("sources") or []):
+        _write_ledger(workspace_dir, {key: _entry(sources)})
+    return key
+
+
+def source_key(workspace_dir: Path | str | None, path: Path) -> str | None:
+    """The key of a file, or of a layout folder by its page."""
+    path = Path(path)
+    if path.is_dir():
+        path = path / "index.html"
+    if workspace_dir is not None and path.suffix.lower() in _DOCUMENTS:
+        return _document_key(workspace_dir, path)
+    return file_digest(path)
+
+
+async def keys_of(workspace_dir: Path | str, item: Path | int) -> list[int | str]:
+    """Source keys for something made from this library item or workspace file."""
+    if isinstance(item, int):
+        return [item]
+    digest = await asyncio.to_thread(source_key, workspace_dir, item)
+    return [digest] if digest else []
 
 
 async def record_sources(workspace_dir: Path | str | None, outputs: Sequence[Path], sources: Sequence[int],
@@ -77,10 +165,11 @@ async def record_sources(workspace_dir: Path | str | None, outputs: Sequence[Pat
 
 async def library_ids_by_hash(session, digests: Sequence[str], *, available: bool = False) -> dict[str, int]:
     """Library items by content hash. ``available``: only ones whose file can
-    be read (to show the item itself, not just name it as a source)."""
+    be read (to show the item itself, not just name it as a source). Of several
+    copies of the same bytes, one that says how it was made comes first."""
     if not digests:
         return {}
-    query = select(MediaItem.file_hash, MediaItem.id).where(
+    query = select(MediaItem.file_hash, MediaItem.id, MediaItem.generation_metadata).where(
         MediaItem.file_hash.in_(list(set(digests))),
         MediaItem.deleted_at.is_(None),
         MediaItem.deletion_pending_at.is_(None),
@@ -88,10 +177,23 @@ async def library_ids_by_hash(session, digests: Sequence[str], *, available: boo
     if available:
         query = query.where((MediaItem.file_unavailable == False) | (MediaItem.file_unavailable.is_(None)))  # noqa: E712
     rows = await session.execute(query.order_by(MediaItem.id.desc()))
-    found: dict[str, int] = {}
-    for file_hash, media_id in rows.all():
-        found.setdefault(file_hash, media_id)
-    return found
+    found: dict[str, tuple[int, int]] = {}
+    for file_hash, media_id, raw in rows.all():
+        rank = _record_rank(raw)
+        if file_hash not in found or rank > found[file_hash][0]:
+            found[file_hash] = (rank, media_id)
+    return {file_hash: media_id for file_hash, (_, media_id) in found.items()}
+
+
+def _record_rank(raw: Any) -> int:
+    """How much an item says about how it was made: 2 with a tool or inputs, 0
+    for a file saved from code with nothing recorded, 1 otherwise."""
+    from utils.lineage import decode_metadata
+
+    meta = decode_metadata(raw)
+    if meta.get("tool_id") or meta.get("source_inputs"):
+        return 2
+    return 0 if meta.get("task_type") == "code" else 1
 
 
 async def library_item_for_file(session, path: Path, project_id: int | None = None) -> int | None:
@@ -128,7 +230,7 @@ async def _original_record(session, path: Path) -> dict[str, Any] | None:
     for raw in rows.scalars():
         meta = decode_metadata(raw)
         task_type = meta.get("task_type")
-        if task_type == "code" and not meta.get("tool_id") and not meta.get("source_inputs"):
+        if _record_rank(meta) == 0:
             continue  # Written in code with nothing recorded.
         if not task_type or task_type == "imported":
             imported = {"task_type": "imported"}
@@ -162,6 +264,12 @@ async def _resolve(session, workspace_dir: Path | str | None, keys: Sequence[Any
             reachable[digest] = None
             pending.extend(k for k in recorded(digest) if isinstance(k, str))
     library = await library_ids_by_hash(session, list(reachable))
+    saved_as = {d: files[d]["item"] for d in reachable if d not in library and (files.get(d) or {}).get("item")}
+    if saved_as:
+        present = set((await session.execute(select(MediaItem.id).where(
+            MediaItem.id.in_(list(set(saved_as.values()))),
+            MediaItem.deleted_at.is_(None), MediaItem.deletion_pending_at.is_(None)))).scalars())
+        library.update({d: media_id for d, media_id in saved_as.items() if media_id in present})
 
     out: list[int] = []
 
@@ -182,12 +290,12 @@ async def _resolve(session, workspace_dir: Path | str | None, keys: Sequence[Any
 
 async def sources_for_files(session, workspace_dir: Path | str | None, paths: Sequence[Path]) -> list[int]:
     """Library media behind these files, in input order (see module docstring)."""
-    digests = await asyncio.to_thread(lambda: [file_digest(Path(p)) for p in paths])
+    digests = await asyncio.to_thread(lambda: [source_key(workspace_dir, p) for p in paths])
     return await _resolve(session, workspace_dir, [d for d in digests if d])
 
 
 async def _saved_file_sources(session, workspace_dir: Path | str | None, path: Path) -> tuple[list[int], int | None]:
-    digest = await asyncio.to_thread(file_digest, Path(path))
+    digest = await asyncio.to_thread(source_key, workspace_dir, path)
     if workspace_dir is None or not digest:
         return [], None
     entry = read_ledger(workspace_dir)["files"].get(digest) or {}
@@ -202,18 +310,122 @@ async def sources_for_file(session, workspace_dir: Path | str | None, path: Path
     return (await _saved_file_sources(session, workspace_dir, path))[0]
 
 
-async def trace_ffmpeg_result(session, workspace_dir: Path | str | None, trace: FfmpegTrace) -> None:
-    """After a successful ffmpeg run: record its outputs' library sources."""
+# Media a file can be "made from". Text, data and bundles are not.
+SOURCED_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".heic", ".gif", ".bmp", ".tif", ".tiff",
+                     ".mp4", ".mov", ".webm", ".mkv", ".m4v", ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".aac"}
+
+
+async def unrecorded_note(session, workspace_dir: Path | str | None, path: Path, *,
+                          drawings: bool = False) -> str | None:
+    """What to tell the agent when it saves or shows a media file nothing is
+    known about, or one made from such a file. None when there is nothing to
+    say. An SVG is usually written from nothing: ``drawings`` when this one may
+    not have been."""
     try:
-        outputs = await asyncio.to_thread(trace.outputs)
-        if not outputs or not trace.inputs:
-            return
-        # ffmpeg calls run in gather(); the lookup owns its read transaction so
-        # concurrent calls never share (and invalidate) the chat's session.
-        from sqlalchemy.ext.asyncio import async_sessionmaker
-        async with async_sessionmaker(session.bind, expire_on_commit=False)() as own:
-            sources = await sources_for_files(own, workspace_dir, trace.inputs)
-        await record_sources(workspace_dir, outputs, sources)
+        return await _unrecorded_note(session, workspace_dir, path, drawings=drawings)
+    except Exception as e:  # A note, never a reason to fail the save or the call.
+        log.warning(f"[file-sources] could not check what a file was made from: {e}")
+        return None
+
+
+async def _unrecorded_note(session, workspace_dir: Path | str | None, path: Path, *,
+                           drawings: bool) -> str | None:
+    path = Path(path)
+    media = path.suffix.lower() in SOURCED_SUFFIXES or (drawings and path.suffix.lower() == ".svg")
+    if workspace_dir is None or not media or not path.is_file():
+        return None
+    digest = await asyncio.to_thread(file_digest, path)
+    files = read_ledger(workspace_dir)["files"]
+    unknown, pending, seen = [], [digest], set()
+    while pending:
+        key = pending.pop()
+        if not isinstance(key, str) or key in seen:
+            continue
+        seen.add(key)
+        entry = files.get(key)
+        if entry is None or entry.get("incomplete"):
+            unknown.append(key)
+        elif not entry.get("imported") and not entry.get("item"):
+            pending.extend(entry.get("sources") or [])
+    if not unknown or len(await library_ids_by_hash(session, unknown)) == len(unknown):
+        return None
+    root = Path(workspace_dir)
+    name = path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+    return (f"[sources] {name} has no full record of what it was made from. If it was made from library media, "
+            f"call await stimma.record_sources({name!r}, [inputs]) in run_code; that also completes the saved item.")
+
+
+async def complete_saved_items(session, workspace_dir: Path | str, path: Path) -> list[int]:
+    """Add what is now known about this file to the library item agent code
+    already saved from it, and to blank items with the same bytes. A tool's own
+    results are never touched."""
+    from utils.lineage import decode_metadata, propagate_tool_lineage, record_lineage_from_inputs
+
+    digest = await asyncio.to_thread(file_digest, Path(path))
+    key = await asyncio.to_thread(source_key, workspace_dir, path)
+    entry = read_ledger(workspace_dir)["files"].get(key) or {}
+    saved_as = (entry.get("items") or {}).get(str(Path(path).resolve()))
+    rows = (await session.execute(select(MediaItem).where(
+        (MediaItem.file_hash == digest) | (MediaItem.id == saved_as),
+        MediaItem.deleted_at.is_(None), MediaItem.deletion_pending_at.is_(None),
+    ))).scalars().all()
+    made_in_code = {None, "code", "imported", "vector", "agent_edit", "agent_compose", "video-stitch"}
+    items = [(item, meta) for item in rows if (meta := decode_metadata(item.generation_metadata)).get("task_type") in made_in_code
+             and str(meta.get("source") or "").startswith("agent_v2")
+             and (item.id == saved_as or _record_rank(meta) < 2)]
+    recorded, base = await _saved_file_sources(session, workspace_dir, path)
+    own = {item.id for item, _ in items}
+    completed = []
+    for item, meta in items:
+        before = _dedupe(entry.get("media_id") for entry in meta.get("source_inputs") or [] if isinstance(entry, dict))
+        sources = _dedupe([*before, *(s for s in recorded if s not in own)])
+        if sources == before:
+            continue
+        made = await build_edit_provenance(session, sources, output_format=item.file_format, base=base)
+        if not made.get("source_inputs"):
+            continue
+        if meta.get("task_type") == "vector":
+            made["task_type"] = "vector"
+        item.generation_metadata = json.dumps({
+            **meta, **{key: made.get(key) for key in ("task_type", "tool_id", "source_inputs", "lineage_trace")}})
+        item.tool_id = made.get("tool_id")
+        inspired = (await session.execute(select(MediaLineage.source_media_id, MediaLineage.task_type).where(
+            MediaLineage.media_id == item.id, MediaLineage.relationship_type == "inspired",
+        ).order_by(MediaLineage.source_order))).all()
+        await record_lineage_from_inputs(session, item.id, made["source_inputs"], made["task_type"])
+        for order, (source, task_type) in enumerate(inspired, start=len(made["source_inputs"])):
+            session.add(MediaLineage(media_id=item.id, source_media_id=source, source_order=order,
+                                     task_type=task_type, relationship_type="inspired"))
+        await propagate_tool_lineage(session, item.id, sources, own_tool_id=made.get("tool_id"))
+        completed.append(item)
+    await session.commit()
+    from utils.websocket import broadcast_media_updated
+    for item in completed:
+        await broadcast_media_updated(item, ["generation_metadata"], session)
+    return [item.id for item in completed]
+
+
+async def sources_for_drawing(session, workspace_dir: Path | str | None, path: Path,
+                              authored: str | None = None) -> list[int]:
+    """What an SVG just written is made from. ``authored`` is the key of the
+    file it was cleaned up from, when there was one."""
+    if workspace_dir is None:
+        return []
+    digest = await asyncio.to_thread(source_key, workspace_dir, path)
+    files = read_ledger(workspace_dir)["files"]
+    known = [k for d in (authored, digest) if d for k in (files.get(d) or {}).get("sources") or []]
+    return await _resolve(session, workspace_dir, [k for k in dict.fromkeys(known) if k not in (authored, digest)])
+
+
+async def trace_ffmpeg_result(workspace_dir: Path | str, trace: FfmpegTrace) -> None:
+    """After a successful ffmpeg run: record what its outputs were made from."""
+    def record() -> None:
+        keys = [d for p in dict.fromkeys(trace.inputs) if (d := file_digest(p))]
+        for path in trace.outputs():
+            note_written(workspace_dir, path, keys)
+
+    try:
+        await asyncio.to_thread(record)
     except Exception as e:  # Lineage is a record, never a reason to fail the call.
         log.warning(f"[file-sources] ffmpeg trace failed: {e}")
 
@@ -300,6 +512,9 @@ async def provenance_for_saved_file(session, workspace_dir: Path | str | None, p
     if original is not None and original["task_type"] != "imported":
         return original
     recorded, recorded_base = await _saved_file_sources(session, workspace_dir, path)
+    if original is None and workspace_dir is not None:
+        entry = read_ledger(workspace_dir)["files"].get(await asyncio.to_thread(file_digest, Path(path))) or {}
+        original = {"task_type": "imported"} if entry.get("imported") else None
     sources = _dedupe([*([based_on] if based_on is not None else []), *(explicit or []), *recorded])
     if not sources:
         return original

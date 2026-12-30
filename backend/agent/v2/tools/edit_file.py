@@ -85,10 +85,15 @@ async def edit_file(
         new_content = original.replace(old_string, new_string, 1)
         replaced_count = 1
 
+    from ..file_sources import file_digest, note_written
     from ._workspace_files import save_workspace_text
+    before = file_digest(resolved)
     error = await save_workspace_text(resolved, new_content, kwargs.get("chat_id"), original)
     if error:
         return error
+    if resolved.suffix.lower() in (".svg", ".html") and before:
+        # An edited drawing comes from the one it was.
+        note_written(workspace_dir, resolved, [before])
 
     # Build structured patch for metadata
     structured_patch = _build_structured_patch(original, new_content)

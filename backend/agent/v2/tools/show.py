@@ -153,7 +153,14 @@ async def show(
     rows: list[dict[str, Any]] = []
 
     # Auto-save workspace paths to library so shown media is always persisted
+    source_notes: list[str] = []
     for item_path in normalized_paths:
+        if session and workspace_dir:
+            from ..file_sources import unrecorded_note
+
+            shown_file = Path(item_path) if Path(item_path).is_absolute() else Path(workspace_dir) / item_path
+            if note := await unrecorded_note(session, workspace_dir, shown_file):
+                source_notes.append(note)
         saved_id = await _auto_save_path(
             item_path, workspace_dir, session, chat_id,
             project_workspace_dir=kwargs.get("project_workspace_dir"),
@@ -302,7 +309,7 @@ async def show(
                 f"\nThis chat has a contact sheet (asset_id={sheet.id}). If these belong with that work, "
                 "add them to it with stimma.contact_sheets.open() and publish() so the user finds them there."
             )
-    return result
+    return "\n".join([result, *source_notes])
 
 
 async def _commit_show_artifact(

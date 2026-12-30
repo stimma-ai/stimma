@@ -721,6 +721,9 @@ def _make_safe_import(
         finally:
             if lib_dir_str in _sys.path:
                 _sys.path.remove(lib_dir_str)
+        from .source_tags import use_sandbox_numpy
+        for loaded in [m for k, m in list(_sys.modules.items()) if k == top_level or k.startswith(top_level + ".")]:
+            use_sandbox_numpy(loaded, _SANDBOX_NUMPY)
         _stimpack_module_cache[name] = mod
         return mod
 
@@ -779,11 +782,13 @@ def _make_safe_import(
 
 
 def _make_safe_open(workspace_dir: Path, project_workspace_dir: Path | None = None):
+    from .source_tags import note_read
     resolve = _make_workspace_resolver(workspace_dir, project_workspace_dir)
     resolve_read = _make_workspace_resolver(workspace_dir, project_workspace_dir, read_only=True)
 
     def _safe_open(file: str | os.PathLike[str], mode: str = "r", *args, **kwargs):
         resolver = resolve if any(flag in mode for flag in "wax+") else resolve_read
+        note_read(file, mode)
         return py_builtins.open(resolver(file), mode, *args, **kwargs)
 
     return _safe_open
@@ -901,12 +906,6 @@ class ControlNetInput:
     preprocessor_params: dict[str, Any] | None
     width: int
     height: int
-
-
-# Media a file can be "made from": saving one of these with no recorded source
-# is worth a note. Text, data and bundles are not.
-_SOURCED_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff",
-                     ".mp4", ".mov", ".webm", ".mkv", ".m4v", ".mp3", ".wav", ".flac", ".m4a", ".ogg"}
 
 
 @dataclass
@@ -1311,8 +1310,16 @@ class StimmaLibraryAPI:
         item = await self._sdk.session.get(_MediaItem, media_id)
         if item is None or item.deleted_at is not None:
             raise LookupError(f"No library media {media_id}")
+        from .file_sources import note_written
+
+        def made(paths: list[Path]) -> list[str]:
+            for path in paths:
+                if path.is_file():
+                    note_written(self._sdk.workspace_dir, path, [media_id])
+            return [str(path) for path in paths]
+
         if format == "print-pdf":
-            return [str(await self._export_print_pdf(item, **options))]
+            return made([await self._export_print_pdf(item, **options)])
         if not is_sprite_format(item.file_format):
             raise ValueError(
                 f"export() supports sprite documents; media {media_id} is a {item.file_format}. "
@@ -1329,7 +1336,7 @@ class StimmaLibraryAPI:
             out_dir = self._sdk.workspace_dir / Path(result.filename).stem
         else:
             out_dir = self._sdk.workspace_dir
-        return [str(p) for p in unpack_export(result, out_dir)]
+        return await _asyncio.to_thread(made, list(unpack_export(result, out_dir)))
 
     async def _export_print_pdf(self, item: Any, *, bleed: float | None = None, crop_marks: bool = True,
                                 dpi: float | None = None) -> Path:
@@ -1429,7 +1436,8 @@ class StimmaLibraryAPI:
         workspace path (``path=`` is an alias for a path item).
 
         What the file was made from is already known for images opened and
-        saved with PIL or numpy, and for stimma.ffmpeg and join_video outputs.
+        saved with PIL or numpy, and for files made by the SDK, by
+        stimma.ffmpeg or by a media program in bash.
         sources=[media ids] adds any that could not be seen. based_on=media id
         names the one source a file made from several is a changed version of
         (a photo with a logo added is based on the photo)."""
@@ -1501,11 +1509,8 @@ class StimmaLibraryAPI:
             # declared ones; save_workspace_file resolves both.
             path = Path(item)
             full = self._sdk._resolve_path(path)
-            if not sources and based_on is None and full.is_file():
-                from .file_sources import library_item_for_file, sources_for_file
-                if (not await sources_for_file(self._sdk.session, self._sdk.workspace_dir, full)
-                        and await library_item_for_file(self._sdk.session, full) is None):
-                    self._sdk._note_unsourced(full)
+            if not sources and based_on is None:
+                await self._sdk._note_unsourced(self._sdk.session, full)
 
         if not materialize_asset and self._sdk.chat_id is None:
             raise ValueError("Agent draft requires a chat")
@@ -1576,20 +1581,16 @@ class PackageDraft:
             # copy. Preserve that asset identity before the import pipeline
             # normalizes formats such as SVG. Edited/new files still import.
             if not sources:
-                from sqlalchemy import select
-                from packages.manifest import sha256_file
+                from .file_sources import library_item_for_file
                 resolve = _make_workspace_resolver(
                     self._sdk.workspace_dir, self._sdk.project_workspace_dir, read_only=True)
                 path = resolve(text)
                 if path.is_file():
-                    digest = sha256_file(path)
-                    existing = await self._sdk.session.scalar(select(MediaItem).where(
-                        MediaItem.file_hash == digest,
-                        MediaItem.deleted_at.is_(None),
-                        MediaItem.deletion_pending_at.is_(None),
-                        MediaItem.ephemeral_run_id.is_(None),
-                    ).order_by(MediaItem.id.desc()).limit(1))
-                    if existing is not None and Path(existing.file_path).is_file() and sha256_file(Path(existing.file_path)) == digest:
+                    from packages.manifest import sha256_file
+                    existing_id = await library_item_for_file(self._sdk.session, path)
+                    existing = await self._sdk.session.get(MediaItem, existing_id) if existing_id is not None else None
+                    if (existing is not None and existing.ephemeral_run_id is None and Path(existing.file_path).is_file()
+                            and sha256_file(Path(existing.file_path)) == existing.file_hash):
                         return int(existing.id)
             saved = await self._sdk.library._save_payload(text, sources=list(sources) if sources else None)
             return int(saved["media_id"])
@@ -2245,12 +2246,18 @@ class StimmaSDK:
         from utils.svg_doc import intrinsic_size, parse_svg
         from utils.document_render import render_svg_document
 
+        from .file_sources import embedded_keys, keys_of, note_written
+        from .source_tags import tag
+
         text = str(svg)
         if "<svg" not in text:
             svg_path = self._resolve_path(text)
             if not svg_path.is_file():
                 raise FileNotFoundError(f"SVG not found in workspace: {text}")
             text = svg_path.read_text(encoding="utf-8-sig")
+            made_from = await keys_of(self.workspace_dir, svg_path)
+        else:
+            made_from = embedded_keys(text)
 
         native_w, native_h = intrinsic_size(parse_svg(text))
         if width and not height:
@@ -2295,9 +2302,10 @@ class StimmaSDK:
             out_path = self._resolve_path(str(out))
             out_path.parent.mkdir(parents=True, exist_ok=True)
             img.save(out_path, "PNG", optimize=True)
+            note_written(self.workspace_dir, out_path, made_from)
             return out_path
 
-        return img
+        return tag(img, made_from)
 
     async def export_layout_html(self, layout: str | Path | int, *, out: str | Path) -> Path:
         """Export editable HTML with bundled images and fonts embedded.
@@ -2314,6 +2322,8 @@ class StimmaSDK:
         path = self._resolve_path(str(out))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(html, encoding="utf-8")
+        from .file_sources import keys_of, note_written
+        note_written(self.workspace_dir, path, await keys_of(self.workspace_dir, layout if isinstance(layout, int) else bundle))
         return path
 
     async def rasterize_layout(self, layout: str | Path | int, *, out=None, dpi: float | None = None):
@@ -2346,12 +2356,16 @@ class StimmaSDK:
             img = img.resize(output_size, Image.Resampling.LANCZOS)
         if dpi is not None:
             img.info["dpi"] = (dpi, dpi)
+        from .file_sources import keys_of, note_written
+        from .source_tags import tag
+        made_from = await keys_of(self.workspace_dir, layout if isinstance(layout, int) else bundle)
         if out is not None:
             out_path = self._resolve_path(out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             img.save(out_path, "PNG", optimize=True, **({"dpi": (dpi, dpi)} if dpi is not None else {}))
+            note_written(self.workspace_dir, out_path, made_from)
             return out_path
-        return img
+        return tag(img, made_from)
 
     async def join_video(self, segments, out="joined.mp4") -> dict:
         """Frame-accurate trim/concat with automatic companion coverage preservation.
@@ -2375,7 +2389,8 @@ class StimmaSDK:
         """Note that the workspace file ``out`` was made from ``inputs``, in order.
 
         For files whose sources can't be seen: built from raw frames or bytes,
-        by an encoder of your own, or outside PIL and numpy. Inputs are
+        by an encoder of your own, or by a script run in bash. Works after
+        saving too: it completes the saved item. Inputs are
         workspace paths, ToolResults or library media ids; a path resolves to
         its library item, or to the sources already recorded for it. Showing or
         saving ``out`` then lists them in its history. ``based_on`` (one of the
@@ -2383,7 +2398,7 @@ class StimmaSDK:
         several. Returns the media ids recorded.
         """
         from sqlalchemy.ext.asyncio import async_sessionmaker
-        from .file_sources import record_sources, sources_for_files
+        from .file_sources import complete_saved_items, note_written, record_sources, sources_for_files
 
         out_path = self._resolve_path(self._contain_av_token("record_sources", os.fspath(out)))
         if not out_path.is_file():
@@ -2420,6 +2435,11 @@ class StimmaSDK:
         if base is not None and base not in ids:
             ids.insert(0, base)
         await record_sources(self.workspace_dir, [out_path], ids, base=base)
+        if not ids:
+            note_written(self.workspace_dir, out_path, [])
+        else:
+            async with async_sessionmaker(self.session.bind, expire_on_commit=False)() as own:
+                await complete_saved_items(own, self.workspace_dir, out_path)
         return ids
 
     async def ffprobe(self, *args, timeout: float = 120.0, check: bool = True) -> AVToolResult:
@@ -2524,7 +2544,7 @@ class StimmaSDK:
             )
         if trace is not None and result.returncode == 0:
             from .file_sources import trace_ffmpeg_result
-            await trace_ffmpeg_result(self.session, self.workspace_dir, trace)
+            await trace_ffmpeg_result(self.workspace_dir, trace)
         return result
 
     async def detect_faces(
@@ -2594,6 +2614,8 @@ class StimmaSDK:
             session=self.session,
             workspace_dir=self.workspace_dir,
         )
+        from .file_sources import note_written
+        await asyncio.to_thread(note_written, self.workspace_dir, Path(result["preprocessed_path"]), [media_id])
         return ControlNetInput(
             preprocessed_path=result["preprocessed_path"],
             original_media_id=result["original_media_id"],
@@ -2768,6 +2790,8 @@ class StimmaSDK:
             })
             raise
         control.end_call(call_item, media_id=result.get("media_id"), path=result.get("path"))
+        for note in result.get("source_notes") or []:
+            self._print_note(note)
         if card_slot is not None:
             if result.get("metadata_only") or result.get("media_id") is None:
                 # A data tool (detections, captions) makes nothing to show.
@@ -3707,7 +3731,7 @@ class StimmaSDK:
         (an untouched tool result, a copy) is that item, not a new one."""
         if not paths:
             return []
-        from .file_sources import library_item_for_file, sources_for_file
+        from .file_sources import library_item_for_file
 
         session = session or self.session
         saved_ids: list[int] = []
@@ -3717,8 +3741,7 @@ class StimmaSDK:
             if existing is not None:
                 saved_ids.append(existing)
                 continue
-            if full.is_file() and not await sources_for_file(session, self.workspace_dir, full):
-                self._note_unsourced(full)
+            await self._note_unsourced(session, full)
             if self.chat_id is None:
                 raise ValueError("Agent draft requires a chat")
             raw = await save_workspace_file(
@@ -3736,20 +3759,19 @@ class StimmaSDK:
                 log.warning(f"[flush] Auto-save failed for {path}: {raw}")
         return saved_ids
 
-    def _note_unsourced(self, path: Path) -> None:
-        """Tell the code, on its own output, that a media file it made from
-        opened images is being saved with no record of which ones."""
-        tracking = self._source_tracking
-        if tracking is None or not tracking.opened or path.suffix.lower() not in _SOURCED_SUFFIXES:
-            return
-        name = path.relative_to(self.workspace_dir).as_posix() if path.is_relative_to(self.workspace_dir) else path.name
-        if name in self._unsourced_noted:
-            return
-        self._unsourced_noted.add(name)
-        (self._stdout_print or print)(
-            f"[sources] {name} is saved without a record of what it was made from. If it was made "
-            f"from library media, call await stimma.record_sources({name!r}, [inputs]) before showing or saving it."
-        )
+    async def _note_unsourced(self, session, path: Path) -> None:
+        """Tell the code, on its own output, that a media file is being saved
+        with no record of what it was made from."""
+        from .file_sources import unrecorded_note
+        read = self._source_tracking.drawings if self._source_tracking is not None else set()
+        note = await unrecorded_note(session, self.workspace_dir, path, drawings=bool(read - {path.resolve()}))
+        if note:
+            self._print_note(note)
+
+    def _print_note(self, note: str) -> None:
+        if note not in self._unsourced_noted:
+            self._unsourced_noted.add(note)
+            (self._stdout_print or print)(note)
 
     async def _build_edit_provenance(self, source_media_ids: list[int], session=None, base: int | None = None) -> dict[str, Any]:
         """Build provenance for an agent-edited file with inherited lineage_trace."""

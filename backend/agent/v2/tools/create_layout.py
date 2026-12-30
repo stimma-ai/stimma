@@ -16,7 +16,6 @@ from generation_metadata import build_generation_metadata
 from flow_runtime.layout_bundle import (
     assemble_index_html,
     copy_referenced_images,
-    extract_all_refs,
     lint_image_refs,
 )
 
@@ -179,12 +178,10 @@ async def _save_to_library(
     file_hash = hashlib.sha256(index_path.read_bytes()).hexdigest()
     file_size = index_path.stat().st_size
 
-    # A layout is made of the media its HTML shows: each referenced file is
-    # the library item with those bytes, or what that file was made from.
-    from ..file_sources import sources_for_files
-    html_content = index_path.read_text(encoding="utf-8")
-    referenced = [index_path.parent / ref for ref in dict.fromkeys(extract_all_refs(html_content))]
-    source_ids = await sources_for_files(session, workspace_dir, [p for p in referenced if p.is_file()])
+    # A layout is made of the media its HTML shows or embeds: each is the
+    # library item with those bytes, or what that file was made from.
+    from ..file_sources import sources_for_file
+    source_ids = await sources_for_file(session, workspace_dir, bundle_path)
     gen_meta = build_generation_metadata(
         task_type="layout",
         source="agent_v2_create_layout",
@@ -241,6 +238,8 @@ async def _save_to_library(
         log.info(f"[create_layout] Attached media {media_item.id} to project {project_id}")
 
     await session.commit()
+    from ..file_sources import note_saved_as, source_key
+    note_saved_as(workspace_dir, source_key(workspace_dir, bundle_path), media_item.id, bundle_path)
     from storage_service import cleanup_staged_source
 
     await cleanup_staged_source(session, media_id=media_item.id)

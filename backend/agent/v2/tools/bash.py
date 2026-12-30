@@ -5,9 +5,8 @@ import os
 import platform
 import shutil
 import signal
-import sys
-from pathlib import Path
 
+from ..command_tracing import traced_environment
 from ..shell_confinement import (
     ConfinementUnavailable,
     confined_command,
@@ -18,27 +17,6 @@ from ..tools_registry import tool, ToolParameter
 
 MAX_OUTPUT = 10_000
 MAX_TIMEOUT = 600
-
-
-# Programs here run in place of the ones they're named after.
-_SHIMS = Path(__file__).parent.parent / "shims"
-
-
-def _traced_environment(workspace_dir) -> dict[str, str]:
-    """The environment for a command, where any ffmpeg it runs, however it gets
-    there, records what each file it writes was made from (``source_ledger``).
-    The names don't start with STIMMA_: commands never see Stimma's settings."""
-    env = program_environment()
-    ffmpeg = shutil.which("ffmpeg", path=env.get("PATH"))
-    if ffmpeg is None or is_windows_host():
-        return env
-    return {
-        **env,
-        "PATH": f"{_SHIMS}{os.pathsep}{env['PATH']}",
-        "FFMPEG_RECORDER_WORKSPACE": str(Path(workspace_dir).resolve()),
-        "FFMPEG_RECORDER_PYTHON": sys.executable,
-        "FFMPEG_RECORDER_FFMPEG": ffmpeg,
-    }
 
 
 def is_windows_host() -> bool:
@@ -136,13 +114,14 @@ async def bash(command: str, timeout: int = 120, **kwargs) -> str:
     try:
         argv = await asyncio.to_thread(
             confined_command, argv, workspace_dir, kwargs.get("project_workspace_dir"))
+        env = await asyncio.to_thread(traced_environment, workspace_dir, program_environment())
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(workspace_dir),
-            env=_traced_environment(workspace_dir),
+            env=env,
             start_new_session=not is_windows_host(),
         )
         _running.add(proc)

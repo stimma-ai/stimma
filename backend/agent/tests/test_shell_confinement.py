@@ -416,4 +416,5 @@ async def test_ffmpeg_records_what_it_made_from_inside_the_workspace(install):
                                  " && ffmpeg -v error -i in.png -vf negate out.png")
     assert "no output" in result, result
     made = file_digest(install.workspace / "out.png")
-    assert read_ledger(install.workspace)["files"] == {made: {"sources": [file_digest(install.workspace / "in.png")]}}
+    source = file_digest(install.workspace / "in.png")
+    assert read_ledger(install.workspace)["files"] == {source: {"sources": []}, made: {"sources": [source]}}
