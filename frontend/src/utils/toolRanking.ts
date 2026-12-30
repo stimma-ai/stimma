@@ -32,6 +32,8 @@ export interface ToolEntry {
   key: string
   tool: ProviderToolSummary
   taskType: string
+  /** Every job of the tool's that takes this media. */
+  taskTypes: string[]
   label: string
   detail: string
   tab?: WorkspaceTab
@@ -39,8 +41,6 @@ export interface ToolEntry {
 
 export const SUGGESTED_TOOLS = 7
 const MAX_NAMED_TABS = 3
-// A tool that's open counts for a little even before it has been run.
-const OPEN_WEIGHT = 1
 
 // Jobs in the order worth offering someone with no history.
 const JOB_ORDER = Array.from(new Set([
@@ -48,7 +48,7 @@ const JOB_ORDER = Array.from(new Set([
   'upscale-video', 'video-extend', 'video-to-video', ...TASK_TYPE_ORDER,
 ]))
 
-export const taskTypesOf = (tool: ProviderToolSummary): string[] =>
+const taskTypesOf = (tool: ProviderToolSummary): string[] =>
   tool.task_types?.length ? tool.task_types : (tool.task_type ? [tool.task_type] : [])
 
 function sourceOf(target: SendTarget): UsageSource {
@@ -116,18 +116,21 @@ export function rankTools({ tools, tabs = [], usage = [], target }: {
     const used = [...(byTask ?? [])].sort((a, b) => b[1] - a[1]).map(([task]) => task)
     const plan = (requestedTaskType?: string) =>
       planToolHandoff({ tool, mediaTypes: target.mediaTypes, count: target.count, requestedTaskType })
-    const taskType = used.find(task => plan(task).eligible) ?? plan().taskType
+    const taskTypes = taskTypesOf(tool).filter(task => plan(task).eligible)
+    const taskType = used.find(task => taskTypes.includes(task)) ?? plan().taskType
     if (!taskType) return []
     const weight = [...(byTask?.values() ?? [])].reduce((sum, value) => sum + value, 0)
-      + (openTools.has(tool.full_tool_id) ? OPEN_WEIGHT : 0)
     const suits = fit(taskType, target)
-    const job = formatTaskTypeAction(taskType)
+    const twin = (nameCounts.get(tool.name) ?? 0) > 1
     const entry: ToolEntry = {
-      key: tool.full_tool_id, tool, taskType, label: tool.name,
-      detail: (nameCounts.get(tool.name) ?? 0) > 1 ? `${job} · ${tool.provider_name}` : job,
+      key: tool.full_tool_id, tool, taskType, taskTypes, label: tool.name,
+      detail: formatTaskTypeAction(taskType) + (twin ? ` · ${tool.provider_name}` : ''),
     }
     return [{ entry, score: weight * suits, suits }]
-  }).sort((a, b) => b.score - a.score || a.entry.label.localeCompare(b.entry.label))
+  }).sort((a, b) => b.score - a.score
+    // Between two unused tools, the one that's open.
+    || Number(openTools.has(b.entry.key)) - Number(openTools.has(a.entry.key))
+    || a.entry.label.localeCompare(b.entry.label))
 
   const picked = scored.filter(({ score }) => score >= 0.25).slice(0, SUGGESTED_TOOLS)
   if (picked.length < SUGGESTED_TOOLS) {
@@ -160,12 +163,25 @@ export function rankTools({ tools, tabs = [], usage = [], target }: {
   return { all: withTabs(scored), suggested: withTabs(picked, MAX_NAMED_TABS) }
 }
 
-/** Entries whose name, job or provider contains what's typed, best first. */
+/**
+ * Entries whose job, name or provider contains what's typed, best first. A tool
+ * found by another of its jobs is offered for that one.
+ */
 export function searchTools(entries: ToolEntry[], query: string): ToolEntry[] {
   const q = query.trim().toLowerCase()
   if (!q) return entries
-  return entries.filter(({ tool, label }) => [
-    label, tool.name, tool.provider_name,
-    ...taskTypesOf(tool).flatMap(task => [formatTaskTypeAction(task), formatTaskTypeLabel(task)]),
-  ].some(text => text?.toLowerCase().includes(q)))
+  const has = (text?: string) => !!text?.toLowerCase().includes(q)
+  const names = (task: string) => has(formatTaskTypeAction(task)) || has(formatTaskTypeLabel(task))
+  return entries.flatMap(entry => {
+    if (names(entry.taskType)) return [entry]
+    const task = entry.taskTypes.find(names)
+    if (task) return [forTask(entry, task)]
+    return has(entry.label) || has(entry.tool.name) || has(entry.tool.provider_name) ? [entry] : []
+  })
+}
+
+/** The same row, sent for another of its tool's jobs. */
+function forTask(entry: ToolEntry, taskType: string): ToolEntry {
+  const detail = entry.tab ? entry.detail : entry.detail.replace(formatTaskTypeAction(entry.taskType), formatTaskTypeAction(taskType))
+  return { ...entry, taskType, detail }
 }

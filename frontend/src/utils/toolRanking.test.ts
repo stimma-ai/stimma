@@ -51,6 +51,12 @@ test('a named tab has its own row above its tool, and an unnamed one does not', 
   assert.equal(suggested[1].detail, 'Editor B')
 })
 
+test('an open tab settles which unused tool stands for its job, without adding a second', () => {
+  const { suggested } = rankTools({ tools: TOOLS, tabs: [tab('Editor B'), tab('Editor A', 'Outfits')], target: image() })
+  assert.deepEqual(names(suggested), ['Outfits', 'Editor A', 'Enlarge', 'Animate', 'Cutter'])
+  assert.deepEqual(names(rankTools({ tools: TOOLS, tabs: [tab('Editor B')], target: image() }).suggested), ['Editor B', 'Enlarge', 'Animate', 'Cutter'])
+})
+
 test('two providers of one tool name are told apart', () => {
   const twin = { ...tool('Enlarge', 'upscale-image'), full_tool_id: 'q:Enlarge', provider_id: 'q', provider_name: 'Other' }
   const { all } = rankTools({ tools: [...TOOLS, twin], target: image() })
@@ -61,4 +67,12 @@ test('search finds a tool by what it does, not only its name', () => {
   const { all } = rankTools({ tools: TOOLS, target: image() })
   assert.deepEqual(names(searchTools(all, 'background')), ['Cutter'])
   assert.deepEqual(names(searchTools(all, 'enl')), ['Enlarge'])
+})
+
+test('a tool found by its other job is sent for that job, and only for jobs that take the media', () => {
+  const both = tool('Flux', 'image-to-image', 'inpaint-image', 'text-to-image')
+  const { all } = rankTools({ tools: [both], target: image() })
+  assert.deepEqual(searchTools(all, 'inpaint').map(entry => [entry.taskType, entry.detail]), [['inpaint-image', 'Inpaint']])
+  assert.deepEqual(searchTools(all, 'flux').map(entry => entry.taskType), ['image-to-image'])
+  assert.deepEqual(searchTools(all, 'generate image'), [])
 })

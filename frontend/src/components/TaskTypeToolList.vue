@@ -64,7 +64,7 @@
           <ToolProviderLabel v-if="inTask && !entry.tab" :cloud="isStimmaCloudTool(entry.tool)" :provider-name="entry.tool.provider_name" class="pl-3" />
           <span v-else class="flex-shrink-0 max-w-[45%] truncate pl-3 text-[11.5px] text-content-muted">{{ entry.detail }}</span>
         </button>
-        <template v-if="!drilled && !searching && toolCount > shownToolCount">
+        <template v-if="!drilled && !searching && hasMore">
           <div class="border-t border-edge-subtle my-1"></div>
           <button type="button" :class="rowClass" @click="openAll">
             <Squares2X2Icon class="w-3.5 h-3.5 flex-shrink-0 text-content-tertiary" :stroke-width="2" />
@@ -91,8 +91,7 @@ import ToolIcon from './tools/ToolIcon.vue'
 import ToolProviderLabel from './tools/ToolProviderLabel.vue'
 import { isStimmaCloudTool } from '../utils/stimmaCloud'
 import { getTaskTypeIconPath, formatTaskTypeAction, TASK_TYPE_ORDER } from '../utils/taskTypeIcons'
-import { planToolHandoff } from '../utils/toolHandoff'
-import { searchTools, taskTypesOf, type SendTarget, type ToolEntry } from '../utils/toolRanking'
+import { searchTools, type SendTarget, type ToolEntry } from '../utils/toolRanking'
 
 const props = withDefaults(defineProps<{
   tools: ProviderToolSummary[]
@@ -121,17 +120,11 @@ const drilled = computed(() => view.value !== '')
 const inTask = computed(() => drilled.value && view.value !== 'all' && !searching.value)
 
 const toolCount = computed(() => eligible.value.length)
-const shownToolCount = computed(() => ranked.value.suggested.filter(entry => !entry.tab).length)
 
 const byTask = computed(() => {
   const groups: Record<string, ToolEntry[]> = {}
   for (const entry of ranked.value.all) {
-    for (const taskType of taskTypesOf(entry.tool)) {
-      const { mediaTypes, count } = props.target
-      if (planToolHandoff({ tool: entry.tool, mediaTypes, count, requestedTaskType: taskType }).eligible) {
-        (groups[taskType] ??= []).push({ ...entry, taskType })
-      }
-    }
+    for (const taskType of entry.taskTypes) (groups[taskType] ??= []).push({ ...entry, taskType })
   }
   return groups
 })
@@ -139,6 +132,9 @@ const taskTypes = computed(() => [
   ...TASK_TYPE_ORDER.filter(taskType => byTask.value[taskType]),
   ...Object.keys(byTask.value).filter(taskType => !TASK_TYPE_ORDER.includes(taskType)),
 ])
+// By job there can be more to pick than the short list has: other tools, other
+// jobs of the same tool, more named tabs.
+const hasMore = computed(() => Object.values(byTask.value).reduce((sum, entries) => sum + entries.length, 0) > ranked.value.suggested.length)
 
 const rows = computed(() => {
   if (searching.value) return searchTools(ranked.value.all, searchQuery.value)

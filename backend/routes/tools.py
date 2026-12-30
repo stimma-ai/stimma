@@ -1419,8 +1419,11 @@ async def get_tool_usage(session: AsyncSession = Depends(get_db_session)):
     counts once per tool and task however many times it was rerun, and fades
     with age.
     """
+    # The tool's own output comes first; post-processing moves result_media_id
+    # on to the chain's last one, whose source is the step before it.
+    own_output = func.coalesce(func.json_extract(GenerationJob.result_media_ids, "$[0]"), GenerationJob.result_media_id)
     runs = (
-        select(GenerationJob.tool_id, GenerationJob.task_type, GenerationJob.created_at, GenerationJob.result_media_id)
+        select(GenerationJob.tool_id, GenerationJob.task_type, GenerationJob.created_at, own_output.label("output_id"))
         .where(
             GenerationJob.generator_instance_id >= "tool-",
             GenerationJob.generator_instance_id < "tool.",
@@ -1433,13 +1436,13 @@ async def get_tool_usage(session: AsyncSession = Depends(get_db_session)):
     )
     media_sources = await session.execute(
         select(runs.c.tool_id, runs.c.task_type, runs.c.created_at, MediaItem.id, MediaItem.file_format)
-        .join(MediaLineage, MediaLineage.media_id == runs.c.result_media_id)
+        .join(MediaLineage, MediaLineage.media_id == runs.c.output_id)
         .join(MediaItem, MediaItem.id == MediaLineage.source_media_id)
         .where(MediaLineage.relationship_type == "derived")
     )
     element_sources = await session.execute(
         select(runs.c.tool_id, runs.c.task_type, runs.c.created_at, MediaElement.element_asset_id)
-        .join(MediaElement, MediaElement.media_id == runs.c.result_media_id)
+        .join(MediaElement, MediaElement.media_id == runs.c.output_id)
         .where(MediaElement.deleted_at.is_(None))
     )
 

@@ -40,6 +40,26 @@ async def test_usage_counts_each_source_once_by_kind_and_fades(generation_client
     }
 
 
+async def test_usage_reads_a_post_processed_run_from_its_own_output(generation_client, generation_db_session):
+    tool = "test:post-processed"
+    async with generation_db_session() as session:
+        still = await create_media_item(session)
+        first, final = await create_media_item(session), await create_media_item(session, file_format="mp4")
+        session.add(MediaLineage(media_id=first.id, source_media_id=still.id, task_type="image-to-image"))
+        session.add(MediaLineage(media_id=final.id, source_media_id=first.id, task_type="image-to-video"))
+        for source in (first, final):
+            session.add(GenerationJob(
+                status="completed", task_type="image-to-image", generator_type="test", generator_name="test",
+                model_name="m", parameters="{}", folder_path="/tmp/out", tool_id=tool,
+                generator_instance_id="tool-x@@tab", result_media_id=source.id,
+                result_media_ids=f"[{first.id}, {final.id}]",
+            ))
+        await session.commit()
+
+    rows = [r for r in (await generation_client.get("/api/tools/usage")).json() if r["tool_id"] == tool]
+    assert [(r["source"], r["weight"]) for r in rows] == [("image", 1.0)]
+
+
 async def test_usage_is_the_persons_own_runs_on_their_sources(generation_client, generation_db_session):
     async with generation_db_session() as session:
         still = await create_media_item(session)

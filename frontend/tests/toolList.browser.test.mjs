@@ -19,7 +19,7 @@ const tool = (name, task_type) => ({ full_tool_id: `test:${name.toLowerCase().re
   provider_id: 'test', provider_name: 'Test provider', metadata: {}, availability: 'available', parameter_outline: { properties: { input_images: { type: 'array' } } } })
 const TOOLS = [...Array.from({ length: 9 }, (_, i) => tool(`Editor ${i + 1}`, 'image-to-image')), tool('Enlarger', 'upscale-image'), tool('Cutter', 'remove-background')]
 
-async function open(t, { phone }) {
+async function open(t, { phone, tools = TOOLS }) {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage(phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : { viewport: { width: 1200, height: 800 } })
@@ -30,7 +30,7 @@ async function open(t, { phone }) {
   await page.route('**/*', route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="app"></div></body></html>' })
-    if (path.endsWith('/providers/tools')) return route.fulfill({ json: TOOLS })
+    if (path.endsWith('/providers/tools')) return route.fulfill({ json: tools })
     if (path.endsWith('/tools/usage')) return route.fulfill({ json: [
       { tool_id: 'test:enlarger', task_type: 'upscale-image', source: 'image', weight: 5 },
       { tool_id: 'test:editor-7', task_type: 'image-to-image', source: 'image', weight: 3 },
@@ -60,6 +60,14 @@ test('Tools opens on what you use for this media, and search knows the job', asy
   await expect(rows(page)).toHaveText([/^Cutter/])
   await page.keyboard.press('Enter')
   await expect.poll(() => page.evaluate(() => window.mobileMediaActions.route().params.fullToolId)).toBe('test:cutter')
+})
+
+test('All tools stays when a listed tool has another job', async t => {
+  const page = await open(t, { phone: false, tools: [{ ...tool('Editor 7', 'image-to-image'), task_types: ['image-to-image', 'outpaint-image'] }] })
+  await page.getByRole('button', { name: 'Tools', exact: true }).hover()
+  await rows(page).filter({ hasText: 'All tools' }).click()
+  await rows(page).filter({ hasText: 'Outpaint' }).click()
+  await expect(rows(page).nth(1)).toHaveText(/^Editor 7/)
 })
 
 test('typing in the menu\'s prompt finds tools; Enter still asks', async t => {
