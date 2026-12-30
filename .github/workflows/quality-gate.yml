@@ -202,11 +202,11 @@ jobs:
   frontend-tests:
     needs: evidence
     if: needs.evidence.outputs.reused != 'true'
-    name: Frontend regressions (${{ matrix.shard }}/2)
+    name: Frontend regressions (${{ matrix.shard }}/3)
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     # Trusted callers select prepared workers; external PRs retain the hosted default.
     runs-on: ${{ fromJSON(inputs.runs_on || '"ubuntu-24.04"') }}
     timeout-minutes: 10
@@ -242,7 +242,7 @@ jobs:
       - name: Prepare test scratch
         run: python3 scripts/ci-test-scratch.py
       - name: Run frontend regression tests
-        run: tools/stimma test frontend --test-shard=${{ matrix.shard }}/2
+        run: tools/stimma test frontend --test-shard=${{ matrix.shard }}/3
       - name: Check unused frontend files
         if: matrix.shard == 1
         run: tools/stimma lint frontend-dead-code

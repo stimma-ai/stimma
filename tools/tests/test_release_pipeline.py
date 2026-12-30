@@ -405,9 +405,9 @@ class PublicationTests(unittest.TestCase):
         check = final['steps'][0]
         self.assertEqual(check['env']['FRONTEND'], '${{ needs.frontend-tests.result }}')
         self.assertIn('test "$FRONTEND" = success', check['run'])
-        self.assertEqual(jobs['frontend-tests']['strategy']['matrix']['shard'], ['1', '2'])
+        self.assertEqual(jobs['frontend-tests']['strategy']['matrix']['shard'], ['1', '2', '3'])
         frontend = next(s for s in jobs['frontend-tests']['steps'] if s.get('name') == 'Run frontend regression tests')
-        self.assertIn('--test-shard=${{ matrix.shard }}/2', frontend['run'])
+        self.assertIn('--test-shard=${{ matrix.shard }}/3', frontend['run'])
         self.assertEqual(jobs['acceptance-tests']['strategy']['matrix']['lane'], ['desktop', 'phone-1', 'phone-2', 'phone-3'])
         phone = next(s for s in jobs['acceptance-tests']['steps'] if s.get('name') == 'Run phone lane (route audit)')
         self.assertIn('STIMMA_ACCEPTANCE_PHONE_SHARD="${LANE#phone-}/3"', phone['run'])

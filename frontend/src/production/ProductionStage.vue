@@ -96,7 +96,7 @@
 
     <ActionMenu v-if="menu" :x="menu.x" :y="menu.y" :actions="menuActions" @close="menu = null" />
     <ActionMenu v-if="saveMenu" :x="saveMenu.x" :y="saveMenu.y" :actions="saveActions" @close="saveMenu = null" />
-    <ActionMenu v-if="adding" :x="adding.x" :y="adding.y" :actions="addActions" @close="adding = null" />
+    <AddMenu v-if="adding" :x="adding.x" :y="adding.y" :can-paste="session.copied.length > 0" @pick="add" @close="adding = null" />
     <ClipPicker ref="pickerRef" :media-id="mediaId" />
     <TakePeek />
   </div>
@@ -138,7 +138,8 @@ import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, PanelGroup, TimelineItem } from './types'
 import type { Held } from './history'
 import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
-import { ADDABLE, TEMPLATE_NAMES, TEMPLATES } from './elements'
+import { TEMPLATE_NAMES, type Addable } from './elements'
+import AddMenu from './AddMenu.vue'
 
 const props = defineProps<{
   mediaId: number
@@ -450,18 +451,16 @@ function swapPart(it: TimelineItem) {
 function pickClips(accept: 'image' | 'video' | 'audio' | 'still', done: (mediaIds: number[]) => void, one = false) {
   pickerRef.value?.open(accept, addedFrom && document.contains(addedFrom) ? addedFrom : rootRef.value, done, one)
 }
-const addActions = computed(() => [
-  ...(session.copied.length ? [{ id: 'paste', label: 'Paste', shortcut: 'Ctrl V', action: () => editor.paste() }] : []),
-  { id: 'clips', label: 'Clips and pictures…', action: () => pickClips('image', ids => editor.addClips(ids)) },
-  { id: 'layer', label: 'Picture on top…', action: () => pickClips('image', ids => editor.addLayer(ids[0]), true) },
-  { id: 'title', label: 'Title', action: () => editor.addWords('title') },
-  { id: 'caption', label: 'Caption', action: () => editor.addWords('caption') },
-  ...TEMPLATES.map(c => ({ id: `template-${c.id}`, label: c.label, action: () => editor.addTemplate(c.id, c.params, c.first) })),
-  ...ADDABLE.map(g => ({ id: `graphic-${g.id}`, label: g.label, action: () => editor.addGraphic(g.type, g.settings, g.label) })),
-  ...(editor.state.timeline?.end_fade ? [] : [{ id: 'end', label: 'Fade out at the end', action: () => { editor.setEndFade(1); editor.goTo(Math.max(0, (state.timeline?.duration || 0) - 1)) } }]),
-  { id: 'ask-music', label: 'Ask for music', action: () => emit('refer', { ask: 'Make some music that fits this video and put it under it.' }) },
-  { id: 'sound', label: 'Music or sound…', action: () => pickClips('audio', ids => editor.addSound(ids[0])) },
-])
+function add(what: 'paste' | 'clips' | 'layer' | 'sound' | 'ask-music' | Addable) {
+  if (what === 'paste') editor.paste()
+  else if (what === 'clips') pickClips('image', ids => editor.addClips(ids))
+  else if (what === 'layer') pickClips('image', ids => editor.addLayer(ids[0]), true)
+  else if (what === 'sound') pickClips('audio', ids => editor.addSound(ids[0]))
+  else if (what === 'ask-music') emit('refer', { ask: 'Make some music that fits this video and put it under it.' })
+  else if ('words' in what.add) editor.addWords(what.add.words)
+  else if ('template' in what.add) editor.addTemplate(what.add.template, what.add.params, what.add.first)
+  else editor.addGraphic(what.add.type, what.add.settings)
+}
 // New words are typed at once.
 watch(() => state.typing, async (id) => {
   if (!id) return

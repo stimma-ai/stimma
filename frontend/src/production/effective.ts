@@ -19,7 +19,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stri
 
 // ---- where a graphic is (backend/productions/elements.py center, placed) ---------------------
 
-function centerOf(el: Record<string, any>): [number, number] {
+export function centerOf(el: Record<string, any>): [number, number] {
   if (el.box) return [el.box[0] + el.box[2] / 2, el.box[1] + el.box[3] / 2]
   if (el.type === 'arrow') return [(el.start[0] + el.end[0]) / 2, (el.start[1] + el.end[1]) / 2]
   return el.at ? [el.at[0], el.at[1]] : [0.5, 0.5]

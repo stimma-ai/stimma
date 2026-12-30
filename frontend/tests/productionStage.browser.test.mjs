@@ -1118,7 +1118,8 @@ test('a shot is split at the playhead, and words are added over it and typed at 
   assert.deepEqual(lastEdits(calls).overrides, {})
 
   await page.getByTestId('production-add').click()
-  await page.locator('[data-escape-layer]').getByText('Caption', { exact: true }).click()
+  await page.getByTestId('production-add-menu').getByRole('button', { name: 'Text' }).click()
+  await page.locator('[data-add="caption"]').click()
   await expect.poll(() => Object.values(lastEdits(calls).added || {})[0]).toEqual({ kind: 'text', style: 'caption', over: 'arrive', text: 'Caption' })
 
   // Words and sound can be taken out like a shot.
@@ -1562,17 +1563,16 @@ test('the picture never has a new look on old words', { timeout: 60000, skip: !h
   await page.route('**/api/productions/frame/*.png*', async route => { await new Promise(resolve => setTimeout(resolve, 150)); return route.fallback() })
   // Words, then at once another size; the other way about, with the answer to the size still on its way.
   await typeWords(page, 'Daybreak')
-  const size = page.getByTestId('production-panel').getByRole('slider', { name: 'Size' })
-  await size.focus()
-  await page.keyboard.press('ArrowRight')
+  const larger = async () => dragBy(page, page.locator('[data-grip="bottom-right"]'), 24, 14)
+  await expect(page.getByTestId('production-panel').getByRole('slider', { name: 'Size' })).toHaveCount(0)
+  await larger()
   await expect.poll(async () => (await pairs()).at(-1)[0]).toBe('Daybreak')
   await page.waitForTimeout(200)
   let all = await pairs()
   const grown = all.at(-1)[1]
   assert.ok(grown > 22 && !all.some(([w, px]) => w === 'Night market' && px !== 22), JSON.stringify(all))
   calls.delay = 500
-  await size.focus()
-  await page.keyboard.press('ArrowRight')
+  await larger()
   await page.waitForTimeout(100)
   await typeWords(page, 'Nightfall')
   await expect.poll(async () => (await pairs()).at(-1)[0], { timeout: 6000 }).toBe('Nightfall')

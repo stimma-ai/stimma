@@ -337,7 +337,8 @@ def apply(style, given, what, fonts=None):
         elif k == "line_height":
             out[k] = _number(v, sub, (0.7, 3.0))
         elif k == "wrap":
-            out[k] = _number(v, sub, (0.1, 1.0))
+            # Past the frame for words pulled larger than it on the picture, which keep their lines.
+            out[k] = _number(v, sub, (0.05, 3.0))
         elif k == "fill":
             out[k] = paint(v, sub)
         elif k == "emphasis":
