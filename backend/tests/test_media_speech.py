@@ -240,6 +240,8 @@ async def test_a_file_saved_over_is_not_taken_for_the_old_one(db_session, tmp_pa
     with pytest.raises(FileNotFoundError):
         await speech_now(db_session, item.id)
     assert not ears.calls
+    # Nor when it was saved over while the listening was under way.
+    assert not await store_speech(db_session, item.id, HELLO)
 
 
 async def test_somebody_who_stops_waiting_still_gets_it_stored(db_session, tmp_path, monkeypatch):

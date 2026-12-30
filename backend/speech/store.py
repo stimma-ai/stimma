@@ -29,9 +29,11 @@ def version() -> str:
 
 
 def needs_speech(media_id: int):
-    """The media, unless it already has a result from this version."""
+    """The media, unless it already has a result from this version, or its file was saved over or lost
+    since it was asked for: what was heard is somebody else's then."""
     return and_(
         MediaItem.id == media_id,
+        MediaItem.file_unavailable.is_not(True),
         not_(and_(
             MediaItem.speech_status == "completed",
             MediaItem.speech_config_version.is_not(None),
