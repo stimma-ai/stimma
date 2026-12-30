@@ -254,14 +254,14 @@ const icon = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>'
 const catalog = ['Favorite', 'Star'].map((name, i) => ({ id: i + 1, name, color: '#f43f5e', icon_svg: icon }))
 let media = null
 
-async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true, saved = null, touch = false, draft = null, unread = false } = {}) {
+async function boot(t, { width = 1100, height = 700, enabled = true, portrait = false, edit = true, panel = true, saved = null, touch = false, draft = null, unread = false, strips = null } = {}) {
   media ??= makeMedia()
   ;[W, H] = portrait ? [180, 320] : [320, 180]
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: Math.max(width + 40, 400), height: height + 40 }, colorScheme: 'dark', hasTouch: touch })
   page.setDefaultTimeout(8000)
-  const calls = { timeline: [], delay: 0, offline: false, unread, assetDrafts: {}, draftPuts: [], draftDeletes: 0, revisions: [], frames: 0 }
+  const calls = { timeline: [], delay: 0, offline: false, unread, assetDrafts: {}, draftPuts: [], draftDeletes: 0, revisions: [], strips: [], thumbs: [] }
   // What each version has saved, as the server keeps it.
   const versions = { 100: saved || { overrides: {}, takes: {}, params: {} } }
   let stored = draft
@@ -286,7 +286,9 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
     }
     const frames = path.match(/^\/api\/productions\/media\/(\d+)\/frames$/)
     if (frames) {
-      calls.frames++
+      calls.unready = calls.unready || ![11, 13].every(id => calls.thumbs.includes(id))
+      calls.strips.push(`${frames[1]}x${url.searchParams.get('count')}`)
+      if (await strips?.(Number(frames[1])) === 'failed') return route.fulfill({ status: 422, json: { detail: 'Unable to read frames from this clip.' } })
       const count = Number(url.searchParams.get('count')) || 8
       const fh = Number(url.searchParams.get('height')) || 48
       const fw = Math.round(fh * 16 / 9)
@@ -335,6 +337,7 @@ async function boot(t, { width = 1100, height = 700, enabled = true, portrait = 
     if (file && media[file[1]]) return route.fulfill({ contentType: media[file[1]].type, body: media[file[1]].body })
     const thumb = path.match(/\/media\/(\d+)\/thumbnail$/)
     if (thumb) {
+      calls.thumbs.push(Number(thumb[1]))
       const rgb = COLORS[thumb[1]] || [90, 90, 90]
       return route.fulfill({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="rgb(${rgb})"/></svg>` })
     }
@@ -711,6 +714,141 @@ for (const width of [296, 320, 560, 1100]) {
     await expect.poll(() => panel.evaluate(el => el.scrollTop)).toBe(0)
   })
 }
+
+// ---- the frames along the shots ----------------------------------------------------------
+
+/** How a shot's picture is drawn: its thumbnails and its frames, and whether they are one grid. */
+const stripLook = (page, id) => page.locator(`[data-item="${id}"]`).evaluate(block => {
+  const thumbs = block.querySelector('[data-thumbs]')
+  const frames = block.querySelector('[data-frames]')
+  const css = getComputedStyle(thumbs)
+  const [w, h] = css.backgroundSize.split(' ').map(parseFloat)
+  const at = thumbs.getBoundingClientRect()
+  const tile = frames?.firstElementChild.getBoundingClientRect()
+  return {
+    dimmed: css.opacity < 1, repeats: css.backgroundRepeat, picture: css.backgroundImage.includes('/thumbnail'), w, h, high: at.height, wide: at.width,
+    frames: !!frames, shown: frames ? Number(getComputedStyle(frames).opacity) : 0,
+    tile: tile ? [tile.left - at.left, tile.top - at.top, tile.width, tile.height] : null,
+  }
+})
+/** From now on, note every shot that goes back to a loading strip or loses its frames, and every fade of frames. */
+const watchStrips = page => page.evaluate(() => {
+  window.lost = []
+  window.fades = 0
+  document.addEventListener('transitionrun', e => { if (e.target.hasAttribute?.('data-frames')) window.fades++ })
+  const look = () => {
+    for (const block of document.querySelectorAll('[data-row="main"] [data-item]')) {
+      const thumbs = block.querySelector('[data-thumbs]')
+      if (thumbs?.classList.contains('opacity-70')) window.lost.push(`${block.dataset.item} loading`)
+      if (['arrive', 'stalls'].includes(block.dataset.item) && !block.querySelector('[data-frames]')) window.lost.push(`${block.dataset.item} without frames`)
+    }
+  }
+  new MutationObserver(look).observe(document.body, { subtree: true, childList: true, attributes: true })
+})
+
+test('a shot looks like a strip from the first moment, and its frames fade in on the same grid', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  let arrived
+  const held = new Promise(resolve => { arrived = resolve })
+  const { page, calls } = await boot(t, { strips: () => held })
+  // The thumbnail at a frame's true size and shape, again and again, dimmed; nothing moves.
+  await expect.poll(() => calls.strips.length).toBe(2)
+  assert.equal(calls.unready, false, 'the thumbnails of every clip are asked for before any strip')
+  const before = await stripLook(page, 'arrive')
+  assert.deepEqual({ dimmed: before.dimmed, repeats: before.repeats, picture: before.picture, frames: before.frames }, { dimmed: true, repeats: 'repeat-x', picture: true, frames: false })
+  assert.equal(before.h, before.high)
+  assert.ok(Math.abs(before.w / before.h - 16 / 9) < 0.02 && before.wide > before.w * 2, JSON.stringify(before))
+  assert.equal(await page.locator('[data-item="arrive"]').evaluate(el => el.getAnimations({ subtree: true }).length), 0)
+  // A still has the same look, and is all there.
+  const still = await stripLook(page, 'lantern')
+  assert.deepEqual({ dimmed: still.dimmed, repeats: still.repeats, w: still.w, h: still.h }, { dimmed: false, repeats: 'repeat-x', w: before.w, h: before.h })
+  await shot(page, 'strips-loading')
+
+  await page.evaluate(() => {
+    window.fades = 0
+    document.addEventListener('transitionrun', e => { if (e.target.hasAttribute?.('data-frames') && e.propertyName === 'opacity') window.fades++ })
+  })
+  await page.waitForTimeout(120)
+  arrived()
+  await expect.poll(async () => (await stripLook(page, 'arrive')).shown).toBe(1)
+  const after = await stripLook(page, 'arrive')
+  assert.deepEqual(after.tile, [0, 0, before.w, before.h])
+  assert.equal(await page.evaluate(() => window.fades), 2)
+  await shot(page, 'strips-loaded')
+
+  // Another take of a shot has its frames to fetch; from then on neither is ever seen loading again.
+  await page.locator('[data-item="arrive"]').click()
+  await page.locator('[data-take="a2"]').click()
+  await expect.poll(() => calls.strips.includes('12x12')).toBe(true)
+  await expect.poll(async () => (await stripLook(page, 'arrive')).shown).toBe(1)
+  await watchStrips(page)
+  await page.locator('[data-take="a1"]').click()
+  await expect.poll(() => lastEdits(calls).takes.arrive ?? 'a1').toBe('a1')
+  await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -40)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta < -0.1).toBe(true)
+  const wide = (await box(page, 'arrive')).width
+  await page.getByTestId('production-ruler').hover()
+  await page.keyboard.down('Control')
+  await page.mouse.wheel(0, -300)
+  await page.keyboard.up('Control')
+  await expect.poll(async () => (await box(page, 'arrive')).width).toBeGreaterThan(wide * 1.2)
+  // The editor built again, as when a version is saved.
+  await page.evaluate(() => window.stage.remount())
+  await expect(page.locator('[data-item="arrive"] [data-frames]')).toBeVisible()
+  assert.deepEqual(await page.evaluate(() => [window.lost, window.fades]), [[], 0])
+})
+
+test('a strip that cannot be made leaves the thumbnail, in full light', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  const { page, calls } = await boot(t, { strips: async id => (id === 11 ? 'failed' : null) })
+  await expect(page.locator('[data-item="stalls"] [data-frames]')).toBeVisible()
+  await expect.poll(async () => (await stripLook(page, 'arrive')).dimmed).toBe(false)
+  const look = await stripLook(page, 'arrive')
+  assert.deepEqual([look.frames, look.picture, look.repeats], [false, true, 'repeat-x'])
+  // An edit does not ask for it again, or dim it.
+  await page.locator('[data-item="arrive"]').click()
+  await dragBy(page, page.locator('[data-edge-of="arrive"][data-edge="end"]'), -40)
+  await expect.poll(() => lastEdits(calls).overrides.arrive?.out_delta < -0.1).toBe(true)
+  assert.equal((await stripLook(page, 'arrive')).dimmed, false)
+  assert.equal(calls.strips.filter(s => s === '11x12').length, 1)
+  await shot(page, 'strips-failed')
+})
+
+test('with reduced motion the frames take the place of the thumbnail at once', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  let arrived
+  const held = new Promise(resolve => { arrived = resolve })
+  const { page } = await boot(t, { strips: () => held })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.evaluate(() => {
+    window.runs = 0
+    document.addEventListener('transitionrun', e => { if (e.target.matches?.('[data-frames], [data-thumbs]')) window.runs++ })
+  })
+  await page.waitForTimeout(120)
+  arrived()
+  await expect.poll(async () => (await stripLook(page, 'arrive')).shown).toBe(1)
+  assert.equal(await page.evaluate(() => window.runs), 0)
+})
+
+test('frames that came earlier are simply there when their take is picked again', { timeout: 60000, skip: !hasFfmpeg && 'ffmpeg is not installed' }, async t => {
+  let arrived
+  const held = new Promise(resolve => { arrived = resolve })
+  const { page } = await boot(t, { strips: async id => { await held; return id === 12 ? 'failed' : null } })
+  await page.locator('[data-item="arrive"]').click()
+  // They come while a take without frames is in their place.
+  await page.locator('[data-take="a2"]').click()
+  await page.waitForTimeout(120)
+  arrived()
+  await expect(page.locator('[data-item="stalls"] [data-frames]')).toBeVisible()
+  await expect.poll(async () => (await stripLook(page, 'arrive')).dimmed).toBe(false)
+  await page.waitForTimeout(300)
+  assert.equal((await stripLook(page, 'arrive')).frames, false)
+  await page.evaluate(() => {
+    window.fades = 0
+    document.addEventListener('transitionrun', e => { if (e.target.hasAttribute?.('data-frames')) window.fades++ })
+  })
+  await page.locator('[data-take="a1"]').click()
+  await expect.poll(async () => (await stripLook(page, 'arrive')).shown).toBe(1)
+  await page.waitForTimeout(100)
+  assert.equal(await page.evaluate(() => window.fades), 0)
+})
 
 // ---- trimming, keys, undo, state that survives, reorder, the viewer --------------------------
 

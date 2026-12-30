@@ -43,6 +43,8 @@ FRAME_TOLERANCE = 0.001  # a frame stamped this little after a time counts as on
 EPS = 1e-4
 MAX_STDERR_BYTES = 64 * 1024
 INLINE_GRAPH_LIMIT = 24000
+# Seeking to one frame costs about as much as reading this many seconds of the clip.
+SECONDS_PER_SEEK = 6.0
 
 
 class ProductionRenderError(Exception):
@@ -725,34 +727,46 @@ async def render_frames_sprite(path: Path, out_path: Path, *, duration: float, w
                            width=width, height=height, frame_height=frame_height, timeout=timeout)
 
 
+def _pick_frames(source: str, times: list[float]) -> str:
+    """Filters that turn a source into the frames on screen at `times` (in order), one after another.
+
+    Each source frame is stamped with how many of `times` were over before it came on screen, so
+    at one frame a second, second i shows the last frame at or before ``times[i]``. A picture that
+    runs out goes on showing its last frame; like in ``_source_frames``, tpad comes before setpts.
+    """
+    over = "+".join(f"gt(T,{_f(t + FRAME_TOLERANCE)})" for t in times)
+    return (f"[{source}]tpad=stop_mode=clone:stop_duration={_f(times[-1] + 1.0)},settb=AVTB,"
+            f"setpts='({over})/TB',fps=1:start_time=0,trim=end_frame={len(times)}")
+
+
 async def render_frames_at(path: Path, out_path: Path, *, times: list[float], duration: float, width: int, height: int,
                            frame_height: int | None = None, timeout: float = 120.0) -> None:
     """A JPEG of the frames on screen at `times`, side by side; without a height they are sized to be looked at."""
-    count = len(times)
     if frame_height is None:
         frame_height = 270 if width >= height else 420
     ffmpeg = ffmpeg_path()
     if not ffmpeg:
         raise ProductionRenderError("ffmpeg is not installed")
     fw = max(2, round(frame_height * width / height)) if width and height else frame_height
-    g = _Graph(fw, frame_height, 24.0, 1)
-    labels = []
-    for t in times:
-        idx, timing, _ = _source_frames(g, {"src_in": t, "hold": True, "media_duration": duration}, Path(path), 1)
-        label = g.label("f")
-        g.chains.append(f"[{idx}:v]{timing},scale={fw}:{frame_height}:flags=bicubic,setsar=1,format=yuvj444p[{label}]")
-        labels.append(label)
-    if count > 1:
-        g.chains.append("".join(f"[{x}]" for x in labels) + f"hstack=inputs={count},format=yuvj420p[out]")
+    sized = f"scale={fw}:{frame_height}:flags=bicubic,setsar=1,format=yuvj444p"
+    if times == sorted(times) and times[-1] <= SECONDS_PER_SEEK * len(times):
+        inputs = ["-i", str(path)]
+        graph = f"{_pick_frames('0:v', times)},{sized},tile={len(times)}x1,format=yuvj420p[out]"
     else:
-        g.chains.append(f"[{labels[0]}]format=yuvj420p[out]")
+        # Reading starts at the key frame before each time and keeps what it reads on the way there. The
+        # frames keep the file's own stamps: ffmpeg moves them by a seek only in whole ticks of the stream.
+        inputs, chains = ["-copyts", "-start_at_zero"], []
+        for i, t in enumerate(times):
+            inputs += ["-noaccurate_seek", "-ss", _f(max(0.0, t - PREROLL)), "-i", str(path)]
+            chains.append(f"{_pick_frames(f'{i}:v', [t])},{sized}[f{i}]")
+        frames = "".join(f"[f{i}]" for i in range(len(times)))
+        stack = f"hstack=inputs={len(times)}," if len(times) > 1 else ""
+        graph = ";".join([*chains, f"{frames}{stack}format=yuvj420p[out]"])
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_name(f".{out_path.stem}.{os.getpid()}.{time.monotonic_ns()}.jpg")
-    args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
-    for inp in g.inputs:
-        args += inp
-    args += ["-filter_complex", ";".join(g.chains), "-map", "[out]", "-frames:v", "1", "-q:v", "4", str(tmp_out)]
+    args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *inputs]
+    args += ["-filter_complex", graph, "-map", "[out]", "-frames:v", "1", "-q:v", "4", str(tmp_out)]
     proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.DEVNULL,
                                                 stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL)
     try:

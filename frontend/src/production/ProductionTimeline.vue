@@ -127,10 +127,21 @@
                 <span class="ml-auto flex-none font-mono text-[10px] font-normal tabular-nums opacity-70" :class="place(it).duration * pps < 130 ? 'hidden' : ''">{{ formatSeconds(place(it).duration) }}</span>
               </span>
               <span class="relative w-full flex-1 overflow-hidden" :style="mainBackground(it)">
+                <!-- Its thumbnail at every place a frame goes: all a still has, and what a clip shows until its frames are here. -->
+                <span
+                  v-if="it.kind !== 'card'"
+                  class="pointer-events-none absolute inset-0 transition-opacity duration-150 motion-reduce:transition-none"
+                  :class="stripOf(it)?.state === 'loading' ? 'opacity-70' : ''"
+                  :style="thumbTiles(it)"
+                  aria-hidden="true"
+                  data-thumbs
+                />
                 <!-- Frames along the shot, from where its window starts. -->
-                <span v-if="tiles(it).length" class="pointer-events-none absolute inset-0 flex overflow-hidden" aria-hidden="true">
-                  <span v-for="(tile, j) in tiles(it)" :key="j" class="h-full flex-none" :style="tile" />
-                </span>
+                <Transition enter-active-class="transition-opacity duration-150 motion-reduce:transition-none" enter-from-class="opacity-0" :css="!!stripOf(it)?.fade">
+                  <span v-if="stripOf(it)?.state === 'ready'" class="pointer-events-none absolute inset-0 flex overflow-hidden" aria-hidden="true" data-frames>
+                    <span v-for="(tile, j) in tiles(it)" :key="j" class="h-full flex-none" :style="tile" />
+                  </span>
+                </Transition>
                 <!-- Its own sound, to cut by. -->
                 <svg v-if="shotWave(it)" class="pointer-events-none absolute inset-x-0 bottom-0 w-full bg-black/45 text-white/85" :style="{ height: WAVE + 'px' }" :viewBox="`0 0 ${shotWave(it)!.w} ${WAVE}`" preserveAspectRatio="none" aria-hidden="true" data-shot-wave>
                   <path :d="shotWave(it)!.d" fill="currentColor" />
@@ -324,7 +335,7 @@
 // change. Dragging a join's handles trims the shot on that side, with the
 // rest of the video following live and the picture showing the edge frame;
 // dragging a shot's body moves it along the main track.
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Component } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Component } from 'vue'
 import { FilmIcon, MusicalNoteIcon, PlusIcon, SpeakerWaveIcon, SpeakerXMarkIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
 import { useMediaApi } from '../composables/useMediaApi'
 import { getDroppedMediaIds } from '../composables/useDragPreview'
@@ -339,6 +350,7 @@ import {
 import { setOverride } from './edits'
 import { fetchBeats, fetchPeaks, framesUrl } from './api'
 import { Player } from './player'
+import { useShotFrames } from './shotFrames'
 import { useEditor } from './useProductionEditor'
 import { textLead } from './timeline'
 
@@ -908,19 +920,7 @@ function gripClass(h: Handle) {
   return ['w-1 bg-transparent group-hover:bg-content/80', round]
 }
 function mainBackground(it: TimelineItem) {
-  if (it.kind === 'card') return { background: it.color || '#000' }
-  if (it.kind === 'clip' || it.kind === 'still') {
-    const sprite = it.kind === 'clip' && !it.hold && spriteOk(it.media_id)
-    return sprite
-      ? { backgroundColor: 'rgb(var(--color-surface-raised-rgb))' }
-      : {
-          backgroundColor: 'rgb(var(--color-surface-raised-rgb))',
-          backgroundImage: `url("${getThumbnailUrl(it.media_id, 256)}")`,
-          backgroundSize: 'cover',
-          backgroundPosition: 'center',
-        }
-  }
-  return {}
+  return { background: it.kind === 'card' ? it.color || '#000' : 'rgb(var(--color-surface-raised-rgb))' }
 }
 
 /** Seconds of held last frame at the end of an item, as drawn now. */
@@ -930,33 +930,40 @@ function frozen(it: TimelineItem): number {
   return it.kind === 'clip' ? Number(it.freeze) || 0 : 0
 }
 
-// Frames for the strip come from one sprite per take; a take without one shows its thumbnail.
+// Frames for the strip come from one sprite per take; until it is here, and for a take without one, its thumbnail stands in.
 const SPRITE_HEIGHT = 64
-const spriteState = reactive<Record<number, 'loading' | 'ok' | 'failed'>>({})
+const { strips, load: loadStrip } = useShotFrames()
+// The player's poster: the whole picture, and as a rule already fetched.
+const thumbUrl = (it: VisualItem): string => getThumbnailUrl(it.media_id, 512, { mode: 'fit' })
 function spriteCount(it: VisualItem) {
   return Math.max(8, Math.min(64, Math.round((it.media_duration || 4) * 4)))
 }
-function spriteOk(mediaId: number) {
-  return spriteState[mediaId] === 'ok'
+const spriteUrl = (it: VisualItem) => framesUrl(it.media_id, spriteCount(it), SPRITE_HEIGHT)
+/** The frames of a shot that has more than one to show. */
+function stripOf(it: TimelineItem) {
+  return it.kind === 'clip' && !it.hold && it.media_duration ? strips[spriteUrl(it)] : undefined
 }
 watch(() => rows.value.main, (main) => {
   for (const it of main) {
-    if (it.kind !== 'clip' || it.hold || spriteState[it.media_id]) continue
-    spriteState[it.media_id] = 'loading'
-    const img = new Image()
-    img.onload = () => { spriteState[it.media_id] = img.naturalWidth > 0 ? 'ok' : 'failed' }
-    img.onerror = () => { spriteState[it.media_id] = 'failed' }
-    img.src = framesUrl(it.media_id, spriteCount(it), SPRITE_HEIGHT)
+    if (it.kind === 'clip' && !it.hold && it.media_duration) void loadStrip(spriteUrl(it), thumbUrl(it))
   }
 }, { immediate: true })
 
+/** How wide a frame is along a shot: its own shape, in whole pixels so that every way of drawing it lands on the same grid. */
+function tileWidth(it: VisualItem) {
+  const doc = state.timeline!
+  const take = doc.slots?.[it.slot]?.takes?.find(t => t.id === it.take)
+  return Math.max(4, Math.round(frameHeight.value * (it.media_width || take?.width || doc.width) / (it.media_height || take?.height || doc.height)))
+}
+function thumbTiles(it: TimelineItem) {
+  if (it.kind !== 'clip' && it.kind !== 'still') return {}
+  return { background: `url("${thumbUrl(it)}") 0 0 / ${tileWidth(it)}px ${frameHeight.value}px repeat-x` }
+}
+
 function tiles(it: TimelineItem): Array<Record<string, string>> {
   const ROW = frameHeight.value
-  if (it.kind !== 'clip' || it.hold || !spriteOk(it.media_id) || !it.media_duration) return []
-  const doc = state.timeline!
-  const mw = it.media_width || doc.slots?.[it.slot]?.takes?.find(t => t.id === it.take)?.width || doc.width
-  const mh = it.media_height || doc.slots?.[it.slot]?.takes?.find(t => t.id === it.take)?.height || doc.height
-  const tw = Math.max(16, ROW * (mw / mh))
+  if (it.kind !== 'clip' || !it.media_duration) return []
+  const tw = tileWidth(it)
   const at = place(it)
   const d = drag.value
   // While its edge is dragged, the frames follow the new window.
@@ -966,7 +973,7 @@ function tiles(it: TimelineItem): Array<Record<string, string>> {
   const width = at.duration * pps.value
   const n = Math.min(200, Math.ceil(width / tw))
   const count = spriteCount(it)
-  const url = framesUrl(it.media_id, count, SPRITE_HEIGHT)
+  const url = spriteUrl(it)
   const out: Array<Record<string, string>> = []
   for (let j = 0; j < n; j++) {
     const t = shown.start + ((j + 0.5) * tw) / pps.value

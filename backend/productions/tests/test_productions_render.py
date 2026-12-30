@@ -10,6 +10,7 @@ import subprocess
 
 import pytest
 
+from productions import render
 from productions.probe import probe_media
 from productions.render import ProductionRenderError, render_timeline
 from productions.runner import run_program
@@ -380,3 +381,113 @@ async def test_a_see_through_picture_stays_so_while_it_wipes_in(media, tmp_path)
         await render_timeline(tl, media_paths={**_paths(media), 9: media / "clear.png"}, out_path=out)
         f = _frames(out)
         assert near(px(f, 12, 110, 90), (0, 0, 255)) and near(px(f, 30, 160, 90), (0, 0, 255))
+
+
+# -- strips of frames ------------------------------------------------------------------------
+
+COUNTED = 96
+
+
+def _counted_clip(path, *args, inputs=(), filters="null"):
+    """A 24 fps clip with one key frame whose frame n shows n in black and white: eight upright bars, one a bit."""
+    bars = {bit: bytes([255 if bit else 0]) * 16 for bit in (0, 1)}
+    raw = b"".join(b"".join(bars[n >> k & 1] for k in range(8)) * 64 for n in range(COUNTED))
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *inputs, "-f", "rawvideo", "-pix_fmt", "gray", "-s", "128x64", "-r", "24", "-i", "-",
+                    "-vf", filters, "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-g", "999", "-bf", "2",
+                    "-pix_fmt", "yuv420p", *args, str(path)], input=raw, check=True, capture_output=True)
+    return path
+
+
+def _numbers(strip, count):
+    """Which frame of a counted clip each picture of a strip is."""
+    from PIL import Image
+
+    img = Image.open(strip).convert("L")
+    assert img.size == (128 * count, 64)
+    return [sum((img.getpixel((i * 128 + k * 16 + 8, 32)) > 127) << k for k in range(8)) for i in range(count)]
+
+
+def _stamps(path):
+    """When each frame comes on screen, in the file's own time."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=best_effort_timestamp_time:format=start_time",
+                          "-of", "json", str(path)], check=True, capture_output=True, text=True).stdout
+    info = json.loads(out)
+    start = float(info["format"]["start_time"])
+    stamps = sorted(float(f["best_effort_timestamp_time"]) - start for f in info["frames"])
+    assert len(stamps) == COUNTED
+    return stamps
+
+
+def _on_screen(stamps, t):
+    """The last frame stamped at or before `t`; before the first, the first."""
+    return max(0, sum(s <= t + render.FRAME_TOLERANCE for s in stamps) - 1)
+
+
+TONE = ("-f", "lavfi", "-i", "sine=f=330:d={}")
+COUNTED_CLIPS = {
+    "even.mp4": {},
+    # The first 40 frames as they come, then each stays three times as long.
+    "uneven.mp4": {"filters": "setpts='if(lt(N,40),N,40+(N-40)*3)/(24*TB)'"},
+    "uneven.mkv": {"filters": "setpts='(N+mod(N,3)*0.4+floor(N/30)*20)/(24*TB)'"},
+    # The picture starts 0.7 s after the sound; the whole file starts at 1.4 s.
+    "late.mp4": {"inputs": [a.format(4) for a in TONE], "filters": "setpts='PTS+0.7/TB'", "args": ["-map", "1:v", "-map", "0:a"]},
+    "late.mkv": {"args": ["-output_ts_offset", "1.4"]},
+    # The sound goes on for 3 s after the last frame, which stays.
+    "short.mp4": {"inputs": [a.format(7) for a in TONE], "args": ["-map", "1:v", "-map", "0:a"]},
+}
+
+
+@pytest.mark.parametrize("per_seek", [1000.0, 0.0], ids=["one-pass", "seeking"])
+@pytest.mark.parametrize("name", COUNTED_CLIPS)
+async def test_a_strip_shows_the_frame_on_screen_at_each_time(name, per_seek, tmp_path, monkeypatch):
+    spec = dict(COUNTED_CLIPS[name])
+    clip = _counted_clip(tmp_path / name, *spec.pop("args", ()), **spec)
+    duration, stamps = (await probe_media(clip))["duration"], _stamps(clip)
+    monkeypatch.setattr(render, "SECONDS_PER_SEEK", per_seek)
+    for count in (1, 7, 24):
+        out = tmp_path / f"{count}.jpg"
+        await render.render_frames_sprite(clip, out, duration=duration, width=128, height=64, count=count, frame_height=64)
+        assert _numbers(out, count) == [_on_screen(stamps, (i + 0.5) * duration / count) for i in range(count)]
+
+
+async def test_a_sought_frame_is_not_moved_by_the_ticks_of_its_stream(tmp_path, monkeypatch):
+    clip = _counted_clip(tmp_path / "coarse.avi", "-bf", "0")
+    out = tmp_path / "at.jpg"
+    monkeypatch.setattr(render, "SECONDS_PER_SEEK", 0.0)
+    # Just before a frame, just after it, and between two.
+    times = [k / 24 + d for k in (30, 37, 50, 71) for d in (-0.003, 0.003, 0.02)]
+    await render.render_frames_at(clip, out, times=times, duration=4.0, width=128, height=64, frame_height=64)
+    assert _numbers(out, len(times)) == [_on_screen(_stamps(clip), t) for t in times]
+
+
+async def test_frames_at_given_times_come_in_the_order_asked(tmp_path):
+    clip = _counted_clip(tmp_path / "even.mp4")
+    out = tmp_path / "at.jpg"
+    # On a frame's own stamp, just before the next one, twice the same, past the end; then out of order.
+    for times, frames in (([0.0, 0.5, 0.53, 0.53, 1.0, 3.99, 9.0], [0, 12, 12, 12, 24, 95, 95]), ([2.0, 0.5, 9.0], [48, 12, 95])):
+        await render.render_frames_at(clip, out, times=times, duration=4.0, width=128, height=64, frame_height=64)
+        assert _numbers(out, len(times)) == frames
+
+
+async def test_a_clip_is_read_once_unless_seeking_is_cheaper(tmp_path, monkeypatch):
+    class Asked(Exception):
+        pass
+
+    async def asked(*args, **kwargs):
+        raise Asked(args.count("-i"))
+
+    monkeypatch.setattr(render.asyncio, "create_subprocess_exec", asked)
+
+    async def reads(duration, count):
+        with pytest.raises(Asked) as found:
+            await render.render_frames_sprite(tmp_path / "clip.mp4", tmp_path / "s.jpg", duration=duration, width=128, height=64,
+                                              count=count, frame_height=64)
+        return found.value.args[0]
+
+    # What the editor asks for: four frames a second up to 64. Up to six minutes that is one read.
+    assert await reads(4.0, 16) == 1
+    assert await reads(300.0, 64) == 1
+    assert await reads(3600.0, 64) == 64
+    # A few frames of a long recording are sought.
+    assert await reads(30.0, 5) == 1
+    assert await reads(120.0, 5) == 5
