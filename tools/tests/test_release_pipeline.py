@@ -28,6 +28,12 @@ notary_spec = importlib.util.spec_from_file_location('notary', ROOT / 'scripts/n
 notary = importlib.util.module_from_spec(notary_spec)
 notary_spec.loader.exec_module(notary)
 
+build_old_profile_spec = importlib.util.spec_from_file_location(
+    'build_old_profile', ROOT / 'bake/fixtures/build_old_profile.py'
+)
+build_old_profile = importlib.util.module_from_spec(build_old_profile_spec)
+build_old_profile_spec.loader.exec_module(build_old_profile)
+
 
 def workflow(name):
     return yaml.load((ROOT / '.github/workflows' / name).read_text(), Loader=yaml.BaseLoader)
@@ -595,6 +601,26 @@ class DeferredCanaryNotarizationTests(unittest.TestCase):
         self.assertEqual(download['with']['run-id'], '${{ github.event.workflow_run.id }}')
         self.assertEqual(download['with']['name'], 'canary-macos-notary-input-${{ github.event.workflow_run.run_attempt }}')
         self.assertEqual(job['runs-on'], 'macos-15')
+
+
+class OldProfileFixtureTests(unittest.TestCase):
+    def test_fixture_config_uses_pinned_legacy_schema_not_head_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / 'data'
+            with patch.object(
+                build_old_profile,
+                'seed_profile',
+                side_effect=lambda _b, _p, pid, rev: {'profile_id': pid, 'seeded_revision': rev},
+            ):
+                build_old_profile.build_fixture(data_dir, ROOT / 'backend')
+            cfg = yaml.safe_load((data_dir / 'config.yaml').read_text(encoding='utf-8'))
+            self.assertEqual(
+                set(cfg.keys()),
+                {'profiles', 'llms', 'clip', 'face_detection', 'server'},
+            )
+            self.assertEqual([p['id'] for p in cfg['profiles']], ['default', 'bake-secondary'])
+            for profile in cfg['profiles']:
+                self.assertEqual([m['name'] for m in profile['markers']], ['favorite', 'library'])
 
 
 if __name__ == '__main__':
