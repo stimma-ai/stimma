@@ -18,6 +18,7 @@ import copy
 import hashlib
 import json
 import re
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -26,7 +27,10 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.logging import get_logger
 from database import Asset, AssetRevision, MediaItem, UserPreference
+
+log = get_logger(__name__)
 
 PRODUCTION_SOURCE_FORMAT = "production.source"
 PRODUCTION_SOURCE_VERSION = 1
@@ -438,9 +442,64 @@ def is_effect(media: MediaItem) -> bool:
     return isinstance(made, dict) and made.get("task_type") in ("text-to-audio", "text-to-music")
 
 
+# A voice just made is listened to on the spot, for captions that fall on its words. That takes about a second,
+# unless the models are still on their way: all the voices of one save together are waited for this long.
+LISTEN_SECONDS = 15.0
+
+
+class Patience:
+    """How long one save still waits for words."""
+
+    def __init__(self) -> None:
+        self.left = LISTEN_SECONDS
+
+
+async def words_heard(session: AsyncSession | None, media_id: int, *, patience: Patience | None = None) -> list[list[Any]]:
+    """[word, start, end] for each word heard in a sound, in its seconds; empty when that is not known.
+
+    With ``patience``, a sound nobody has listened to yet is listened to now, for as long as there is some left."""
+    if session is None:
+        return []
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from speech.store import speech_now, stored_speech
+
+    try:
+        speech = await stored_speech(session, media_id)
+        if speech is None and patience is not None and patience.left > 0:
+            since = time.monotonic()
+            try:
+                speech = await speech_now(async_sessionmaker(session.bind, expire_on_commit=False), media_id, timeout=patience.left)
+            finally:
+                patience.left -= time.monotonic() - since
+    except Exception as exc:  # the words are an extra: the video is made without
+        log.warning("The words of a sound are not known", media_id=media_id, error=str(exc) or type(exc).__name__)
+        return []
+    # Without one sure time (a language that is not known), they are not on the sound at all.
+    if speech is None or not any(w.time_sure for w in speech.words):
+        return []
+    return [[w.text, round(w.start, 3), round(w.end, 3)] for w in speech.words]
+
+
+async def with_words(session: AsyncSession, slots: dict[str, Any]) -> dict[str, Any]:
+    """The slots with the words of recorded voices that were not known when they came in, and are by now.
+
+    Nothing could follow those words so far, so nothing changes. A voice made from words has had them
+    spread over its speech, and keeps that."""
+    async def heard(take: dict[str, Any]) -> dict[str, Any]:
+        if take.get("kind") != "audio" or any(take.get(k) for k in ("said", "words", "effect", "rhythm")):
+            return take
+        words = await words_heard(session, int(take["media_id"]))
+        return {**take, "words": words} if words else take
+
+    return {name: {**slot, "takes": [await heard(t) for t in slot.get("takes") or []]} for name, slot in slots.items()}
+
+
 async def take_record(media: MediaItem, *, take_id: str, label: str | None, marks: Any,
-                      session: AsyncSession | None = None) -> dict[str, Any]:
-    """A stored take for ``media``, probing its file for length, size, rate and sound."""
+                      session: AsyncSession | None = None, patience: Patience | None = None) -> dict[str, Any]:
+    """A stored take for ``media``, probing its file for length, size, rate and sound, and the words heard in it.
+
+    What is written here stays with the video: one that was saved before its words were known keeps
+    its captions as they were."""
     from productions import probe
     from productions.beats import find_beats
 
@@ -453,6 +512,8 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
     sound = await probe.sound_facts(path, facts.get("duration")) if facts.get("has_audio") else None
     said = spoken_words(media)
     rhythm = await find_beats(path) if facts.get("kind") == "audio" and not said else None
+    voice = facts.get("kind") == "audio" and not rhythm and not is_effect(media)
+    words = await words_heard(session, int(media.id), patience=patience) if voice else []
     focus = await faces_center(session, int(media.id)) if facts.get("kind") in ("clip", "still") else None
     clean_marks: dict[str, float] = {}
     if isinstance(marks, dict):
@@ -472,6 +533,7 @@ async def take_record(media: MediaItem, *, take_id: str, label: str | None, mark
         "has_audio": bool(facts.get("has_audio")),
         "marks": clean_marks,
         **({"said": said} if said else {}),
+        **({"words": words} if words else {}),
         **({"effect": True} if facts.get("kind") == "audio" and is_effect(media) else {}),
         **({"rhythm": rhythm} if rhythm else {}),
         **({"focus": focus} if focus else {}),
@@ -485,13 +547,16 @@ async def add_takes(
     *,
     replace: bool = False,
     session: AsyncSession | None = None,
+    patience: Patience | None = None,
 ) -> dict[str, Any]:
     """The slot with ``new_takes`` (``(media, label, marks)``) appended, or replacing its takes.
 
     Take ids are ``t1``, ``t2``, ... and never reused within a slot: appending
     keeps every old id, replacing continues the numbering. A media already in
-    the slot keeps its take (a new label or marks update it).
+    the slot keeps its take (a new label or marks update it). ``patience`` is for
+    a caller that fills several slots, so they share one wait for words.
     """
+    patience = patience or Patience()
     slot = copy.deepcopy(slot) if isinstance(slot, dict) else {}
     old = list(slot.get("takes") or [])
     number = next_take_number(old)
@@ -510,7 +575,7 @@ async def add_takes(
             if kept is not None:
                 takes.append(kept)
                 continue
-        takes.append(await take_record(media, take_id=f"t{number}", label=label, marks=marks, session=session))
+        takes.append(await take_record(media, take_id=f"t{number}", label=label, marks=marks, session=session, patience=patience))
         number += 1
     slot["takes"] = takes
     kinds = [t.get("kind") for t in takes if t.get("kind")]
@@ -522,10 +587,11 @@ _facts_cache: dict[tuple[int, str], dict[str, Any]] = {}
 
 
 async def with_hand_clips(session: AsyncSession, slots: dict[str, Any], edits: dict[str, Any]) -> dict[str, Any]:
-    """The slots with the clips the person put in by hand. Clips no longer there are left out."""
+    """The slots as they are laid out: with the clips the person put in by hand, but those no longer there,
+    and with what is known by now of the words in recorded voices."""
     clips = (edits or {}).get("clips") or {}
     if not clips:
-        return slots
+        return await with_words(session, slots or {})
     out = dict(slots or {})
     for name, media_ids in clips.items():
         slot = copy.deepcopy(out.get(name)) if out.get(name) else {"takes": []}
@@ -552,7 +618,7 @@ async def with_hand_clips(session: AsyncSession, slots: dict[str, Any], edits: d
         if slot["takes"]:
             slot.setdefault("kind", slot["takes"][0]["kind"])
             out[name] = slot
-    return out
+    return await with_words(session, out)
 
 
 def take_ids(slots: dict[str, Any], slot: str) -> list[str]:

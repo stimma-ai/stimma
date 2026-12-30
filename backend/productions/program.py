@@ -299,6 +299,8 @@ class Take:
         self.effect = data.get("effect") is True  # music or an effect: nobody speaks in it
         # The words of a voice that was made from words; None for anything else.
         self.said = data.get("said") if isinstance(data.get("said"), str) else None
+        # (word, start, end) in the recording, as they were heard in it; empty when that was not known when it came in.
+        self.words = [(str(w[0]), float(w[1]), float(w[2])) for w in data.get("words") or []]
         # The middle of the faces in it, as fractions of the picture; None when there are none.
         focus = data.get("focus")
         self.focus = (float(focus[0]), float(focus[1])) if isinstance(focus, (list, tuple)) and len(focus) == 2 else None
@@ -1360,7 +1362,7 @@ class Production:
         if follow is not None:
             if side != "enter" or given["kind"] not in ("words", "letters"):
                 raise ProgramError(f"{what}: follow= goes with enter=\"words\", to bring each word in as it is said")
-            times = [_r(t - start, 4) for _, t, _ in self.word_times(follow)]
+            times = [_r(t - start, 4) for _, t, _ in self._said(follow, cut_off=True)]
             keys.pop("reveal", None)
             by = "words"
         return keys, by, given, times
@@ -1582,16 +1584,27 @@ class Production:
         return _templates.build(self, id, name, when, given, without)
 
     def word_times(self, voice):
-        """(word, start, end) in the video's seconds for each word a voice says, spread over its speech by length."""
+        """(word, start, end) in the video's seconds for each word a voice says: when it is heard, where that is
+        known, else spread over its speech by length."""
+        return self._said(voice)
+
+    def _said(self, voice, cut_off=False):
+        """The words of ``word_times``; with ``cut_off``, those cut off with the ends of the voice too, at those ends."""
         if not isinstance(voice, Item):
             raise ProgramError(f"word_times needs a voice line (what p.audio returned), got {voice!r}")
         d = voice._d
         take = self.take(d["slot"]) if d.get("slot") else None
         said = take.said if take is not None else None
-        if not said:
-            raise ProgramError(f"'{d['id']}' is not a voice made from words, so its words' times are not known")
+        heard = take.words if take is not None else []
+        if not said and not heard:
+            raise ProgramError(f"the words of '{d['id']}' are not known: it is not a voice made from words, and none "
+                               "were heard in it. If it has not been listened to yet, read its transcript, then save again")
         start, dur = float(d["start"]), float(d["duration"])
         src_in = float(d.get("src_in") or 0.0)
+        if heard:
+            inside = [(w, start + a - src_in, start + b - src_in) for w, a, b in heard]
+            return [(w, _r(_bmin(_bmax(a, start), start + dur), 4), _r(_bmin(_bmax(b, start), start + dur), 4))
+                    for w, a, b in inside if cut_off or (b > start and a < start + dur)]
         heard = take.heard or (src_in, src_in + dur)
         a = _bmax(start, start + heard[0] - src_in)
         b = _bmin(start + dur, start + heard[1] - src_in)

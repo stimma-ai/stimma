@@ -111,13 +111,14 @@ async def _prepare(caller, args, session):
         edits = B.merged_edits(stored["edits"], draft)
     if not program:
         raise McpError("invalid_arguments", "Supply a program or an editable video. See content_get video_help.")
+    patience = B.Patience()
     for name, spec in args.get("slots", {}).items():
         new = []
         for entry in entries(spec):
             media = await media_row(caller, entry["ref"], session)
             new.append((media, entry.get("label"), entry.get("marks")))
         try:
-            slots[name] = await B.add_takes(slots.get(name), new, replace=isinstance(spec, dict), session=session)
+            slots[name] = await B.add_takes(slots.get(name), new, replace=isinstance(spec, dict), session=session, patience=patience)
         except ValueError as exc:
             raise McpError("invalid_arguments", f"Use a playable clip, still or sound in slot {name!r}.") from exc
     B.drop_stale_take_choices(edits, slots)

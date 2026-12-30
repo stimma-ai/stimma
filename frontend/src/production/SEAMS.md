@@ -39,4 +39,5 @@ the two test files at the end, and undoing each line below.
 - `src/views/ChatView.vue` — `transcriptLoaded` around `applyStageIntent()` — a chat opened to edit a video shows that one, not its newest. Not part of the feature; keep it.
 - `src/views/ChatView.vue` — `referVideoItem` and `@refer-item="referVideoItem"` on `ArtifactStage` — puts the referred item, and a ready request about it, into the next message.
 - `tests/productionStage.browser.test.mjs`, `tests/fixtures/productionStage.ts` — new files: the editor's browser test and its fixture — kept where the repo's browser tests and fixtures live.
+- `tests/productionWords.browser.test.mjs` — new file: the words of a voice on the strip. They come from `GET /api/media/{id}/speech`, which is not part of the feature.
 - `tests/productionGraphics.browser.test.mjs` — new file: drawn words in the editor, with frames the real backend draws.

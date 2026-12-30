@@ -685,6 +685,7 @@ class StimmaVideoAPI:
 
     async def _apply_slots(self, slots: dict[str, Any], requested: dict[str, Any] | None) -> dict[str, Any]:
         out = dict(slots)
+        patience = B.Patience()
         for name, spec in (requested or {}).items():
             if not isinstance(name, str) or not name:
                 raise ValueError("Slot names must be non-empty strings")
@@ -693,7 +694,7 @@ class StimmaVideoAPI:
                 replace, spec = True, spec["replace"]
             entries = list(spec) if isinstance(spec, (list, tuple)) else [spec]
             resolved = [await self._resolve_take(entry) for entry in entries]
-            out[name] = await B.add_takes(out.get(name), resolved, replace=replace, session=self._sdk.session)
+            out[name] = await B.add_takes(out.get(name), resolved, replace=replace, session=self._sdk.session, patience=patience)
         return out
 
     @staticmethod

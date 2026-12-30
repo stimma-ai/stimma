@@ -103,7 +103,11 @@ export function createProductionEditor(opts: EditorOptions) {
   /** Several picked by hand stay picked wherever the playhead goes; a whole template is one thing like any other. */
   const pickedByHand = () => state.picked.length > 0 && !wholeTemplate(state.timeline, selectedItems.value)
   const selectionOnScreen = () => selectedItems.value.some(onScreen)
+  /** Where the playhead was sent without the selection. */
+  let visited: number | null = null
   function followPlayhead() {
+    if (state.t === visited) return
+    visited = null
     if (state.playing || !state.timeline || pickedByHand() || selectionOnScreen()) return
     const shot = shotAt(state.timeline, state.t)
     if (shot) select(shot.id)
@@ -192,7 +196,7 @@ export function createProductionEditor(opts: EditorOptions) {
       const id = reveal
       reveal = null
       revealItem(id)
-    } else if (!state.playing && !pickedByHand() && state.selected && !selectionOnScreen()) revealItem(state.selected)
+    } else if (!state.playing && state.t !== visited && !pickedByHand() && state.selected && !selectionOnScreen()) revealItem(state.selected)
     followPlayhead()
   }
 
@@ -987,6 +991,13 @@ export function createProductionEditor(opts: EditorOptions) {
     if (!player.value?.playing) state.t = Math.max(0, Math.min(t, state.timeline?.duration || 0))
   }
 
+  /** The playhead goes to `t`, and what is selected stays selected wherever that is. */
+  function visit(t: number) {
+    pause()
+    visited = Math.max(0, Math.min(t, state.timeline?.duration || 0))
+    seek(visited)
+  }
+
   function togglePlayback() {
     stopShuttle()
     player.value?.toggle()
@@ -1078,7 +1089,7 @@ export function createProductionEditor(opts: EditorOptions) {
   return {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickThing, pickThingAlso, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     handNow, keyDrag, live, goesOn, locked, editing, allHere, savedMedia, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
-    load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
+    load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek, visit,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }

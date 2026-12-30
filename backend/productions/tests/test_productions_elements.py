@@ -433,6 +433,45 @@ p.captions("cap", line)
         assert (it["cap"]["start"], it["cap"]["duration"]) == (it["vo"]["start"], it["vo"]["duration"]), edits
 
 
+HEARD = [["Every", 0.42, 0.7], ["stall", 0.7, 1.2], ["has", 2.0, 2.2], ["a", 2.2, 2.3], ["story", 2.3, 2.9],
+         ["worth", 3.0, 3.3], ["telling", 3.3, 3.8]]
+
+
+def heard_in(said=True):
+    take = {**VOICE["line"]["takes"][0], "words": HEARD}
+    if not said:
+        take.pop("said")
+    return {"line": {"kind": "audio", "takes": [take]}}
+
+
+async def test_captions_use_the_times_words_were_heard_at():
+    body = 'a = p.card("a", dur=6)\nline = p.audio("vo", "line", at=1.0)\np.captions("cap", line)'
+    for slots in (heard_in(), heard_in(said=False)):  # made from words, and recorded
+        el = items(await run_program(program_source=program(body), slots=slots))["cap"]["element"]
+        assert el["words"] == [w for w, _, _ in HEARD] and el["times"] == [t for _, t, _ in HEARD]
+        # The start of the voice cut off: its first words are not shown, and the rest stay with the sound.
+        el = items(await run_program(program_source=program(body), slots=slots, edits={"overrides": {"vo": {"in_delta": 1.5}}}))["cap"]["element"]
+        assert el["words"] == ["has", "a", "story", "worth", "telling"]
+        assert el["times"] == pytest.approx([0.5, 0.7, 0.8, 1.5, 1.8])
+        # Only a pause is left of it: no captions, and nothing breaks.
+        tl = await run_program(program_source=program(body), slots=slots, edits={"overrides": {"vo": {"in_delta": 1.3, "out_delta": -2.1}}})
+        assert items(tl)["cap"]["element"]["words"] == []
+        frames.plan_timeline(tl)
+
+
+async def test_captions_of_a_video_from_before_words_were_heard_stay_as_they_were():
+    body = 'a = p.card("a", dur=6)\nline = p.audio("vo", "line", at=1.0)\np.captions("cap", line)'
+    el = items(await run_program(program_source=program(body), slots=VOICE))["cap"]["element"]
+    assert el["times"] == [0.3, 0.8482, 1.3964, 1.7759, 1.9867, 2.5349, 3.0831]
+
+
+async def test_words_of_a_sound_nobody_was_heard_in():
+    slots = heard_in(said=False)
+    slots["line"]["takes"][0].pop("words")
+    with pytest.raises(ProductionProgramError, match="the words of 'vo' are not known"):
+        await run_program(program_source=program('a = p.card("a", dur=6)\np.captions("c", p.audio("vo", "line", at=0))'), slots=slots)
+
+
 async def test_graphics_wipe_and_reveal_like_words(store):
     tl = await run('''
 a = p.card("a", dur=2)
