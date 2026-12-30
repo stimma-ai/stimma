@@ -141,7 +141,9 @@ export function rankTools({ tools, tabs = [], usage = [], target }: {
       if (picked.length >= SUGGESTED_TOOLS) return
       if (picked.some(({ entry }) => entry.taskType === task) || fit(task, target) < 0.25) continue
       const free = scored.filter(({ entry }) => entry.taskTypes.includes(task) && !picked.some(item => item.entry.key === entry.key))
-      const first = free.find(({ entry }) => entry.taskType === task) ?? free[0]
+      // The one with the fewest other jobs, which leaves flexible tools for those.
+      const [first] = free.sort((a, b) => Number(b.entry.taskType === task) - Number(a.entry.taskType === task)
+        || a.entry.taskTypes.length - b.entry.taskTypes.length)
       if (first) picked.push({ ...first, entry: forTask(first.entry, task) })
     }
   }

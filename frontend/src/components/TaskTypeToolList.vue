@@ -161,7 +161,7 @@ function choose(entry: ToolEntry, event?: MouseEvent | KeyboardEvent) {
 }
 
 function onSearchKey(event: KeyboardEvent) {
-  if (!searching.value || !rows.value.length) return
+  if (!searching.value || props.loading || !usageReady.value || !rows.value.length) return
   if (event.key === 'ArrowDown') highlighted.value = Math.min(highlighted.value + 1, rows.value.length - 1)
   else if (event.key === 'ArrowUp') highlighted.value = Math.max(highlighted.value - 1, 0)
   else if (event.key === 'Enter' && !event.isComposing) choose(rows.value[highlighted.value], event)

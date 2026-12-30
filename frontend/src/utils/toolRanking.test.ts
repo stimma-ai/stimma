@@ -30,6 +30,11 @@ test('with no history there is one tool per job, common jobs first', () => {
   assert.equal(rankTools({ tools: TOOLS, target: image() }).suggested[4].taskType, 'inpaint-image')
 })
 
+test('a flexible tool is left for the job only it can do', () => {
+  const { suggested } = rankTools({ tools: [tool('All rounder', 'image-to-image', 'inpaint-image'), tool('Editor', 'image-to-image')], target: image() })
+  assert.deepEqual(suggested.map(entry => [entry.label, entry.taskType]), [['Editor', 'image-to-image'], ['All rounder', 'inpaint-image']])
+})
+
 test('a clip is offered tools that take clips, and frame tools only when there are none', () => {
   const clip: SendTarget = { mediaTypes: ['video'], count: 1, items: [{ width: 1280, height: 720 }] }
   assert.deepEqual(names(rankTools({ tools: [...TOOLS, tool('Clip Enlarge', 'upscale-video')], target: clip }).suggested), ['Clip Enlarge'])
