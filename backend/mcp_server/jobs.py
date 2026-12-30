@@ -554,14 +554,14 @@ async def set_state(caller, job_id, state, result=None):
 async def get(caller, job_ref, after=0):
     job_id = access.resolve(caller, job_ref, "job")
     db = get_database_registry().get_database(caller.profile_id)
+    # Before the row is read: a job saves how it ended and only then leaves _callers. The other way
+    # round, one that ends in between looks unfinished with nobody running it.
+    alive = (caller.profile_id, job_id) in _callers
     async with db.async_session_maker() as session:
         job = await session.get(McpOperation, job_id)
         if not job or job.deleted_at or job.client_id != caller.client_id:
             raise McpError("not_found", "Job is unavailable.")
-        if (
-            job.state in ("queued", "running", "input_required")
-            and (caller.profile_id, job_id) not in _callers
-        ):
+        if job.state in ("queued", "running", "input_required") and not alive:
             job.state = "interrupted"
             job.result_json = json.dumps(
                 {

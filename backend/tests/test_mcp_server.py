@@ -672,6 +672,38 @@ async def wait_job(client, accepted):
     return body(await rpc(client, "jobs_get", {"job_ref": accepted["job_ref"]}))
 
 
+async def test_a_job_that_finishes_while_it_is_read_is_not_interrupted(mcp_http, monkeypatch):
+    """jobs_get reads a job as running; the job ends before it looks whether anybody is running it."""
+    from mcp_server.models import McpOperation
+    from mcp_server import content, jobs
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    resume, update, read = asyncio.Event(), content.update, AsyncSession.get
+
+    async def held(*args):
+        await resume.wait()
+        return await update(*args)
+
+    monkeypatch.setattr(content, "update", held)
+    accepted = body(await rpc(mcp_http, "content_update",
+                              {"format": "markdown", "text": "# Note", "request_key": uuid.uuid4().hex}))
+    slow = True
+
+    async def slow_read(self, model, key, *args, **kwargs):
+        nonlocal slow
+        found = await read(self, model, key, *args, **kwargs)
+        if model is McpOperation and slow and asyncio.current_task() not in jobs._tasks.values():
+            slow = False
+            resume.set()
+            await asyncio.gather(*list(jobs._tasks.values()))
+        return found
+
+    monkeypatch.setattr(AsyncSession, "get", slow_read)
+    await rpc(mcp_http, "jobs_get", {"job_ref": accepted["job_ref"]})
+    job = body(await rpc(mcp_http, "jobs_get", {"job_ref": accepted["job_ref"]}))
+    assert job["state"] == "succeeded", job
+
+
 async def test_saved_edit_pins_revision(mcp_http):
     await rpc(mcp_http, "access_open")
     accepted = body(
