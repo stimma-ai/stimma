@@ -77,4 +77,8 @@ test('clips that fork again: the row shows the original frames, and branches ope
   await label.focus()
   await page.keyboard.press('Enter')
   await expect(steps).toHaveCount(1)
+  // Focus stays on the branch, so the same key opens it again.
+  await expect(page.getByRole('button', { name: /^Clip 1 day/ })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(label).toBeFocused()
 })

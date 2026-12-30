@@ -12,7 +12,7 @@
       @click="host.openInput?.(picture)"
     >
       <span v-if="picture.deleted" class="flex h-full w-full items-center justify-center bg-surface-raised text-[10px] text-content-tertiary">Deleted</span>
-      <component :is="host.thumbnail" v-else :thumb-ref="picture.thumb" :fallback-ref="null" :alt="label" :size="96" cover />
+      <component :is="host.thumbnail" v-else :thumb-ref="picture.preview || picture.thumb" :fallback-ref="picture.preview ? picture.thumb : null" :alt="label" :size="96" cover />
     </button>
   </Tip>
 </template>

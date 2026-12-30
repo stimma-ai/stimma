@@ -49,12 +49,12 @@
 
         <template v-if="branch.step && open.has(branch.key)">
           <div class="mb-1.5 flex h-4 items-center gap-2">
-            <button type="button" :class="[toggleClass, 'flex-1']" aria-expanded="true" @click="toggle(branch)">
+            <button type="button" :class="[toggleClass, 'flex-1']" aria-expanded="true" @click="toggle(branch, $event)">
               <span class="min-w-0 flex-1 truncate text-xs font-semibold text-content-secondary group-hover:text-content">{{ branch.label }}</span>
             </button>
             <!-- What the tool saw, when a preprocessor ran on this picture -->
             <PictureLinks v-if="branch.input.preview" :picture="branch.input" />
-            <button type="button" :class="[toggleClass, 'mr-2 text-content-tertiary']" tabindex="-1" aria-hidden="true" @click="toggle(branch)"><Caret open /></button>
+            <button type="button" :class="[toggleClass, 'mr-2 text-content-tertiary']" tabindex="-1" aria-hidden="true" @click="toggle(branch, $event)"><Caret open /></button>
           </div>
           <StepRun :run="runFrom(branch.step, index)" :index="index" nested :prompt-labels="promptLabels" :input-size="inputSize">
             <template #actions="scope"><slot name="actions" v-bind="scope" /></template>
@@ -68,7 +68,7 @@
               <span v-else class="px-0.5 font-mono text-[10px] text-content-tertiary">+{{ item.more }}</span>
             </template>
           </div>
-          <button v-if="branch.step" type="button" :class="[toggleClass, 'flex-1 self-stretch gap-2']" aria-expanded="false" @click="toggle(branch)">
+          <button v-if="branch.step" type="button" :class="[toggleClass, 'flex-1 self-stretch gap-2']" aria-expanded="false" @click="toggle(branch, $event)">
             <span class="min-w-0 flex-1">
               <span class="block truncate text-xs font-semibold text-content-secondary group-hover:text-content">{{ branch.label }}</span>
               <span class="mt-0.5 block truncate text-[10px] text-content-tertiary">{{ branch.step.prompt || branch.step.tool }}</span>
@@ -86,7 +86,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import PictureLinks from './PictureLinks.vue'
 import StepItem from './StepItem.vue'
 import StepPicture from './StepPicture.vue'
@@ -105,8 +105,12 @@ const props = defineProps<{
 const toggleClass = 'group flex min-w-0 cursor-pointer items-center rounded-md border-none bg-transparent p-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60'
 
 const open = ref(new Set<string>())
-function toggle(branch: Branch) {
+async function toggle(branch: Branch, event: MouseEvent) {
+  const row = (event.currentTarget as HTMLElement).closest('[data-testid="provenance-branch"]')
   if (!open.value.delete(branch.key)) open.value.add(branch.key)
+  // Open and closed rows are drawn differently; focus stays on the branch.
+  await nextTick()
+  row?.querySelector<HTMLElement>('[aria-expanded]')?.focus({ preventScroll: true })
 }
 
 const railed = computed(() => props.nested || props.run.nodes.length > 1 || props.run.fork.length > 0)

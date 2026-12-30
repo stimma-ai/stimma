@@ -8,6 +8,7 @@ a new media item (e.g., for image-to-image generation, grids, sets, documents).
 
 import json
 import logging
+import re
 from collections.abc import Collection
 
 from sqlalchemy import delete, select, text
@@ -18,6 +19,8 @@ from generation_metadata import IMAGE_PREPARATION_KEYS
 from utils.schema_media import coerce_media_ref
 
 log = logging.getLogger(__name__)
+
+_HAS_TRACE = re.compile(r'"lineage_trace"\s*:\s*\[\s*\{')
 
 
 def decode_metadata(raw) -> dict:
@@ -132,15 +135,40 @@ async def expand_media_lineage(session: AsyncSession, items) -> None:
     metadata = {}
     for item in items:
         raw = item.get("generation_metadata")
-        if raw and '"_lineage_parent"' in raw:
+        if raw and _HAS_TRACE.search(raw):
             mid = item.get("media_id") or item["id"]
             meta = decode_metadata(raw)
             if meta:
                 metadata[mid] = meta
-                pending.append((item, mid))
+                pending.append((item, mid, '"_lineage_parent"' in raw))
     await expand_lineage(session, metadata)
-    for item, mid in pending:
-        item["generation_metadata"] = json.dumps(metadata[mid])
+    remixed = await _fill_remix_sources(session, metadata)
+    for item, mid, compact in pending:
+        if compact or mid in remixed:
+            item["generation_metadata"] = json.dumps(metadata[mid])
+
+
+async def _fill_remix_sources(session: AsyncSession, metadata: dict[int, dict]) -> set[int]:
+    """Older inline snapshots left out what a step was remixed from; the step's own media still says."""
+    steps = [
+        (root, coerce_media_ref(step.get("media_id")), step)
+        for root, meta in metadata.items() for step in _trace(meta) if "inspired_by" not in step
+    ]
+    ids = {mid for _, mid, _ in steps if mid is not None}
+    if not ids:
+        return set()
+    rows = await session.execute(text("""
+        SELECT id, json_extract(generation_metadata, '$.inspired_by') FROM media_items
+        WHERE id IN (SELECT value FROM json_each(:ids)) AND deletion_pending_at IS NULL AND ephemeral_run_id IS NULL
+          AND generation_metadata LIKE '%"inspired_by"%' AND json_valid(generation_metadata)
+    """), {"ids": json.dumps(list(ids))})
+    sources = {mid: decode_metadata(raw) for mid, raw in rows if raw}
+    changed = set()
+    for root, mid, step in steps:
+        if sources.get(mid):
+            step["inspired_by"] = sources[mid]
+            changed.add(root)
+    return changed
 
 
 def scrub_media_parameters(obj, deleted: Collection[int], paths: set[str]) -> bool:

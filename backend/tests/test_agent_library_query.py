@@ -266,7 +266,7 @@ async def test_compact_history_orders_shared_ancestors_once_and_stops_at_cycles(
 
 
 async def test_history_keeps_what_an_earlier_step_was_remixed_from(db_session):
-    from utils.lineage import build_inherited_lineage_trace as parent, expand_lineage
+    from utils.lineage import build_inherited_lineage_trace as parent, expand_lineage, expand_media_lineage
 
     async with db_session() as session:
         remix = await media(session, prompt="remix", inspired_by={"media_id": 12345})
@@ -277,6 +277,14 @@ async def test_history_keeps_what_an_earlier_step_was_remixed_from(db_session):
         await expand_lineage(session, {99999999: meta})
         assert [step.get("inspired_by") for step in meta["lineage_trace"]] == [
             {"media_id": 12345}, {"deleted": True}, None,
+        ]
+
+        # A history stored before steps carried it reads it from the step's own media.
+        old = {"lineage_trace": [{"media_id": remix.id, "prompt": "remix"}, {"media_id": plain.id, "prompt": "plain"}]}
+        items = [{"id": 99999999, "generation_metadata": json.dumps(old)}]
+        await expand_media_lineage(session, items)
+        assert [step.get("inspired_by") for step in json.loads(items[0]["generation_metadata"])["lineage_trace"]] == [
+            {"media_id": 12345}, None,
         ]
 
 
