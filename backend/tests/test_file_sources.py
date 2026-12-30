@@ -3,6 +3,7 @@ library media went into each file, and library save inherits them."""
 import hashlib
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -257,3 +258,68 @@ async def test_a_contact_sheet_shows_the_result_a_copied_file_came_from(db_sessi
         for _ in range(2):
             assert await sheet._resolve_ref("clips/v01_boat.mp4") == original
         assert await session.scalar(select(func.count(MediaItem.id))) == before
+
+
+shell_only = pytest.mark.skipif(sys.platform == "win32", reason="commands run in PowerShell there, untraced")
+
+
+@shell_only
+async def test_files_made_by_ffmpeg_in_a_shell_command_keep_their_sources(db_session, tmp_path):
+    from agent.v2.tools.bash import bash
+    async with db_session() as session:
+        sdk = _sdk(session, tmp_path)
+        _, a = await _clip(sdk, session, "a.mp4", color="red", frames=5)
+        _, b = await _clip(sdk, session, "b.mp4", color="blue", frames=5)
+        # A loop, in the background; a temporary file moved over the original;
+        # and a join of those from a script in another folder.
+        out = await bash(
+            "set -e\n"
+            "for n in a b; do ffmpeg -v error -y -i $n.mp4 -vf negate neg_$n.mp4 & done; wait\n"
+            "ffmpeg -v error -y -i a.mp4 -vf hue=h=90 -f mp4 tmp && mv tmp a.mp4\n"
+            "mkdir work && cd work\n"
+            "printf \"file '../a.mp4'\\nfile '../neg_b.mp4'\\n\" > list.txt\n"
+            "echo 'ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy joined.mp4' > join.sh; sh join.sh\n",
+            workspace_dir=tmp_path)
+        assert "no output" in out, out
+        # The join first: once its clips are saved they are library items themselves.
+        for name, sources in (("work/joined.mp4", [a, b]), ("neg_a.mp4", [a]), ("neg_b.mp4", [b]), ("a.mp4", [a])):
+            saved = await sdk.library.save(name)
+            assert await _lineage(session, saved["media_id"]) == [(s, "derived") for s in sources], name
+
+
+@shell_only
+async def test_ffmpeg_in_a_shell_command_behaves_as_if_run_directly(tmp_path):
+    from agent.v2.tools.bash import bash
+    # Pipes carry the video, and the exit status is ffmpeg's own.
+    out = await bash("ffmpeg -v error -f lavfi -i color=c=red:size=64x48 -frames:v 1 -f image2pipe -c:v png - | head -c 4 | od -c",
+                     workspace_dir=tmp_path)
+    assert "P   N   G" in out
+    real = shutil.which("ffmpeg")
+    assert (await bash("ffmpeg -v quiet -i missing.mp4 out.mp4; echo $?", workspace_dir=tmp_path)
+            == await bash(f"{real} -v quiet -i missing.mp4 out.mp4; echo $?", workspace_dir=tmp_path))
+    # A signal reaches it: this source never ends by itself. 255 is ffmpeg's own status for that.
+    out = await bash("ffmpeg -v quiet -re -f lavfi -i color=c=red:size=64x48 -f null - & sleep 1; kill $!; wait $!; echo $?",
+                     workspace_dir=tmp_path, timeout=20)
+    assert out.strip() == "255"
+
+
+async def test_a_large_input_is_hashed_once_across_ffmpeg_runs(tmp_path, monkeypatch):
+    from agent.v2 import source_ledger
+    monkeypatch.setattr(source_ledger, "_REMEMBERED_BYTES", 1)
+    hashed = []
+    monkeypatch.setattr(source_ledger, "file_digest", lambda p: hashed.append(p) or f"hash-{len(hashed)}")
+    video = tmp_path / "long.mp4"
+    video.write_bytes(b"first")
+
+    def run():  # What each ffmpeg started by a shell command does with its input.
+        inputs, remember = source_ledger._input_digests(tmp_path, [video])
+        source_ledger.write_ledger(tmp_path, {}, remember)
+        return inputs
+
+    assert run() == run() == ["hash-1"]
+    # Another file of the same size and date, moved into its place.
+    other = tmp_path / "other.mp4"
+    other.write_bytes(b"other")
+    shutil.copystat(video, other)
+    other.replace(video)
+    assert run() == ["hash-2"]

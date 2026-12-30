@@ -148,7 +148,8 @@ Its manual is in `.stimma/help/`, one file per topic.
 
 ## Tool guidance
 
-Use Python in `run_code` or the file tools for ordinary file work, and `bash` for CLI tools (ffmpeg, ImageMagick). \
+Use Python in `run_code` or the file tools for ordinary file work, `stimma.ffmpeg` in `run_code` for ffmpeg, \
+and `bash` for other CLI tools (ImageMagick). \
 For locating things in an image, view it and estimate the box with your own eyes (view_image states the native pixel \
 size — express coordinates in that frame). \
 """ + shell_guidance + """

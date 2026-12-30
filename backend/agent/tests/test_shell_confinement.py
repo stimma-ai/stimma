@@ -406,3 +406,14 @@ def test_program_environment_drops_only_stimma_and_secret_names(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY_2", "x")
     env = program_environment()
     assert "KEYBOARD_LAYOUT" in env and "OPENAI_API_KEY_2" not in env and "HOME" in env
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+async def test_ffmpeg_records_what_it_made_from_inside_the_workspace(install):
+    from agent.v2.source_ledger import file_digest, read_ledger
+    result = await _run(install, "ffmpeg -v error -f lavfi -i color=c=red:size=64x48 -frames:v 1 in.png"
+                                 " && ffmpeg -v error -i in.png -vf negate out.png")
+    assert "no output" in result, result
+    made = file_digest(install.workspace / "out.png")
+    assert read_ledger(install.workspace)["files"] == {made: {"sources": [file_digest(install.workspace / "in.png")]}}

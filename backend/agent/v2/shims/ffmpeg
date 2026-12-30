@@ -1,0 +1,8 @@
+#!/bin/sh
+# ffmpeg for the agent's shell commands: runs the real one and records what each
+# file it writes was made from (../source_ledger.py). Set up by ../tools/bash.py.
+recorder="$(dirname "$0")/../source_ledger.py"
+if [ -x "$FFMPEG_RECORDER_PYTHON" ] && [ -r "$recorder" ]; then
+    exec "$FFMPEG_RECORDER_PYTHON" -I -S "$recorder" "$FFMPEG_RECORDER_WORKSPACE" "$FFMPEG_RECORDER_FFMPEG" "$@"
+fi
+exec "$FFMPEG_RECORDER_FFMPEG" "$@"
