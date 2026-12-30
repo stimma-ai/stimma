@@ -621,21 +621,23 @@ that a desktop-sized window never trips.
   switcher chevron). Content screens repeat the project only as a quiet
   subtitle. The return row is the same size and place on desktop, the drawer
   and a docked drawer.
-- **The media menu on a phone** is a first level without scrolling: direct
-  actions (Edit, Tags, Remix, Share link, Print, Export, Move to Trash) plus
-  named rows that open the next stacked sheet: Collections and projects, Send to
-  (Tool, Chat, Flow), Explore, Share. A group with one visible row shows that
-  row directly. Every action is at most one extra tap. Destinations keep their
-  full accessible names (`Send to Chat`); only the visible label drops the
-  prefix inside the group sheet. Desktop uses the same groups as hover
-  submenus: Collections and projects, Send to, Explore (and Share and export, once
-  the OS share row makes it two or more share rows; otherwise Share link, Print
-  and Export stay inline) open a panel beside the menu, and a destination inside it (Collections,
-  Tool, Chat, Flow) opens its usual submenu beside the panel. Edit, Tags and
-  Collections and projects (organization) stay direct; Remix, Send to and Explore
-  are one group; sharing and export are one group; the destructive row stays
-  separated at the bottom. A rule exists only between those groups, desktop and
-  sheet alike.
+- **The media menu names places, not verbs.** Tags, Collections and Projects
+  file the asset and leave you where you are; Remix, Tools and Chats (and Flows,
+  when on) use it and take you there. Each is a row of the first level, so
+  nothing media goes to sits behind a "Send to". Explore is a named row that
+  opens the next stacked sheet; so is Share and export on a phone, and on
+  desktop once the OS share row makes it two or more share rows (otherwise Share
+  link, Print and Export stay inline). A group with one visible row shows that
+  row directly. Desktop uses the same rows as hover submenus. The destructive
+  row stays separated at the bottom. A rule exists only between those groups:
+  filing, using, sharing, trash; desktop and sheet alike. On a short phone the
+  sheet scrolls; the using rows stay above the fold.
+- **Tools opens on the few you'd want.** Up to seven, ranked by what this
+  profile runs that kind of media through and by what the media already is
+  (`utils/toolRanking.ts`), one per job where there's no history. All tools
+  lists every tool by job in the same order. There is one ranking: never add a
+  second recents list beside it. A row's quiet detail is the job; for a named
+  tab it's the tool.
 - **Voice.** Facts are real facts: one mono fact per row, status as a word, with a
   dot only for states that want attention (a flow at rest is just the word). Never invented rollups (`6 · 2 running · 1 unsaved`).
 - **Type.** Body stays `text-sm`; row labels are 15px on compact via the

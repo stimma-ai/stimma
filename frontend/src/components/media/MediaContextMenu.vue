@@ -90,7 +90,9 @@
           :media-ids="targetMediaIds"
           :kind="askKind"
           :project-id="currentProjectId ?? null"
+          :tools="askTools"
           @sent="onAskSent"
+          @tool="handleAskTool"
         />
         <template v-if="!askActive">
         <!-- Bare Media (for example a grid cell or chat working result) can be kept explicitly. -->
@@ -255,7 +257,7 @@
             @mouseleave="closeSubmenuDelayed"
             @click.stop
           >
-            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> {{ activeGroup ? 'Back' : 'Back to actions' }}</button>
+            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> Back to actions</button>
             <div class="px-2 py-1.5 border-b border-edge-subtle flex-shrink-0">
               <div class="relative">
                 <MagnifyingGlassIcon class="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-content-muted" :stroke-width="1.75" />
@@ -338,7 +340,7 @@
             @mouseleave="closeSubmenuDelayed"
             @click.stop
           >
-            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> {{ activeGroup ? 'Back' : 'Back to actions' }}</button>
+            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> Back to actions</button>
             <ProjectPickerSubmenu
               :media-ids="targetMediaIds"
               :asset-ids="targetAssetIds"
@@ -467,7 +469,7 @@
             @mouseleave="closeSubmenuDelayed"
             @click.stop
           >
-            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> {{ activeGroup ? 'Back' : 'Back to actions' }}</button>
+            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> Back to actions</button>
             <!-- Filter box -->
             <div class="px-2.5 py-2 border-b border-edge-subtle flex-shrink-0">
               <div class="relative">
@@ -590,33 +592,7 @@
           </Teleport>
         </div>
 
-<button
-          v-if="groupedSend"
-          type="button"
-          data-testid="menu-group-send"
-          @click.stop="openGroup('send', $event)"
-          @mouseenter="hoverGroup('send', $event)"
-          @mouseleave="closeSubmenuDelayed"
-          class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
-        >
-          <PaperAirplaneIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
-          <span class="flex-1">Send to</span>
-          <ChevronRightIcon class="w-3 h-3 text-content-muted" :stroke-width="2" />
-        </button>
-
-        <Teleport to="body" :disabled="!groupedSend">
-        <div
-          v-if="!groupedSend || activeGroup === 'send'"
-          :ref="el => setGroupEl('send', el)"
-          v-show="!groupedSend || !isCoarsePointer || !activeSubmenu"
-          v-bind="groupBind(groupedSend)"
-        >
-          <template v-if="groupedSend && isCoarsePointer">
-            <button type="button" class="sheet-row flex-none" @click.stop="activeGroup = null"><span aria-hidden="true">‹</span> Back to actions</button>
-            <div class="sheet-section !text-xs !normal-case !tracking-normal !text-content-secondary" aria-hidden="true">Send to</div>
-          </template>
-
-        <!-- Send to Tool - with submenu (hidden when grids are selected) -->
+        <!-- Tools: what this can be sent to (hidden when grids are selected) -->
         <div
           v-if="!hasGridInSelection"
           class="relative"
@@ -626,11 +602,10 @@
         >
           <button
             ref="toolTriggerRef"
-            aria-label="Send to tool"
             class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
           >
             <WrenchScrewdriverIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
-            <span class="flex-1">Tool</span>
+            <span class="flex-1">Tools</span>
             <ChevronRightIcon class="w-3 h-3 text-content-muted" :stroke-width="2" />
           </button>
 
@@ -644,7 +619,8 @@
           />
           </Teleport>
 
-          <!-- Tool submenu (accordion with task type expand/collapse) -->
+          <!-- Tool submenu: the likeliest tools, then all of them by job. Drilled in
+               on a phone, the list's own back row is the way out. -->
           <Teleport to="body">
           <div
             v-if="activeSubmenu === 'tool'"
@@ -655,16 +631,12 @@
             @mouseleave="closeSubmenuDelayed"
             @click.stop="lockSubmenuOpen"
           >
-            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> {{ activeGroup ? 'Back' : 'Back to actions' }}</button>
+            <button v-if="isCoarsePointer && !toolListRef?.drilled" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> Back to actions</button>
             <TaskTypeToolList
               ref="toolListRef"
-              :tools="sendToTools"
-              :media-type="currentMediaType"
-              :media-types="currentSelectionMediaTypes"
-              :selection-count="isSet ? 1 : targetCount"
+              :tools="tools"
+              :target="sendTarget"
               :loading="loadingTools"
-              show-open-instances
-              shift-adds
               @select="handleToolSelect"
               @select-instance="handleToolInstanceSelect"
             />
@@ -672,7 +644,7 @@
           </Teleport>
         </div>
 
-        <!-- Send to Chat - with submenu -->
+        <!-- Chats: attach to a new or existing chat -->
         <div
           class="relative"
           @mouseenter="hoverSubmenu('chat', $event)"
@@ -681,11 +653,10 @@
         >
           <button
             ref="chatTriggerRef"
-            aria-label="Send to chat"
             class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
           >
             <ChatBubbleLeftRightIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
-            <span class="flex-1">Chat</span>
+            <span class="flex-1">Chats</span>
             <ChevronRightIcon class="w-3 h-3 text-content-muted" :stroke-width="2" />
           </button>
 
@@ -710,7 +681,7 @@
             @mouseleave="closeSubmenuDelayed"
             @click.stop
           >
-            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> {{ activeGroup ? 'Back' : 'Back to actions' }}</button>
+            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> Back to actions</button>
             <div v-if="loadingChats" class="px-3 py-2 text-xs text-content-tertiary">Loading chats...</div>
             <template v-else>
               <!-- New chat option -->
@@ -736,7 +707,7 @@
           </Teleport>
         </div>
 
-        <!-- Send to Flow - flow submenu, then destination submenu -->
+        <!-- Flows: flow submenu, then destination submenu -->
         <div
           v-if="flowsEnabled"
           class="relative"
@@ -746,11 +717,10 @@
         >
           <button
             ref="flowTriggerRef"
-            aria-label="Send to flow"
             class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
           >
             <BoltIcon class="w-4 h-4 flex-shrink-0 text-content-tertiary" :stroke-width="1.75" />
-            <span class="flex-1">Flow</span>
+            <span class="flex-1">Flows</span>
             <ChevronRightIcon class="w-3 h-3 text-content-muted" :stroke-width="2" />
           </button>
 
@@ -774,7 +744,7 @@
             @mouseleave="closeSubmenuDelayed"
             @click.stop
           >
-            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> {{ activeGroup ? 'Back' : 'Back to actions' }}</button>
+            <button v-if="isCoarsePointer" type="button" class="sheet-row flex-none" @click.stop="activeSubmenu = null"><span aria-hidden="true">‹</span> Back to actions</button>
             <div v-if="loadingFlows" class="px-3 py-2 text-xs text-content-tertiary">Loading flows...</div>
             <template v-else>
               <button
@@ -841,11 +811,7 @@
           </Teleport>
         </div>
 
-        </div>
-        </Teleport>
-
-
-<button
+        <button
           v-if="groupedExplore"
           type="button"
           data-testid="menu-group-explore"
@@ -863,7 +829,6 @@
         <div
           v-if="!groupedExplore || activeGroup === 'explore'"
           :ref="el => setGroupEl('explore', groupedExplore ? el : null)"
-          v-show="!groupedExplore || !isCoarsePointer || !activeSubmenu"
           v-bind="groupBind(groupedExplore)"
         >
           <template v-if="groupedExplore && isCoarsePointer">
@@ -946,7 +911,6 @@
         <div
           v-if="!groupedShare || activeGroup === 'share'"
           :ref="el => setGroupEl('share', groupedShare ? el : null)"
-          v-show="!groupedShare || !isCoarsePointer || !activeSubmenu"
           v-bind="groupBind(groupedShare)"
         >
           <template v-if="groupedShare && isCoarsePointer">
@@ -1090,20 +1054,21 @@ import TagPickerPopover from '../TagPickerPopover.vue'
 import ProjectPickerSubmenu from '../ProjectPickerSubmenu.vue'
 import ExportModal from '../ExportModal.vue'
 import NativeShareDialog from '../NativeShareDialog.vue'
-import { ChevronDownIcon, ArchiveBoxIcon, ArrowsPointingOutIcon, CheckCircleIcon, ArrowDownOnSquareStackIcon, ArrowDownTrayIcon, ArrowPathRoundedSquareIcon, ArrowUpTrayIcon, ArrowUturnLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronRightIcon, DocumentDuplicateIcon, FilmIcon, FaceSmileIcon, LinkIcon, MagnifyingGlassIcon, PaperAirplaneIcon, PencilIcon, PhotoIcon, PlusIcon, PrinterIcon, ShareIcon, Square3Stack3DIcon, Squares2X2Icon, TagIcon, TrashIcon, ViewColumnsIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
+import { ChevronDownIcon, ArchiveBoxIcon, ArrowsPointingOutIcon, CheckCircleIcon, ArrowDownOnSquareStackIcon, ArrowDownTrayIcon, ArrowPathRoundedSquareIcon, ArrowUpTrayIcon, ArrowUturnLeftIcon, BoltIcon, BookmarkIcon, ChatBubbleLeftRightIcon, ChatBubbleOvalLeftEllipsisIcon, ChevronRightIcon, DocumentDuplicateIcon, FilmIcon, FaceSmileIcon, LinkIcon, MagnifyingGlassIcon, PencilIcon, PhotoIcon, PlusIcon, PrinterIcon, ShareIcon, Square3Stack3DIcon, Squares2X2Icon, TagIcon, TrashIcon, ViewColumnsIcon, WrenchScrewdriverIcon } from '@heroicons/vue/24/outline'
 import { useShareDialog } from '../../composables/useShareDialog'
 import { desktop } from '../../desktop'
 import { supportsNativeShare } from '../../utils/nativeShare'
 import { phoneSavesFiles } from '../../desktop/mobileBridge'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import TaskTypeToolList from '../TaskTypeToolList.vue'
+import { loadToolUsage, useRankedTools } from '../../composables/useRankedTools'
+import type { SendTarget, ToolEntry } from '../../utils/toolRanking'
 import ToolIcon from '../tools/ToolIcon.vue'
 import MediaImage from './MediaImage.vue'
 import ToolProviderLabel from '../tools/ToolProviderLabel.vue'
 import { isStimmaCloudTool } from '../../utils/stimmaCloud'
 import { makeStorageKey } from '../../utils/storageKeys'
 import { sanitizeSvg } from '../../utils/sanitizeHtml'
-import { planToolHandoff } from '../../utils/toolHandoff'
 import { isImage as isImageType, isVideo as isVideoType, getMediaType, MediaType } from '../../utils/mediaTypes'
 import axios from 'axios'
 import { useWorkingContext } from '../../composables/useWorkingContext'
@@ -1213,7 +1178,7 @@ type TriggerEvent = { currentTarget: EventTarget | null }
 // Touch sheets fold related destinations behind one named row (a second sheet,
 // and the destination's own list a third). Elsewhere the groups are transparent
 // wrappers and every row stays where it was.
-type MenuGroup = 'send' | 'explore' | 'share'
+type MenuGroup = 'explore' | 'share'
 const activeGroup = ref<MenuGroup | null>(null)
 // One element per group: a shared template ref would be nulled by whichever
 // group unmounts last, even while another group's panel is open.
@@ -1222,11 +1187,9 @@ function setGroupEl(group: MenuGroup, el: unknown) {
   groupEls[group] = el instanceof HTMLElement ? el : null
 }
 const groupSheetRef = computed(() => (activeGroup.value && groupEls[activeGroup.value]) || null)
-// On a desktop pointer the same groups are hover submenus beside the menu: a
-// group panel opens next to the root menu and its destinations (Collections,
-// Tool, Chat...) open as the usual submenus beside the panel.
-// Collections and Projects stay two rows of the root menu, each opening its own list.
-const groupedSend = computed(() => true)
+// On a desktop pointer the same groups are hover submenus beside the menu.
+// Everything media goes to (Collections, Projects, Tools, Chats) is a row of the
+// root menu named for the place, each opening its own list.
 const groupedExplore = computed(() => exploreRowCount.value >= 2)
 const groupedShare = computed(() => isCoarsePointer.value || shareRowCount.value >= 2)
 const groupTriggerRect = ref<DOMRect | null>(null)
@@ -1289,7 +1252,6 @@ function cancelPendingHover() {
 // The open layer beside the menu that holds `trigger`.
 function openChildOf(trigger: HTMLElement): HTMLElement | null {
   if (flowSubmenuRef.value?.contains(trigger)) return activeFlowDestination.value ? flowDestinationSubmenuRef.value : null
-  if (activeGroup.value && groupSheetRef.value?.contains(trigger)) return getActiveSubmenuEl()
   return activeGroup.value ? groupSheetRef.value : getActiveSubmenuEl()
 }
 
@@ -1750,15 +1712,20 @@ const activeFlowInputFields = computed(() => {
   })
 })
 
-// Filter tools for "Send to Tool" (image/video input tools)
-// Also filters by selection count validity for multi-selection
-// A tool is eligible if ANY of its task_types match the eligible types
-const sendToTools = computed(() => {
-  const count = isSet.value ? 1 : targetCount.value  // Sets count as 1 input (will be expanded by backend)
+// What Tools ranks by. A set counts as one input (the backend expands it).
+const sendTarget = computed((): SendTarget => ({
+  mediaTypes: currentSelectionMediaTypes.value,
+  count: isSet.value ? 1 : targetCount.value,
+  items: isMultiple.value ? selectedItems.value : (mediaItem.value ? [mediaItem.value] : []),
+}))
 
-  return tools.value.filter(t => {
-    return planToolHandoff({ tool: t, mediaTypes: currentSelectionMediaTypes.value, count }).eligible
-  })
+// Typing in the prompt also finds tools.
+const { ranked: rankedTools } = useRankedTools(tools, sendTarget)
+const askTools = computed(() => (askActive.value && !hasGridInSelection.value ? rankedTools.value.all : []))
+watch(askActive, (active) => {
+  if (!active) return
+  loadTools()
+  void loadToolUsage()
 })
 
 // Filtered generate tools
@@ -1830,8 +1797,7 @@ function repositionSubmenu() {
     getActiveSubmenuEl()?.setAttribute('data-sheet-menu', '')
     return
   }
-  // A submenu opened from a group panel sits beside that panel, not the root menu.
-  const parentEl = activeGroup.value && groupSheetRef.value ? groupSheetRef.value : menuRef.value
+  const parentEl = menuRef.value
   if (!submenuTriggerRect.value || !parentEl) {
     submenuPosition.value = { top: '0px', left: '0px' }
     submenuBridgeStyle.value = { display: 'none' }
@@ -2094,7 +2060,7 @@ function openSubmenu(menu: SubmenuName, event: TriggerEvent) {
   if (target) {
     submenuTriggerRect.value = target.getBoundingClientRect()
     // A root-level row (Remix, Tags...) replaces any open group panel.
-    if (!isCoarsePointer.value && activeGroup.value && !groupSheetRef.value?.contains(target)) activeGroup.value = null
+    if (!isCoarsePointer.value) activeGroup.value = null
   }
 
   const wasAlreadyOpen = activeSubmenu.value === menu
@@ -2521,7 +2487,7 @@ function sendToGenerateToolInstance(row: { tab: WorkspaceTab; tool: GenerateMore
 
 // Shift-click adds to the tool's existing inputs; plain click replaces them
 // (mirrors shift-drop on the sidebar).
-function handleToolSelect(tool: ProviderToolSummary, targetTaskType: string, event?: MouseEvent) {
+function handleToolSelect(tool: ProviderToolSummary, targetTaskType: string, event?: MouseEvent | KeyboardEvent) {
   contextMenu.hide()
   activeSubmenu.value = null
 
@@ -2538,7 +2504,7 @@ function handleToolSelect(tool: ProviderToolSummary, targetTaskType: string, eve
     .catch(error => addToast(error instanceof Error ? error.message : 'Failed to send assets to tool', 'warning'))
 }
 
-function handleToolInstanceSelect(tab: WorkspaceTab, tool: ProviderToolSummary, targetTaskType: string, event?: MouseEvent) {
+function handleToolInstanceSelect(tab: WorkspaceTab, tool: ProviderToolSummary, targetTaskType: string, event?: MouseEvent | KeyboardEvent) {
   contextMenu.hide()
   activeSubmenu.value = null
 
@@ -2551,6 +2517,11 @@ function handleToolInstanceSelect(tab: WorkspaceTab, tool: ProviderToolSummary, 
   // Instance rows target that exact tab (its project scope rides along).
   void sendToToolComposable(items, tool, targetTaskType, tab.projectId ?? null, tab.instanceId ?? null, { add: event?.shiftKey === true })
     .catch(error => addToast(error instanceof Error ? error.message : 'Failed to send assets to tool', 'warning'))
+}
+
+function handleAskTool(entry: ToolEntry, event: MouseEvent | KeyboardEvent) {
+  if (entry.tab) handleToolInstanceSelect(entry.tab, entry.tool, entry.taskType, event)
+  else handleToolSelect(entry.tool, entry.taskType, event)
 }
 
 async function sendToNewChat() {

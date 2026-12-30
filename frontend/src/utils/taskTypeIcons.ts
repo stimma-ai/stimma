@@ -157,6 +157,18 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
   'utility': 'Utility',
 }
 
+// What a task does, said as something to do with the media in hand. Menus that
+// act on media use these; a task without one keeps its label.
+const TASK_TYPE_ACTIONS: Record<string, string> = {
+  'image-to-image': 'Edit',
+  'image-to-video': 'Make a video',
+  'reference-to-video': 'Video from references',
+  'video-extend': 'Extend',
+  'upscale-image': 'Upscale',
+  'upscale-video': 'Upscale',
+  'remove-background': 'Remove background',
+}
+
 // Display order for task type groups in menus
 export const TASK_TYPE_ORDER = [
   'text-to-image',
@@ -385,6 +397,10 @@ export function formatTaskTypeLabel(taskType: string): string {
     .filter(Boolean)
     .map((part, i) => (i === 0 ? part.charAt(0).toUpperCase() + part.slice(1) : part))
     .join(' ')
+}
+
+export function formatTaskTypeAction(taskType: string): string {
+  return TASK_TYPE_ACTIONS[taskType] || formatTaskTypeLabel(taskType)
 }
 
 /**

@@ -1,21 +1,27 @@
 <script setup lang="ts">
 // The context menu's one addition: a prompt aimed at what was right-clicked.
 // It has focus when the menu opens, so right-click and type. Untyped, the
-// menu below is the ordinary one. Typed, the menu shows only past prompts
-// and ideas that match; with no match, one quiet line says what Enter does.
+// menu below is the ordinary one. Typed, the menu shows only past prompts,
+// ideas and tools that match; with no prompt that matches, one quiet line says
+// what Enter does.
 // The rest of a matching past prompt shows greyed inline; Tab or → takes it.
 // The clock (or ↓ in an empty prompt) lists past prompts.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ClockIcon } from '@heroicons/vue/24/outline'
 import AgentIcon from '../icons/AgentIcon.vue'
+import ToolIcon from '../tools/ToolIcon.vue'
 import { completionFor, ideasFor, matchesPrompt, recentPrompts, startQuickAsk, type AskKind } from '../../composables/useQuickAsk'
+import { isStimmaCloudTool } from '../../utils/stimmaCloud'
+import { searchTools, type ToolEntry } from '../../utils/toolRanking'
 
 const props = defineProps<{
   mediaIds: number[]
   kind: AskKind
   projectId: number | null
+  /** Tools the media can be sent to, best first. */
+  tools?: ToolEntry[]
 }>()
-const emit = defineEmits<{ sent: [chatId: number] }>()
+const emit = defineEmits<{ sent: [chatId: number]; tool: [entry: ToolEntry, event: MouseEvent | KeyboardEvent] }>()
 const active = defineModel<boolean>('active', { default: false })
 
 const text = ref('')
@@ -24,11 +30,12 @@ const highlighted = ref(-1)
 const input = ref<HTMLInputElement | null>(null)
 const ghost = computed(() => completionFor(text.value, props.kind))
 
-const rows = computed<{ kind: 'recent' | 'idea'; label: string }[]>(() => {
+type Row = { kind: 'recent' | 'idea'; label: string } | { kind: 'tool'; label: string; entry: ToolEntry }
+const rows = computed<Row[]>(() => {
   const q = text.value.trim()
   if (!q) return history.value ? recentPrompts(props.kind).map(label => ({ kind: 'recent' as const, label })) : []
   const seen = new Set([q.toLowerCase()])
-  const out: { kind: 'recent' | 'idea'; label: string }[] = []
+  const out: Row[] = []
   const add = (kind: 'recent' | 'idea', label: string) => {
     const k = label.toLowerCase()
     if (seen.has(k) || !matchesPrompt(label, q)) return
@@ -37,8 +44,10 @@ const rows = computed<{ kind: 'recent' | 'idea'; label: string }[]>(() => {
   }
   recentPrompts(props.kind).forEach(r => add('recent', r))
   ideasFor(props.kind, props.mediaIds.length).forEach(i => add('idea', i))
-  return out.slice(0, 5)
+  const tools = searchTools(props.tools ?? [], q).slice(0, 4).map(entry => ({ kind: 'tool' as const, label: entry.label, entry }))
+  return [...out.slice(0, tools.length ? 3 : 5), ...tools]
 })
+const hasPrompts = computed(() => rows.value.some(row => row.kind !== 'tool'))
 watch([text, history], () => {
   highlighted.value = text.value ? -1 : 0
   if (text.value) history.value = false
@@ -51,6 +60,11 @@ async function send(prompt: string, open = false) {
   if (!prompt.trim()) return
   const chatId = await startQuickAsk({ prompt, mediaIds: props.mediaIds, projectId: props.projectId, kind: props.kind, open })
   if (chatId != null) emit('sent', chatId)
+}
+
+function pick(row: Row, e: MouseEvent | KeyboardEvent) {
+  if (row.kind === 'tool') emit('tool', row.entry, e)
+  else send(row.label, e instanceof KeyboardEvent && (e.metaKey || e.ctrlKey))
 }
 
 function onKey(e: KeyboardEvent) {
@@ -68,8 +82,9 @@ function onKey(e: KeyboardEvent) {
     text.value += ghost.value
   } else if (e.key === 'Enter') {
     e.preventDefault()
-    const pick = highlighted.value >= 0 ? rows.value[highlighted.value]?.label : null
-    send(pick ?? text.value, e.metaKey || e.ctrlKey)
+    const row = highlighted.value >= 0 ? rows.value[highlighted.value] : null
+    if (row) pick(row, e)
+    else send(text.value, e.metaKey || e.ctrlKey)
   } else if (e.key === 'Escape') {
     // Clears the prompt first; an empty prompt lets the menu close.
     if (!text.value && !history.value) return
@@ -125,18 +140,20 @@ onBeforeUnmount(() => {
   <template v-if="active">
     <button
       v-for="(row, i) in rows"
-      :key="row.kind + row.label"
+      :key="row.kind + (row.kind === 'tool' ? row.entry.key : row.label)"
       type="button"
       class="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-content"
       :class="i === highlighted ? 'bg-overlay-subtle' : 'hover:bg-overlay-subtle'"
       @mouseenter="highlighted = i"
-      @click="send(row.label)"
+      @click="pick(row, $event)"
     >
       <ClockIcon v-if="row.kind === 'recent'" class="h-4 w-4 flex-shrink-0 text-content-muted" />
+      <span v-else-if="row.kind === 'tool'" class="h-4 w-4 flex-shrink-0" :class="isStimmaCloudTool(row.entry.tool) ? '' : 'text-content-tertiary'"><ToolIcon :tool="row.entry.tool" size="xs" bare :ring="false" /></span>
       <AgentIcon v-else class="h-4 w-4 flex-shrink-0 text-content-muted" />
       <span class="min-w-0 flex-1 truncate">{{ row.label }}</span>
+      <span v-if="row.kind === 'tool'" class="max-w-[45%] flex-shrink-0 truncate text-[11px] text-content-muted">{{ row.entry.detail }}</span>
     </button>
-    <div v-if="text.trim() && !rows.length" class="flex items-center justify-between pb-1.5 pl-9 pr-3 pt-1 text-[11px] text-content-muted">
+    <div v-if="text.trim() && !hasPrompts" class="flex items-center justify-between pb-1.5 pl-9 pr-3 pt-1 text-[11px] text-content-muted">
       <span>Ask about {{ mediaIds.length === 1 ? 'this' : `these ${mediaIds.length}` }}</span><span class="font-mono">↵</span>
     </div>
   </template>

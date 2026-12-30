@@ -63,12 +63,7 @@ async function openTileMenu(page: Page, media: Media) {
   const item = tile(page, media);
   await expect(item).toBeVisible({ timeout: 30000 });
   await item.click({ button: 'right' });
-  await expect(page.getByTestId('menu-group-send').filter({ visible: true })).toBeVisible();
-}
-
-/** Hovers a root menu group row (send, explore) so its panel opens. */
-async function openMenuGroup(page: Page, group: 'send' | 'explore') {
-  await page.getByTestId(`menu-group-${group}`).filter({ visible: true }).hover();
+  await expect(page.locator('[data-context-menu]').getByRole('button', { name: 'Tools', exact: true })).toBeVisible();
 }
 
 function dropMedia(mediaId: number) {
@@ -112,22 +107,17 @@ test.describe('project world', () => {
     expect(await projectsOf(page, composerMediaId)).toEqual([q.id]);
   });
 
-  test('Send to tool and run inside P puts the output in P only', async ({ page }) => {
+  test('Sending to a tool and running inside P puts the output in P only', async ({ page }) => {
     const { p, q } = await twoProjects(page);
     const source = await generateMedia(page, `world send source ${stamp()}`, p.id);
 
     await page.goto(`/projects/${p.id}/assets`);
     await expectContext(page, p.name);
     await openTileMenu(page, source);
-    await openMenuGroup(page, 'send');
-    await page.getByRole('button', { name: 'Send to tool', exact: true }).filter({ visible: true }).first().hover();
-    const submenu = page.locator('div.fixed.z-submenu').filter({ visible: true }).filter({ hasText: /Image/ }).last();
-    await expect(submenu).toBeVisible();
-    const toolRow = submenu.getByRole('button', { name: /Test Image to Image/ }).first();
-    if (!(await toolRow.isVisible().catch(() => false))) {
-      await submenu.getByRole('button', { name: /Image to Image|Edit/i }).first().click();
-    }
-    await submenu.getByRole('button', { name: /Test Image to Image/ }).first().click();
+    await page.locator('[data-context-menu]').getByRole('button', { name: 'Tools', exact: true }).hover();
+    const toolList = page.getByTestId('tool-list');
+    await toolList.getByPlaceholder('Find a tool').fill('Test Image to Image');
+    await toolList.getByRole('button', { name: /Test Image to Image/ }).first().click();
     await expect(page).toHaveURL(new RegExp(`/tools/${TEST_I2I_TOOL_ID}.*project_id=${p.id}`));
     await expect(page.locator('[data-drop-zone="media-picker-image"] img').first()).toBeVisible({ timeout: 30000 });
 

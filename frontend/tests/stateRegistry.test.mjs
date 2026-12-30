@@ -74,7 +74,6 @@ test('migration takes work and leaves device state and secrets behind', () => {
     'chat_12_draft',
     'flow_3_program_draft',
     'global_search_recents',
-    'send-to-tool_text-to-image_recent',
     'onboarding_completed',
   ]) assert.ok(isMigratedKey(key), key)
   for (const key of [

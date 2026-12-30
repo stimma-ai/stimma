@@ -11,7 +11,7 @@
   >
     <!-- Header (pinned): ONE primary row. The three verbs on the left (labels
          stay on the actions whose icons don't carry themselves and which open
-         menus: Remix, Send to Tool), the icon-conventional utilities at the
+         menus: Remix, Tools), the icon-conventional utilities at the
          right edge. Markers and the organization chips are the quiet row
          beneath, in the body. Export-original lives in the Export modal
          (format defaults to Original). In Trash there are no actions. -->

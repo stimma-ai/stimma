@@ -18,9 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app_dirs
 from config import get_settings
 from core.profile_context import get_current_profile
-from database import GenerationJob, PinnedTool, ToolState, MediaItem
+from database import GenerationJob, MediaElement, MediaItem, MediaLineage, PinnedTool, ToolState
 from core.dependencies import get_db_session
 from core.logging import get_logger
+from utils.query_builder import AUDIO_FORMATS, VIDEO_FORMATS
 from utils.websocket import ws_manager
 
 router = APIRouter(prefix="/api/tools", tags=["tools"])
@@ -1393,6 +1394,78 @@ class GenerateMoreToolResponse(BaseModel):
     subtitle: Optional[str] = None
     is_original: bool = False  # True if this is the tool that created the original image
     original_generator_instance_id: Optional[str] = None
+
+
+class ToolUsageRow(BaseModel):
+    """How much one kind of source has gone through a tool for one task lately."""
+    tool_id: str
+    task_type: str
+    source: Literal["image", "video", "audio", "element"]
+    weight: float
+
+
+# Recent work only: enough runs to know someone's habits, few enough to read
+# every time a tool list opens.
+USAGE_RUNS = 1000
+USAGE_HALF_LIFE_DAYS = 30
+
+
+@router.get("/usage", response_model=List[ToolUsageRow])
+async def get_tool_usage(session: AsyncSession = Depends(get_db_session)):
+    """
+    What this profile runs its media through, for ranking tool lists.
+
+    Counts runs from tool screens (not an agent's or a flow's). Each source
+    counts once per tool and task however many times it was rerun, and fades
+    with age.
+    """
+    runs = (
+        select(GenerationJob.tool_id, GenerationJob.task_type, GenerationJob.created_at, GenerationJob.result_media_id)
+        .where(
+            GenerationJob.generator_instance_id >= "tool-",
+            GenerationJob.generator_instance_id < "tool.",
+            GenerationJob.tool_id.is_not(None),
+            GenerationJob.result_media_id.is_not(None),
+        )
+        .order_by(GenerationJob.id.desc())
+        .limit(USAGE_RUNS)
+        .subquery()
+    )
+    media_sources = await session.execute(
+        select(runs.c.tool_id, runs.c.task_type, runs.c.created_at, MediaItem.id, MediaItem.file_format)
+        .join(MediaLineage, MediaLineage.media_id == runs.c.result_media_id)
+        .join(MediaItem, MediaItem.id == MediaLineage.source_media_id)
+        .where(MediaLineage.relationship_type == "derived")
+    )
+    element_sources = await session.execute(
+        select(runs.c.tool_id, runs.c.task_type, runs.c.created_at, MediaElement.element_asset_id)
+        .join(MediaElement, MediaElement.media_id == runs.c.result_media_id)
+        .where(MediaElement.deleted_at.is_(None))
+    )
+
+    latest: Dict[tuple, datetime] = {}
+
+    def saw(tool_id: str, task_type: str, source: str, source_id: int, at: datetime) -> None:
+        key = (tool_id, task_type, source, source_id)
+        if key not in latest or at > latest[key]:
+            latest[key] = at
+
+    for tool_id, task_type, at, media_id, file_format in media_sources:
+        source = "video" if file_format in VIDEO_FORMATS else "audio" if file_format in AUDIO_FORMATS else "image"
+        saw(tool_id, task_type, source, media_id, at)
+    for tool_id, task_type, at, element_id in element_sources:
+        saw(tool_id, task_type, "element", element_id, at)
+
+    now = datetime.utcnow()
+    weights: Dict[tuple, float] = {}
+    for (tool_id, task_type, source, _), at in latest.items():
+        age_days = max(0.0, (now - at).total_seconds() / 86400)
+        key = (tool_id, task_type, source)
+        weights[key] = weights.get(key, 0.0) + 0.5 ** (age_days / USAGE_HALF_LIFE_DAYS)
+    return [
+        ToolUsageRow(tool_id=tool_id, task_type=task_type, source=source, weight=round(weight, 3))
+        for (tool_id, task_type, source), weight in weights.items()
+    ]
 
 
 @router.get("/stats/{full_tool_id:path}", response_model=ToolStatsResponse)

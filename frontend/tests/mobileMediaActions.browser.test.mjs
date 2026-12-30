@@ -50,9 +50,8 @@ for (const source of ['slideshow', 'selection']) for (const projectId of [null, 
   else await page.getByRole('button', { name: 'More actions' }).tap()
   if (source === 'slideshow') await expect(page.locator('[data-test-header]')).toBeHidden()
   if (action === 'flows-off') {
-    await page.getByRole('button', { name: 'Send to', exact: true }).tap()
-    await expect(page.getByRole('button', { name: 'Send to flow', exact: true })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Send to chat', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Chats', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Flows', exact: true })).toHaveCount(0)
     assert.ok(!requests.some(r => r.path === '/api/flows'))
     assert.deepEqual(errors, [])
     return
@@ -84,12 +83,10 @@ for (const source of ['slideshow', 'selection']) for (const projectId of [null, 
     }
     await tool.tap()
   } else if (action === 'chat' || action === 'new-chat') {
-    await page.getByRole('button', { name: 'Send to', exact: true }).tap()
-    await page.getByRole('button', { name: 'Send to chat', exact: true }).tap()
+    await page.getByRole('button', { name: 'Chats', exact: true }).tap()
     await page.getByRole('button', { name: action === 'chat' ? 'Destination chat' : 'New chat', exact: true }).tap()
   } else if (action === 'flow') {
-    await page.getByRole('button', { name: 'Send to', exact: true }).tap()
-    await page.getByRole('button', { name: 'Send to flow', exact: true }).tap()
+    await page.getByRole('button', { name: 'Flows', exact: true }).tap()
     await page.getByRole('button', { name: 'Destination flow', exact: true }).tap()
     await page.getByRole('button', { name: 'Attach to message', exact: true }).tap()
   } else await page.getByRole('button', { name: /lineage/i }).tap()

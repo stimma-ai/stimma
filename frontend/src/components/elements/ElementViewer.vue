@@ -1,7 +1,7 @@
 <template>
   <!-- An element viewer is a readable page: what this element is and what's
        in it. Like a markdown asset it scrolls inside the stage; its verbs
-       (Refine in chat, Send to tool) live in the media info panel on desktop
+       (Refine in chat, Tools) live in the media info panel on desktop
        and under the name on a phone, where the panel is a sheet. The only
        direct edits are the name and the cover; everything else is done by
        asking in chat. -->
@@ -166,7 +166,7 @@ const coverSlot = computed(() => media.value.find(m => m.is_cover) || null)
 const coverMediaId = computed(() => coverSlot.value?.media_id ?? props.mediaId)
 const coverHash = computed(() => coverSlot.value?.file_hash ?? undefined)
 const updatedAgo = computed(() => el.value ? formatRelativeTime(el.value.updated_at) : '')
-// What Send to tool hands over: the element itself, not its cover.
+// What Tools hands over: the element itself, not its cover.
 const sendItem = computed(() => ({ id: props.mediaId, file_format: 'stimmaelement' }))
 
 const instructionsHtml = computed(() => {
