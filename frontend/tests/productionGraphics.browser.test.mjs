@@ -66,6 +66,23 @@ def build(p):
     g = p.card("end", dur=3, color="#1F3B73", transition=("dissolve", 0.4))
     p.template("bye", "end", over=g, title="See you there", action="Plan your visit", link="nightmarket.example", icon="pin")
 `
+// Things picked together: a title over a backdrop, words with an arrow and a picture on top, and words that move.
+const GROUP = `@production(width=960, height=540, fps=24, background="#101014")
+def build(p):
+    a = p.card("open", dur=3, color="#1B1430")
+    p.template("t", "title", over=a, title="Night market", subtitle="Every Friday on Main Street", background="#2B1B4A")
+    p.text("cap1", "Doors open at six", over=a)
+    b = p.card("mix", dur=3, color="#2B3A4A")
+    p.layer("pip", "pic", over=b, box={"x": 560, "y": 70, "w": 240, "h": 135})
+    p.arrow("point", (0.24, 0.72), (0.54, 0.36), bend=0.4, width=0.014, color="#FFFFFF", over=b)
+    p.text("note", "Look over here at this", over=b, position=(0.24, 0.3), size=40, wrap=0.24)
+    p.text("cap2", "Every stall has a story", over=b)
+    c = p.card("turn", dur=4, color="#3A2A40")
+    p.text("tilt", "Turned as it moves", over=c, position=(0.3, 0.6), motion={"rotation": [(0, -14)], "x": [(0, 0), (4, 0.2, "linear")], "scale": [(0, 0.8)]})
+    p.text("calm", "Standing still", over=c, position=(0.62, 0.3), size=44)
+    p.text("cap3", "Come hungry", over=c)
+`
+const PICTURES = { pic: { kind: 'still', takes: [{ id: 'p1', media_id: 5, media_hash: 'h5', label: 'Stall', marks: {}, width: 320, height: 180, fps: null, duration: null, has_audio: false }] } }
 // A video saved before every word was drawn by doodla (rules 5), with the old looks, font files and hand edits.
 const OLD = `@production(width=640, height=360, fps=24, background="#101014")
 def build(p):
@@ -160,25 +177,42 @@ from productions import frames
 
 async def main():
     tl = await run_program(program_source=os.environ['ELEMENTS'], slots=json.loads(os.environ['VOICE']), edits=json.loads(os.environ['EDITS']))
+    if os.environ.get('FRAME'):
+        # That one frame of the file it makes.
+        import subprocess
+        from pathlib import Path
+        from productions.render import render_timeline
+        frames.use_renderer(frames.Renderer(frames.Store(frames.cache_dir()), workers=2))
+        await render_timeline(tl, media_paths={5: Path(os.environ['PICTURE'])}, out_path=frames.cache_dir() / (Path(os.environ['OUT']).stem + '.mp4'))
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(frames.cache_dir() / (Path(os.environ['OUT']).stem + '.mp4')), '-vf', f"select=eq(n\\,{os.environ['FRAME']})", '-frames:v', '1', os.environ['OUT']], check=True)
+        return
     frames.use_renderer(frames.Renderer(frames.Store(frames.cache_dir()), workers=2))
     frames.renderer().wait(list(dict.fromkeys(j.key for j in frames.plan_timeline(tl))), 120)
     print(json.dumps(tl))
 
 asyncio.run(main())
 `
-async function remade(edits) {
+async function remade(edits, group = false, more = {}) {
   const { stdout } = await promisify(execFile)('uv', ['run', '--no-sync', 'python', '-c', remake], {
-    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, ELEMENTS, VOICE: JSON.stringify(VOICE), EDITS: JSON.stringify(edits) }, encoding: 'utf8', timeout: 60_000, maxBuffer: 1 << 26 })
-  return JSON.parse(stdout)
+    cwd: backend, env: { ...process.env, STIMMA_CACHE_DIR: scratch, ELEMENTS: group ? GROUP : ELEMENTS, VOICE: JSON.stringify(group ? PICTURES : VOICE), EDITS: JSON.stringify(edits), ...more }, encoding: 'utf8', timeout: 60_000, maxBuffer: 1 << 26 })
+  return more.FRAME ? null : JSON.parse(stdout)
+}
+/** The picture on top in GROUP: a stall, sharp enough to see where its edges are. */
+const picture = join(scratch, 'stall.png')
+/** One frame of the file the real backend makes of GROUP with these edits. */
+async function exportedFrame(edits, frame) {
+  const out = join(scratch, `group-${frame}-${Object.keys(edits.overrides).length}.png`)
+  await remade(edits, true, { FRAME: String(frame), PICTURE: picture, OUT: out })
+  return out
 }
 
-async function boot(t, { width = 1180, height = 760, held = true, doc = timeline, live = false, phone = false } = {}) {
+async function boot(t, { width = 1180, height = 760, held = true, doc = timeline, live = false, phone = false, group = false, saved = {} } = {}) {
   let allKeys = keysOf(doc)
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: width + 40, height: height + 40 }, colorScheme: 'dark', ...(phone ? { hasTouch: true, isMobile: true } : {}) })
   page.setDefaultTimeout(10000)
-  const calls = { doc, timeline: [], status: [], frames: 0 }
+  const calls = { doc, timeline: [], answered: 0, status: [], frames: 0 }
   // Nothing is drawn until the test lets the frames out.
   const gate = { open: !held }
   const errors = []
@@ -194,9 +228,13 @@ async function boot(t, { width = 1180, height = 760, held = true, doc = timeline
     if (/^\/api\/productions\/media\/\d+\/timeline$/.test(path)) {
       calls.timeline.push(request.postDataJSON().edits)
       if (live) {
-        calls.doc = await remade(request.postDataJSON().edits)
+        // Over what the version was saved with, as the server has it.
+        const { overrides, ...rest } = request.postDataJSON().edits
+        const ids = [...new Set([...Object.keys(saved), ...Object.keys(overrides)])]
+        calls.doc = await remade({ ...rest, overrides: Object.fromEntries(ids.map(id => [id, { ...saved[id], ...overrides[id] }])) }, group)
         allKeys = keysOf(calls.doc)
       }
+      calls.answered++
       return route.fulfill({ json: { ok: true, timeline: calls.doc } })
     }
     if (path === '/api/productions/frames/status') {
@@ -215,6 +253,7 @@ async function boot(t, { width = 1180, height = 760, held = true, doc = timeline
     if (path === '/api/productions/assets/1/draft') return route.fulfill({ json: method === 'GET' ? { edits: { overrides: {}, takes: {}, params: {} } } : {} })
     if (/^\/api\/productions\/media\/\d+\/program$/.test(path)) return route.fulfill({ json: { filename: 'video.py', source: PROGRAM } })
     if (/^\/api\/productions\/media\/\d+\/frames$/.test(path)) return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>' })
+    if (group && /\/media\/5\/(file|thumbnail)$/.test(path)) return route.fulfill({ contentType: 'image/png', body: readFileSync(picture) })
     if (path.endsWith('/markers')) return route.fulfill({ json: [] })
     return route.fulfill({ json: {} })
   })
@@ -309,14 +348,17 @@ test('each look in the editor, and its settings in the panel', { timeout: 180000
   await expect.poll(() => calls.timeline.at(-1)?.overrides?.title?.style?.emphasis?.[0]?.words).toBe('Night')
 })
 
-/** Mean brightness difference (0..255) between what the player shows and a picture, at the player's size. */
-async function differenceFrom(page, png) {
+/** How much of what the player shows is far from a picture, in percent. */
+const farOff = (page, png) => differenceFrom(page, png, 60)
+
+/** Mean brightness difference (0..255) between what the player shows and a picture, at the player's size; with `far`, the percentage further off than that. */
+async function differenceFrom(page, png, far = 0) {
   const shot = await page.getByTestId('production-viewer').screenshot()
   const stageBox = await page.evaluate(() => {
     const b = document.querySelector('[data-testid="production-viewer"]').getBoundingClientRect()
     return { x: 0, y: 0, w: b.width, h: b.height, dpr: window.devicePixelRatio }
   })
-  return page.evaluate(async ({ a, b, box }) => {
+  return page.evaluate(async ({ a, b, box, far }) => {
     const load = async b64 => createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob())
     const [shotImg, want] = await Promise.all([load(a), load(b)])
     const w = Math.round(box.w * box.dpr)
@@ -333,10 +375,10 @@ async function differenceFrom(page, png) {
     for (let i = 0; i < p.length; i += 4) {
       const l1 = 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2]
       const l2 = 0.299 * q[i] + 0.587 * q[i + 1] + 0.114 * q[i + 2]
-      sum += Math.abs(l1 - l2)
+      sum += far ? (Math.abs(l1 - l2) > far ? 100 : 0) : Math.abs(l1 - l2)
     }
     return sum / (p.length / 4)
-  }, { a: shot.toString('base64'), b: readFileSync(png).toString('base64'), box: stageBox })
+  }, { a: shot.toString('base64'), b: readFileSync(png).toString('base64'), box: stageBox, far })
 }
 
 test('a moving title in the player is the exported frame', { timeout: 180000 }, async t => {
@@ -688,4 +730,329 @@ test('on a phone, graphics are pulled by touch and the Add menu fits', { timeout
   await page.waitForTimeout(300)
   await shoot('add')
   assert.ok(m.x >= 0 && m.x + m.width <= 430 && m.y >= 0 && m.y + m.height <= 740, JSON.stringify(m))
+})
+
+// ---- several things as one -------------------------------------------------------------------------
+
+async function bootGroup(t, { saved = {}, ...more } = {}) {
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=1', '-frames:v', '1', picture])
+  const { page, calls } = await boot(t, { held: false, doc: await remade({ overrides: saved, takes: {}, params: {} }, true), live: true, group: true, saved, ...more })
+  await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 20000 })
+  const view = await page.getByTestId('production-viewer').boundingBox()
+  const k = 960 / view.width
+  const all = () => calls.doc.tracks.flatMap(tr => tr.items)
+  const box = id => { const i = all().find(x => x.id === id); return { ...(i.image?.bbox || i.box) } }
+  return {
+    page, calls, view, k, box,
+    item: id => all().find(x => x.id === id),
+    outline: page.getByTestId('production-group-outline'),
+    grip: id => page.locator(`[data-grip="${id}"]`),
+    shoot: name => SHOTS && page.getByTestId('artifact-stage').screenshot({ path: join(SHOTS, `group-${name}.png`) }),
+    /** Where a place in the video is on the page. */
+    at: (x, y) => [view.x + x / k, view.y + y / k],
+    middleOf: id => { const b = box(id); return [view.x + (b.x + b.w / 2) / k, view.y + (b.y + b.h / 2) / k] },
+    /** Which are picked, as the strip shows it. */
+    picked: () => page.locator('[data-item][aria-pressed="true"]').evaluateAll(els => els.map(e => e.dataset.item).sort()),
+    settled: async n => {
+      await expect.poll(() => calls.timeline.length, { timeout: 15000 }).toBeGreaterThan(n)
+      await expect.poll(() => calls.answered === calls.timeline.length, { timeout: 15000 }).toBe(true)
+      await page.waitForTimeout(150)
+      await expect(page.locator('[data-drawing]')).toHaveCount(0, { timeout: 20000 })
+    },
+  }
+}
+const nearBox = (got, want, what, by = 3) => ['x', 'y', 'w', 'h'].forEach(p => assert.ok(Math.abs(got[p] - want[p]) < by, `${what}: ${JSON.stringify(got)} is not ${JSON.stringify(want)}`))
+/** Its middle where it should be, and its size within what letters drawn in whole pixels allow. */
+const nearGrown = (got, want, what, by = 2) => {
+  assert.ok(Math.abs(got.x + got.w / 2 - want.x - want.w / 2) < by && Math.abs(got.y + got.h / 2 - want.y - want.h / 2) < by && Math.abs(got.w - want.w) < 1 + want.w * 0.03 && Math.abs(got.h - want.h) < 1.5 + want.h * 0.03,
+    `${what}: ${JSON.stringify(got)} is not ${JSON.stringify(want)}`)
+}
+const grownFrom = (b, [ax, ay], g) => ({ x: ax + (b.x - ax) * g, y: ay + (b.y - ay) * g, w: b.w * g, h: b.h * g })
+const around = boxes => { const [x, y] = [Math.min(...boxes.map(b => b.x)), Math.min(...boxes.map(b => b.y))]; return { x, y, w: Math.max(...boxes.map(b => b.x + b.w)) - x, h: Math.max(...boxes.map(b => b.y + b.h)) - y } }
+
+test('a title with its line and subtitle is picked, moved and sized as one thing', { timeout: 120000 }, async t => {
+  const { page, calls, k, box, item, outline, grip, shoot, middleOf, at, picked, settled } = await bootGroup(t)
+  const WORDS = ['t-title', 't-rule', 't-subtitle']
+  const WHOLE = ['t-background', ...WORDS].sort()
+  const boxes = () => Object.fromEntries(WORDS.map(id => [id, box(id)]))
+  const clip = () => page.getByTestId('production-selected-name')
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  // On the strip a part is a part.
+  await page.locator('[data-item="t-title"]').click()
+  await expect.poll(picked).toEqual(['t-title'])
+  await page.mouse.click(...middleOf('t-title'))
+  await expect.poll(picked).toEqual(WHOLE)
+  await page.locator('[data-item="open"]').click()
+  // On the picture any part of it is all of it; its backdrop is not in the outline.
+  await page.mouse.click(...middleOf('t-subtitle'))
+  await expect.poll(picked).toEqual(WHOLE)
+  await expect(clip()).toHaveText('Title and subtitle')
+  await expect(page.locator('[data-grip]')).toHaveCount(4)
+  await shoot('template')
+  // Dragged by its thin line's neighbor, all of it goes by the same amount, and what is seen is what is made.
+  let before = boxes()
+  let n = calls.timeline.length
+  let held = null
+  await page.mouse.move(...middleOf('t-title'))
+  await page.mouse.down()
+  const [x, y] = middleOf('t-title')
+  await page.mouse.move(x - 40, y + 20)
+  await page.mouse.move(x - 80, y + 40)
+  held = await outline.boundingBox()
+  await page.mouse.up()
+  await settled(n)
+  for (const id of WORDS) nearBox(box(id), { ...before[id], x: before[id].x - 80 * k, y: before[id].y + 40 * k }, id, 2)
+  assert.deepEqual(item('t-background').element.box, [0, 0, 1, 1])
+  assert.equal(calls.timeline.length, n + 1)
+  const back = await outline.boundingBox()
+  nearBox({ x: held.x, y: held.y, w: held.width, h: held.height }, { x: back.x, y: back.y, w: back.width, h: back.height }, 'the outline while it was held', 2)
+  // One step back undoes all of it.
+  n = calls.timeline.length
+  await page.keyboard.press('Control+z')
+  await settled(n)
+  for (const id of WORDS) nearBox(box(id), before[id], id, 0.1)
+  // Pulled by a corner, everything grows about the one across.
+  for (const [corner, dx] of [['bottom-right', 90], ['top-left', 120]]) {
+    before = boxes()
+    n = calls.timeline.length
+    const all = around(Object.values(before))
+    await drag(page, grip(corner), dx, 0, () => shoot(`template-${corner}-held`))
+    await settled(n)
+    const g = (all.w + (corner === 'top-left' ? -1 : 1) * dx * k) / all.w
+    const about = corner === 'top-left' ? [all.x + all.w, all.y + all.h] : [all.x, all.y]
+    for (const id of WORDS) nearGrown(box(id), grownFrom(before[id], about, g), `${id} from the ${corner}`)
+    await shoot(`template-${corner}`)
+  }
+  // Taken hold of where none of it is, between its words, it still goes.
+  before = boxes()
+  n = calls.timeline.length
+  const gap = [before['t-title'].x + 6, before['t-rule'].y + before['t-rule'].h + 4]
+  await page.mouse.move(...at(...gap))
+  await page.mouse.down()
+  await page.mouse.move(at(...gap)[0] + 30, at(...gap)[1] - 10, { steps: 3 })
+  await page.mouse.up()
+  await settled(n)
+  nearBox(box('t-rule'), { ...before['t-rule'], x: before['t-rule'].x + 30 * k, y: before['t-rule'].y - 10 * k }, 'the line', 2)
+  // Escape puts it back, still picked, and nothing is sent.
+  n = calls.timeline.length
+  before = boxes()
+  await drag(page, grip('bottom-right'), -100, 0, async () => { await page.keyboard.press('Escape') })
+  await page.waitForTimeout(300)
+  assert.equal(calls.timeline.length, n)
+  assert.deepEqual(await picked(), WHOLE)
+  // The panel has no size to slide, and one way back for all of it.
+  const panel = page.getByTestId('production-selection')
+  await expect(panel.getByRole('slider', { name: 'Size', exact: true })).toHaveCount(0)
+  await expect(page.getByTestId('production-placed')).toBeVisible()
+  await shoot('panel')
+  await page.getByTestId('production-placed').getByRole('button').click()
+  await expect.poll(() => Object.keys(calls.timeline.at(-1).overrides)).toEqual([])
+  await settled(n)
+  // A press again reaches the part; one more its words.
+  await page.mouse.click(...middleOf('t-title'))
+  await expect.poll(picked).toEqual(['t-title'])
+  await expect(outline).toHaveCount(0)
+  await page.waitForTimeout(500)
+  await page.mouse.click(...middleOf('t-title'))
+  await expect(page.getByTestId('production-words')).toBeFocused()
+  // Picked on the strip after that, it is all of it on the picture again.
+  await page.keyboard.press('Escape')
+  await page.locator('[data-item="open"]').click()
+  await page.locator('[data-item="t-title"]').click()
+  await page.mouse.click(...middleOf('t-title'))
+  await expect.poll(picked).toEqual(WHOLE)
+  // Twice at once does both, from the start.
+  await page.locator('[data-item="open"]').click()
+  await page.mouse.click(...middleOf('t-subtitle'))
+  await expect.poll(picked).toEqual(WHOLE)
+  await page.waitForTimeout(500)
+  await page.mouse.dblclick(...middleOf('t-subtitle'))
+  await expect(page.getByTestId('production-words')).toBeFocused()
+  await expect(page.getByTestId('production-words')).toHaveValue('Every Friday on Main Street')
+  await page.keyboard.press('Escape')
+  // Dragged without being picked first, all of it goes along.
+  await page.locator('[data-item="open"]').click()
+  before = boxes()
+  n = calls.timeline.length
+  await page.mouse.move(...middleOf('t-title'))
+  await page.mouse.down()
+  await page.mouse.move(middleOf('t-title')[0] + 40, middleOf('t-title')[1], { steps: 3 })
+  await page.mouse.up()
+  await settled(n)
+  for (const id of WORDS) nearBox(box(id), { ...before[id], x: before[id].x + 40 * k }, id, 2)
+  // Like any one thing, it is let go of when the playhead goes on to another shot.
+  await expect.poll(picked).toEqual(WHOLE)
+  await page.keyboard.press('ArrowDown')
+  await expect.poll(picked).toEqual(['mix'])
+})
+
+test('a corner is held however small the outline gets, and one reset goes past what was saved', { timeout: 60000 }, async t => {
+  // A version saved with the title moved and sized before.
+  const was = { size: 1.6, position: [0.5, 0.4] }
+  const { page, calls, item, grip, middleOf, outline, settled } = await bootGroup(t, { saved: { 't-title': was, 't-rule': was, 't-subtitle': was } })
+  await page.locator('[data-item="t-title"]').click()
+  await page.locator('[data-item="open"]').click()
+  await page.mouse.click(...middleOf('t-title'))
+  await expect(page.locator('[data-grip]')).toHaveCount(4)
+  let n = calls.timeline.length
+  const from = await outline.boundingBox()
+  // Far below what words can be: they stop at the smallest, too thin for four corners when it is let go of.
+  await drag(page, grip('top-right'), -from.width, from.height, async () => { await expect(grip('top-right')).toHaveCount(1) })
+  await settled(n)
+  assert.equal(calls.timeline.at(-1).overrides['t-title'].size, 0.4)
+  assert.equal(item('t-rule').size, 0.4)
+  if (await page.getByTestId('production-panel-open').isVisible()) await page.getByTestId('production-panel-open').click()
+  await page.getByTestId('production-placed').getByRole('button').click()
+  const sent = () => calls.timeline.at(-1).overrides
+  await expect.poll(() => ['t-title', 't-rule', 't-subtitle'].map(id => [sent()[id].size, sent()[id].position])).toEqual([[null, null], [null, null], [null, null]])
+  await expect(page.getByTestId('production-placed')).toHaveCount(0)
+})
+
+test('words, an arrow and a picture on top are picked with Shift, and stay as they are to each other', { timeout: 120000 }, async t => {
+  const { page, calls, k, box, item, outline, grip, shoot, middleOf, picked, settled } = await bootGroup(t)
+  await page.locator('[data-item="mix"]').click()
+  await page.keyboard.press('Shift+ArrowRight')
+  const MIX = ['note', 'pip', 'point']
+  const shift = async id => { await page.keyboard.down('Shift'); await page.mouse.click(...(id === 'point' ? arrowSpot() : middleOf(id))); await page.keyboard.up('Shift') }
+  const arrowSpot = () => middleOf('point')
+  // The shot that was picked is let go of: it has no place on the picture.
+  await shift('note')
+  await expect.poll(picked).toEqual(['note'])
+  await shift('pip')
+  await shift('point')
+  await expect.poll(picked).toEqual(MIX)
+  await shift('pip')
+  await expect.poll(picked).toEqual(['note', 'point'])
+  await shift('pip')
+  await expect(page.locator('[data-testid="production-group-each"]')).toHaveCount(3)
+  await shoot('mixed')
+  // Dragged by the picture.
+  let before = Object.fromEntries(MIX.map(id => [id, box(id)]))
+  let n = calls.timeline.length
+  const [x, y] = middleOf('pip')
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x - 20, y + 15, { steps: 3 })
+  await page.mouse.up()
+  await settled(n)
+  for (const id of MIX) nearBox(box(id), { ...before[id], x: before[id].x - 20 * k, y: before[id].y + 15 * k }, id, 2)
+  // Sized by a corner, right after: the arrow's ends, its thickness and the picture with the words.
+  before = Object.fromEntries(MIX.map(id => [id, box(id)]))
+  const width = item('point').element.width
+  const lines = b => Math.round(b.h / (item('note').font_size * 1.2))
+  const rows = lines(before.note)
+  assert.equal(rows, 2)
+  n = calls.timeline.length
+  const all = around(Object.values(before))
+  await drag(page, grip('bottom-left'), 110, 0, () => shoot('mixed-held'))
+  await settled(n)
+  const g = (all.w - 110 * k) / all.w
+  for (const id of MIX) nearGrown(box(id), grownFrom(before[id], [all.x + all.w, all.y], g), id)
+  assert.ok(Math.abs(item('point').element.width - width * g) < 2e-4)
+  assert.equal(lines(box('note')), rows)
+  await shoot('mixed-made')
+  assert.equal(calls.timeline.length, n + 1)
+  // What the editor shows of it is the file's own frame.
+  await page.locator('[data-item="mix"]').click()
+  await expect(outline).toHaveCount(0)
+  await sameAsFile(t, page, calls.timeline.at(-1), 'mixed')
+})
+
+/** What the player shows is the file's own frame, but for the edges of letters: far more is off the frame of the video as it was. */
+async function sameAsFile(t, page, edits, what) {
+  const frame = Math.round(await nowOf(page) * 24)
+  const [made, was] = await Promise.all([exportedFrame(edits, frame), exportedFrame({ overrides: {}, takes: {}, params: {} }, frame)])
+  const [off, before] = [await farOff(page, made), await farOff(page, was)]
+  t.diagnostic(`${what}, frame ${frame}: ${off.toFixed(2)}% of it is off, ${before.toFixed(2)}% from what it was`)
+  assert.ok(off < before / 2.5, `${off.toFixed(2)}% of the player's picture is not the file's, and ${before.toFixed(2)}% not what it was`)
+}
+
+/** The playhead, in seconds. */
+async function nowOf(page) {
+  const [m, s] = (await page.getByTestId('production-time').innerText()).split('/')[0].trim().split(':').map(Number)
+  return m * 60 + s
+}
+
+test('what moves by keyframes, and what is not on screen, goes along with the rest', { timeout: 120000 }, async t => {
+  const { page, calls, view, k, box, outline, grip, shoot, middleOf, picked, settled } = await bootGroup(t)
+  await page.locator('[data-item="tilt"]').click()
+  await page.keyboard.press('Shift+ArrowRight')
+  for (const id of ['calm', 'cap1']) await page.locator(`[data-item="${id}"]`).click({ modifiers: ['Control'] })
+  await expect.poll(picked).toEqual(['calm', 'cap1', 'tilt'])
+  await shoot('keyframes')
+  const seen = async () => { const b = await outline.boundingBox(); return { x: (b.x - view.x) * k, y: (b.y - view.y) * k, w: b.width * k, h: b.height * k } }
+  // Moved: every one by the same amount, on screen or not.
+  let before = Object.fromEntries(['tilt', 'calm', 'cap1'].map(id => [id, box(id)]))
+  let was = await seen()
+  let n = calls.timeline.length
+  const [x, y] = middleOf('calm')
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x - 30, y - 12, { steps: 3 })
+  await page.mouse.up()
+  await settled(n)
+  for (const id of ['tilt', 'calm', 'cap1']) nearBox(box(id), { ...before[id], x: before[id].x - 30 * k, y: before[id].y - 12 * k }, id, 2)
+  nearBox(await seen(), { ...was, x: was.x - 30 * k, y: was.y - 12 * k }, 'the outline moved', 3)
+  // Sized: what is seen now grows from the corner across, though one is turned and on its way.
+  before = Object.fromEntries(['tilt', 'calm', 'cap1'].map(id => [id, box(id)]))
+  was = await seen()
+  n = calls.timeline.length
+  let held = null
+  await drag(page, grip('top-right'), -90, 0, async () => { held = await seen(); await shoot('keyframes-held') })
+  await settled(n)
+  const now = await seen()
+  nearBox(now, held, 'the outline while it was held', 4)
+  assert.ok(Math.abs(now.x - was.x) < 4 && Math.abs(now.y + now.h - was.y - was.h) < 4, JSON.stringify([was, now]))
+  const g = (was.w - 90 * k) / was.w
+  for (const id of ['tilt', 'calm', 'cap1']) assert.ok(Math.abs(box(id).w / before[id].w - g) < 0.03, `${id}'s size`)
+  nearGrown(box('cap1'), grownFrom(before.cap1, [was.x, was.y + was.h], g), 'the caption off screen', 3)
+  await shoot('keyframes-made')
+  await page.locator('[data-item="turn"]').click()
+  await sameAsFile(t, page, calls.timeline.at(-1), 'keyframes')
+  // Two drags in a row, the second before the video is back with the first, both count.
+  for (const id of ['tilt']) await page.locator(`[data-item="${id}"]`).click()
+  await page.locator('[data-item="calm"]').click({ modifiers: ['Control'] })
+  before = { calm: box('calm') }
+  n = calls.timeline.length
+  await drag(page, grip('top-right'), 40, 0)
+  const o = await outline.boundingBox()
+  const mid = [o.x + o.width / 2, o.y + 4]
+  await page.mouse.move(...mid)
+  await page.mouse.down()
+  await page.mouse.move(mid[0] + 25, mid[1], { steps: 3 })
+  await page.mouse.up()
+  const kept = await outline.boundingBox()
+  await settled(n + 1)
+  const after = await outline.boundingBox()
+  assert.ok(Math.abs(kept.x - after.x) < 3 && Math.abs(kept.width - after.width) < 4 && Math.abs(after.x - o.x - 25) < 3, JSON.stringify([o, kept, after]))
+})
+
+test('on a phone, a title is dragged and sized by touch as one', { timeout: 120000 }, async t => {
+  const { page, calls, k, box, grip, outline, middleOf, settled } = await bootGroup(t, { width: 390, height: 700, phone: true })
+  const cdp = await page.context().newCDPSession(page)
+  const swipe = async ([x, y], dx, dy) => {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+    for (const f of [0.3, 0.6, 1]) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + dx * f, y: y + dy * f }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  }
+  await page.locator('[data-item="t-title"]').tap()
+  await page.locator('[data-item="open"]').tap()
+  await page.touchscreen.tap(...middleOf('t-title'))
+  await expect(outline).toBeVisible()
+  const g = await grip('bottom-right').boundingBox()
+  assert.ok(g.width > 43.9 && g.height > 43.9, JSON.stringify(g))
+  await page.waitForTimeout(200)
+  if (SHOTS) await page.screenshot({ path: join(SHOTS, 'group-phone.png') })
+  let before = { title: box('t-title'), sub: box('t-subtitle') }
+  let n = calls.timeline.length
+  await swipe(middleOf('t-title'), 0, -20)
+  await settled(n)
+  nearBox(box('t-title'), { ...before.title, y: before.title.y - 20 * k }, 'the title', 4)
+  nearBox(box('t-subtitle'), { ...before.sub, y: before.sub.y - 20 * k }, 'the subtitle', 4)
+  before = { title: box('t-title'), sub: box('t-subtitle') }
+  n = calls.timeline.length
+  const b = await grip('bottom-right').boundingBox()
+  await swipe([b.x + b.width / 2, b.y + b.height / 2], -40, 0)
+  await settled(n)
+  assert.ok(box('t-title').w < before.title.w * 0.95 && Math.abs(box('t-title').w / before.title.w - box('t-subtitle').w / before.sub.w) < 0.03)
 })

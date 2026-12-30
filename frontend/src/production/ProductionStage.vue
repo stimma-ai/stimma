@@ -137,8 +137,8 @@ import { canDuplicate, canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, PanelGroup, TimelineItem } from './types'
 import type { Held } from './history'
-import { allItems, isSpoken, manyLabel, readableWarnings, referenceFor, rowsOf, swapLabel } from './timeline'
-import { TEMPLATE_NAMES, type Addable } from './elements'
+import { allItems, isSpoken, readableWarnings, referenceFor, rowsOf, swapLabel, wholeTemplate } from './timeline'
+import { TEMPLATE_NAMES, severalLabel, type Addable } from './elements'
 import AddMenu from './AddMenu.vue'
 
 const props = defineProps<{
@@ -377,7 +377,7 @@ const menuActions = computed(() => {
       loop(several.map(i => i.id)),
       ...captions(several),
       { id: 'divider' },
-      { id: 'remove', label: `Remove ${manyLabel(several)}`, shortcut: 'Del', danger: true, action: () => editor.removeSelected() },
+      { id: 'remove', label: wholeTemplate(state.timeline, several) ? `Remove the whole ${severalLabel(state.timeline, several).toLowerCase()}` : `Remove ${severalLabel(state.timeline, several)}`, shortcut: 'Del', danger: true, action: () => editor.removeSelected() },
     ]
   }
   const main = rowsOf(state.timeline).main

@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, GraphicItem, Override, OverrideKey, Take, TextItem, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, rebaseEdits, hasEdits, mergeEdits, pathKey, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, isBed, isLayer, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, transitionOf, valueInEffect, type Side } from './timeline'
+import { allItems, frameFloor, holdsTime, isBed, isLayer, isOnPicture, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, thingOf, transitionOf, valueInEffect, wholeTemplate, type Side } from './timeline'
 import { closeStep, emptyHistory, heldAfter, record, redoStep, rebaseHistory, undoStep, type Held } from './history'
 import { moveSession, sessionFor, sessionKey } from './session'
 import { effective, type Effective } from './effective'
@@ -100,8 +100,11 @@ export function createProductionEditor(opts: EditorOptions) {
   // under the pointer.
 
   const onScreen = (it: TimelineItem | null) => !!it && holdsTime(it, state.t, state.timeline?.duration || 0)
+  /** Several picked by hand stay picked wherever the playhead goes; a whole template is one thing like any other. */
+  const pickedByHand = () => state.picked.length > 0 && !wholeTemplate(state.timeline, selectedItems.value)
+  const selectionOnScreen = () => selectedItems.value.some(onScreen)
   function followPlayhead() {
-    if (state.playing || !state.timeline || state.picked.length || onScreen(selectedItem.value)) return
+    if (state.playing || !state.timeline || pickedByHand() || selectionOnScreen()) return
     const shot = shotAt(state.timeline, state.t)
     if (shot) select(shot.id)
   }
@@ -159,6 +162,7 @@ export function createProductionEditor(opts: EditorOptions) {
     if (state.picked.length) {
       const left = state.picked.filter(id => allItems(doc).some(i => i.id === id))
       state.picked = left.length > 1 ? left : []
+      if (left.length && !left.includes(state.selected!)) state.selected = left[0]
     }
     if (state.selected && !allItems(doc).some(i => i.id === state.selected)) {
       state.selected = null
@@ -188,7 +192,7 @@ export function createProductionEditor(opts: EditorOptions) {
       const id = reveal
       reveal = null
       revealItem(id)
-    } else if (!state.playing && !state.picked.length && state.selected && !onScreen(selectedItem.value)) revealItem(state.selected)
+    } else if (!state.playing && !pickedByHand() && state.selected && !selectionOnScreen()) revealItem(state.selected)
     followPlayhead()
   }
 
@@ -920,10 +924,38 @@ export function createProductionEditor(opts: EditorOptions) {
     state.focus = id ? focus : null
   }
 
-  /** Pick another part of the same track beside the selected one: it alone, or (`range`) everything up to it. */
+  /** Pick exactly these; `first` is the one the panel is about. */
+  function pickThese(ids: string[], first = ids[0]) {
+    select(first)
+    if (ids.length > 1) state.picked = ids
+  }
+
+  /** Pick what is one thing on the picture: any part of a template picks all of it. */
+  function pickThing(id: string) {
+    const it = items.value.find(i => i.id === id)
+    if (it) pickThese(thingOf(state.timeline, it), id)
+  }
+
+  /** Add a thing on the picture to what is picked, or take it out. Shots and sounds, which have no place there, are let go of. */
+  function pickThingAlso(id: string) {
+    const it = items.value.find(i => i.id === id)
+    if (!it) return
+    const now = selectedItems.value.filter(isOnPicture).map(i => i.id)
+    const all = thingOf(state.timeline, it)
+    // While only some parts of a template are picked, each of its parts is by itself.
+    const parts = now.some(i => all.includes(i)) && !all.every(i => now.includes(i)) ? [id] : all
+    const next = parts.every(i => now.includes(i)) ? now.filter(i => !parts.includes(i)) : [...now, ...parts.filter(i => !now.includes(i))]
+    if (!next.length) return select(shotAt(state.timeline, state.t)?.id ?? null)
+    pickThese(next, next.includes(state.selected!) ? state.selected! : next[0])
+  }
+
+  /** Pick another part beside the selected one: it alone, or (`range`) everything up to it on the same track. */
   function pickAlso(id: string, range = false) {
     letCome()
-    const row = Object.values(rowsOf(state.timeline)).find(r => (r as TimelineItem[]).some(i => i.id === id)) as TimelineItem[] | undefined
+    const rows = rowsOf(state.timeline)
+    // What is on the picture goes together, whichever track it is on.
+    const together: TimelineItem[] = [...rows.overlay, ...rows.text]
+    const row = (range ? Object.values(rows) as TimelineItem[][] : [together, rows.main, rows.audio]).find(r => r.some(i => i.id === id))
     if (!row || !row.some(i => i.id === state.selected)) return select(id)
     const now = state.picked.length ? state.picked : [state.selected!]
     const at = (x: string | null) => row.findIndex(i => i.id === x)
@@ -1044,7 +1076,7 @@ export function createProductionEditor(opts: EditorOptions) {
   }
 
   return {
-    state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
+    state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickThing, pickThingAlso, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     handNow, keyDrag, live, goesOn, locked, editing, allHere, savedMedia, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
     load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek,
     trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,

@@ -9,8 +9,8 @@
           </span>
           <div class="min-w-0 flex-1">
             <template v-if="many">
-              <div class="truncate text-sm font-semibold text-content" data-testid="production-selected-name">{{ manyLabel(targets) }}</div>
-              <div class="truncate whitespace-nowrap text-xs text-content-tertiary">Changes go to all of them</div>
+              <div class="truncate text-sm font-semibold text-content" data-testid="production-selected-name">{{ severalLabel(state.timeline, editor.selectedItems.value) }}</div>
+              <div class="truncate whitespace-nowrap text-xs text-content-tertiary">{{ targets.length === editor.selectedItems.value.length ? 'Changes go to all of them' : `Changes go to the ${isLayer(it) ? 'pictures' : 'text and graphics'}` }}</div>
             </template>
             <template v-else>
               <div class="truncate text-sm font-semibold text-content" :title="itemLabel(it)" data-testid="production-selected-name">{{ itemLabel(it) }}</div>
@@ -61,7 +61,10 @@
           <div v-if="shared.length" class="text-xs text-content-tertiary" data-testid="production-shared">Also changes {{ shared.join(', ') }}</div>
         </div>
 
-        <div v-if="partOf" class="flex min-h-6 items-center gap-1.5" data-testid="production-part-of">
+        <!-- Several are moved and sized on the picture; here that is taken back, for all of them. -->
+        <InspectorRow v-if="many && shows(layer ? 'picture' : 'text') && placedByHand.length" label="Size and place" changed data-testid="production-placed" @reset="resetPlaces"><span class="text-xs text-content-secondary">Changed by hand</span></InspectorRow>
+
+        <div v-if="partOf && !many" class="flex min-h-6 items-center gap-1.5" data-testid="production-part-of">
           <span class="min-w-0 flex-1 truncate text-xs text-content-tertiary">Part of the {{ partOf.toLowerCase() }}</span>
           <IconButton size="sm" :label="`Remove the whole ${partOf.toLowerCase()}`" data-testid="production-remove-template" @click="editor.removeTemplate(templateOf!.id)"><TrashIcon class="h-icon-inline w-icon-inline" /></IconButton>
         </div>
@@ -71,11 +74,10 @@
           <ElementPanel :item="it" />
           <TextLook v-if="it.look_style" :item="(it as any)" class="pt-2" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
-          <!-- Pulled to its size on the picture; there are no grips for several at once. -->
-          <InspectorRow v-if="many" label="Size" ratio :value="it.size || 1" :min="0.2" :max="5" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size') || pulledBox" @update="setKey('size', round2($event))" @reset="resetSize" />
-          <InspectorRow v-else-if="hasChange('size') || pulledBox" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
+          <!-- Pulled to its size on the picture. -->
+          <InspectorRow v-if="!many && (hasChange('size') || pulledBox)" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
           <InspectorRow v-if="!many && movedEnds" label="Ends" changed @reset="resetElement('start', 'end')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
-          <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
+          <InspectorRow v-if="!many && hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <MotionPanel :item="(it as any)" class="pt-3" />
         </div>
 
@@ -90,10 +92,9 @@
           </template>
           <TextLook :item="it" class="pb-1" :class="noWords ? '' : 'pt-2'" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
-          <InspectorRow v-if="many" label="Size" ratio :value="textSize" :min="0.4" :max="3" :step="0.05" :format="formatTimes" :default-value="1" :changed="hasChange('size')" @update="setKey('size', round2($event))" @reset="resetSize" />
-          <InspectorRow v-else-if="hasChange('size')" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
+          <InspectorRow v-if="!many && hasChange('size')" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
           <InspectorRow label="Fade" :value="textFade" :min="0" :max="2" :step="0.05" :format="formatSeconds" :changed="hasChange('fade')" @update="setKey('fade', round2($event))" @reset="undo('fade')" />
-          <InspectorRow v-if="hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
+          <InspectorRow v-if="!many && hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <Button v-if="alike && !many" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-match" @click="editor.matchTexts(it.id)">{{ alike }}</Button>
           <MotionPanel :item="it" class="pt-3" />
         </div>
@@ -214,17 +215,18 @@ import WordsField from './WordsField.vue'
 import TextLook from './TextLook.vue'
 import MotionPanel from './MotionPanel.vue'
 import ElementPanel from './ElementPanel.vue'
-import { TEMPLATE_NAMES } from './elements'
+import { TEMPLATE_NAMES, severalLabel } from './elements'
+import { withoutSize } from './group'
 import ResetButton from './ResetButton.vue'
 import { kindOf } from './kind'
 import { tabOf, type PanelTab } from './panelTabs'
 import type { Adjust, Edits, Framing, Move, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, manyLabel, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
+  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
-import { cornerPlace, repeatsToEnd, unlikeTexts } from './adding'
+import { NEW_PLACE, cornerPlace, repeatsToEnd, unlikeTexts } from './adding'
 import { useEditor } from './useProductionEditor'
 
 const props = defineProps<{
@@ -291,8 +293,9 @@ const FRAMINGS = [
 const editor = useEditor()
 const state = editor.state
 const it = editor.selectedItem
-const targets = editor.selectedItems
-const many = computed(() => targets.value.length > 1)
+/** What the settings shown are for: of several, those on the same track as the one the panel is about. */
+const targets = computed(() => editor.selectedItems.value.filter(i => i.track === it.value?.track))
+const many = computed(() => editor.selectedItems.value.length > 1)
 /** One change to every selected part it makes sense for, as one gesture. */
 function editAll(change: (e: Edits, i: TimelineItem) => Edits, opts: { group?: string; fits?: (i: TimelineItem) => boolean } = {}) {
   const i = it.value
@@ -380,13 +383,6 @@ const speechBeside = computed(() => {
   return ducked.value || rows.audio.some(a => a.slot !== i.slot && (a.media_duration || 0) < 20) || rows.main.some(hasClipSound)
 })
 const maxFade = computed(() => round2(Math.max(0.05, Math.min(10, (it.value?.duration || 1) / 2))))
-const textSize = computed(() => {
-  const i = it.value
-  if (!i || i.kind !== 'text') return 1
-  // The size in effect is a multiplier; a larger number is a size in pixels from before there was one.
-  const hand = i.ov?.size
-  return round2(hand ?? (i.size != null && i.size <= 3 ? i.size : 1))
-})
 /** Offered while other words of the same kind look different. */
 const alike = computed(() => {
   const i = it.value
@@ -538,11 +534,35 @@ function without(e: Edits, id: string, key: 'element' | 'style', names: string[]
 }
 const resetElement = (...names: string[]) => editAll((e, i) => without(e, i.id, 'element', names))
 /** The size the program gave it: by its number, its box, and how wide its lines may be. */
-function resetSize() {
-  editAll((e, i) => {
-    const next = without(without(e, i.id, 'element', ['box']), i.id, 'style', ['wrap'])
-    return editor.handNow(next, i.id, 'size') == null ? next : undoOverride(next, i.id, ['size'])
-  })
+function unsized(e: Edits, i: TimelineItem): Edits {
+  const sized = editor.handNow(e, i.id, 'size') != null
+  const hand = editor.handNow(e, i.id, 'element')
+  let next = without(e, i.id, 'style', ['wrap'])
+  if (hand) {
+    const rest = withoutSize(hand, sized)
+    if (JSON.stringify(rest) !== JSON.stringify(hand)) next = setOverride(next, i.id, 'element', Object.keys(rest).length ? rest : null)
+  }
+  // Straight to the program's, past what a version was saved with.
+  return sized ? setOverride(next, i.id, 'size', null) : next
+}
+const resetSize = () => editAll(unsized)
+
+const isNewPlace = (p: Override['place']) => !!p && 'w' in p && p.x === NEW_PLACE.x && p.y === NEW_PLACE.y && p.w === NEW_PLACE.w
+/** Of several picked together, those moved or sized by hand. */
+const placedByHand = computed(() => editor.selectedItems.value.filter(i => {
+  const ov = i.ov
+  return !!ov && (ov.size != null || ov.position != null || (isLayer(i) && ov.place != null && !(i.added && isNewPlace(ov.place))) || (i.kind === 'graphic' && (!!ov.element?.box || (i.element.type === 'arrow' && !!(ov.element?.start || ov.element?.end)))))
+}))
+/** All of them back to the sizes and places the program gave them, in one step. */
+function resetPlaces() {
+  const all = placedByHand.value
+  editor.edit(e => all.reduce((next, i) => {
+    // One put in by hand goes back to where it was put.
+    if (isLayer(i)) return setOverride(next, i.id, 'place', i.added ? NEW_PLACE : null)
+    const back = unsized(next, i)
+    const rest = i.kind === 'graphic' && i.element.type === 'arrow' ? without(back, i.id, 'element', ['start', 'end']) : back
+    return editor.handNow(rest, i.id, 'position') == null ? rest : setOverride(rest, i.id, 'position', null)
+  }, e))
 }
 function undoTake() {
   const s = draftTake.value

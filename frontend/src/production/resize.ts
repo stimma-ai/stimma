@@ -72,11 +72,16 @@ export interface Frame { width: number; height: number }
 export const sizeOf = (it: TextItem | GraphicItem) => it.ov?.size ?? (it.kind === 'graphic' || (it.size != null && it.size <= 3) ? it.size || 1 : 1)
 /** How small and how large the server lets it get. */
 const LIMITS = { text: [0.4, 3], graphic: [0.1, 10] } as const
-/** `k` held to what the size may be. */
-export function heldGrowth(it: TextItem | GraphicItem, k: number): number {
+/** How many times as small and as large it can still get. */
+export function growthRange(it: TextItem | GraphicItem): Point {
   const [lo, hi] = LIMITS[it.kind]
   const size = sizeOf(it)
-  return Math.min(Math.max(k, Math.min(1, lo / size)), Math.max(1, hi / size))
+  return [Math.min(1, lo / size), Math.max(1, hi / size)]
+}
+/** `k` held to what the size may be. */
+export function heldGrowth(it: TextItem | GraphicItem, k: number): number {
+  const [lo, hi] = growthRange(it)
+  return Math.min(Math.max(k, lo), hi)
 }
 
 /** The place it can be let go at: with its middle in the frame, where the server keeps it. */
@@ -126,7 +131,7 @@ export function isOn(it: TextItem | GraphicItem, own: Rect, p: Point, m: Moved, 
 }
 
 /** Where its middle, the point it is placed by, is now: a lower third's words sit low in its box. */
-function middleNow(it: TextItem | GraphicItem, box: Rect, frame: Frame): Point {
+export function middleNow(it: TextItem | GraphicItem, box: Rect, frame: Frame): Point {
   return it.kind === 'graphic' ? [...(it.placed || middleOf(it))] as Point : [(box.x + box.w / 2) / frame.width, (box.y + box.h / 2) / frame.height]
 }
 
@@ -157,9 +162,12 @@ function wrapFor(it: TextItem | GraphicItem, from: Rect, k: number, frame: Frame
   return Math.abs(next - wrap) < 1e-4 ? null : next
 }
 
+/** How many times as large `to` is, by its longer side: an arrow straight up or across has no width or no height. */
+export const growthOf = (from: Rect, to: Rect): number => (from.w >= from.h ? to.w / from.w : to.h / from.h)
+
 /** Something grown as a whole from the box `from` to `to`. */
 export function wholeChange(it: TextItem | GraphicItem, from: Rect, to: Rect, frame: Frame): Change {
-  const k = to.w / from.w
+  const k = growthOf(from, to)
   const [x, y] = middleNow(it, from, frame)
   const wrap = wrapFor(it, from, k, frame)
   // Everything about it goes away from the point that stayed by the same measure.

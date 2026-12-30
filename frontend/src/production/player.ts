@@ -619,7 +619,7 @@ export class Player {
         // Stretched about its middle first, and moved, turned and scaled by its keyframes about the new one.
         const { from, to } = drag
         const [dx, dy] = [to.x + to.w / 2 - from.x - from.w / 2, to.y + to.h / 2 - from.y - from.h / 2]
-        transform = `translate(${(dx / fr.rect.w) * 100}%, ${(dy / fr.rect.h) * 100}%) ${transform} scale(${to.w / from.w}, ${to.h / from.h})`
+        transform = `translate(${(dx / fr.rect.w) * 100}%, ${(dy / fr.rect.h) * 100}%) ${transform} scale(${from.w ? to.w / from.w : to.h / from.h}, ${from.h ? to.h / from.h : to.w / from.w})`
       }
       // Without a frame yet it is an empty picture, and the browser draws a box round those.
       L.el.style.opacity = String(L.ready ? o : 0)

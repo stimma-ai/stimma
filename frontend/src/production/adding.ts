@@ -256,12 +256,14 @@ export function addClips(mediaIds: readonly number[], after: string | null): { i
   }
 }
 
+/** Where a picture on top put in by hand starts out. */
+export const NEW_PLACE: Place = { x: 0.79, y: 0.2, w: 0.34 }
 /** A picture or clip on top of a shot, in the upper right corner. */
 export function addLayer(mediaId: number, over: string): { id: string; change: Change } {
   const id = newId('top')
   return {
     id,
-    change: e => withItem(setAdded(e, 'clips', id, [mediaId]), id, { kind: 'layer', slot: id, over, label: 'Picture-in-picture' }, { place: { x: 0.79, y: 0.2, w: 0.34 } }),
+    change: e => withItem(setAdded(e, 'clips', id, [mediaId]), id, { kind: 'layer', slot: id, over, label: 'Picture-in-picture' }, { place: NEW_PLACE }),
   }
 }
 

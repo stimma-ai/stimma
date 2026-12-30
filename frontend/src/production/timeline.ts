@@ -592,8 +592,24 @@ export const swapLabel = (item: TimelineItem) => `Swap in another ${item.kind ==
 
 /** Several parts by one name: "5 shots", "2 captions". */
 export function manyLabel(items: readonly TimelineItem[]): string {
-  const kind = items.every(i => i.kind === 'graphic') ? 'graphics' : items.every(i => i.kind === 'text') ? 'texts' : items.every(i => i.kind === 'audio') ? 'sounds' : 'shots'
+  const kind = items.every(i => i.kind === 'graphic') ? 'graphics' : items.every(i => i.kind === 'text') ? 'texts' : items.every(i => i.kind === 'audio') ? 'sounds'
+    : items.every(isLayer) ? 'pictures' : items.some(isOnPicture) ? 'items' : 'shots'
   return `${items.length} ${kind}`
+}
+
+/** What has a place of its own on the picture: words, graphics and pictures on top. */
+export const isOnPicture = (item: TimelineItem) => item.kind === 'text' || item.kind === 'graphic' || isLayer(item)
+
+/** What is taken hold of as one on the picture, by its ids: every part there is of its template, or it alone. */
+export function thingOf(doc: Timeline | null | undefined, item: TimelineItem): string[] {
+  const of = item.template?.id
+  return of ? allItems(doc).filter(i => i.template?.id === of).map(i => i.id) : [item.id]
+}
+
+/** The template these are, all of it and nothing else; null for anything else. */
+export function wholeTemplate(doc: Timeline | null | undefined, items: readonly TimelineItem[]) {
+  const of = items[0]?.template
+  return of && items.length > 1 && items.every(i => i.template?.id === of.id) && thingOf(doc, items[0]).length === items.length ? of : null
 }
 
 /** The hand edits that make a main-track item `want` seconds long. */

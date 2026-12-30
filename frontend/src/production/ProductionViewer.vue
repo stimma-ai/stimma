@@ -1,18 +1,24 @@
 <template>
-  <div ref="wrapRef" class="relative flex min-h-0 min-w-0 items-center justify-center overflow-hidden bg-matte">
+  <div ref="wrapRef" class="relative flex min-h-0 min-w-0 select-none items-center justify-center overflow-hidden bg-matte" @dragstart.prevent>
+    <!-- Shift and a press would mark the page's words, and the next drag would be the browser's own of those. -->
     <div class="relative flex-none" :style="{ width: size.w + 'px', height: size.h + 'px' }">
       <div
         ref="stageRef"
         class="h-full w-full touch-none rounded-media"
-        :class="grab ? (drag ? 'cursor-grabbing' : 'cursor-grab') : ''"
+        :class="grab ? (drag || group.dragging.value ? 'cursor-grabbing' : 'cursor-grab') : ''"
         data-testid="production-viewer"
         @pointerdown="onDown"
         @pointermove="onHover"
       />
       <!-- A spotlight while it is pulled: its picture is the whole frame's, which cannot be stretched. -->
-      <div v-if="spot" class="pointer-events-none absolute inset-0 overflow-hidden rounded-media">
-        <div class="absolute rounded-[50%]" :style="spot" />
+      <div v-for="s in spots" :key="s.id" class="pointer-events-none absolute inset-0 overflow-hidden rounded-media">
+        <div class="absolute rounded-[50%]" :style="s.style" />
       </div>
+      <!-- Several picked together: one outline round them all, and a faint one round each. -->
+      <template v-if="group.outline.value">
+        <div v-for="(r, n) in group.each.value" :key="n" class="pointer-events-none absolute outline outline-1 outline-selection/50" :style="percent(r)" data-testid="production-group-each" />
+        <div class="pointer-events-none absolute outline outline-1 outline-offset-2 outline-selection" :style="percent(group.outline.value)" data-testid="production-group-outline" />
+      </template>
       <!-- The words of the selected text, outlined where they are drawn. -->
       <div
         v-if="textBox"
@@ -60,19 +66,23 @@
 // The picture at the video's own aspect, as large as the room allows. A click
 // plays and pauses; with a shot selected that has room to move, dragging the
 // picture moves it. Editing, words on the picture are taken hold of directly: a
-// click selects them, another edits them, a drag places them.
+// click selects them, another edits them, a drag places them. A template is one
+// thing: a click selects all of it, another the part itself. Several selected
+// are moved and sized as one (usePictureGroup.ts).
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import Spinner from '../components/ui/Spinner.vue'
 import { useMediaApi } from '../composables/useMediaApi'
 import { Player } from './player'
 import { useEditor } from './useProductionEditor'
-import { clamp, isLayer, isWholeFrame, layerRect, rowsOf } from './timeline'
+import { clamp, isLayer, isWholeFrame, layerRect, rowsOf, thingOf } from './timeline'
 import { setOverride } from './edits'
 import { useViewport } from '../composables/useViewport'
 import { mergeStyle } from './textStyle'
 import { movedAt, type Moved } from './motion'
+import { usePictureGroup } from './usePictureGroup'
+import { isBackdrop, type GroupChange } from './group'
 import { arrowPath, boxChange, endsChange, gripsFor, grown, heldGrowth, heldInFrame, isOn, movedPlace, ownBox, posed, posedPoint, pulled, pulledPosed, seenBox, unposedPoint, wayOf, wholeChange, type Change, type Grip, type Point } from './resize'
-import type { Override, OverrideKey, Rect, TextItem, TimelineItem, VisualItem } from './types'
+import type { Edits, GraphicItem, Override, OverrideKey, Rect, TextItem, TimelineItem, VisualItem } from './types'
 
 const editor = useEditor()
 const { getMediaFileUrl, getThumbnailUrl } = useMediaApi()
@@ -143,8 +153,9 @@ watch(() => [editor.state.timeline?.width, editor.state.timeline?.height], fit)
 // ---- direct manipulation --------------------------------------------------------------
 
 // Only while editing; watching, a click plays and pauses.
-const selected = computed(() => (editor.editing.value ? editor.selectedItem.value : null))
+const selected = computed(() => (editor.editing.value && !group.members.value.length ? editor.selectedItem.value : null))
 const doc = computed(() => editor.state.timeline)
+const isPicked = (id: string) => editor.state.selected === id || editor.state.picked.includes(id)
 
 /** The selected picture, when it has room to move inside its area. */
 const movable = computed(() => {
@@ -201,7 +212,7 @@ function percent(r: Rect) {
   const d = doc.value!
   return { left: `${(r.x / d.width) * 100}%`, top: `${(r.y / d.height) * 100}%`, width: `${(r.w / d.width) * 100}%`, height: `${(r.h / d.height) * 100}%` }
 }
-/** The picture on top under the pointer: the selected one first, else the topmost. */
+/** The picture on top under the pointer: a selected one first, else the topmost. */
 function layerUnder(e: PointerEvent): { item: VisualItem; rect: Rect } | null {
   const d = doc.value
   const r = stageRef.value?.getBoundingClientRect()
@@ -210,9 +221,9 @@ function layerUnder(e: PointerEvent): { item: VisualItem; rect: Rect } | null {
   const fy = ((e.clientY - r.top) / r.height) * d.height
   const under = rowsOf(d).overlay.flatMap(item => {
     const rect = layerRect(item)
-    return rect && onNow(item) && !isWholeFrame(item) && (item.id === selected.value?.id || !covers(rect)) && fx >= rect.x && fx <= rect.x + rect.w && fy >= rect.y && fy <= rect.y + rect.h ? [{ item, rect }] : []
+    return rect && onNow(item) && !isWholeFrame(item) && (isPicked(item.id) || !covers(rect)) && fx >= rect.x && fx <= rect.x + rect.w && fy >= rect.y && fy <= rect.y + rect.h ? [{ item, rect }] : []
   })
-  return under.find(u => u.item.id === selected.value?.id) || under[under.length - 1] || null
+  return under.find(u => isPicked(u.item.id)) || under[under.length - 1] || null
 }
 function showLayer(id: string, rect: Rect) {
   layerAt.value = rect
@@ -265,7 +276,7 @@ function onCorner(e: PointerEvent, corner: typeof CORNERS[number]) {
 
 const { isCoarsePointer } = useViewport()
 /** Where its keyframes have it now; while there is nothing to see of it, it is shown at its full size. */
-function poseOf(it: TextItem): Moved {
+function poseOf(it: TextItem | GraphicItem): Moved {
   const d = doc.value!
   const m = movedAt(it.motion, Math.max(0, editor.state.t - it.start), it.duration, d.width, d.height)
   return m.scale < 0.02 ? { ...m, scale: 1 } : m
@@ -294,9 +305,11 @@ const drawn = computed(() => {
 const textBox = computed(() => (drawn.value && !drawn.value.ends ? { ...percent(posed(drawn.value.at, drawn.value.pose)), transform: turnOf(drawn.value.pose) } : null))
 const turnOf = (m: Moved) => (m.rotation ? `rotate(${m.rotation}deg)` : undefined)
 const isSpot = (it: TimelineItem) => it.kind === 'graphic' && it.element.type === 'callout' && it.element.kind === 'spotlight'
-const spot = computed(() => {
+const spots = computed(() => {
   const s = drawn.value
-  return s?.held && isSpot(s.item) ? { ...percent(posed(s.at, s.pose)), transform: turnOf(s.pose), boxShadow: `0 0 0 200vmax rgb(0 0 0 / ${s.el!.dim})` } : null
+  const held = group.spots.value.map(g => ({ item: g.it, at: g.box, pose: g.pose, dim: g.it.element.dim }))
+  if (s?.held && isSpot(s.item)) held.push({ item: s.item as any, at: s.at, pose: s.pose, dim: s.el!.dim })
+  return held.map(h => ({ id: h.item.id, style: { ...percent(posed(h.at, h.pose)), transform: turnOf(h.pose), boxShadow: `0 0 0 200vmax rgb(0 0 0 / ${h.dim})` } }))
 })
 const arrow = computed(() => {
   const s = drawn.value
@@ -313,7 +326,8 @@ const inFrame = ([x, y]: Point) => ({ left: clamp(x / doc.value!.width, 0, 1) * 
 const grips = computed(() => {
   const s = drawn.value
   const d = doc.value
-  if (!s || !d || editor.selectedItems.value.length > 1) return []
+  if (group.members.value.length) return group.grips.value.map(g => ({ ...g, ...inFrame(g.at), cursor: cursorOf(g), shape: SHAPES.corner, title: 'Size' }))
+  if (!s || !d) return []
   if (s.endsAt) return s.endsAt.map(([x, y], n) => ({ id: n ? 'end' : 'start', x: 0, y: 0, ...inFrame([x, y]), cursor: 'cursor-move', shape: SHAPES.end, title: n ? 'Move the tip' : 'Move the start' }) as Grip & Record<'cursor' | 'shape' | 'title', string> & Record<'left' | 'top', number>)
   const k = (size.w / d.width) * s.pose.scale
   const middle: Point = [s.at.x + s.at.w / 2, s.at.y + s.at.h / 2]
@@ -357,13 +371,16 @@ function keepDrawn(id: string, change: () => void) {
     if (latest.get(id) === kept) dropDrawn(id)
   })
 }
-function setAll(id: string, change: Change) {
-  editor.edit(e => (Object.entries(change) as Array<[OverrideKey, any]>).reduce((next, [key, value]) =>
-    setOverride(next, id, key, (key === 'element' ? { ...(editor.handNow(next, id, 'element') || {}), ...value } : key === 'style' ? mergeStyle(editor.handNow(next, id, 'style') || {}, value) : value) as Override[OverrideKey]), e), { reveal: id })
-}
+const withChange = (e: Edits, id: string, change: GroupChange): Edits => (Object.entries(change) as Array<[OverrideKey, any]>).reduce((next, [key, value]) =>
+  setOverride(next, id, key, (key === 'element' ? { ...(editor.handNow(next, id, 'element') || {}), ...value } : key === 'style' ? mergeStyle(editor.handNow(next, id, 'style') || {}, value) : value) as Override[OverrideKey]), e)
+const setAll = (id: string, change: Change) => editor.edit(e => withChange(e, id, change), { reveal: id })
+
+/** Several picked together, moved and pulled as one. */
+const group = usePictureGroup({ editor, stage: stageRef, width: () => size.w, reach: () => (isCoarsePointer.value ? 44 : 20), onNow, poseOf, isSpot, withChange, latest })
 
 /** Pull the selected words or graphic by a grip: what is across from it stays. */
 function onGrip(e: PointerEvent, grip: Grip) {
+  if (group.members.value.length) return group.onGrip(e, grip)
   const s = drawn.value
   const d = doc.value
   const view = stageRef.value?.getBoundingClientRect()
@@ -417,7 +434,7 @@ function onGrip(e: PointerEvent, grip: Grip) {
   document.addEventListener('lostpointercapture', up)
 }
 
-/** The words under the pointer: the selected ones first, else the topmost. */
+/** The words under the pointer: the selected ones first, else the topmost. What is behind a template's words is under them all. */
 function textAt(e: PointerEvent): TextItem | null {
   const d = doc.value
   const r = stageRef.value?.getBoundingClientRect()
@@ -430,13 +447,21 @@ function textAt(e: PointerEvent): TextItem | null {
     const b = it.image?.bbox
     return !!b && t >= it.start && t < it.start + it.duration && isOn(it, b, [fx, fy], poseOf(it), pad)
   })
-  return under.find(it => it.id === selectedText.value?.id) || under[under.length - 1] || null
+  const front = under.filter(it => !isBackdrop(it, it.image!.bbox!, d))
+  return front.find(it => it.id === selectedText.value?.id) || front.filter(it => isPicked(it.id)).pop() || front.pop() || under.filter(it => poseOf(it).opacity > 0.01).pop() || null
+}
+/** Inside the outline of what is picked together, where none of it is: it is taken hold of there too. */
+function inGroup(e: PointerEvent) {
+  const d = doc.value
+  const r = stageRef.value?.getBoundingClientRect()
+  return !!d && !!r && !editor.state.playing && group.isInside([((e.clientX - r.left) / r.width) * d.width, ((e.clientY - r.top) / r.height) * d.height])
 }
 
 const hoverText = ref(false)
 const hoverLayer = ref(false)
 const drag = ref(false)
-const grab = computed(() => hoverText.value || hoverLayer.value || (!!movable.value && !selectedText.value && inSelected.value))
+const hoverGroup = ref(false)
+const grab = computed(() => hoverText.value || hoverLayer.value || hoverGroup.value || group.dragging.value || (!!movable.value && !selectedText.value && inSelected.value))
 const inSelected = computed(() => {
   const it = selected.value
   const t = editor.state.t
@@ -446,6 +471,31 @@ function onHover(e: PointerEvent) {
   if (drag.value) return
   hoverText.value = !editor.state.playing && !!textAt(e)
   hoverLayer.value = !editor.state.playing && !!layerUnder(e)
+  hoverGroup.value = inGroup(e)
+}
+
+/** The last press that picked something, to tell a second one right after it. */
+let tapped = { at: -1e4, x: 0, y: 0 }
+/** The template's part last reached on the picture. One picked on the strip is not: a press on it picks the whole template first. */
+let reached = ''
+watch(() => `${editor.state.selected}|${editor.state.picked.join()}`, () => { reached = '' }, { flush: 'sync' })
+/** Pressed and let go: a thing is picked, all of it when it is a template; again, the part itself; again, its words. */
+function tap(e: PointerEvent, it: TimelineItem) {
+  const twice = e.timeStamp - tapped.at < 450 && Math.hypot(e.clientX - tapped.x, e.clientY - tapped.y) < 12
+  tapped = { at: e.timeStamp, x: e.clientX, y: e.clientY }
+  if (e.shiftKey || e.ctrlKey || e.metaKey) return editor.pickThingAlso(it.id)
+  const worded = it.kind === 'text' || it.kind === 'graphic'
+  const picked = editor.selectedItems.value.map(i => i.id)
+  const thing = thingOf(doc.value, it)
+  if (picked.length === 1 && picked[0] === it.id && (thing.length < 2 || reached === it.id)) {
+    if (worded) editor.state.typing = it.id
+    else editor.togglePlayback()
+    return
+  }
+  if (thing.length < 2 || thing.length !== picked.length || !thing.every(id => picked.includes(id))) return editor.pickThing(it.id)
+  editor.select(it.id)
+  reached = it.id
+  if (twice && worded) editor.state.typing = it.id
 }
 
 function onDown(e: PointerEvent) {
@@ -457,8 +507,9 @@ function onDown(e: PointerEvent) {
   const x0 = e.clientX
   const y0 = e.clientY
   const text = editor.state.playing ? null : textAt(e)
-  const again = !!text && (text.id === selectedText.value?.id || editor.state.picked.includes(text.id))
   const layer = editor.state.playing || text ? null : layerUnder(e)
+  const thing = text || layer?.item || null
+  const together = !thing && inGroup(e)
   const pic = !text && !layer && inSelected.value ? movable.value : null
   let moved = false
   el.setPointerCapture?.(e.pointerId)
@@ -466,9 +517,16 @@ function onDown(e: PointerEvent) {
     const dx = ev.clientX - x0
     const dy = ev.clientY - y0
     if (!moved && Math.hypot(dx, dy) < 4) return
-    if (!moved && !text && !layer && !pic) return
-    if (!moved && layer && layer.item.id !== selected.value?.id) editor.select(layer.item.id)
-    if (!moved && text && !again) editor.select(text.id)
+    if (!moved && !thing && !pic && !together) return
+    if (!moved && thing && !isPicked(thing.id)) {
+      if (ev.shiftKey || ev.ctrlKey || ev.metaKey) editor.pickThingAlso(thing.id)
+      else editor.pickThing(thing.id)
+    }
+    if (!moved && group.members.value.length) {
+      stop()
+      group.grab(e, el, ev)
+      return
+    }
     moved = true
     drag.value = true
     if (text && d) {
@@ -479,17 +537,18 @@ function onDown(e: PointerEvent) {
       editor.player.value?.setDragBox(pic.item.id, movedBox(pic, dx * scale, dy * scale))
     }
   }
-  const up = (ev: PointerEvent) => {
+  const stop = () => {
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
     el.removeEventListener('pointercancel', up)
+  }
+  const up = (ev: PointerEvent) => {
+    stop()
     drag.value = false
     if (!moved) {
       if (ev.type !== 'pointerup') return
-      if (!text && layer && layer.item.id !== selected.value?.id) editor.select(layer.item.id)
-      else if (!text) editor.togglePlayback()
-      else if (again && text.id === selectedText.value?.id) editor.state.typing = text.id
-      else editor.select(text.id)
+      if (thing) tap(ev, thing)
+      else editor.togglePlayback()
       return
     }
     const dx = (ev.clientX - x0) * scale
@@ -498,9 +557,7 @@ function onDown(e: PointerEvent) {
       if (ev.type !== 'pointerup') return dropDrawn(text.id)
       const now = editor.live.value.find(i => i.id === text.id) || text
       const position = movedPlace(now, text.image!.bbox!, dx, dy, d)
-      // Picked together, they go to the same place.
-      const ids = editor.state.picked.includes(text.id) ? editor.selectedItems.value.filter(i => i.kind === 'text' || i.kind === 'graphic').map(i => i.id) : [text.id]
-      keepDrawn(text.id, () => editor.edit(e2 => ids.reduce((next, id) => setOverride(next, id, 'position', position), e2)))
+      keepDrawn(text.id, () => editor.edit(e2 => setOverride(e2, text.id, 'position', position)))
     } else if (layer) {
       placeLayer(layer.item.id, movedLayer(layer.rect, dx, dy))
     } else if (pic) {

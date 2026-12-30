@@ -60,8 +60,9 @@ import Button from '../components/ui/Button.vue'
 import IconButton from '../components/ui/IconButton.vue'
 import OverflowButton from '../components/ui/OverflowButton.vue'
 import { MediaImage } from '../components/media'
-import { formatDb, formatSeconds, isFixedLength, isLayer, isSpoken, isWholeFrame, itemChanges, itemLabel, lineToSay, manyLabel, rowsOf, transitionOf } from './timeline'
+import { formatDb, formatSeconds, isFixedLength, isLayer, isSpoken, isWholeFrame, itemChanges, itemLabel, lineToSay, rowsOf, transitionOf } from './timeline'
 import { kindOf } from './kind'
+import { severalLabel } from './elements'
 import { LOOKS, styleLook } from './textStyle'
 import WordsField from './WordsField.vue'
 import SpokenField from './SpokenField.vue'
@@ -91,7 +92,7 @@ const toSay = computed(() => lineToSay(editor.state.timeline, it.value))
 const kind = computed(() => kindOf(editor.state.timeline, it.value))
 const slot = computed(() => (it.value && 'slot' in it.value ? editor.state.timeline?.slots?.[it.value.slot] || null : null))
 const takes = computed(() => slot.value?.takes || [])
-const many = computed(() => (editor.selectedItems.value.length > 1 ? manyLabel(editor.selectedItems.value) : ''))
+const many = computed(() => (editor.selectedItems.value.length > 1 ? severalLabel(editor.state.timeline, editor.selectedItems.value) : ''))
 const chosen = computed(() => slot.value?.chosen)
 
 const lookName = (look?: string) => LOOKS.find(l => l.id === styleLook(look))?.name ?? 'Plain'
@@ -103,7 +104,7 @@ const values = computed(() => {
   const at = main.findIndex(m => m.id === i.id)
   const changed = new Set(itemChanges(i).map(c => c.name))
   const out: Array<{ group: PanelGroup; label: string; value: string; changed: boolean }> = []
-  if (i.kind === 'text') out.push(props.narrow
+  if (i.kind === 'text') out.push(props.narrow && !many.value
     ? { group: 'text', label: 'Words', value: i.text.replace(/\s+/g, ' '), changed: ['text', 'look', 'size', 'fade', 'position'].some(n => changed.has(n)) }
     : { group: 'text', label: 'Look', value: lookName(i.look), changed: ['look', 'size', 'fade', 'position'].some(n => changed.has(n)) }, { group: 'text', label: 'Length', value: formatSeconds(i.duration), changed: changed.has('start') || changed.has('end') })
   const sound: typeof out = []

@@ -1,7 +1,8 @@
 // Graphics the editor can add and change: their names in the person's words,
 // and where a new one starts out. The server checks every setting
 // (backend/productions/elements.py); this only names and places them.
-import type { ElementSettings } from './types'
+import type { ElementSettings, Timeline, TimelineItem } from './types'
+import { manyLabel, wholeTemplate } from './timeline.ts'
 
 export const ELEMENT_NAMES: Record<string, string> = {
   shape: 'Shape', arrow: 'Arrow', callout: 'Callout', lower_third: 'Lower third', icon: 'Icon',
@@ -32,6 +33,11 @@ export const ADD_GRAPHICS: Addable[] = [
 ]
 /** What each template is called, in the person's words. */
 export const TEMPLATE_NAMES: Record<string, string> = { title: 'Title and subtitle', lower_third: 'Lower third', quote: 'Quote', chapter: 'Chapter title', end: 'End screen' }
+/** What several picked together are called: a whole template by its name. */
+export function severalLabel(doc: Timeline | null | undefined, items: readonly TimelineItem[]): string {
+  const whole = wholeTemplate(doc, items)
+  return whole ? TEMPLATE_NAMES[whole.name] || 'Template' : manyLabel(items)
+}
 
 export const LINE_ENDS = [
   { value: 'none', label: 'None' }, { value: 'arrow-solid', label: 'Arrow' }, { value: 'arrow', label: 'Open arrow' },
