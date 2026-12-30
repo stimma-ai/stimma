@@ -704,6 +704,25 @@ async def test_a_crash_right_after_the_result_is_saved_keeps_its_receipt(db_sess
         grants.revoke_chat("default", chat_id)
 
 
+async def test_a_replayed_python_receipt_keeps_its_recall_id(db_session):
+    from agent_runtime import dispatch
+    from agent_runtime.mcp.grants import grants
+    from agent.v2.working_state import recall
+
+    chat_id = await _chat(db_session)
+    _, grant = await _workspace_grant(chat_id)
+    args = {"code": "print('saved shot list')"}
+    try:
+        first = await dispatch.call(grant, "toolu_shots", "run_code", args)
+        again = await dispatch.call(grant, "toolu_shots", "run_code", args)
+        job, results = await _job_and_result(db_session, chat_id, "toolu_shots")
+        assert len(results) == 1 and again.job_id == first.job_id == job.id
+        async with db_session() as session:
+            assert "saved shot list" in await recall(session, chat_id, again.job_id, limit=10, offset=0)
+    finally:
+        grants.revoke_chat("default", chat_id)
+
+
 async def test_image_receipt_replays_snapshot_without_storing_pixels_or_rerunning(db_session):
     from PIL import Image
     from agent_runtime import dispatch

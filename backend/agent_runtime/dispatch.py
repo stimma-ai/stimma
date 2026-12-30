@@ -102,6 +102,8 @@ def receipt_from_result(name: str, result: str) -> Receipt:
 
 async def _replay(session, job, receipt: Receipt) -> Receipt:
     """Only a resend needs pixels. The chat item owns the immutable snapshot."""
+    # Keep the original recall handle without storing it twice or reporting a new display.
+    receipt.job_id = job.id
     if not any(block.get("type") == "view_image" for block in receipt.content):
         return receipt  # Includes older inline image receipts.
     from sqlalchemy import select
