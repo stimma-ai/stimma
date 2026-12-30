@@ -14,7 +14,7 @@ Two things feed a run besides the program's own text:
   two edits that change the main track as a whole, removing a shot and the order of the shots,
   are applied once the program has run: the main track is laid out again and what is tied to
   its items moves with them.
-* Things added by hand: a shot, the later piece of a shot that was split, words over a shot, or a
+* Things added by hand: a shot, the later piece of a shot that was split, words over a shot, captions of a voice, or a
   sound. Each is declared after the program has run, under an id of its own, through the same calls
   the program uses, so every other hand edit works on it too.
 
@@ -126,6 +126,9 @@ END_FADE_MAX = 5.0
 # The other one: the frame's size, [width, height], in place of the program's.
 SHAPE = "@shape"
 MIN_TEXT = 0.2
+# The look captions start with, and the seconds those put in by hand stay after the last word.
+CAPTION_LOOK = "bold_condensed"
+CAPTION_REST = 0.4
 # Seconds left of a shot that makes up for a longer one before it.
 LEAST_LEFT = 0.5
 # How a picture is adjusted, each from -1 to 1 with 0 for as it is, and how a shot moves over its picture.
@@ -302,6 +305,9 @@ class Take:
         self.said = data.get("said") if isinstance(data.get("said"), str) else None
         # (word, start, end) in the recording, as they were heard in it; empty when that was not known when it came in.
         self.words = [(str(w[0]), float(w[1]), float(w[2])) for w in data.get("words") or []]
+        # The same for a voice that came in before anybody listened to it, and has been listened to since.
+        self.heard_since = [(str(w[0]), float(w[1]), float(w[2])) for w in data.get("heard_since") or []]
+        self.quiet = data.get("quiet") is True  # listened to, and no words were heard in it
         # The middle of the faces in it, as fractions of the picture; None when there are none.
         focus = data.get("focus")
         self.focus = (float(focus[0]), float(focus[1])) if isinstance(focus, (list, tuple)) and len(focus) == 2 else None
@@ -1598,11 +1604,12 @@ class Production:
                           mode=mode, accent=accent, at=place)
         when.setdefault("at", start)
         when.setdefault("dur", dur)
-        item = self._graphic(id, "captions", settings, look=look or "bold_condensed", font=font, color=color,
+        item = self._graphic(id, "captions", settings, look=look or CAPTION_LOOK, font=font, color=color,
                              text_style=style, label=label or "Captions", **when)
         # They go with the voice: wherever the line ends up once the shots are laid out, with any hand nudge kept.
         d, a = item._d, line._d
         d["_voice"] = (a["id"], d["_sf"] - a["_sf"], d["_nf"] - a["_nf"])
+        d["voice"] = a["id"]
         return item
 
     def template(self, id, name, /, *, over=None, at=None, dur=None, without=(), **params):
@@ -2012,6 +2019,105 @@ class Production:
             d["_sf"], d["_nf"] = sf, nf
             d["start"], d["duration"] = self._sec(sf), self._sec(nf)
 
+    def _heard_in(self, d):
+        """(word, start, end) in the video's seconds for each word heard in a voice or a shot, where it ended up;
+        None when nobody has listened to it yet."""
+        take = self.take(d["slot"])
+        if take.effect or take.quiet or d.get("hold") or not (take.kind == "audio" or take.has_audio):
+            return []
+        heard = take.words or take.heard_since
+        start, src_in, speed = d["_sf"] / self._F, float(d["src_in"]), float(d.get("speed") or 1.0)
+        length = _bmin(float(d["duration"]), (float(d["src_out"]) - src_in) / speed)
+        if not heard:
+            if take.media_id not in self._unheard:
+                self._unheard.append(take.media_id)
+            # Until then, what a voice was made to say, spread over its speech.
+            return self._said(Item(d)) if d["kind"] == "audio" and take.said else None
+        placed = ((w, start + (a - src_in) / speed, start + (b - src_in) / speed) for w, a, b in heard)
+        return [(w, _bmax(a, start), _bmin(b, start + length)) for w, a, b in placed if b > start and a < start + length]
+
+    def _place_captions(self):
+        """Captions put in by hand are shown while there are words in their voice, wherever it is by now.
+        What nobody speaks in, or is gone, has none."""
+        voices = {i["id"]: i for t in ("V1", "V2", "audio") for i in self._items[t]}
+        kept, mine = [], []
+        for d in self._items["text"]:
+            if "_says" not in d:
+                kept.append(d)
+                continue
+            voice = voices.get(d["voice"])
+            words = self._heard_in(voice) if voice else []
+            if words == []:
+                continue
+            if words is None:
+                sf, ef = voice["_sf"], voice["_sf"] + voice["_nf"]
+            else:
+                sf = _bmax(voice["_sf"], int(math.ceil((words[0][1] - 1e-6) * self._F)))
+                ef = _bmin(voice["_sf"] + voice["_nf"], self._fr(words[-1][2] + CAPTION_REST))
+            d["_says"] = words or []
+            d["_sf"], d["_nf"] = sf, _bmax(1, ef - sf)
+            mine.append(d)
+        mine.sort(key=lambda d: d["_sf"])
+        for d, nxt in zip(mine, mine[1:]):
+            # One's last words do not stay past the start of the next one's.
+            if d["_says"] and d["_sf"] < nxt["_sf"] < d["_sf"] + d["_nf"]:
+                d["_nf"] = _bmax(nxt["_sf"], int(math.ceil(d["_says"][-1][2] * self._F - 1e-6))) - d["_sf"]
+        self._stack_captions(kept, mine)
+        end = _bmax([self._cursor] + [d["_sf"] + d["_nf"] for d in kept + self._items["V2"]])
+        for d in mine:
+            d["_nf"] = _bmin(d["_nf"], end - d["_sf"])
+            d["start"], d["duration"] = self._sec(d["_sf"]), self._sec(d["_nf"])
+        self._items["text"] = kept + [d for d in mine if d["_nf"] > 0]
+
+    def _stack_captions(self, kept, mine):
+        """While two speak at once, the captions of the one who began later are above the other's, unless they
+        were put somewhere by hand."""
+        usual = list(_elements.TYPES["captions"]["at"][0])
+
+        def half(d):
+            """Half the height of the tallest group, its box and a gap included, as a fraction of the frame's. The
+            letters are taken to be as wide as the widest font of their kind: rather a gap than one over the other."""
+            el, size, style = d["element"], d["font_size"], d["look_style"]
+            words = [w for w, _, _ in d["_says"]] if d.get("_says") else el["words"]
+            condensed = _looks.FONTS.get(style["font"], ("",))[0] == "condensed"
+            wide = (0.51 if condensed else 0.72 if style["caps"] else 0.61) + style["tracking"] / 1000
+            fits = _bmax(size, style["wrap"] * self._w) / (wide * size)
+            most = 1
+            for i in range(0, len(words), el["group"]):
+                lines, used = 1, 0
+                for w in words[i:i + el["group"]]:
+                    if used and used + 1 + len(w) > fits:
+                        lines, used = lines + 1, len(w)
+                    else:
+                        used += len(w) + (1 if used else 0)
+                most = _bmax(most, lines)
+            pad = 0.45 * style["box"]["padding"] if style.get("box") else 0.0
+            return (0.6 * most * _bmax(style["line_height"], 1.2) + pad + 0.1) * size / self._h
+
+        taken = []
+        for d in [k for k in kept if k["kind"] == "graphic" and k["element"]["type"] == "captions"] + mine:
+            if d["placed"] is not None or d["element"]["at"] != usual:
+                continue
+            sf, ef, tall = d["_sf"], d["_sf"] + d["_nf"], half(d)
+            y = usual[1]
+            # Those the program made stay where it put them.
+            for a, b, there, room in sorted(taken, key=lambda t: -t[2]) if "_says" in d else ():
+                if a < ef and sf < b and y - tall < there + room and there - room < y + tall:
+                    y = there - room - tall
+            taken.append((sf, ef, y, tall))
+            if y != usual[1]:
+                d["element"]["at"] = [usual[0], _r(y, 5)]
+                d["position"] = d["base"]["center"] = list(d["element"]["at"])
+
+    def _say_captions(self):
+        """The words of captions put in by hand, from where they start on the screen."""
+        for d in self._items["text"]:
+            if d.get("_says"):
+                # Finely enough that a word that starts with a frame is picked out in that frame.
+                start = d["_sf"] / self._F
+                d["element"].update(words=[w[:60] for w, _, _ in d["_says"]], times=[_r(a - start, 7) for _, a, _ in d["_says"]],
+                                    ends=[_r(b - start, 7) for _, _, b in d["_says"]])
+
     def _time_text(self):
         """Give words the time on screen they were given by hand, within the video."""
         for d in self._items["text"]:
@@ -2110,7 +2216,7 @@ class Production:
                 if a.get("kind") == "layer" and a.get("through") is True and any(b.get("kind") in ("shot", "card") for _, b in waiting):
                     later.append((id, a))  # over the whole video, whatever is still to come
                     continue
-                lean = a.get("after") if a.get("kind") in ("shot", "card") else a.get("over")
+                lean = a.get("after") if a.get("kind") in ("shot", "card") else a.get("voice" if a.get("kind") == "captions" else "over")
                 if isinstance(lean, str) and lean not in items and any(lean == j for j, _ in waiting if j != id):
                     later.append((id, a))
                     continue
@@ -2166,7 +2272,7 @@ class Production:
         elif kind == "graphic":
             over = a.get("over")
             type_ = a.get("type")
-            if over not in items or type_ not in _elements.TYPES or type_ in ("captions",):
+            if over not in items or type_ not in _elements.TYPES or type_ == "captions":
                 return  # what it was shown over is gone, and so is it
             settings = a.get("settings") if isinstance(a.get("settings"), dict) else {}
             try:
@@ -2174,6 +2280,12 @@ class Production:
             except ProgramError as exc:
                 self._warnings.append(f"'{id}': {exc}")
                 self._ids.pop(id, None)
+        elif kind == "captions":
+            voice = items.get(a.get("voice"))
+            if voice is None or voice["kind"] not in ("audio", "clip"):
+                return  # the voice they show the words of is gone, and so are they
+            self._graphic(id, "captions", {}, at=voice["start"], dur=voice["duration"], look=CAPTION_LOOK, label="Captions")
+            self._decl[-1].update(_fixed=True, _says=None, voice=voice["id"])
         elif kind == "text":
             over = a.get("over")
             if over not in items:
@@ -2460,7 +2572,9 @@ class Production:
         self._ending()
         self._follow_voices()
         self._time_layers()
+        self._place_captions()
         self._time_text()
+        self._say_captions()
         self._text_fades()
         ends = [i["_sf"] + i["_nf"] for t in ("V1", "V2", "text") for i in self._items[t]]
         frames = _bmax([self._cursor] + ends)

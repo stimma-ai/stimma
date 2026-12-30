@@ -63,7 +63,7 @@ def empty_edits() -> dict[str, Any]:
 # What the person added by hand: ``added`` holds the items (a shot, words, a sound) by id, ``clips``
 # the media put into a slot by hand, by slot. Present only when there is any; None takes one back.
 HAND_ADDED = ("added", "clips")
-ADDED_KINDS = ("shot", "card", "layer", "text", "audio", "graphic", "template")
+ADDED_KINDS = ("shot", "card", "layer", "text", "audio", "graphic", "template", "captions")
 
 
 def _valid_added(key: str, value: Any) -> bool:
@@ -455,11 +455,16 @@ class Patience:
 
 
 async def words_heard(session: AsyncSession | None, media_id: int, *, patience: Patience | None = None) -> list[list[Any]]:
-    """[word, start, end] for each word heard in a sound, in its seconds; empty when that is not known.
+    """[word, start, end] for each word heard in a sound, in its seconds; empty when that is not known."""
+    return await _words_of(session, media_id, patience=patience) or []
+
+
+async def _words_of(session: AsyncSession | None, media_id: int, *, patience: Patience | None = None) -> list[list[Any]] | None:
+    """The same, and None while nobody has listened to it.
 
     With ``patience``, a sound nobody has listened to yet is listened to now, for as long as there is some left."""
     if session is None:
-        return []
+        return None
     from sqlalchemy.ext.asyncio import async_sessionmaker
     from speech.store import speech_now, stored_speech
 
@@ -473,9 +478,11 @@ async def words_heard(session: AsyncSession | None, media_id: int, *, patience: 
                 patience.left -= time.monotonic() - since
     except Exception as exc:  # the words are an extra: the video is made without
         log.warning("The words of a sound are not known", media_id=media_id, error=str(exc) or type(exc).__name__)
-        return []
+        return None
+    if speech is None:
+        return None
     # Without one sure time (a language that is not known), they are not on the sound at all.
-    if speech is None or not any(w.time_sure for w in speech.words):
+    if not any(w.time_sure for w in speech.words):
         return []
     return [[w.text, round(w.start, 3), round(w.end, 3)] for w in speech.words]
 
@@ -491,12 +498,16 @@ async def with_words(session: AsyncSession, slots: dict[str, Any]) -> dict[str, 
     and are by now.
 
     Nothing could follow those words so far, so nothing changes. A voice made from words has had them
-    spread over its speech, and keeps that."""
+    spread over its speech, and what the program made of that keeps it: when they are heard is told apart
+    (``heard_since``). ``quiet`` says that somebody listened and heard no words."""
     async def heard(take: dict[str, Any]) -> dict[str, Any]:
-        if not (take.get("kind") == "audio" or take.get("has_audio")) or any(take.get(k) for k in ("said", "words", "effect")):
+        take = {k: v for k, v in take.items() if k != "quiet"}
+        if not (take.get("kind") == "audio" or take.get("has_audio")) or any(take.get(k) for k in ("words", "heard_since", "effect")):
             return take
-        words = await words_heard(session, int(take["media_id"]))
-        return {**take, "words": words} if words else take
+        words = await _words_of(session, int(take["media_id"]))
+        if take.get("said"):
+            return {**take, "heard_since": words} if words else take
+        return take if words is None else {**take, "words": words} if words else {**take, "quiet": True}
 
     return {name: {**slot, "takes": [await heard(t) for t in slot.get("takes") or []]} for name, slot in slots.items()}
 

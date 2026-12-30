@@ -172,8 +172,16 @@ const movable = computed(() => {
 
 const selectedText = computed(() => {
   const it = selected.value
-  return it && (it.kind === 'text' || it.kind === 'graphic') && it.image?.bbox ? it as TextItem : null
+  return it && (it.kind === 'text' || it.kind === 'graphic') && it.image?.bbox?.w ? it as TextItem : null
 })
+
+/** What puts back what is dragged; Escape does, and so does leaving. */
+let putBack: (() => void) | null = null
+function holdDrag(cancel: (() => void) | null) {
+  putBack = cancel
+  editor.keyDrag.cancel = cancel
+}
+onBeforeUnmount(() => putBack?.())
 
 // ---- a picture on top --------------------------------------------------------------------
 
@@ -234,10 +242,13 @@ function placeLayer(id: string, rect: Rect) {
   const round = (v: number) => Math.round(v * 1e4) / 1e4
   editor.edit(e => setOverride(e, id, 'place', { x: round((rect.x + rect.w / 2) / d.width), y: round((rect.y + rect.h / 2) / d.height), w: round(rect.w / d.width) }))
   const stop = watch(doc, () => {
-    layerAt.value = null
-    editor.player.value?.setDragBox(id, null)
+    dropLayer(id)
     stop()
   })
+}
+function dropLayer(id: string) {
+  layerAt.value = null
+  editor.player.value?.setDragBox(id, null)
 }
 /** Pull a corner: the one across from it stays. */
 function onCorner(e: PointerEvent, corner: typeof CORNERS[number]) {
@@ -260,16 +271,24 @@ function onCorner(e: PointerEvent, corner: typeof CORNERS[number]) {
     now = { x: corner.x ? rect.x : rect.x + rect.w - w, y: corner.y ? rect.y : rect.y + rect.h - h, w, h }
     showLayer(s.item.id, now)
   }
-  const up = (ev: PointerEvent) => {
+  const stop = () => {
+    holdDrag(null)
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
-    el.removeEventListener('pointercancel', up)
-    if (now && ev.type === 'pointerup') placeLayer(s.item.id, now)
-    else if (now) { layerAt.value = null; editor.player.value?.setDragBox(s.item.id, null) }
+    el.removeEventListener('pointercancel', cancel)
   }
+  const cancel = () => {
+    stop()
+    if (now) dropLayer(s.item.id)
+  }
+  const up = () => {
+    stop()
+    if (now) placeLayer(s.item.id, now)
+  }
+  holdDrag(cancel)
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', up)
-  el.addEventListener('pointercancel', up)
+  el.addEventListener('pointercancel', cancel)
 }
 
 // ---- words and graphics: moved, and pulled to their size ------------------------------------
@@ -415,15 +434,24 @@ function onGrip(e: PointerEvent, grip: Grip) {
     if (way === 'whole') to = heldInFrame(to, d)
     show({ box: to })
   }
-  const up = (ev: PointerEvent) => {
-    if (ev.pointerId !== e.pointerId) return
+  const stop = () => {
+    holdDrag(null)
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
     el.removeEventListener('pointercancel', up)
     document.removeEventListener('lostpointercapture', up)
-    if (!to && !tips) return
+  }
+  const cancel = () => {
+    stop()
+    if (to || tips) dropDrawn(item.id)
+  }
+  holdDrag(cancel)
+  const up = (ev: PointerEvent) => {
+    if (ev.pointerId !== e.pointerId) return
     // Taken away from under the pointer, or from the pointer, it goes back.
-    if (ev.type !== 'pointerup' || drawn.value?.item.id !== item.id) return dropDrawn(item.id)
+    if (ev.type !== 'pointerup' || drawn.value?.item.id !== item.id) return cancel()
+    stop()
+    if (!to && !tips) return
     keepDrawn(item.id, () => setAll(item.id, item.kind === 'graphic' && tips ? endsChange(item, s.own(tips[0]), s.own(tips[1]))
       : item.kind === 'graphic' && way === 'box' ? boxChange(item, ownBox(item, to!), d) : wholeChange(item, from, to!, d)))
   }
@@ -538,15 +566,23 @@ function onDown(e: PointerEvent) {
     }
   }
   const stop = () => {
+    holdDrag(null)
+    drag.value = false
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
-    el.removeEventListener('pointercancel', up)
+    el.removeEventListener('pointercancel', cancel)
   }
+  const cancel = () => {
+    stop()
+    if (!moved) return
+    if (text) dropDrawn(text.id)
+    else if (layer) dropLayer(layer.item.id)
+    else if (pic) editor.player.value?.setDragBox(pic.item.id, null)
+  }
+  holdDrag(cancel)
   const up = (ev: PointerEvent) => {
     stop()
-    drag.value = false
     if (!moved) {
-      if (ev.type !== 'pointerup') return
       if (thing) tap(ev, thing)
       else editor.togglePlayback()
       return
@@ -554,7 +590,6 @@ function onDown(e: PointerEvent) {
     const dx = (ev.clientX - x0) * scale
     const dy = (ev.clientY - y0) * scale
     if (text && d) {
-      if (ev.type !== 'pointerup') return dropDrawn(text.id)
       const now = editor.live.value.find(i => i.id === text.id) || text
       const position = movedPlace(now, text.image!.bbox!, dx, dy, d)
       keepDrawn(text.id, () => editor.edit(e2 => setOverride(e2, text.id, 'position', position)))
@@ -574,7 +609,7 @@ function onDown(e: PointerEvent) {
   }
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', up)
-  el.addEventListener('pointercancel', up)
+  el.addEventListener('pointercancel', cancel)
 }
 
 /** Words or a graphic under the pointer, moved by (dx, dy) output pixels. */

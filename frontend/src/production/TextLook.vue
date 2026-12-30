@@ -62,7 +62,7 @@
       <InspectorRow label="Letter spacing" :value="style.tracking" :min="-100" :max="400" :step="5" :format="v => `${Math.round(v)}`" :default-value="0" @update="setStyle({ tracking: Math.round($event) })" />
       <InspectorRow label="Line spacing" :value="style.line_height" :min="0.8" :max="2" :step="0.02" :format="formatTimes" :default-value="1.2" @update="setStyle({ line_height: round2($event) })" />
       <InspectorRow label="Line width" :value="Math.round(style.wrap * 100)" :min="20" :max="Math.max(100, Math.round(style.wrap * 100))" :step="1" :format="formatPercent" @update="setStyle({ wrap: round2($event / 100) })" />
-      <InspectorRow label="Align">
+      <InspectorRow v-if="lined" label="Align">
         <SegmentedControl :model-value="item.align || 'center'" :options="ALIGNS" aria-label="Align" @update:model-value="setAlign($event as string)" />
       </InspectorRow>
     </div>
@@ -85,14 +85,14 @@
       <InspectorRow label="Room" :value="pct(style.box?.padding)" :min="0" :max="120" :step="1" :format="formatPercent" @update="setPart('box', { padding: $event / 100 })" />
       <InspectorRow label="Rounded" :value="pct(style.box?.radius)" :min="0" :max="100" :step="1" :format="formatPercent" @update="setPart('box', { radius: $event / 100 })" />
       <InspectorRow label="Each line"><Toggle :model-value="!!style.box?.lines" label="A box around each line" @update:model-value="setPart('box', { lines: $event })" /></InspectorRow>
-      <InspectorRow label="Cut out letters"><Toggle :model-value="style.knockout" label="Letters cut out of the box" @update:model-value="setStyle({ knockout: $event })" /></InspectorRow>
+      <InspectorRow v-if="cutsOut" label="Cut out letters"><Toggle :model-value="style.knockout" label="Letters cut out of the box" @update:model-value="setStyle({ knockout: $event })" /></InspectorRow>
     </TextPart>
     <TextPart title="Glow" :on="!!style.glow" @toggle="toggle('glow', $event)">
       <InspectorRow label="Color"><PaintPicker small :paint="style.glow?.color ?? '#FF3FD8'" aria-label="Glow color" @update="setPart('glow', { color: $event })" /></InspectorRow>
       <InspectorRow label="Reach" :value="pct(style.glow?.size)" :min="5" :max="150" :step="1" :format="formatPercent" @update="setPart('glow', { size: $event / 100 })" />
       <InspectorRow label="Strength" ratio :value="style.glow?.strength ?? 1.2" :min="0.2" :max="5" :step="0.05" :format="formatTimes" @update="setPart('glow', { strength: round2($event) })" />
     </TextPart>
-    <TextPart title="Long shadow" :on="!!style.long_shadow" @toggle="toggle('long_shadow', $event)">
+    <TextPart v-if="longShadow" title="Long shadow" :on="!!style.long_shadow" @toggle="toggle('long_shadow', $event)">
       <InspectorRow label="Length" :value="pct(style.long_shadow?.length)" :min="5" :max="200" :step="1" :format="formatPercent" @update="setPart('long_shadow', { length: $event / 100 })" />
       <InspectorRow label="Direction" :value="style.long_shadow?.angle ?? 45" :min="0" :max="360" :step="5" :format="v => `${Math.round(v)}°`" @update="setPart('long_shadow', { angle: Math.round($event) })" />
       <InspectorRow label="Fades away" :value="pct(style.long_shadow?.fade)" :min="0" :max="100" :step="1" :format="formatPercent" @update="setPart('long_shadow', { fade: $event / 100 })" />
@@ -100,7 +100,7 @@
     </TextPart>
 
     <!-- A few words set apart from the rest. -->
-    <div class="space-y-1.5" data-testid="production-emphasis">
+    <div v-if="lined || style.emphasis.length" class="space-y-1.5" data-testid="production-emphasis">
       <div :class="HEAD"><span>Words that stand out</span></div>
       <div v-for="(e, n) in style.emphasis" :key="n" class="space-y-1 rounded-md bg-overlay-subtle p-1.5">
         <div class="flex items-center gap-1.5">
@@ -121,7 +121,7 @@
           <button type="button" :class="[CHIP, e.highlight ? ON : OFF]" @click="setEmphasis(n, { highlight: e.highlight ? undefined : '#FF4D2E' })">Marker</button>
         </div>
       </div>
-      <Button variant="secondary" size="sm" class="w-full" :disabled="!firstWord" @click="addEmphasis">Set a word apart</Button>
+      <Button v-if="lined" variant="secondary" size="sm" class="w-full" :disabled="!firstWord" @click="addEmphasis">Set a word apart</Button>
     </div>
   </div>
 </template>
@@ -146,6 +146,7 @@ import { setOverride, undoOverride } from './edits'
 import { useEditor } from './useProductionEditor'
 import { fetchFontCatalog, fontNamesUrl, type FontInfo } from './api'
 import { LOOKS, mergeStyle, styleLook } from './textStyle'
+import { stillShown } from './stillShown'
 
 const props = defineProps<{ item: TextItem }>()
 const editor = useEditor()
@@ -163,6 +164,12 @@ const style = computed<TextStyle>(() => props.item.look_style!)
 const look = computed(() => styleLook(props.item.look))
 const fill = computed<Paint>(() => style.value.fill)
 const changed = computed(() => itemChanges(props.item).some(c => c.name === 'look'))
+/** The words of a graphic are laid out by the graphic, and say what its settings say. */
+const lined = computed(() => (props.item.kind as string) === 'text')
+/** Whether any of the words picked have this in their style. */
+const some = (has: (s: TextStyle) => boolean) => editor.selectedItems.value.some(i => { const s = (i as TextItem).look_style; return !!s && has(s) }) || has(style.value)
+const cutsOut = stillShown(() => props.item.id, () => some(s => s.knockout))
+const longShadow = stillShown(() => props.item.id, () => some(s => !!s.long_shadow))
 
 const roles = computed(() => {
   const seen = new Map<string, string>()

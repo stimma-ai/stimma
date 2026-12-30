@@ -1435,8 +1435,8 @@ test('a shot is split at the playhead, and words are added over it and typed at 
 
   await page.getByTestId('production-add').click()
   await page.getByTestId('production-add-menu').getByRole('button', { name: 'Text' }).click()
-  await page.locator('[data-add="caption"]').click()
-  await expect.poll(() => Object.values(lastEdits(calls).added || {})[0]).toEqual({ kind: 'text', style: 'caption', over: 'arrive', text: 'Caption' })
+  await page.locator('[data-add="text"]').click()
+  await expect.poll(() => Object.values(lastEdits(calls).added || {})[0]).toEqual({ kind: 'text', style: 'title', over: 'arrive', text: 'Text' })
 
   // Words and sound can be taken out like a shot.
   await page.locator('[data-item="music"]').click()

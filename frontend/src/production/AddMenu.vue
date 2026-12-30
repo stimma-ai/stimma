@@ -24,7 +24,7 @@
             <ChevronLeftIcon class="h-icon-inline w-icon-inline flex-none text-content-muted" />{{ GROUPS.find(g => g.id === group)!.label }}
           </button>
           <div v-if="tiles" class="grid grid-cols-3 gap-1 px-1.5 pb-1.5">
-            <button v-for="a in tiles" :key="a.id" type="button" class="flex select-none flex-col gap-1.5 rounded-md p-1.5 text-center text-[11px] leading-tight text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60" :data-add="a.id" @click="pick(a)">
+            <button v-for="a in tiles" :key="a.id" type="button" class="flex select-none flex-col gap-1.5 rounded-md p-1.5 text-center text-[11px] leading-tight text-content-secondary transition-colors enabled:hover:bg-overlay-subtle enabled:hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-40" :data-add="a.id" :disabled="!!off[a.id]" :title="off[a.id]" @click="pick(a)">
               <AddGlyph :id="a.id" /><span>{{ a.label }}</span>
             </button>
           </div>
@@ -51,8 +51,14 @@ import ShapesIcon from './ShapesIcon.vue'
 import TextIcon from './TextIcon.vue'
 import { ADD_GRAPHICS, ADD_TEXT, type Addable } from './elements'
 
-/** Its lower left corner. */
-const props = defineProps<{ x: number; y: number; canPaste?: boolean }>()
+const props = defineProps<{
+  /** Its lower left corner. */
+  x: number
+  y: number
+  canPaste?: boolean
+  /** What cannot be put in now, by its id, and why. */
+  off: Record<string, string>
+}>()
 type Pick = 'paste' | 'clips' | 'layer' | 'sound' | 'ask-music' | Addable
 const emit = defineEmits<{ pick: [what: Pick]; close: [] }>()
 const ROW = 'flex w-full select-none items-center gap-2.5 px-3 py-2 text-left text-xs text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60 coarse:min-h-11'

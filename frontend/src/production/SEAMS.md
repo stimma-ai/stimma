@@ -41,3 +41,4 @@ the two test files at the end, and undoing each line below.
 - `tests/productionStage.browser.test.mjs`, `tests/fixtures/productionStage.ts` — new files: the editor's browser test and its fixture — kept where the repo's browser tests and fixtures live.
 - `tests/productionWords.browser.test.mjs` — new file: the words of a voice on the strip. They come from `GET /api/media/{id}/speech`, which is not part of the feature.
 - `tests/productionGraphics.browser.test.mjs` — new file: drawn words in the editor, with frames the real backend draws.
+- `tests/productionCaptions.browser.test.mjs` — new file: captions put in by hand, laid out, drawn and exported by the real backend, and what the panel shows of the things only the agent makes.

@@ -329,6 +329,8 @@ test('each look in the editor, and its settings in the panel', { timeout: 180000
   const moving = page.getByTestId('production-motion')
   await expect(moving.locator('[data-enter="pop"]')).toHaveAttribute('aria-pressed', 'true')
   await expect(moving.locator('[data-exit="slide"]')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('production-keys')).toHaveCount(0)
+  await page.getByTestId('production-keyframes').click()
   await moving.locator('[data-prop="rotation"]').click()
   await expect(moving.locator('[data-key]')).toHaveCount(2)
   if (SHOTS) {
@@ -694,12 +696,12 @@ test('the Add menu has five kinds of thing, and shows what words and graphics th
   await expect(menu.getByRole('button')).toHaveText(['Clips and pictures…', 'Picture-in-picture…', 'Text', 'Graphics', 'Music and sound'])
   await shoot('menu')
   await menu.getByRole('button', { name: 'Text' }).click()
-  await expect(menu.locator('[data-add]')).toHaveCount(7)
+  await expect(menu.locator('[data-add] > span')).toHaveText(['Text', 'Captions', 'Title and subtitle', 'Chapter title', 'Lower third', 'Quote', 'End screen'])
   await shoot('text')
   // Escape goes back, then out.
   await page.keyboard.press('Escape')
   await menu.getByRole('button', { name: 'Graphics' }).click()
-  await expect(menu.locator('[data-add]')).toHaveCount(8)
+  await expect(menu.locator('[data-add] > span')).toHaveText(['Arrow', 'Circle', 'Highlight', 'Spotlight', 'Shape', 'Counter'])
   await shoot('graphics')
   await menu.locator('[data-add="spotlight"]').click()
   await expect(menu).toHaveCount(0)

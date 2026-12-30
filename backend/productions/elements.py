@@ -50,7 +50,8 @@ TYPES = {
                  "steps": (0, "int", (0, 20))},
     "program": {"source": ("", "program", None), "props": ({}, "props", None), "box": ((0.0, 0.0, 1.0, 1.0), "box", None),
                 "moving": (False, "bool", None), "rate": (12, "int", (1, 60))},
-    "captions": {"words": ((), "words", None), "times": ((), "times", None), "group": (4, "int", (1, 12)),
+    # With `ends`, words said after a pause are a group of their own, and nothing is shown while it is quiet.
+    "captions": {"words": ((), "words", None), "times": ((), "times", None), "ends": ((), "times", None), "group": (4, "int", (1, 12)),
                  "mode": ("highlight", "choice", CAPTION_MODES), "accent": ("#FFD84D", "paint", None),
                  "at": ((0.5, 0.86), "point", None)},
 }

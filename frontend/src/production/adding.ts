@@ -5,7 +5,7 @@
 import { setAdded, setOverride, undoOverride } from './edits.ts'
 import { motionForCopy } from './dopeSheet.ts'
 import { middleOf, settingsOf, type Effective } from './effective.ts'
-import { MIN_LENGTH, allItems, frameFloor, isBed, isLayer, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
+import { MIN_LENGTH, allItems, frameFloor, isBed, isCaptions, isLayer, isSpoken, itemLabel, layerRect, rowsOf } from './timeline.ts'
 import type { AddedItem, AudioItem, CardItem, Edits, GraphicItem, Override, Place, Rect, SoundPlace, TextItem, TextStyle, Timeline, TimelineItem, VisualItem } from './types'
 
 /** Where the selected sound would be cut for the playhead at `t`; null too near an end. */
@@ -288,12 +288,10 @@ export function cornerPlace(doc: Timeline, item: VisualItem, where: typeof CORNE
 }
 const round4 = (v: number) => Math.round(v * 1e4) / 1e4
 
-/** Size of each kind of words before it is changed, as a fraction of the frame height. */
-const TEXT_SIZE: Record<string, number> = { title: 0.085, caption: 0.052, label: 0.036 }
-/** The size words of a kind start at, in output pixels, as the server counts it: against the short side once the shape was changed. */
-function textBase(doc: Timeline, style: string): number {
+/** The size new words start at, in output pixels, as the server counts it: against the short side once the shape was changed. */
+function textBase(doc: Timeline): number {
   const [w, h] = doc.shape || [doc.width, doc.height]
-  return Math.max(8, Math.round(TEXT_SIZE[style] * h)) * (Math.min(doc.width, doc.height) / Math.min(w, h))
+  return Math.max(8, Math.round(0.085 * h)) * (Math.min(doc.width, doc.height) / Math.min(w, h))
 }
 const UNSET = { size: 1, place: null, style: null }
 /** Where words were put, by the program or by hand; null for the usual place of their kind. */
@@ -341,13 +339,13 @@ export function matchTexts(doc: Timeline, like: TextItem): Change {
 }
 
 /** Words over a shot, drawn like the last ones of their kind before it. */
-export function addWords(doc: Timeline, over: string, style: 'title' | 'caption', text = style === 'title' ? 'Text' : 'Caption'): { id: string; change: Change } {
-  const id = newId(style)
+export function addWords(doc: Timeline, over: string): { id: string; change: Change } {
+  const id = newId('title')
   const at = rowsOf(doc).main.find(m => m.id === over)?.start ?? 0
-  const kin = (rowsOf(doc).text as TextItem[]).filter(t => (t.style || 'caption') === style)
+  const kin = (rowsOf(doc).text as TextItem[]).filter(t => t.style === 'title')
   const like = kin.filter(t => t.start <= at + 1e-6).pop() || kin[0]
-  const ov = like ? lookOf(like, textBase(doc, style), UNSET) : {}
-  return { id, change: e => withItem(e, id, { kind: 'text', style, over, text }, ov) }
+  const ov = like ? lookOf(like, textBase(doc), UNSET) : {}
+  return { id, change: e => withItem(e, id, { kind: 'text', style: 'title', over, text: 'Text' }, ov) }
 }
 
 /** A graphic over a shot, with the settings it starts out with. */
@@ -381,7 +379,7 @@ export function restoreTemplate(doc: Timeline | null | undefined, id: string): C
 }
 
 /** Whether a part can be copied: captions belong to the voice they follow, and a picture on top is put in again. */
-export const canDuplicate = (it: TimelineItem | null | undefined) => !!it && !isLayer(it) && !(it.kind === 'graphic' && it.element.type === 'captions')
+export const canDuplicate = (it: TimelineItem | null | undefined) => !!it && !isLayer(it) && !isCaptions(it)
 
 /** A little down and to the right, or the other way where that leaves the picture: a copy over what it was made from is seen beside it. */
 function beside([x, y]: readonly number[], doc: Timeline): [number, number] {
@@ -548,31 +546,80 @@ export function rehomed(doc: Timeline | null | undefined, before: Edits, after: 
 }
 
 /** A shot's own sound as a sound by itself, so that it can run on under the next shot, or come in before its picture. */
-export function separateSound(item: VisualItem): { id: string; change: Change } | null {
+export function separateSound(doc: Timeline, item: VisualItem): { id: string; change: Change } | null {
   if (!canSeparate(item)) return null
   const id = newId('sound')
   const spec: AddedItem = { kind: 'audio', slot: item.slot, at: r6(item.start), src: [r6(item.src_in), r6(item.src_out)], label: `${itemLabel(item)} (sound)` }
   if (item.volume_db) spec.gain_db = item.volume_db
-  return { id, change: e => withItem(setOverride(e, item.id, 'mute', true), id, spec, { on: { shot: item.id, offset: 0, src: item.src_in, take: item.take } }) }
+  // Its captions, when they were put in by hand, are of that sound from now on.
+  const captions = captionsOf(doc).filter(c => c.added && c.voice === item.id)
+  return { id, change: e => captions.reduce((next, c) => setAdded(next, 'added', c.id, { kind: 'captions', voice: id }),
+    withItem(setOverride(e, item.id, 'mute', true), id, spec, { on: { shot: item.id, offset: 0, src: item.src_in, take: item.take } })) }
 }
 export const canSeparate = (item: TimelineItem | null | undefined): item is VisualItem =>
   item?.kind === 'clip' && !!item.has_audio && !item.mute && !item.hold && Math.abs((item.speed || 1) - 1) < 1e-3
 
-/** The words of spoken lines shown while they are said. */
-export function captionLines(doc: Timeline, lines: readonly AudioItem[]): { ids: string[]; change: Change } {
-  const main = rowsOf(doc).main
-  const made = lines.flatMap(line => {
-    const at = shotFor(doc, line.start)
-    const n = main.findIndex(m => m.id === at?.shot)
-    if (n < 0) return []
-    const shot = main[n]
-    const half = (m: VisualItem | CardItem | undefined) => (m && (m.transition?.kind === 'dissolve' || m.transition?.kind === 'wipe') ? m.transition.duration / 2 : 0)
-    const words = addWords(doc, shot.id, 'caption', itemLabel(line))
-    const from = shot.start + (n ? half(shot) : 0)
-    const to = shot.start + shot.duration - half(main[n + 1])
-    return [{ id: words.id, change: (e: Edits) => setOverride(setOverride(words.change(e), words.id, 'in_delta', r6(line.start - from)), words.id, 'out_delta', r6(line.start + line.duration - to)) }]
+/** What captions start out with (backend/productions/elements.py, program.py). */
+const CAPTIONS = { group: 4, mode: 'highlight', accent: '#FFD84D' } as const
+const CAPTIONS_AT = [0.5, 0.86]
+const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+const captionsOf = (doc: Timeline | null | undefined) => rowsOf(doc).text.filter(isCaptions)
+/** How captions look, where they are and how many words they show, whoever made them so. */
+const captionLook = (it: GraphicItem) => ({
+  // Those put in by hand can be above others for a while: that is not where they were put.
+  look: it.look, style: it.look_style, size: it.size || 1, position: (it.placed || (it.added ? CAPTIONS_AT : it.element.at)) as [number, number],
+  element: { group: it.element.group, mode: it.element.mode, accent: it.element.accent },
+})
+
+/** What a voice says shown as it is said, drawn like the last captions before it. Its words are the server's to find. */
+export function captionLines(doc: Timeline, lines: readonly TimelineItem[]): { ids: string[]; change: Change } {
+  const kin = captionsOf(doc)
+  const made = lines.map(line => {
+    const like = kin.filter(c => c.start <= line.start + 1e-6).pop() || kin[0]
+    return { id: newId('captions'), voice: line.id, ov: like ? changedLook(like) : {} }
   })
-  return { ids: made.map(m => m.id), change: e => made.reduce((next, m) => m.change(next), e) }
+  return { ids: made.map(m => m.id), change: e => made.reduce((next, m) => withItem(next, m.id, { kind: 'captions', voice: m.voice }, m.ov), e) }
+}
+/** Only what sets these apart from new ones. */
+function changedLook(like: GraphicItem): Override {
+  const { look, style, size, position, element } = captionLook(like)
+  const set = Object.fromEntries(Object.entries(element).filter(([k, v]) => !same(v, CAPTIONS[k as keyof typeof CAPTIONS])))
+  return {
+    // The program can have given its own any style; those put in by hand say when theirs was changed.
+    ...(look && style && (!like.added || like.ov?.look || like.ov?.style) ? { look, style } : {}),
+    ...(size !== 1 ? { size } : {}),
+    ...(same(position, CAPTIONS_AT) ? {} : { position }),
+    ...(Object.keys(set).length ? { element: set } : {}),
+  }
+}
+
+/** The other captions in the video that look unlike these. */
+export const unlikeCaptions = (doc: Timeline | null | undefined, like: GraphicItem) =>
+  captionsOf(doc).filter(c => c.id !== like.id && !same(captionLook(c), captionLook(like)))
+/** All of them drawn like these, in the same place. */
+export function matchCaptions(doc: Timeline, like: GraphicItem): Change {
+  const { element, position, ...rest } = captionLook(like)
+  return e => unlikeCaptions(doc, like).reduce((next, c) => {
+    const to = setOverride(next, c.id, 'element', { ...(next.overrides[c.id]?.element ?? c.ov?.element ?? {}), ...element })
+    // In the usual place they still make room for one another.
+    const at = setOverride(to, c.id, 'position', c.added && same(position, CAPTIONS_AT) ? null : position)
+    return Object.entries(rest).reduce((n, [key, value]) => setOverride(n, c.id, key as keyof Override, value as any), at)
+  }, e)
+}
+
+/** Captions put in by hand go on over the later pieces of what they are for, when the change cut it. */
+export function captionedPieces(doc: Timeline | null | undefined, before: Edits, after: Edits): Edits {
+  let next = after
+  for (const [id, spec] of Object.entries(after.added || {})) {
+    if (!spec?.piece_of || before.added?.[id] || (spec.kind !== 'shot' && spec.kind !== 'audio')) continue
+    let first = spec.piece_of
+    while (after.added?.[first]?.piece_of && !before.added?.[first]) first = after.added[first]!.piece_of!
+    const like = captionsOf(doc).find(c => c.added && c.voice === first)
+    if (!like) continue
+    const { in_delta: _in, out_delta: _out, ...ov } = like.ov || {}
+    next = withItem(next, newId('captions'), { kind: 'captions', voice: id }, ov)
+  }
+  return next
 }
 
 /**

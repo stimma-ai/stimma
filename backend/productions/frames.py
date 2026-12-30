@@ -298,8 +298,9 @@ def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Jo
                 # A moving drawing of one's own is drawn again at its own rate, t the seconds since it began.
                 vals["t"] = round(math.floor(t * program_rate + 1e-6) / program_rate, 4)
             if word_times:
-                # The word being said: the last one whose time has come.
-                vals["word"] = max(0, sum(1 for w in word_times if w <= t + 1e-6) - 1)
+                word = graphics.caption_word(item["element"], t)
+                if word is not None:
+                    vals["word"] = word
             units = [round(motion.timed_progress(t, times, i), 3) for i in range(count)] if times and not graphic else None
             if units is not None and all(u >= 1.0 for u in units):
                 units = None
@@ -333,8 +334,11 @@ def plan_item(item: dict, width: int, height: int, fps: float = 24.0) -> list[Jo
             jobs.append(Job(lk, sp, ly, low, True, [(t0, t1)]))
         jobs.append(Job(fk, sp, ly, 1.0, False, [(t0, t1)]))
     words = lay0["words"]
-    if graphic:
-        words = lay0["words"]
+    if word_times:
+        # Every group of captions fits in it, so it holds still while they change.
+        shown = [ly["words"] for ly in lays if ly["words"]["w"] > 0] or [words]
+        x0, y0 = min(b["x"] for b in shown), min(b["y"] for b in shown)
+        words = {"x": x0, "y": y0, "w": max(b["x"] + b["w"] for b in shown) - x0, "h": max(b["y"] + b["h"] for b in shown) - y0}
     item["frames"] = {"rect": dict(rect), "full": full_keys, "low": low_keys or None, "at": at, "low_scale": low,
                       "moves": motion.moves(m)}
     item["image"] = {"key": None, "width": width, "height": height,

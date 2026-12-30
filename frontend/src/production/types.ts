@@ -85,7 +85,9 @@ export interface Override {
 export interface SoundPlace { shot: string; offset: number; src?: number; take?: string }
 
 export interface AddedItem {
-  kind: 'shot' | 'card' | 'layer' | 'text' | 'audio' | 'graphic' | 'template'
+  kind: 'shot' | 'card' | 'layer' | 'text' | 'audio' | 'graphic' | 'template' | 'captions'
+  /** Captions: the voice, or the shot somebody talks in, whose words they show. */
+  voice?: string
   /** A card made of parts added by hand: which one, and what it says. */
   name?: string
   params?: Record<string, unknown>
@@ -304,6 +306,8 @@ export interface AudioItem extends ItemBase {
 export interface GraphicItem extends ItemBase {
   kind: 'graphic'
   element: ElementSettings
+  /** Captions: what they show the words of. */
+  voice?: string
   over?: string[]
   /** Its words' style (lower thirds, counters, captions); its look and size. */
   look_style?: TextStyle

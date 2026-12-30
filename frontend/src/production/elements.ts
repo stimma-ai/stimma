@@ -10,11 +10,11 @@ export const ELEMENT_NAMES: Record<string, string> = {
 }
 
 /** A thing the Add menu puts in, with a small picture of it (AddGlyph). */
-export interface Addable { id: string; label: string; add: { words: 'title' | 'caption' } | { template: string; first: string; params: Record<string, unknown> } | { type: string; settings: Record<string, unknown> } }
+export interface Addable { id: string; label: string; add: 'words' | 'captions' | { template: string; first: string; params: Record<string, unknown> } | { type: string; settings: Record<string, unknown> } }
 /** Words: by themselves, and set out with others. Each part of a template is changed like any other; `first` is the one picked. */
 export const ADD_TEXT: Addable[] = [
-  { id: 'text', label: 'Text', add: { words: 'title' } },
-  { id: 'caption', label: 'Caption', add: { words: 'caption' } },
+  { id: 'text', label: 'Text', add: 'words' },
+  { id: 'captions', label: 'Captions', add: 'captions' },
   { id: 'title', label: 'Title and subtitle', add: { template: 'title', first: 'title', params: { title: 'Title', subtitle: 'Subtitle' } } },
   { id: 'chapter', label: 'Chapter title', add: { template: 'chapter', first: 'title', params: { number: 1, title: 'Chapter' } } },
   { id: 'lower-third', label: 'Lower third', add: { type: 'lower_third', settings: { name: 'Name', role: 'What they do' } } },
@@ -27,9 +27,7 @@ export const ADD_GRAPHICS: Addable[] = [
   { id: 'highlight', label: 'Highlight', add: { type: 'callout', settings: { kind: 'highlight', box: [0.35, 0.45, 0.3, 0.08] } } },
   { id: 'spotlight', label: 'Spotlight', add: { type: 'callout', settings: { kind: 'spotlight', box: [0.35, 0.3, 0.3, 0.4] } } },
   { id: 'shape', label: 'Shape', add: { type: 'shape', settings: { shape: 'rounded', box: [0.38, 0.38, 0.24, 0.24] } } },
-  { id: 'icon', label: 'Icon', add: { type: 'icon', settings: { name: 'check' } } },
   { id: 'counter', label: 'Counter', add: { type: 'counter', settings: { start: 0, end: 100 } } },
-  { id: 'progress', label: 'Progress bar', add: { type: 'progress', settings: {} } },
 ]
 /** What each template is called, in the person's words. */
 export const TEMPLATE_NAMES: Record<string, string> = { title: 'Title and subtitle', lower_third: 'Lower third', quote: 'Quote', chapter: 'Chapter title', end: 'End screen' }

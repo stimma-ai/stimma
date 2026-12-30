@@ -1,15 +1,14 @@
 // What is said, on the strip: the words of every voice inside its own block,
 // what a dragged edge catches on, and the close-up of the words around it.
 // ProductionTimeline owns the drags and tells this where things are.
-import { computed, onBeforeUnmount, shallowRef, watch, type ComputedRef, type Ref } from 'vue'
-import type { AudioItem, TimelineItem, VisualItem } from './types'
-import { fetchSpeech } from './api'
-import { cutPoints, frameFloor, isBed, rowsOf, type Side } from './timeline'
+import { computed, shallowRef, type ComputedRef, type Ref } from 'vue'
+import type { TimelineItem } from './types'
+import { cutPoints, frameFloor, isBed, type Side } from './timeline'
 import { Player } from './player'
+import type { Voice } from './said'
 import { useEditor } from './useProductionEditor'
-import { catchOn, hasSound, heardOf, layoutWords, placeWords, stopLabel, voiceStops, wordAt, wordStops, bareWord, type Heard, type PlacedWord, type Run, type Speech, type Stop } from './words'
+import { catchOn, heardOf, layoutWords, placeWords, stopLabel, voiceStops, wordAt, wordStops, bareWord, type Heard, type PlacedWord, type Run, type Speech, type Stop } from './words'
 
-type Voice = AudioItem | VisualItem
 interface Source { srcIn: number; srcOut: number }
 /** What is being dragged, as far as it moves words. */
 export type WordDrag = { kind: 'move'; id: string } | { kind: 'trim'; id: string; plan: Source; into?: { id: string; plan: Source } | null } | { kind: 'slide'; id: string; side?: Side | null }
@@ -27,8 +26,6 @@ interface Strip {
   isSelected: (it: TimelineItem) => boolean
   /** The outline of a recording's sound, once it is there. */
   peaks: (it: Voice) => Float32Array | null | undefined
-  /** The beats of a recording; undefined until they are known. */
-  beatsOf: (mediaId: number) => readonly number[] | undefined
   beats: ComputedRef<readonly number[]>
 }
 
@@ -58,47 +55,8 @@ export function useWords(strip: Strip) {
   const editor = useEditor()
   const { state } = editor
   const fps = computed(() => state.timeline?.fps || 24)
-  const rows = computed(() => rowsOf(state.timeline))
 
-  // ---- what is known ---------------------------------------------------------------------
-
-  const speech = shallowRef<Record<number, Speech>>({})
-  const asked = new Set<number>()
-  const timers = new Set<ReturnType<typeof setTimeout>>()
-  let gone = false
-  async function ask(id: number, wait = 3000) {
-    try {
-      const got = await fetchSpeech(id)
-      if (gone) return
-      speech.value = { ...speech.value, [id]: got }
-      if (got.state !== 'pending' && got.state !== 'failed') return
-    } catch { if (gone) return }
-    // Not listened to yet, or to be tried again: it is asked for again now and then, less and less often.
-    const timer = setTimeout(() => { timers.delete(timer); void ask(id, Math.min(wait * 1.6, 60_000)) }, wait)
-    timers.add(timer)
-  }
-  watch(() => [...rows.value.main, ...rows.value.audio].filter(hasSound).map(i => i.media_id).join(), () => {
-    for (const it of [...rows.value.main, ...rows.value.audio]) {
-      if (!hasSound(it) || asked.has(it.media_id)) continue
-      asked.add(it.media_id)
-      void ask(it.media_id)
-    }
-  }, { immediate: true })
-  onBeforeUnmount(() => { gone = true; timers.forEach(clearTimeout) })
-  // The video was laid out without words that are here by now: its captions come with them. Once each, whatever comes of it.
-  const told = new Set<number>()
-  watch(() => (state.timeline?.unheard || []).filter(id => speech.value[id]?.state === 'words' && !told.has(id)), ids => {
-    if (!ids.length) return
-    ids.forEach(id => told.add(id))
-    void editor.refresh()
-  }, { immediate: true })
-
-  /** Everything in which somebody is heard speaking. A long recording with a steady beat is a song. */
-  const voices = computed<Voice[]>(() => ([...rows.value.main, ...rows.value.audio] as TimelineItem[]).filter(hasSound).filter(it => {
-    const s = speech.value[it.media_id]
-    if (it.mute || !s || s.state === 'none' || s.state === 'skipped') return false
-    return it.kind !== 'audio' || !isBed(it) || (s.state === 'words' && strip.beatsOf(it.media_id)?.length === 0)
-  }))
+  const { speech, voices } = editor.said
 
   /** The part of its recording an item plays, as it is drawn now. */
   function heardNow(it: Voice): Heard {

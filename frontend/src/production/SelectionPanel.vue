@@ -78,6 +78,7 @@
           <InspectorRow v-if="!many && (hasChange('size') || pulledBox)" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
           <InspectorRow v-if="!many && movedEnds" label="Ends" changed @reset="resetElement('start', 'end')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <InspectorRow v-if="!many && hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
+          <Button v-if="alike && !many" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-match" @click="editor.matchTexts(it.id)">{{ alike }}</Button>
           <MotionPanel :item="(it as any)" class="pt-3" />
         </div>
 
@@ -93,7 +94,7 @@
           <TextLook :item="it" class="pb-1" :class="noWords ? '' : 'pt-2'" />
           <InspectorRow label="Length" :slider="false" :value="round2(it.duration)" :min="0.2" :max="round2(Math.max(0.2, (state.timeline?.duration || 0) - it.start))" :step="1 / fps" :format="formatSeconds" :changed="hasChange('start') || hasChange('end')" @update="setTextLength" @reset="undo('start', 'end')" />
           <InspectorRow v-if="!many && hasChange('size')" label="Size" changed @reset="resetSize"><span class="text-xs text-content-secondary">Resized by hand</span></InspectorRow>
-          <InspectorRow label="Fade" :value="textFade" :min="0" :max="2" :step="0.05" :format="formatSeconds" :changed="hasChange('fade')" @update="setKey('fade', round2($event))" @reset="undo('fade')" />
+          <InspectorRow v-if="fades" label="Fade" :value="textFade" :min="0" :max="2" :step="0.05" :format="formatSeconds" :changed="hasChange('fade')" @update="setKey('fade', round2($event))" @reset="undo('fade')" />
           <InspectorRow v-if="!many && hasChange('position')" label="Place" changed @reset="undo('position')"><span class="text-xs text-content-secondary">Moved by hand</span></InspectorRow>
           <Button v-if="alike && !many" variant="secondary" size="sm" class="!mt-2 w-full" data-testid="production-match" @click="editor.matchTexts(it.id)">{{ alike }}</Button>
           <MotionPanel :item="it" class="pt-3" />
@@ -222,11 +223,12 @@ import { kindOf } from './kind'
 import { tabOf, type PanelTab } from './panelTabs'
 import type { Adjust, Edits, Framing, Move, Override, OverrideKey, PanelGroup, TimelineItem, Transition, VisualItem } from './types'
 import {
-  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isLayer, isSpoken, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
+  MIN_LENGTH, MOVE_AMOUNT, askedTransition, clipRoom, isCaptions, isLayer, isSpoken, formatClock, formatDb, formatSeconds, itemChanges, itemLabel, lengthEdit, planTextTrim, referenceFor, rowsOf, sharesTake, speedEdit,
   transitionOf, trimLimits,
 } from './timeline'
 import { chooseTake, setOverride, undoOverride } from './edits'
-import { NEW_PLACE, cornerPlace, repeatsToEnd, unlikeTexts } from './adding'
+import { NEW_PLACE, cornerPlace, repeatsToEnd, unlikeCaptions, unlikeTexts } from './adding'
+import { stillShown } from './stillShown'
 import { useEditor } from './useProductionEditor'
 
 const props = defineProps<{
@@ -386,6 +388,7 @@ const maxFade = computed(() => round2(Math.max(0.05, Math.min(10, (it.value?.dur
 /** Offered while other words of the same kind look different. */
 const alike = computed(() => {
   const i = it.value
+  if (isCaptions(i)) return unlikeCaptions(state.timeline, i).length ? 'Make all captions look like this' : ''
   if (!i || i.kind !== 'text' || !unlikeTexts(state.timeline, i).length) return ''
   return `Make all ${i.style === 'title' ? 'titles' : i.style === 'label' ? 'labels' : 'captions'} look like this`
 })
@@ -394,6 +397,8 @@ const textFade = computed(() => {
   if (!i || i.kind !== 'text') return 0
   return round2(i.ov?.fade ?? i.fade_in ?? 0)
 })
+/** Words come and go by their motion; a fade they were given is still theirs to change. */
+const fades = stillShown(() => it.value?.id, () => targets.value.some(i => i.kind === 'text' && (i.ov?.fade != null || !!(i.base as { fade?: number | null } | null | undefined)?.fade)))
 
 /** One property of the selected item; quick repeats are one step of undo. */
 function setKey<K extends OverrideKey>(key: K, value: Override[K]) {

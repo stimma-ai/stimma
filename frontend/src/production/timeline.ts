@@ -77,11 +77,18 @@ export const isSpoken = (a: AudioItem) => !isBed(a) && !/ \(sound\)$/.test(itemL
 /** The spoken line a caption showed the words of, when the caption says something else now. */
 export function lineToSay(doc: Timeline | null | undefined, text: TimelineItem | null | undefined): AudioItem | null {
   if (text?.kind !== 'text') return null
-  const plain = (s: unknown) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
   const made = plain((text.base as { text?: string } | null | undefined)?.text)
   const now = plain(text.text)
   if (!made || !now || made === now) return null
-  return rowsOf(doc).audio.find(a => isSpoken(a) && plain(itemLabel(a)) === made && a.start < text.start + text.duration && a.start + a.duration > text.start) || null
+  return rowsOf(doc).audio.find(a => isSpoken(a) && plain(itemLabel(a)) === made && overlap(a, text)) || null
+}
+const plain = (s: unknown) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+const overlap = (a: TimelineItem, b: TimelineItem) => a.start < b.start + b.duration && a.start + a.duration > b.start
+
+/** Whether a voice has captions: its own, or words over it that say the same. */
+export function hasCaptions(doc: Timeline | null | undefined, voice: TimelineItem): boolean {
+  return rowsOf(doc).text.some(t => (isCaptions(t) ? t.voice === voice.id
+    : t.kind === 'text' && voice.kind === 'audio' && overlap(t, voice) && plain((t.base as { text?: string } | null | undefined)?.text ?? t.text) === plain(itemLabel(voice))))
 }
 
 /** Music or a bed of sound, rather than a line or an effect. */
@@ -190,7 +197,7 @@ export function cutPoints(doc: Timeline | null | undefined): number[] {
 }
 
 /** The beats of the music, in seconds of the video, from the beats in each recording. */
-export function beatTimes(doc: Timeline | null | undefined, beats: Readonly<Record<number, readonly number[]>>): number[] {
+export function beatTimes(doc: Timeline | null | undefined, beats: Readonly<Record<number, readonly number[] | undefined>>): number[] {
   return rowsOf(doc).audio.flatMap(a => (beats[a.media_id] || [])
     .filter(t => t >= a.src_in - 1e-6 && t <= a.src_out + 1e-6).map(t => a.start + t - a.src_in)).sort((a, b) => a - b)
 }
@@ -498,10 +505,15 @@ export const isWholeFrame = (item: TimelineItem | null | undefined) => {
 /** Where what is seen of a picture on top is, in output pixels; it may reach past the frame. */
 export const layerRect = (item: VisualItem): Rect | null => item.box || item.area || null
 
-/** Sounds, words and pictures on top: what can be slid along the video, and pulled at either end. */
-export function canSlide(item: TimelineItem): boolean {
+/** Sounds, words and pictures on top: what can be pulled at either end. */
+export function canPull(item: TimelineItem): boolean {
   return item.kind === 'audio' || item.kind === 'text' || item.kind === 'graphic' || isLayer(item)
 }
+/** And slid along the video. Captions put in by hand are where their voice is. */
+export const canSlide = (item: TimelineItem) => canPull(item) && !(isCaptions(item) && item.added)
+
+/** Words shown as a voice says them. */
+export const isCaptions = (item: TimelineItem | null | undefined): item is GraphicItem => item?.kind === 'graphic' && item.element.type === 'captions'
 
 export interface SlidePlan { start: number; duration: number; edits: Override; changed: boolean }
 
@@ -592,7 +604,7 @@ export const swapLabel = (item: TimelineItem) => `Swap in another ${item.kind ==
 
 /** Several parts by one name: "5 shots", "2 captions". */
 export function manyLabel(items: readonly TimelineItem[]): string {
-  const kind = items.every(i => i.kind === 'graphic') ? 'graphics' : items.every(i => i.kind === 'text') ? 'texts' : items.every(i => i.kind === 'audio') ? 'sounds'
+  const kind = items.every(isCaptions) ? 'captions' : items.every(i => i.kind === 'graphic') ? 'graphics' : items.every(i => i.kind === 'text') ? 'texts' : items.every(i => i.kind === 'audio') ? 'sounds'
     : items.every(isLayer) ? 'pictures' : items.some(isOnPicture) ? 'items' : 'shots'
   return `${items.length} ${kind}`
 }
@@ -791,6 +803,11 @@ export function valueInEffect(doc: Timeline | null | undefined, p: EditPath): un
   if (p[0] === 'p' && p[1] === END_FADE) return doc.end_fade || null
   if (p[0] === 'p' && p[1] === SHAPE) return doc.shape && (doc.shape[0] !== doc.width || doc.shape[1] !== doc.height) ? [doc.width, doc.height] : null
   if (p[0] === 'p') return doc.params.find(x => x.name === p[1])?.value ?? null
-  if (p[0] === 'added' || p[0] === 'clips') return null
+  if (p[0] === 'added') {
+    // Captions that were saved can be given to another voice, and back.
+    const it = allItems(doc).find(i => i.id === p[1])
+    return isCaptions(it) && it.added ? { kind: 'captions', voice: it.voice } : null
+  }
+  if (p[0] === 'clips') return null
   return doc.order?.hand ? rowsOf(doc).main.map(m => m.id) : null
 }

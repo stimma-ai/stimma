@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { captionLines, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateOver, canDuplicate, evenSound, heardRanges, matchTexts, removeTemplate, repeatToEnd, restoreTemplate, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
+import { captionLines, captionedPieces, matchCaptions, unlikeCaptions, paste, rehomed, separateSound, shotFor, soundsBehind, addClips, addSound, addWords, cutsInside, duplicate, duplicateSound, duplicateOver, canDuplicate, evenSound, heardRanges, matchTexts, removeTemplate, repeatToEnd, restoreTemplate, repeatsToEnd, replaceSound, settledGain, split, splitAtCuts, splitSound, splitSoundTime, splitTime, swapClip, unlikeTexts, withoutPauses } from './adding.ts'
 import { diffPaths, emptyEdits, hasEdits, mergeEdits, normalizeEdits, patchEdits, rebaseEdits, setAdded, tidyEdits } from './edits.ts'
-import { beatTimes, valueInEffect, canSlide, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
+import { beatTimes, valueInEffect, canPull, canSlide, hasCaptions, lineToSay, moveManyTo, planRoll, planSlide, planSoundTrim, planTextTrim, previewLayout } from './timeline.ts'
 import { record, undoStep } from './history.ts'
 import type { AudioItem, TextItem, TextStyle, Timeline, VisualItem } from './types'
 
@@ -55,7 +55,7 @@ test('clips go in one behind the other; words and sound are added; a clip is swa
   const e = made.change(emptyEdits())
   assert.deepEqual(made.ids.map(id => e.added?.[id]?.after), ['stalls', made.ids[0]])
   assert.deepEqual(made.ids.map(id => e.clips?.[id]), [[21], [22]])
-  const w = addWords(d, 'stalls', 'title')
+  const w = addWords(d, 'stalls')
   assert.equal(w.change(emptyEdits()).added?.[w.id]?.over, 'stalls')
   const s = addSound(9, 1.5)
   assert.deepEqual([s.change(emptyEdits()).added?.[s.id]?.at, s.change(emptyEdits()).clips?.[s.id]], [1.5, [9]])
@@ -129,16 +129,16 @@ const words = (over: Partial<TextItem> = {}): TextItem => {
 
 test('new words are drawn like the ones of their kind before them', () => {
   const d = doc([clip(), clip({ id: 'end', start: 5 })])
-  d.tracks.push({ id: 'text', kind: 'text', items: [words({ look: 'pill', font_size: 74, placed: [0.5, 0.3] }), words({ id: 'name', style: 'title', look: 'outline' })] })
-  const made = addWords(d, 'end', 'caption')
+  d.tracks.push({ id: 'text', kind: 'text', items: [words({ style: 'title', look: 'pill', font_size: 122, placed: [0.5, 0.3] }), words({ id: 'name', look: 'outline' })] })
+  const made = addWords(d, 'end')
   assert.deepEqual(made.change(emptyEdits()).overrides[made.id], { look: 'pill', style: styled('pill'), size: 2, position: [0.5, 0.3] })
   // Nothing to say where they look the way their kind does by itself.
-  const plain = addWords(doc([clip()]), 'stalls', 'caption')
+  const plain = addWords(doc([clip()]), 'stalls')
   assert.equal(plain.change(emptyEdits()).overrides[plain.id], undefined)
   // In a video turned tall, sizes count against the short side.
   const tall = { ...d, width: 720, height: 1280, shape: [1280, 720] as [number, number] }
-  tall.tracks = tall.tracks.map(t => (t.id === 'text' ? { ...t, items: [words({ font_size: 74, size: 2 })] } : t))
-  const there = addWords(tall, 'end', 'caption')
+  tall.tracks = tall.tracks.map(t => (t.id === 'text' ? { ...t, items: [words({ style: 'title', font_size: 122, size: 2 })] } : t))
+  const there = addWords(tall, 'end')
   assert.deepEqual(there.change(emptyEdits()).overrides[there.id], { look: 'plain', style: styled('plain'), size: 2 })
   const copy = duplicateOver(d, words({ look: 'pill' }))!
   assert.deepEqual(copy.change(emptyEdits()).added?.[copy.id], { kind: 'text', style: 'caption', over: 'end', text: 'Fresh fish' })
@@ -238,11 +238,11 @@ test('a line added by hand goes along with its shot, also when it is moved or th
 
 test('a shot gives its sound away, and copies land at the playhead with their words', () => {
   const shot = clip({ has_audio: true, volume_db: -3 })
-  const apart = separateSound(shot)!
+  const apart = separateSound(doc([shot]), shot)!
   const e = apart.change(emptyEdits())
   assert.deepEqual(e.overrides, { stalls: { mute: true }, [apart.id]: { on: { shot: 'stalls', offset: 0, src: 1, take: 't1' } } })
   assert.deepEqual(e.added?.[apart.id], { kind: 'audio', slot: 'stalls', at: 2, src: [1, 4], label: 'Stalls (sound)', gain_db: -3 })
-  assert.equal(separateSound(clip({ has_audio: true, speed: 2 })), null)
+  assert.equal(separateSound(doc([]), clip({ has_audio: true, speed: 2 })), null)
   const d = doc([shot, clip({ id: 'b', start: 5, duration: 3 })], [{ ...music, id: 'ding', media_duration: 1, duration: 1 }])
   const cap = words({ id: 'cap', over: ['stalls'] })
   const made = paste(d, [shot, cap, d.tracks[1].items[0]], 'b', 6)
@@ -251,13 +251,74 @@ test('a shot gives its sound away, and copies land at the playhead with their wo
   assert.deepEqual([one.after, text.over, sound.at], ['b', made.ids[0], 6])
 })
 
-test('a spoken line is captioned while it is said', () => {
-  const d = doc([clip({ id: 'a', start: 0, duration: 4 }), clip({ id: 'b', start: 4, duration: 4 })])
-  const line = { ...music, id: 'l', label: 'Meet Oakley, the speaker', start: 4.5, duration: 2, media_duration: 2 }
-  const { ids, change } = captionLines(d, [line])
+const captions = (over: Record<string, unknown> = {}, element: Record<string, unknown> = {}): any => ({
+  id: 'caps', kind: 'graphic', track: 'text', label: 'Captions', voice: 'l', added: true, start: 4.5, duration: 2, size: 1, look: 'bold_condensed', look_style: styled('bold_condensed'),
+  element: { type: 'captions', words: ['Meet'], times: [0], ends: [0.4], group: 4, mode: 'highlight', accent: '#FFD84D', at: [0.5, 0.86], ...element }, ...over,
+})
+const line = { ...music, id: 'l', label: 'Meet Oakley, the speaker', start: 4.5, duration: 2, media_duration: 2 }
+const withText = (d: Timeline, ...items: any[]) => { d.tracks.push({ id: 'text', kind: 'text', items }); return d }
+
+test('what is said is captioned as it is said, like the captions before it', () => {
+  const d = doc([clip({ id: 'a', start: 0, duration: 4, has_audio: true }), clip({ id: 'b', start: 4, duration: 4 })], [line])
+  const { ids, change } = captionLines(d, [d.tracks[0].items[0], line])
   const e = change(emptyEdits())
-  assert.deepEqual([e.added?.[ids[0]].text, e.added?.[ids[0]].over], ['Meet Oakley, the speaker', 'b'])
-  assert.deepEqual([e.overrides[ids[0]].in_delta, e.overrides[ids[0]].out_delta], [0.5, -1.5])
+  assert.deepEqual(ids.map(id => e.added?.[id]), [{ kind: 'captions', voice: 'a' }, { kind: 'captions', voice: 'l' }])
+  assert.deepEqual(e.overrides, {})
+  // Like those the program made, whose style can be anything, and like changed ones put in by hand.
+  const own = captions({ id: 'own', added: false, voice: 'x', look: 'pill', look_style: styled('pill') }, { group: 2 })
+  const like = captionLines(withText({ ...d, tracks: [...d.tracks] }, own), [line])
+  assert.deepEqual(like.change(emptyEdits()).overrides[like.ids[0]], { look: 'pill', style: styled('pill'), element: { group: 2 } })
+  const moved = captionLines(withText({ ...d, tracks: [...d.tracks] }, captions({ voice: 'x', size: 1.5, placed: [0.5, 0.2] }, { at: [0.5, 0.2] })), [line])
+  assert.deepEqual(moved.change(emptyEdits()).overrides[moved.ids[0]], { size: 1.5, position: [0.5, 0.2] })
+})
+
+test('a voice has captions by its own, or by words over it that say the same', () => {
+  const d = (...items: any[]) => withText(doc([clip()], [line]), ...items)
+  assert.equal(hasCaptions(d(), line), false)
+  assert.equal(hasCaptions(d(captions()), line), true)
+  assert.equal(hasCaptions(d(captions({ voice: 'other' })), line), false)
+  assert.equal(hasCaptions(d(words({ text: 'Meet Oakley the speaker!', start: 4.5, duration: 2 })), line), true)
+  assert.equal(hasCaptions(d(words({ text: 'Meet Oakley the speaker', start: 0, duration: 2 })), line), false)
+  assert.equal(hasCaptions(d(words({ text: 'Oakley', start: 4.5, duration: 2 })), line), false)
+  // A title that comes in as somebody else speaks says nothing of this line.
+  assert.equal(hasCaptions(d(words({ text: 'Our speaker', start: 4.5, duration: 2, motion: { keys: {}, times: [0, 0.5] } })), line), false)
+})
+
+test('captions go on over the pieces of what is cut, and with its sound', () => {
+  const it = clip({ id: 'a', start: 0, duration: 4, src_in: 0, src_out: 4, has_audio: true })
+  const mine = captions({ voice: 'a', ov: { size: 1.2, out_delta: -0.1 } })
+  const d = withText(doc([it], [line]), mine)
+  const cut = splitAtCuts(d, it, [1, 2])(emptyEdits())
+  const e = captionedPieces(d, emptyEdits(), cut)
+  const pieces = Object.keys(cut.added || {})
+  const made = Object.entries(e.added || {}).filter(([, a]) => a?.kind === 'captions')
+  assert.deepEqual(made.map(([, a]) => a?.voice), pieces)
+  assert.deepEqual(made.map(([id]) => e.overrides[id]), pieces.map(() => ({ size: 1.2 })))
+  // Nothing twice, and nothing for what has none, or whose captions are the program's.
+  assert.equal(captionedPieces(d, e, e), e)
+  const whole = splitSound(line, 5.5).change(emptyEdits())
+  assert.equal(captionedPieces(d, emptyEdits(), whole), whole)
+  assert.equal(captionedPieces(withText(doc([it]), { ...mine, added: false }), emptyEdits(), cut), cut)
+  const apart = separateSound(d, it)!
+  assert.deepEqual(apart.change(emptyEdits()).added?.caps, { kind: 'captions', voice: apart.id })
+  assert.deepEqual(valueInEffect(d, ['added', 'caps']), { kind: 'captions', voice: 'a' })
+})
+
+test('one look goes to all captions', () => {
+  const like = captions({ id: 'one', voice: 'a', size: 1.5, look: 'pill', look_style: styled('pill'), placed: [0.5, 0.3] }, { at: [0.5, 0.3], mode: 'color' })
+  const other = captions({ ov: { element: { group: 6 } } }, { group: 6 })
+  const d = withText(doc([clip()], [line]), like, other, captions({ ...like, id: 'three' }))
+  // One that only makes room for another is where they all are.
+  const above = captions({ id: 'above' }, { at: [0.5, 0.76] })
+  assert.deepEqual(unlikeCaptions(withText(doc([clip()], [line]), captions(), above), captions()), [])
+  assert.equal(matchCaptions(withText(doc([clip()], [line]), captions({ size: 2 }), above), captions({ size: 2 }))(emptyEdits()).overrides.above.position, null)
+  assert.deepEqual(unlikeCaptions(d, like).map(c => c.id), ['caps'])
+  assert.deepEqual(matchCaptions(d, like)(emptyEdits()).overrides, { caps: { element: { group: 4, mode: 'color', accent: '#FFD84D' }, look: 'pill', style: styled('pill'), size: 1.5, position: [0.5, 0.3] } })
+})
+
+test('captions put in by hand stay where their voice is, and their ends can be pulled', () => {
+  assert.deepEqual([canSlide(captions()), canPull(captions())], [false, true])
+  assert.equal(canSlide(captions({ added: false })), true)
 })
 
 test('the beats of the music are known in the time of the video', () => {

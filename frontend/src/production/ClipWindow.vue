@@ -24,8 +24,10 @@
         :aria-valuetext="formatSeconds(now.from)"
         data-testid="production-window-part"
         @pointerdown.stop="start($event, 'move')"
-        @keydown.left.prevent.stop="nudge(-1, $event)"
-        @keydown.right.prevent.stop="nudge(1, $event)"
+        @keydown.left.down.prevent.stop="nudge(-1, $event)"
+        @keydown.right.up.prevent.stop="nudge(1, $event)"
+        @keydown.home.prevent.stop="nudge(-Infinity)"
+        @keydown.end.prevent.stop="nudge(Infinity)"
       >
         <template v-if="item.kind === 'clip'">
           <span class="absolute inset-y-0 left-0 w-2.5 cursor-ew-resize bg-selection" data-window-edge="start" @pointerdown.stop="start($event, 'start')" />
@@ -164,9 +166,9 @@ function onTrack(e: PointerEvent) {
   const plan = planSlip(props.item, at - (now.value.from + now.value.to) / 2, editor.state.timeline?.fps || 24)
   if (plan.changed) commit(plan.edits)
 }
-function nudge(dir: 1 | -1, e: KeyboardEvent) {
+function nudge(dir: number, e?: KeyboardEvent) {
   const fps = editor.state.timeline?.fps || 24
-  const plan = planSlip(props.item, (dir * (e.shiftKey ? 10 : 1)) / fps, fps)
+  const plan = planSlip(props.item, (dir * (e?.shiftKey ? 10 : 1)) / fps, fps)
   if (plan.changed) commit(plan.edits, `${props.item.id}:slip`)
 }
 </script>

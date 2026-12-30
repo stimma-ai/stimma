@@ -7,7 +7,7 @@
 import { computed, inject, provide, reactive, shallowRef, watch, type InjectionKey } from 'vue'
 import type { AudioItem, CardItem, Edits, GraphicItem, Override, OverrideKey, Take, TextItem, Timeline, TimelineItem, VisualItem } from './types'
 import { END_FADE, SHAPE, chooseTake, emptyEdits, getPath, rebaseEdits, hasEdits, mergeEdits, pathKey, sameEdits, setOrder, setOverride, setParam, tidyEdits, undoOverride, type EditPath } from './edits'
-import { allItems, frameFloor, holdsTime, isBed, isLayer, isOnPicture, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, thingOf, transitionOf, valueInEffect, wholeTemplate, type Side } from './timeline'
+import { allItems, frameFloor, hasCaptions, holdsTime, isBed, isCaptions, isLayer, isOnPicture, isSpoken, itemEnd, moveManyTo, nextCut, orderEdit, planSoundTrim, planTextTrim, planTrim, rowsOf, shotAt, stepFrames as stepFramesFrom, thingOf, transitionOf, valueInEffect, wholeTemplate, type Side } from './timeline'
 import { closeStep, emptyHistory, heldAfter, record, redoStep, rebaseHistory, undoStep, type Held } from './history'
 import { moveSession, sessionFor, sessionKey } from './session'
 import { effective, effectivePart, type Effective } from './effective'
@@ -19,6 +19,7 @@ import { textLead } from './timeline'
 import { addToast } from '../composables/useToasts'
 import { applyLists, keySig, parseRef, refName, remapPicks, removedKeys, type Animated, type KeyChange, type KeyRef } from './dopeSheet'
 import type { Key } from './motion'
+import { listenIn } from './said'
 
 const DRAFT_SAVE_DELAY = 500
 /** While words are typed the picture waits for a pause this long; the draft does not. */
@@ -406,7 +407,7 @@ export function createProductionEditor(opts: EditorOptions) {
     // While a copy is asked for nothing is changed: what is, is changed right after.
     if (asking) return void coming.then(() => edit(change, opts))
     const before = state.draft
-    const wanted = adding.rehomed(state.timeline, before, change(before))
+    const wanted = adding.captionedPieces(state.timeline, before, adding.rehomed(state.timeline, before, change(before)))
     if (sameEdits(before, wanted)) return
     // Put back to how it was, it is no change: nothing is left to save.
     const { base } = record(session.history, before, wanted, { valueOf: beforeDraft })
@@ -458,7 +459,7 @@ export function createProductionEditor(opts: EditorOptions) {
     const ids = new Set(selectedItems.value.map(i => i.id))
     return live.value.filter(i => ids.has(i.id))
   })
-  /** What stops the drag of keyframes under way, and puts them back. */
+  /** What stops the drag under way, of keyframes or on the picture, and puts it back. */
   const keyDrag = { cancel: null as (() => void) | null }
 
   /** What each picked key held when it was picked, to find it again when its list changes. */
@@ -682,15 +683,23 @@ export function createProductionEditor(opts: EditorOptions) {
   /** The shot's own sound as a sound by itself, selected. */
   function separateSound(id: string) {
     const it = allItems(state.timeline).find(i => i.id === id)
-    const made = it?.kind === 'clip' ? adding.separateSound(it) : null
+    const made = it?.kind === 'clip' && state.timeline ? adding.separateSound(state.timeline, it) : null
     if (made) editAndSelect(made.change, made.id)
   }
 
-  /** Show the words of spoken lines while they are said. */
-  function captionLines(lines: AudioItem[]) {
-    if (!state.timeline) return
-    const made = adding.captionLines(state.timeline, lines)
-    if (made.ids.length) editAndSelect(made.change, made.ids[0])
+  const said = listenIn({ timeline: () => state.timeline, editing: () => editing.value, refresh: () => { void refresh() } })
+  /** Everything said in the video that is not captioned yet. */
+  const uncaptioned = computed(() => said.speakers.value.filter(v => !hasCaptions(state.timeline, v)))
+  /** Show what is said in these as it is said; all of the new captions are selected. */
+  function addCaptions(voices: readonly TimelineItem[]) {
+    if (!state.timeline || !voices.length || state.making) return
+    const { ids, change } = adding.captionLines(state.timeline, voices)
+    // One whose words are known is sure to be there; where it turns out nobody speaks, none are.
+    const first = Math.max(0, voices.findIndex(v => said.speech.value[(v as AudioItem).media_id]?.state === 'words'))
+    editAndSelect(change, ids[first], null, () => {
+      const here = ids.filter(id => items.value.some(i => i.id === id))
+      if (here.length > 1) state.picked = here
+    })
   }
 
   /** Which ends of the selected part could come to the playhead: it has to stand well inside. */
@@ -754,10 +763,12 @@ export function createProductionEditor(opts: EditorOptions) {
     if (state.timeline && it?.kind === 'audio') edit(adding.repeatToEnd(state.timeline, it))
   }
 
-  /** Give every other text of the same kind this one's look. */
+  /** Give every other text of the same kind, or all captions, this one's look. */
   function matchTexts(id: string) {
     const it = allItems(state.timeline).find(i => i.id === id)
-    if (state.timeline && it?.kind === 'text') edit(adding.matchTexts(state.timeline, it))
+    if (!state.timeline) return
+    if (it?.kind === 'text') edit(adding.matchTexts(state.timeline, it))
+    else if (isCaptions(it)) edit(adding.matchCaptions(state.timeline, it))
   }
 
   /** Put clips and pictures into the video, behind the shot at the playhead unless told where. */
@@ -783,10 +794,10 @@ export function createProductionEditor(opts: EditorOptions) {
     if (isLayer(it)) edit(adding.layerThrough(it, through, shotAtPlayhead()?.id ?? null), { reveal: id })
   }
 
-  function addWords(style: 'title' | 'caption') {
+  function addWords() {
     const over = shotAtPlayhead()
     if (!over || !state.timeline) return
-    const made = adding.addWords(state.timeline, over.id, style)
+    const made = adding.addWords(state.timeline, over.id)
     editAndSelect(made.change, made.id, 'words')
   }
 
@@ -922,6 +933,7 @@ export function createProductionEditor(opts: EditorOptions) {
     window.removeEventListener('online', online)
     disposed = true
     frames.dispose()
+    said.stop()
     stopShuttle()
     player.value?.destroy()
     player.value = null
@@ -1107,7 +1119,7 @@ export function createProductionEditor(opts: EditorOptions) {
     state, session, player, frames, peek, peekAt, items, selectedItem, selectedItems, pickThing, pickThingAlso, pickAlso, pickAll, removeSelected, dirty, canUndo, canRedo,
     handNow, paramNow, keyDrag, live, goesOn, locked, editing, allHere, savedMedia, sheetItems, pickKeys, pickedKeys, editKeys, removeKeys,
     load, refresh, edit, undo, redo, reset, remove, restore, removeTemplate, restoreTemplate, moveItem, revealItem, pickTake, saveVersion, dispose, select, seek, visit,
-    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, captionLines, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
+    trimmable, trimToPlayhead, matchTexts, repeatToEnd, evenSound, tighten, splitAt, split, splitAtCuts, duplicate, copy, paste, separateSound, said, uncaptioned, addCaptions, loopParts, loopRange, addClips, addLayer, layerThrough, addWords, addGraphic, addTemplate, addSound, swapClip, setEndFade,
     togglePlayback, setMuted, setVolume, setLoop, stepFrames, stepSeconds, jumpCut, goTo, shuttleBack, stopShuttle, play, pause,
   }
 }

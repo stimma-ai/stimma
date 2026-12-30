@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import threading
 from functools import lru_cache
 from pathlib import Path
@@ -139,10 +140,14 @@ def _lines(text: str, style: dict, size: float, max_width: float, align: str, fe
 
 
 def _emphasis_spans(text: str, emphasis: list[dict]) -> list[tuple[int, int, int]]:
-    """(start, end, which) for every place each emphasized phrase appears, earliest first, no overlaps."""
+    """(start, end, which) for every place each emphasized phrase appears, earliest first, no overlaps.
+    One with ``nth`` is that word of the text alone."""
     low = text.lower()
     spans = []
     for n, e in enumerate(emphasis):
+        if "nth" in e:
+            spans += [(*m.span(), n) for m in list(re.finditer(r"\S+", text))[e["nth"]:e["nth"] + 1]]
+            continue
         words = e["words"].lower()
         if not words:
             continue
@@ -684,10 +689,40 @@ def counter_text(el: dict, progress: float) -> str:
     return f"{el['prefix']}{body}{el['suffix']}"
 
 
+# Quiet this long between two words ends a group of captions; it stays on the screen for a part of it.
+CAPTION_PAUSE = 1.0
+CAPTION_STAYS = 0.4
+
+
+def caption_word(el: dict, t: float) -> int | None:
+    """The word being said `t` seconds in: the last one whose time has come. -1 while nothing is shown, None
+    while the first ones are there before they are said."""
+    word = max(0, sum(1 for w in el["times"] if w <= t + 1e-6) - 1)
+    ends, times = el.get("ends") or [], el["times"]
+    if word < len(ends):
+        if t < times[0] - 1e-6:
+            return None
+        quiet = times[word + 1] - ends[word] if word + 1 < len(times) else 0.0
+        if quiet > CAPTION_PAUSE and t > ends[word] + CAPTION_STAYS:
+            return -1
+    return word
+
+
 def caption_page(el: dict, word: int) -> tuple[int, int]:
     """The words on screen while word `word` is said: (first, end) of its group."""
     g = max(1, int(el["group"]))
     n = len(el["words"])
+    if word < 0:
+        return 0, 0
+    ends = el.get("ends") or []
+    if ends:
+        first = 0
+        for i in range(1, n):
+            if i - first >= g or el["times"][i] - ends[i - 1] > CAPTION_PAUSE:
+                if i > word:
+                    return first, i
+                first = i
+        return first, n
     first = (max(0, min(word, n - 1)) // g) * g
     return first, min(n, first + g)
 
@@ -752,6 +787,8 @@ def _worded_layout(spec: dict, W: int, H: int):
     if el["mode"] != "plain" and 0 <= current < len(words) and anim.get("word") is not None:
         # The word being said, in the style the captions pick it out with.
         emph = {"words": words[current]}
+        if el.get("ends"):
+            emph["nth"] = len(" ".join(words[:current]).split())
         if el["mode"] == "highlight":
             emph["highlight"] = el["accent"]
         elif el["mode"] == "color":

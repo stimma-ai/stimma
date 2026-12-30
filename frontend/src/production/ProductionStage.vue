@@ -103,7 +103,7 @@
 
     <ActionMenu v-if="menu" :x="menu.x" :y="menu.y" :actions="menuActions" @close="menu = null" />
     <ActionMenu v-if="saveMenu" :x="saveMenu.x" :y="saveMenu.y" :actions="saveActions" @close="saveMenu = null" />
-    <AddMenu v-if="adding" :x="adding.x" :y="adding.y" :can-paste="session.copied.length > 0" @pick="add" @close="adding = null" />
+    <AddMenu v-if="adding" :x="adding.x" :y="adding.y" :can-paste="session.copied.length > 0" :off="{ captions: noCaptions }" @pick="add" @close="adding = null" />
     <ClipPicker ref="pickerRef" :media-id="mediaId" />
     <TakePeek />
   </div>
@@ -144,7 +144,7 @@ import { canDuplicate, canSeparate, cutsInside } from './adding'
 import { fetchCuts, type SavedVersion } from './api'
 import type { AudioItem, PanelGroup, TimelineItem } from './types'
 import type { Held } from './history'
-import { allItems, isSpoken, readableWarnings, referenceFor, rowsOf, swapLabel, wholeTemplate } from './timeline'
+import { allItems, readableWarnings, referenceFor, rowsOf, swapLabel, wholeTemplate } from './timeline'
 import { TEMPLATE_NAMES, severalLabel, type Addable } from './elements'
 import AddMenu from './AddMenu.vue'
 
@@ -375,11 +375,18 @@ function refer() {
 // ---- a part's menu: the way to do by tap what a drag or a key does ----------------------
 
 const menu = ref<{ x: number; y: number; id: string } | null>(null)
-/** Shows what is said, for lines whose words are known. */
+/** Shows what is said in them as it is said. */
 function captions(list: TimelineItem[]) {
-  const lines = list.filter((i): i is AudioItem => i.kind === 'audio' && isSpoken(i))
-  return lines.length ? [{ id: 'captions', label: lines.length > 1 ? `Caption these ${lines.length} lines` : 'Caption this line', action: () => editor.captionLines(lines) }] : []
+  const said = editor.uncaptioned.value.filter(v => list.some(i => i.id === v.id))
+  const what = said.every(v => v.kind === 'audio') ? 'line' : 'shot'
+  return said.length ? [{ id: 'captions', label: said.length > 1 ? `Caption these ${said.length} ${what}s` : `Caption this ${what}`, action: () => editor.addCaptions(said) }] : []
 }
+/** Why there is nothing to caption, when there is not. */
+const noCaptions = computed(() => {
+  if (editor.uncaptioned.value.length) return ''
+  if (editor.said.speakers.value.length) return 'Everything said has captions'
+  return editor.said.voices.value.some(v => editor.said.speech.value[v.media_id]?.state === 'unclear') ? 'No words for this language yet' : 'Nobody speaks in this video'
+})
 function loop(ids: string[]) {
   const on = ids.length === state.loopParts.length && ids.every(i => state.loopParts.includes(i))
   return { id: 'loop', label: on ? 'Stop looping' : ids.length > 1 ? 'Loop these' : 'Loop this part', action: () => editor.loopParts(on ? [] : ids) }
@@ -434,6 +441,7 @@ const menuActions = computed(() => {
     ...tighten,
     ...(it.kind === 'clip' && !it.hold ? [{ id: 'cuts', label: 'Split at its cuts', action: () => splitAtItsCuts(id) }] : []),
     ...apart,
+    ...captions([it]),
     copied,
     twin,
     looped,
@@ -476,7 +484,8 @@ function add(what: 'paste' | 'clips' | 'layer' | 'sound' | 'ask-music' | Addable
   else if (what === 'layer') pickClips('image', ids => editor.addLayer(ids[0]), true)
   else if (what === 'sound') pickClips('audio', ids => editor.addSound(ids[0]))
   else if (what === 'ask-music') emit('refer', { ask: 'Make some music that fits this video and put it under it.' })
-  else if ('words' in what.add) editor.addWords(what.add.words)
+  else if (what.add === 'words') editor.addWords()
+  else if (what.add === 'captions') editor.addCaptions(editor.uncaptioned.value)
   else if ('template' in what.add) editor.addTemplate(what.add.template, what.add.params, what.add.first)
   else editor.addGraphic(what.add.type, what.add.settings)
 }
@@ -620,8 +629,8 @@ function onKeydown(e: KeyboardEvent) {
   const target = e.target as HTMLElement | null
   // A control in the panel keeps Space and Enter for itself.
   const panelControl = !!target?.closest?.('[data-testid="production-panel"] button, [data-testid="production-panel"] [role="button"], summary')
-  // A focused slider keeps the arrows, Home and End; the rest of the keys are the editor's.
-  if (target?.matches?.('input[type="range"]') && /^(Arrow|Home$|End$|Page)/.test(key)) return
+  // A focused slider keeps the arrows, Home and End; the rest of the keys are the editor's. The ruler is the playhead's.
+  if (target?.matches?.('input[type="range"],[role="slider"]:not([data-testid="production-ruler"])') && /^(Arrow|Home$|End$|Page)/.test(key)) return
   switch (key) {
     case ' ':
       if (panelControl) return

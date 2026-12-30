@@ -296,7 +296,7 @@
             <!-- The ends of a sound, words or a picture on top: shown on the selected one, there to be pulled on the others too. -->
             <template v-for="it in lane.items" :key="'ends-' + it.id">
               <span
-                v-for="side in (state.picked.length ? [] : isSelected(it) || (canSlide(it) && it.duration * pps > 40) ? SIDES : [])"
+                v-for="side in (state.picked.length ? [] : isSelected(it) || (canPull(it) && it.duration * pps > 40) ? SIDES : [])"
                 :key="side"
                 class="absolute inset-y-0 flex cursor-ew-resize touch-none items-center justify-center coarse:hidden"
                 :class="[side === 'end' ? 'rounded-r-md' : 'rounded-l-md', isSelected(it) ? 'bg-selection' : 'hover:bg-selection/60']"
@@ -376,11 +376,11 @@ import { useWords } from './useWords'
 import { CATCH_PX } from './words'
 import type { AudioItem, Override, OverrideKey, TimelineItem, VisualItem } from './types'
 import {
-  beatTimes, canSlide, dropIndex, formatClock, formatDb, formatSeconds, frameFloor, isEdited, isLayer, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, rulerLabel, rulerStep,
+  beatTimes, canPull, canSlide, dropIndex, formatClock, formatDb, formatSeconds, frameFloor, isEdited, isLayer, itemLabel, moveManyTo, packRows, planRoll, planSlide, planSoundTrim, planTextTrim, planTrim, previewLayout, rowsOf, rulerLabel, rulerStep,
   isBed, sourceTime, transitionOf, type Layout, type RollPlan, type Side, type SlidePlan, type TrimPlan,
 } from './timeline'
 import { setOverride } from './edits'
-import { fetchBeats, fetchPeaks, framesUrl } from './api'
+import { fetchPeaks, framesUrl } from './api'
 import { Player } from './player'
 import { useShotFrames } from './shotFrames'
 import { useEditor } from './useProductionEditor'
@@ -883,7 +883,7 @@ function onBodyDown(e: PointerEvent, it: TimelineItem) {
 }
 /** Slide a sound (or words placed in time), or pull one end of a sound. */
 function onSlideDown(e: PointerEvent, it: TimelineItem, side: Side | null = null) {
-  if (e.button !== 0 || e.pointerType === 'touch' || !canSlide(it)) return
+  if (e.button !== 0 || e.pointerType === 'touch' || !(side ? canPull(it) : canSlide(it))) return
   const doc = state.timeline
   const el = scrollerRef.value
   if (!doc || !el) return
@@ -1157,16 +1157,8 @@ function wave(it: TimelineItem): { w: number; d: string } | null {
   return { w, d: parts.join('') }
 }
 
-// The beats of the music, by recording; asked for once each.
-const beats = shallowRef<Record<number, number[]>>({})
-watch(() => rows.value.audio.filter(isBed).map(a => a.media_id).join(), () => {
-  for (const a of rows.value.audio) {
-    if (!isBed(a) || a.media_id in beats.value) continue
-    const id = a.media_id
-    beats.value = { ...beats.value, [id]: [] }
-    fetchBeats(id).then(v => { beats.value = { ...beats.value, [id]: v } }).catch(() => { /* It plays without. */ })
-  }
-}, { immediate: true })
+// The beats of the music, by recording.
+const { beats } = editor.said
 /** Where an edge can catch: not when the beats lie so close that there would be no place between them. */
 const beatStops = computed(() => {
   const all = beatTimes(state.timeline, beats.value)
@@ -1185,7 +1177,6 @@ function beatMarks(it: TimelineItem): { w: number; d: string } | null {
 const words = useWords({
   scroller: scrollerRef, pps, x, drag, place, isSelected, beats: beatStops,
   peaks: it => (it.kind === 'audio' ? peaks : shotPeaks).value[it.media_id],
-  beatsOf: id => beats.value[id],
 })
 const caught = computed(() => (words.edge.value?.scrub ? null : words.edge.value))
 const onWord = computed(() => (caught.value?.stop?.kind === 'word' ? caught.value.stop.word!.key : null))

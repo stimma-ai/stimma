@@ -45,8 +45,10 @@
       </template>
     </div>
 
+    <Button v-if="kicks" variant="secondary" size="sm" class="w-full" data-testid="production-beats" @click="stopKicking">Stop kicking on the beats</Button>
+
     <!-- Keyframes: one property at a time, each key a time, a value and how it gets there. -->
-    <div class="space-y-1.5" data-testid="production-keys">
+    <div v-if="editor.session.keyframes" class="space-y-1.5" data-testid="production-keys">
       <div :class="HEAD"><span>Keyframes</span></div>
       <div class="flex flex-wrap gap-1" role="group" aria-label="What changes">
         <button
@@ -78,14 +80,14 @@
         <SegmentedControl :model-value="motion?.by || 'letters'" :options="BYS" aria-label="Comes out by" @update:model-value="setBy($event as string)" />
       </InspectorRow>
       <Button variant="secondary" size="sm" class="w-full" data-testid="production-add-key" :disabled="!inside" @click="addKey">Add a keyframe here</Button>
-      <Button v-if="hasMusic" variant="secondary" size="sm" class="w-full" data-testid="production-beats" @click="onTheBeats">{{ kicks ? 'Stop kicking on the beats' : 'Kick on the beats' }}</Button>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
 // How a drawn element moves: a way in and a way out, each written out as
-// ordinary keyframes, and the keyframes of each property by themselves. A key
+// ordinary keyframes, and with the dope sheet open the keyframes of each
+// property by themselves. A key
 // changed by hand replaces that property's keys from the program.
 import { computed, ref, watch } from 'vue'
 import { TrashIcon } from '@heroicons/vue/24/outline'
@@ -96,8 +98,7 @@ import IconButton from '../components/ui/IconButton.vue'
 import ResetButton from './ResetButton.vue'
 import InspectorRow from './InspectorRow.vue'
 import type { Motion, TextItem } from './types'
-import { beatTimes, isBed, itemChanges, formatSeconds, rowsOf } from './timeline'
-import { fetchBeats } from './api'
+import { itemChanges, formatSeconds } from './timeline'
 import { setOverride, undoOverride } from './edits'
 import { useEditor } from './useProductionEditor'
 import type { Key } from './motion'
@@ -240,27 +241,12 @@ function addKey() {
   if (live.value) editor.editKeys(addedKey(live.value, prop.value, rel.value, fps.value), { reveal: props.item.id })
 }
 
-// The music's beats: words that kick a little on each, while they are shown.
-const hasMusic = computed(() => rowsOf(editor.state.timeline).audio.some(a => isBed(a)))
-const kicks = computed(() => ((motion.value?.keys?.scale || []) as Key[]).length >= 4 && ((motion.value?.keys?.scale || []) as Key[]).every(k => k[2] === 'snappy' || k[2] === 'smooth'))
-async function onTheBeats() {
-  if (kicks.value) {
-    editor.editKeys({ lists: { [props.item.id]: { scale: [] } }, picks: [] })
-    return
-  }
-  const doc = editor.state.timeline
-  const music = rowsOf(doc).audio.filter(a => isBed(a))
-  const got: Record<number, number[]> = {}
-  await Promise.all(music.map(async a => { try { got[a.media_id] = await fetchBeats(a.media_id) } catch { /* no beat to kick on */ } }))
-  const it = props.item
-  const times = beatTimes(doc, got).filter(t => t >= it.start && t < it.start + it.duration)
-  const keys: Key[] = []
-  for (const t of times) {
-    const rel = Math.round((t - it.start) * 1e4) / 1e4
-    keys.push([rel, 1.08, 'snappy', 'hand'], [Math.round((rel + 0.25) * 1e4) / 1e4, 1, 'smooth', 'hand'])
-  }
-  if (keys.length) editor.editKeys({ lists: { [props.item.id]: { scale: keys.slice(0, 400) } }, picks: [] })
-}
+/** It gets a little larger on each beat of the music, and back: that can be taken out. */
+const kicks = computed(() => {
+  const list = (motion.value?.keys?.scale || []) as Key[]
+  return list.length > 0 && list.length % 2 === 0 && list.every((k, i) => (i % 2 ? k[2] === 'smooth' && k[1] === 1 : k[2] === 'snappy' && Number(k[1]) > 1))
+})
+const stopKicking = () => editor.editKeys({ lists: { [props.item.id]: { scale: [] } }, picks: [] }, { reveal: props.item.id })
 
 function setBy(by: string) {
   write(was => ({ ...was, by }))

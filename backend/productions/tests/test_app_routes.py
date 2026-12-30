@@ -573,3 +573,44 @@ async def test_a_captioned_line_changed_to_a_recording_nobody_listened_to_shows_
         cap = _items(live["timeline"])["cap"]["element"]
         assert cap["words"] == ["Good", "morning."] and cap["times"] == pytest.approx([0.1, 0.45], abs=1 / 48)
         assert "unheard" not in live["timeline"]
+
+
+@pytest.mark.asyncio
+async def test_captions_put_in_by_hand_come_when_their_words_do_and_are_saved(client, db_session, tmp_path, productions_routes, monkeypatch):
+    import speech.listen
+    from productions.tests.app_support import clip_media
+    from speech.listen import Speech, Word
+    from speech.store import store_speech
+
+    async with db_session() as session:
+        talk, still = await clip_media(session, tmp_path, "talk", color="red", seconds=1.5), await clip_media(session, tmp_path, "hum", color="blue", seconds=1.5)
+        await session.commit()
+        talk_id, hum_id = talk.id, still.id
+        slots = {"talk": await B.add_takes(None, [(talk, None, None)]), "hum": await B.add_takes(None, [(still, None, None)])}
+        media_id, _, _, _ = await make_video(session, tmp_path, name="talking", slots=slots, program=(
+            "@production(width=320, height=180, fps=24)\ndef build(p):\n    p.shot('a', 'talk')\n    p.shot('b', 'hum')\n"))
+    edits = {"added": {"c1": {"kind": "captions", "voice": "a"}, "c2": {"kind": "captions", "voice": "b"}}}
+
+    async def live(video=media_id, asked=edits):
+        got = (await client.post(f"/api/productions/media/{video}/timeline", json={"edits": asked})).json()
+        assert got["ok"], got
+        return got["timeline"]
+
+    before = await live()
+    assert _items(before)["c1"]["element"]["words"] == [] and before["unheard"] == [talk_id, hum_id]
+    # Nobody speaks in the second: it has none, and is not asked about again.
+    await store_speech(db_session, hum_id, Speech("none", []))
+    now = await live()
+    assert "c2" not in _items(now) and now["unheard"] == [talk_id]
+    # A save listens to the other first, and what it wrote keeps the words.
+    said = Speech("words", [Word("Good", 0.2, 0.5, 0.9, True), Word("morning.", 0.55, 1.0, 0.9, True)])
+    monkeypatch.setattr(speech.listen, "get_listener", lambda: lambda path, *, text=None: said)
+    saved = await client.post(f"/api/productions/media/{media_id}/revision", json={"edits": edits})
+    assert saved.status_code == 200, saved.text
+    async with db_session() as session:
+        stored = await B.load_production_source(session, saved.json()["media_id"], "default")
+    assert stored["edits"]["added"]["c1"] == edits["added"]["c1"]
+    assert stored["slots"]["talk"]["takes"][0]["words"] == [["Good", 0.2, 0.5], ["morning.", 0.55, 1.0]]
+    after = await live(saved.json()["media_id"], {})
+    caps = _items(after)["c1"]
+    assert caps["element"]["words"] == ["Good", "morning."] and caps["start"] == pytest.approx(0.2, abs=1 / 24) and "unheard" not in after

@@ -1,6 +1,7 @@
 <template>
   <!-- What it looks like on a picture, small: the frame, and the thing in it. -->
   <svg viewBox="0 0 64 36" class="block w-full rounded-media bg-matte text-content" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect v-if="id === 'captions'" x="24.5" y="23.5" width="17" height="8" rx="1" fill="currentColor" stroke="none" opacity="0.4" />
     <template v-if="words">
       <text v-for="(w, i) in words" :key="i" :x="w.x" :y="w.y" :font-size="w.size" :text-anchor="w.start ? 'start' : 'middle'" :font-weight="w.weight || 600" :opacity="w.dim ? 0.6 : 1" fill="currentColor" stroke="none">{{ w.text }}</text>
     </template>
@@ -16,8 +17,6 @@
     </template>
     <template v-else-if="id === 'spotlight'"><rect width="64" height="36" fill="currentColor" stroke="none" opacity="0.12" /><ellipse cx="32" cy="18" rx="12" ry="11" fill="currentColor" stroke="none" opacity="0.75" /></template>
     <rect v-else-if="id === 'shape'" x="20" y="9" width="24" height="18" rx="4" fill="currentColor" stroke="none" opacity="0.8" />
-    <path v-else-if="id === 'icon'" d="M23 19l6 6 12-14" stroke-width="3" />
-    <template v-else-if="id === 'progress'"><path d="M12 18h40" stroke-width="4" opacity="0.25" /><path d="M12 18h24" stroke-width="4" /></template>
   </svg>
 </template>
 
@@ -28,7 +27,7 @@ const props = defineProps<{ id: string }>()
 interface Words { text: string; x: number; y: number; size: number; weight?: number; dim?: boolean; start?: boolean }
 const WORDS: Record<string, Words[]> = {
   text: [{ text: 'Text', x: 32, y: 22, size: 12 }],
-  caption: [{ text: 'Caption', x: 32, y: 31, size: 6.5 }],
+  captions: [{ text: 'Every', x: 15, y: 29.5, size: 6 }, { text: 'word', x: 33, y: 29.5, size: 6 }, { text: 'said', x: 49.5, y: 29.5, size: 6 }],
   title: [{ text: 'Title', x: 32, y: 17, size: 10 }, { text: 'Subtitle', x: 32, y: 28, size: 5.5, dim: true }],
   chapter: [{ text: '01', x: 32, y: 17, size: 12 }, { text: 'Chapter', x: 32, y: 29, size: 6 }],
   'lower-third': [{ text: 'Name', x: 10, y: 26, size: 6.5, start: true }, { text: 'Role', x: 10, y: 31.5, size: 4.5, dim: true, start: true }],
