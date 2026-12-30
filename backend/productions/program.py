@@ -116,7 +116,8 @@ _KIND_NAMES = {
 #      one that makes up for a longer shot before it keeps half a second instead of being squeezed to a flash
 #   5  a see-through picture on top stays see-through while it wipes in
 #   6  words are set in Inter by default (before, in Liberation Sans Bold); every text, under any rules, is drawn by doodla
-RULES = 6
+#   7  music with a measured beat repeats on whole groups of four beats
+RULES = 7
 # Seconds a still, a held frame or a card added by hand is shown for.
 ADDED_STILL = 3.0
 # The hand edit of the video as a whole, kept beside the knobs: seconds it fades to black at its end.
@@ -327,6 +328,60 @@ def _maybe_float(v):
         return None
 
 
+class MusicCycle:
+    """Offsets within one pass, shared by p.music, p.beats and the SDK."""
+
+    def __init__(self, take, period, crossfade, offsets, *, aligned=False):
+        self.period = period
+        self.crossfade = crossfade
+        self.offsets = offsets
+        self.loop_beats = len(offsets) if aligned else None
+        self.intro = offsets[0] if aligned else 0.0
+        self.step = 60.0 / take.bpm if take.bpm else 0.5
+
+    def beat_times(self, at):
+        """Restart the grid at exactly the times p.music places the recording."""
+        times = [at + turn * self.period + t for turn in range(math.ceil(900 / self.period)) for t in self.offsets]
+        if not times:
+            times = [at]
+        # Preserve p.beats' extended grid when someone changes the take by hand.
+        while len(times) < 2000:
+            times.append(times[-1] + self.step)
+        return [_r(t) for t in times]
+
+
+def music_cycle(take, loop_beats=None, rules=RULES):
+    """One pass shared by the cut grid and the music track, in source seconds.
+
+    Play the intro once, then line up the first beat of each phrase. The
+    overlap comes *after* the period. Subtracting it from the period would
+    shift every repeat against the cuts.
+    """
+    if loop_beats is not None and (isinstance(loop_beats, bool) or not isinstance(loop_beats, int) or loop_beats < 1):
+        raise ProgramError("loop_beats must be a positive whole number of beats, e.g. 16")
+    a, b = take.heard or (0.0, take.duration or 0.0)
+    beats = [t - a for t in take.beats if t >= a - 0.02]
+    if beats and (rules >= 7 or loop_beats is not None):
+        beats = [t for t in beats if t < b - a]
+        # Automatic repeats use as much of the song as fits in whole bars.
+        # A named phrase can have any meter. Leave sound for the crossfade.
+        n = loop_beats if loop_beats is not None else (len(beats) - 1) // 4 * 4
+        while 0 < n < len(beats):
+            period = beats[n] - beats[0]
+            lap = min(MUSIC_LAP, b - a - max(0.0, beats[0]) - period, period / 2)
+            if lap >= 0.15:
+                # An onset just before the audible start is the downbeat.
+                # Clamp its cut, but measure the period before that clamp so
+                # the error doesn't accumulate once per pass.
+                return MusicCycle(take, period, lap, [max(0.0, t) for t in beats[:n]], aligned=True)
+            if loop_beats is not None:
+                break
+            n -= 4
+        beats = [max(0.0, t) for t in beats]
+    period = max(1.0, b - a - MUSIC_LAP)
+    return MusicCycle(take, period, MUSIC_LAP, [t for t in beats if t < period])
+
+
 class Item:
     """What a declaration returns: where the item sits on the timeline."""
 
@@ -390,6 +445,8 @@ class Production:
         self._unheard = []  # media ids of voices whose words were asked for and are not known
         self._end_fade = 0.0
         self._music = []  # music laid under the finished video, once its length and voices are known
+        self._music_loops = []
+        self._beat_grids = {}
         self._cursor = 0  # where the main track ends, in frames
         self._made_end = 0.0  # where it would, in seconds, without lengths changed by hand
         self._last_main = None
@@ -738,31 +795,16 @@ class Production:
             self._warnings.append(f"'{id}' would have to end at {end:g}s but starts at {_r(start, 2):g}s, so it is shown for a moment only")
         return _bmax(0.2, end - start)
 
-    def beats(self, slot, *, at=0.0):
+    def beats(self, slot, *, at=0.0, loop_beats=None):
         """The times in the video of the beats of music laid with p.music(id, slot, at=at)."""
         take = self.take(slot)
-        first = take.heard[0] if take.heard else 0.0
         at = _num(at, "p.beats at", minimum=0.0)
-        once = [t - first for t in take.beats if t >= first - 0.02]
-        times = [at + t for t in once]
-        step = 60.0 / take.bpm if take.bpm else 0.5
-        if once:
-            # Music that is too short is repeated; its beats start again with it.
-            lap = _bmax(1.0, (take.heard[1] if take.heard else take.duration or 0.0) - first - MUSIC_LAP)
-            times = [at + t for t in once if t < lap]
-            turn = 1
-            while times and turn * lap < 900:
-                times += [at + turn * lap + t for t in once if t < lap]
-                turn += 1
-            times = times or [at]
-        if not times:
+        cycle = music_cycle(take, loop_beats, self._rules)
+        self._beat_grids[slot, at] = cycle.period
+        if not cycle.offsets:
             # Other music may be put in by hand: the cuts stay about where they are then.
-            self._warnings.append(f"take '{take.id}' of slot '{slot}' has no steady beat, so p.beats counts one every {step:g}s")
-            times = [at]
-        # On and on, so that shorter music does not run out of them.
-        while len(times) < 2000:
-            times.append(times[-1] + step)
-        return [_r(t) for t in times]
+            self._warnings.append(f"take '{take.id}' of slot '{slot}' has no steady beat, so p.beats counts one every {cycle.step:g}s")
+        return cycle.beat_times(at)
 
     def _lasting(self, id, slot, src, last):
         """(src, dur, hold after): the part of a clip, its length and the held end that make it `last` seconds.
@@ -1813,7 +1855,7 @@ class Production:
         return Item(d)
 
     def music(self, id, slot, *, level=-20.0, under=-30.0, quiet_over=(), at=0.0, until=None, fade_in=0.5, fade_out=1.5,
-              label=None):
+              label=None, loop_beats=None):
         """Music from `at` to `until`, or to the end of the video: repeated when it is too short, and lower under voices.
 
         `level` and `under` are LUFS, alone and under a voice; `quiet_over` are shots in which somebody speaks.
@@ -1827,6 +1869,7 @@ class Production:
         shots = _items_of(quiet_over, f"'{id}' quiet_over") if quiet_over else []
         self._music.append({
             "id": id, "slot": slot, "line": line, "label": label or _id_label(id), "hidden": ov.get("hidden") is True,
+            "cycle": music_cycle(take, loop_beats, self._rules), "loop_beats": loop_beats,
             "level": _num(level, f"'{id}' level", minimum=-70.0, maximum=0.0),
             "under": _num(under, f"'{id}' under", minimum=-70.0, maximum=0.0),
             "over": [i.id for i in shots], "at": self._moment(at, f"'{id}' at"),
@@ -1857,17 +1900,28 @@ class Production:
                       and not self.take(i["slot"]).effect]
             spoken += [(i["start"], i["start"] + i["duration"]) for i in self._items["V1"] if i["id"] in m["over"]]
             env = _dips(spoken, _bmin(0.0, m["under"] - m["level"]))
-            step = _bmax(1.0, (b - a) - MUSIC_LAP)
+            cycle = m["cycle"]
+            step, lap = cycle.period, cycle.crossfade
+            aligned = cycle.loop_beats is not None
+            span = b - a
+            if aligned and (m["loop_beats"] is not None or end - m["at"] > span):
+                span = cycle.intro + step + lap
+            if m["loop_beats"] is not None and not aligned:
+                self._warnings.append(f"'{m['id']}': no room for {m['loop_beats']} measured beats and a crossfade. "
+                                      "Using the recording with timed crossfades instead.")
             t, n = m["at"], 1
             pieces = []
             while t < end - 0.05 and n <= 60:
-                pieces.append((t, _bmin(b - a, end - t)))
-                if t + (b - a) >= end - 0.05:
+                length = span if n == 1 else span - cycle.intro
+                pieces.append((t, _bmin(length, end - t)))
+                if t + length >= end - (1e-6 if aligned else 0.05):
                     break
-                t, n = t + step, n + 1
+                if aligned and n == 60:
+                    raise ProgramError(f"'{m['id']}' needs more than 60 passes. Choose a longer phrase or recording.", m["line"])
+                t, n = (m["at"] + cycle.intro + n * step if aligned else t + step), n + 1
             # A second of the song again at the very end is worse than a second of quiet, and a short
             # stretch of it than an earlier change-over.
-            if len(pieces) > 1 and pieces[-1][1] < MUSIC_LEAST:
+            if not aligned and len(pieces) > 1 and pieces[-1][1] < MUSIC_LEAST:
                 before, length = pieces[-2][0], pieces[-1][1]
                 if end - (before + pieces[-2][1]) <= 1.5:
                     pieces.pop()
@@ -1875,13 +1929,23 @@ class Production:
                     more = MUSIC_LEAST - length
                     pieces[-2] = (before, pieces[-2][1] - more)
                     pieces[-1] = (pieces[-1][0] - more, MUSIC_LEAST)
+            if len(pieces) > 1 and (self._rules >= 7 or m["loop_beats"] is not None):
+                if self._beat_grids.get((m["slot"], m["at"]), step) != step:
+                    self._warnings.append(f"'{m['id']}': use the same loop_beats in p.beats and p.music to keep cuts aligned")
+                if not aligned and m["loop_beats"] is None:
+                    self._warnings.append(f"'{m['id']}': the music repeats with timed crossfades. "
+                                          "No steady group of four beats was available for alignment.")
+                if aligned:
+                    self._music_loops.append({"id": m["id"], "beats": cycle.loop_beats, "period": _r(step, 6),
+                                              "crossfade": _r(lap), "passes": len(pieces)})
             for n, (t, length) in enumerate(pieces):
                 first, last = n == 0, n == len(pieces) - 1
                 name = m["id"] if first else f"{m['id']}~{n + 1}"
                 if first:
                     del self._ids[name]
-                self.audio(name, m["slot"], at=t, src=(a, a + length), level=m["level"], envelope=[p for p in env if p[0] >= 0],
-                           fade_in=m["fade_in"] if first else MUSIC_LAP, fade_out=m["fade_out"] if last else MUSIC_LAP,
+                source = a if first else a + cycle.intro
+                self.audio(name, m["slot"], at=t, src=(source, source + length), level=m["level"], envelope=[p for p in env if p[0] >= 0],
+                           fade_in=m["fade_in"] if first else lap, fade_out=m["fade_out"] if last else lap,
                            label=m["label"])
                 self._ids[name] = self._items["audio"][-1]["line"] = m["line"]
                 d = self._items["audio"][-1]
@@ -2443,6 +2507,7 @@ class Production:
         return {
             "width": self._w, "height": self._h, "shape": [self.width, self.height], "fps": self.fps, "background": self.background,
             "rules": self._rules,
+            **({"music_loops": self._music_loops} if self._music_loops else {}),
             "end_fade": self._end_fade,
             "duration": duration,
             "params": self._params,

@@ -5,7 +5,7 @@ import textwrap
 import pytest
 
 from productions.program import RULES
-from productions.runner import merge_edits, run_program, summarize_timeline
+from productions.runner import ProductionProgramError, merge_edits, run_program, summarize_timeline
 from productions.sdk import format_summary
 
 
@@ -720,6 +720,103 @@ async def test_shots_end_on_the_beats_of_the_music():
     # Music without a beat put in instead leaves a video, with a word about it.
     plain = await run({}, program(body))
     assert items(plain)["a"]["duration"] == 2.0 and any("no steady beat" in w for w in plain["warnings"])
+
+
+def music_slots(bpm=108, duration=32, first=0.43, heard=0.23):
+    rhythm = {"bpm": bpm, "beats": [first + i * 60 / bpm for i in range(200) if first + i * 60 / bpm < duration]}
+    recording = {**take("m1", 6, duration=duration, width=None, height=None, fps=None),
+                 "sound": {"lufs": -17, "from": heard, "to": duration}, "rhythm": rhythm}
+    return {**SLOTS, "m": {"kind": "audio", "takes": [recording]}}
+
+
+async def test_phrase_joins_stay_on_the_same_grid_through_a_long_cut():
+    src = program("""
+        beats = p.beats("m", at=1, loop_beats=16)
+        for n in range(1, 18):
+            p.card(str(n), until=beats[16*n])
+        p.card("tail", until=155)
+        p.music("bed", "m", at=1, loop_beats=16, label="Night")
+    """)
+    timeline = await run({}, src, slots=music_slots())
+    parts = items(timeline)
+    loop, = summarize_timeline(timeline)["music_loops"]
+    assert loop == {"id": "bed", "beats": 16, "period": 8.888889, "passes": 18, "crossfade": 0.8}
+    assert not timeline["warnings"]
+    assert parts["bed"]["start"] == 1 and parts["bed"]["src_in"] == 0.23
+    previous = parts["bed"]
+    for n in range(1, 18):
+        audio = parts[f"bed~{n + 1}"]
+        assert audio["media_id"] == 6 and audio["label"] == "Night"
+        assert audio["fade_in"] == previous["fade_out"] == 0.8
+        assert previous["start"] + previous["duration"] - audio["start"] == pytest.approx(0.8, abs=2/24)
+        # Even at nonintegral frames the source offset compensates for frame rounding.
+        onset = audio["start"] - audio["src_in"] + 0.43
+        assert onset == pytest.approx(1.2 + n * 16 * 60/108, abs=2e-6)
+        cut = parts[str(n)]
+        assert cut["start"] + cut["duration"] == pytest.approx(onset, abs=0.5/24)
+        previous = audio
+    assert previous["start"] + previous["duration"] == pytest.approx(155, abs=1e-5)
+    assert previous["fade_out"] == 1.5
+
+
+async def test_music_intro_plays_once_and_the_whole_phrase_repeats_on_the_grid():
+    src = program("""
+        beats = p.beats("m", at=1, loop_beats=16)
+        p.card("lead", until=beats[16])
+        p.card("repeat", until=beats[32])
+        p.card("tail", until=23)
+        p.music("bed", "m", at=1, loop_beats=16)
+    """)
+    parts = items(await run({}, src, slots=music_slots(bpm=120, first=3.25, heard=0.25)))
+    assert parts["bed"]["src_in"] == 0.25
+    assert parts["bed"]["src_out"] >= 11.25
+    for n, card in enumerate(("repeat", "tail"), 1):
+        audio = parts[f"bed~{n + 1}"]
+        assert audio["src_in"] == 3.25
+        assert audio["start"] == parts[card]["start"] == 4 + 8 * n
+    assert parts["bed~2"]["src_out"] >= 11.25
+    assert parts["bed~3"]["duration"] == 3
+
+
+async def test_automatic_alignment_and_old_edits():
+    slots = music_slots(bpm=120, duration=10.85, heard=0, first=0.1)
+    src = program('p.card("a", dur=24)\np.music("bed", "m")')
+    now = await run({}, src, slots=slots)
+    assert now["music_loops"][0]["beats"] == 20
+    third = items(now)["bed~3"]
+    assert third["start"] - third["src_in"] == pytest.approx(20, abs=1e-5)
+    old = await run({}, src, slots=slots, rules=6)
+    assert "music_loops" not in old
+    assert items(old)["bed~2"]["start"] - items(old)["bed~2"]["src_in"] == pytest.approx(10.05, abs=1e-5)
+    explicit = await run({"overrides": {"bed~2": {"gain_db": -7}}}, src.replace('"m")', '"m", loop_beats=16)'),
+                         slots=slots, rules=6)
+    second = items(explicit)["bed~2"]
+    assert second["start"] - second["src_in"] == pytest.approx(8, abs=1e-5) and second["gain_db"] == -7
+    once = await run({}, src.replace("dur=24", "dur=10.8"), slots=slots)
+    assert "music_loops" not in once and "bed~2" not in items(once)
+
+
+def test_slightly_early_first_beat_cannot_shift_every_repeat():
+    from productions.program import Take, music_cycle
+
+    recording = music_slots(bpm=120, first=0.19, heard=0.20)["m"]["takes"][0]
+    cycle = music_cycle(Take("m", "audio", recording), 16)
+    grid = cycle.beat_times(0)
+    assert grid[0] == 0 and grid[16 * 17] == 136 and grid[16 * 17 + 1] == 136.49
+    assert cycle.period == pytest.approx(8, abs=1e-9)
+
+
+async def test_missing_or_unusable_grid_and_invalid_loop_lengths():
+    src = program('p.card("a", dur=18)\np.music("bed", "m", loop_beats=16)')
+    for slots in (VOICED, music_slots(duration=6)):
+        timeline = await run({}, src, slots=slots)
+        assert "music_loops" not in timeline and "bed~2" in items(timeline)
+        assert any("timed crossfades" in w for w in timeline["warnings"])
+    for bad in ("True", "0", "-2", "8.5", '"16"'):
+        with pytest.raises(ProductionProgramError, match="loop_beats"):
+            await run({}, src.replace("beats=16", f"beats={bad}"), slots=music_slots())
+    mismatch = await run({}, src.replace('p.card(', 'p.beats("m", loop_beats=8)\n    p.card('), slots=music_slots())
+    assert any("same loop_beats" in w for w in mismatch["warnings"])
 
 
 async def test_a_cut_at_a_set_time_stays_when_a_shot_changes_speed_or_length():

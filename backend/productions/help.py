@@ -7,7 +7,54 @@ the internal names.
 
 from __future__ import annotations
 
-OVERVIEW = '''\
+_TOPIC_LIST = (
+    'print(stimma.video.help("music")) for one topic. Choose from tools, overview, look, montage, '
+    'slots, shot, music, text, motion, graphics, templates, knobs, revisions, example, program or all.'
+)
+
+FIRST_CUT = '''\
+Build an editable video in run_code.
+
+Find candidates in one call with await stimma.library.inventory(["market", "gate"]).
+Keep the shot list before generating. Python variables reset between calls.
+  stimma.state["shots"] = [{"slot": "gate", "source": 10, "line": "We're in!"}]
+Generate independent shots together. Keep the results with their sources.
+  shots = stimma.state["shots"]
+  for shot, clip in zip(shots, clips):
+      shot["media_id"] = clip.media_id
+  stimma.state["shots"] = shots
+Keep trims and rejections there too. For earlier output use await stimma.recall().
+Review once with print(await stimma.video.look(clips)) and view_image.
+For talking clips with music, stimma.video.help("montage") shows how to build the
+first cut straight from your saved shots in one run_code call.
+As soon as you have a usable cut, show it. Tell the person about missing shots
+or rough edges and refine them as a revision. Follow any requested review order.
+
+Write video.py in the workspace, using stable ids and one slot per shot.
+  @production(width=1280, height=720, fps=24)
+  def build(p):
+      a = p.shot("gate", "gate")
+      b = p.shot("crowd", "crowd", src=(0.2, 1.8))
+      p.music("bed", "song", quiet_over=[a, b])
+
+The music repeats with crossfades, aligned to measured beats when available.
+For a 16-beat phrase use loop_beats=16 in p.music and any p.beats calls.
+Omit p.music and its slot if there's no music.
+
+In run_code, give each slot its alternatives (media ids, tool results or
+workspace paths). Use check for timing and warnings. Save renders the cut.
+  slots = {"gate": [21], "crowd": [22, 23], "song": [24]}
+  print(await stimma.video.check("video.py", slots=slots))
+  r = await stimma.video.save("video.py", slots=slots, title="Night market")
+  stimma.show(r, role="final", artifact=True, title="Night market")
+
+For edits, fetch the current program with await stimma.video.fetch(asset_id=42),
+keep item ids, save with base=42 and only new takes, then
+  stimma.show(r, role="final", revises=42, revision_note="New ending")
+
+''' + _TOPIC_LIST
+
+_WORKFLOW = '''\
 stimma.video: build one video from several clips with a small program
 
 Use it for any video made of more than one clip, or with titles, captions,
@@ -53,8 +100,7 @@ Steps
   2. Write the program to a workspace file with write_file, e.g. video.py.
   3. print(await stimma.video.check("video.py", slots={...})) runs it and
      shows the timeline: length, each item's id, start, length and take, the
-     knobs, warnings. Fix and check again until it reads right. Nothing is
-     rendered.
+     knobs, warnings. Fix issues that block the first cut. Nothing is rendered.
   4. r = await stimma.video.save("video.py", slots={...}, title="Night market")
      renders and saves it. Printing r shows the timeline again.
      To see how a clip or the saved video looks, print(await
@@ -71,8 +117,9 @@ Steps
   5. stimma.show(r, role="final", artifact=True, title="Night market") shows
      it the first time.
      For every later version: stimma.show(r, role="final", revises=<asset id>,
-     revision_note="what changed").
+     revision_note="what changed").'''
 
+_SLOTS = '''\
 Slots and takes
   A slot is a named place for the clips one shot can use. Its takes are
   alternatives for the same moment: any of them could play there. A clip that
@@ -89,8 +136,9 @@ Slots and takes
   never changes. The first take plays unless the person picked another;
   choose={"stalls": 1} (an index into the slot's takes) or
   choose={"stalls": "t3"} picks one yourself. Sound files (music, voice) are
-  takes too; use them with p.audio. Stills are takes that need dur=.
+  takes too; use them with p.audio. Stills are takes that need dur=.'''
 
+_REVISIONS = '''\
 Changing a saved video
   Always pass base=<asset id> when you change a video you already showed:
       r = await stimma.video.save("video.py", base=42)
@@ -165,11 +213,11 @@ When the person refers to a shot
   The text after video-item: is that item's id in your program (a shot, a
   color screen, a text or a sound); the name in quotes is the video's title, and the
   video they have open is the artifact in your context. Change that item in
-  the program, then save with base= and show with revises=.
+  the program, then save with base= and show with revises=.'''
 
-All of this is in stimma.video.help(); "program" and "example" are parts of it.'''
+OVERVIEW = "\n\n".join((_WORKFLOW, _SLOTS, _REVISIONS))
 
-PROGRAM = '''\
+_BASICS = '''\
 The program
 
 One .py file. It may import nothing except math. Two names are provided:
@@ -187,8 +235,9 @@ it by themselves. Sizes and boxes given in pixels are pixels of this frame.
 
 Times are in seconds. Every item has an id, unique in the program; keep it
 stable across rewrites, because the person's hand changes are tied to it. Each
-item call returns an item with .id, .start, .duration and .end.
+item call returns an item with .id, .start, .duration and .end.'''
 
+_KNOBS = '''\
 Knobs (the person can turn these; the value is their setting, else the default)
   A knob is for what no single hand change does: something that touches several
   items at once, or a choice you planned. The length of one color screen or shot, the
@@ -202,8 +251,9 @@ Knobs (the person can turn these; the value is their setting, else the default)
   p.choice(name, default, *, options, label=None) -> value
       options is a list of (value, label)
   p.subset(name, default, *, options, label=None) -> list
-      an ordered choice of several options
+      an ordered choice of several options'''
 
+_TAKES = '''\
 Facts about the clips
   p.take(slot) -> the slot's chosen take: .id, .kind ("clip", "still" or
       "audio"), .duration (None for a still), .lufs, .heard (from, to), .width, .height, .fps,
@@ -213,8 +263,9 @@ Facts about the clips
   p.last  the last item on the main track
   p.fit(crop, take, area, max_scale=None) / p.fill(crop, take, area)
       a box in output pixels: the cropped picture fitted inside, or covering,
-      area ({"x", "y", "w", "h"})
+      area ({"x", "y", "w", "h"})'''
 
+_SHOT = '''\
 The main track (one item after another)
   p.shot(id, slot, *, src=None, last=None, until=None, dur=None, hold=False, crop=None,
          box=None, fit="fill", transition=None, level=None, volume_db=0.0,
@@ -260,7 +311,9 @@ Above the main track
       items) runs, e.g. picture in picture. The clip plays at normal speed and
       holds its last frame if it is shorter; dur= retimes it to that length.
       box is its area; the picture fits inside it (or fills it with
-      fit="fill").
+      fit="fill").'''
+
+_TEXT = '''\
   p.text(id, text, *, over=None, at=None, dur=None, style="caption", size=None,
          look="plain", font=None, weight=None, italic=None, color=None,
          fill=None, align=None, position=None, fade=None, label=None, ...)
@@ -319,8 +372,9 @@ Above the main track
       "#FF4D2E"}. A bare string makes those words yellow. One or two words of a
       title, not whole sentences.
       Pick what suits the video, and keep all captions of one video alike and
-      off the faces.
+      off the faces.'''
 
+_MOTION = '''\
       How the words move. enter= and exit= are ways in and out; each is written
       out as keyframes the person can change:
         enter: "fade", "slide", "pop", "blur", "spread" (letters close in),
@@ -359,8 +413,9 @@ Above the main track
       transcript makes them known. The person can choose another take of the
       line, which may be heard a little differently: look a word up without its
       punctuation or case, and with a time to fall back on, next((... if ...),
-      2.0).
+      2.0).'''
 
+_GRAPHICS = '''\
 Graphics
   Shapes, arrows, callouts, lower thirds, icons, counters, progress bars and
   captions. Each is shown over items (over=) or from at= for dur=, above
@@ -418,8 +473,9 @@ Graphics
       words, or for a recorded voice whose words are known), group words at a
       time, each picked out as it is heard (see p.word_times):
       "highlight" (a marker behind it), "color", "pop" (bolder) or "plain".
-      It lasts as long as the line.
+      It lasts as long as the line.'''
 
+_TEMPLATES = '''\
 Templates
   Ready-made titles made of ordinary parts, sized and moving well: pick one and
   fill it in. Each part has the id <id>-<part> and is changed like any item, by
@@ -447,13 +503,15 @@ Templates
   drop one part, name it in without=. The person removes a whole template at
   once too; check and save then report it as removed, whole.
   When none fits, make your own the same way: a def in the program that
-  declares a few parts with p.text, p.shape and the rest, and call it.
+  declares a few parts with p.text, p.shape and the rest, and call it.'''
 
+_END = '''\
 The end
   p.fade_out(seconds=1.0)
       fades the picture and the sound out at the end. A video that just stops
-      feels cut off: end on this, a color screen, or a shot that settles.
+      feels cut off: end on this, a color screen, or a shot that settles.'''
 
+_SOUND = '''\
 Sound
   level= is how loud something should sound, in LUFS (nearer 0 is louder); the
   gain is worked out from the recording. A voice: -16. A clip's own sound: -24,
@@ -464,7 +522,7 @@ Sound
       line put at= at its shot's start, so the line goes with the shot, and make
       label= the words spoken: it is how the person tells the lines apart.
   p.music(id, slot, *, level=-20, under=-30, quiet_over=(), at=0.0,
-          until=None, fade_in=0.5, fade_out=1.5, label=None)
+          until=None, fade_in=0.5, fade_out=1.5, label=None, loop_beats=None)
       music from at to the end of the video, whatever its length: repeated when
       the recording is too short, faded out at the end, and brought down to
       under while a p.audio line is heard. quiet_over= are shots in which
@@ -472,15 +530,26 @@ Sound
       on, end the first there and start the second, giving the shot itself:
         p.music("winter", "winter", until=spring)
         p.music("summer", "summer", at=spring)
-  p.beats(slot, *, at=0.0)
-      the times in the video of the beats of that music, laid with
-      p.music(id, slot, at=at). look says whether music has a steady beat. To
-      cut on the beat, end each shot on one: every second beat is quick, every
-      fourth calm. Never measure beats yourself or trust the tempo asked for.
-        beats = p.beats("music")
+      On new videos the longest whole group of four beats that fits with a
+      crossfade repeats automatically. Set loop_beats=16 to repeat a shorter
+      phrase, even on a saved video with older timing. The intro plays once.
+      Repeats start on the first beat. check reports the period and overlap.
+      If no steady beat or too little music was found, check warns about the
+      fallback to timed crossfades. Use a longer track or fewer beats.
+  p.beats(slot, *, at=0.0, loop_beats=None)
+      returns beat times in video seconds, including repeats. Use the same
+      slot, start time and loop_beats as p.music. For cuts on every fourth beat
+      of a 16-beat phrase, use this in video.py.
+        beats = p.beats("music", loop_beats=16)
         for n, slot in enumerate(["run", "jump", "glow"], 1):
             p.shot(slot, slot, until=beats[4 * n])
-        p.music("music", "music")
+        p.music("music", "music", loop_beats=16)
+      To inspect the timing outside the program, in run_code use
+        grid = await stimma.video.beats(track, loop_beats=16, at=0, until=155)
+        print(grid["bpm"], grid["beats"][:8], grid["period"], grid["crossfade"])
+      until defaults to the audible length from at, up to 900 s. measured=False means
+      estimated beats, and loop_beats=None in the result means a timed join.
+      Use this grid directly. No need to measure tempo or loop files yourself.
 
 What check says about sound
   check and save say how loud each part comes out and when a voice is heard. A
@@ -488,11 +557,15 @@ What check says about sound
   three words a second; at more than four the voice has skipped some, so make
   that line again. A voice with long pauses is made tighter with
   short = await stimma.video.tighten(line), a new sound to use in its place.
-  "cut off" means the item ends before the voice does.
+  "cut off" means the item ends before the voice does.'''
 
+_ERRORS = '''\
 Errors (an unknown slot, a repeated id, a shot with less than a frame of
 media, any Python error) stop the run; check and save report the message and
 the program line.'''
+
+PROGRAM = "\n\n".join((_BASICS, _KNOBS, _TAKES, _SHOT, _TEXT, _MOTION, _GRAPHICS,
+                       _TEMPLATES, _END, _SOUND, _ERRORS))
 
 EXAMPLE = '''\
 A complete example
@@ -569,7 +642,66 @@ Later, "make the lantern shot longer" (the video is asset 42): change dur= on
   r = await stimma.video.save("video.py", base=42)
   stimma.show(r, role="final", revises=42, revision_note="Longer lantern shot")'''
 
+_MONTAGE = r'''A first cut from many clips with their own dialogue and one music track
+
+Keep stimma.state["shots"] in play order. Give each shot a stable, unique
+slot and keep its source id and line. Add media_id when its clip is ready,
+src=[start, end] in seconds for trims, or reject=True to leave it out.
+Put the music media id in stimma.state["song"]. Reserve song and bed for it.
+For example, one finished shot might be
+  {"slot": "gate", "source": 10, "line": "We're in!", "media_id": 21, "src": [0.2, 1.8]}
+
+Once enough shots are ready, run this together. Adapt the size and title.
+It writes a new program with the choices in it, so the saved video stays
+editable without the chat. Leave out loop_beats for automatic timing.
+
+  ready = [s for s in stimma.state["shots"] if s.get("media_id") and not s.get("reject")]
+  slots = {s["slot"]: [s["media_id"]] for s in ready}
+  slots["song"] = [stimma.state["song"]]
+  with open("montage.py", "w") as f:
+      f.write("@production(width=1280, height=720, fps=24)\ndef build(p):\n    shots = []\n")
+      for s in ready:
+          key, line, src = s["slot"], s.get("line"), s.get("src")
+          f.write(f"    shots.append(p.shot({key!r}, {key!r}, label={line!r}, src={src!r}))\n")
+      f.write('    p.music("bed", "song", quiet_over=shots, loop_beats=16)\n')
+  r = await stimma.video.save("montage.py", slots=slots, title="Night market")
+  stimma.show(r, role="final", artifact=True, title="Night market")
+  print(len(ready), r.duration, r.summary.get("music_loops"), r.summary["warnings"])
+
+Tell the person what is missing. For the next cut, use stimma.video.help("revisions")
+to edit the saved program and add just the new takes.'''
+
+_LOOK = '''\
+In run_code use print(await stimma.video.look(clips, count=5)) once for up
+to 40 items. Pass a list or separate arguments. Each item can be a media id,
+workspace path, tool result, {"media_id": 42} or {"media": 42, "label": "Gate"}.
+The result includes dimensions, timing, sound levels, any steady tempo and
+paths for view_image. Clips appear in rows and stills in labeled grids of
+up to 16. Use detail="high" to read the labels. To compare starting frames
+from the library, pass the items from one inventory page directly.
+  page = await stimma.library.inventory(["gate", "crowd"], filters={"media_types": ["images"]})
+  if page["items"]:
+      print(await stimma.video.look(page["items"]))
+
+For a closer look at one video use
+  print(await stimma.video.frames(clip, times=[0.5, 1.5]))
+or pass count=6 for evenly spaced frames. The result is a workspace path.
+Keep your picks, trims and rejections in stimma.state so you can cut from
+them after the pictures leave context.'''
+
 _TOPICS = {
+    "overview": OVERVIEW, "workflow": _WORKFLOW, "quickstart": FIRST_CUT,
+    "tools": 'Use print(stimma.video.help("tools")) in run_code to list available generators in this workspace.',
+    "look": _LOOK, "frames": _LOOK,
+    "montage": _MONTAGE, "assembly": _MONTAGE,
+    "slots": _SLOTS, "takes": _SLOTS, "take": _TAKES,
+    "revisions": _REVISIONS, "fetch": _REVISIONS, "revise": _REVISIONS, "base": _REVISIONS,
+    "save": FIRST_CUT, "check": FIRST_CUT,
+    "shot": _SHOT, "shots": _SHOT, "card": _SHOT, "layer": _SHOT,
+    "music": _SOUND, "beats": _SOUND, "audio": _SOUND, "sound": _SOUND, "tighten": _SOUND,
+    "text": _TEXT, "motion": _MOTION, "move": _MOTION, "pulse": _MOTION,
+    "graphics": _GRAPHICS, "captions": _GRAPHICS, "template": _TEMPLATES, "templates": _TEMPLATES,
+    "knobs": _KNOBS, "fade_out": _END,
     "program": PROGRAM, "api": PROGRAM, "reference": PROGRAM,
     "example": EXAMPLE, "examples": EXAMPLE,
 }
@@ -577,13 +709,13 @@ _TOPICS = {
 
 def video_help(topic: str | None = None) -> str:
     if topic is None or not str(topic).strip():
-        return OVERVIEW
-    key = str(topic).strip().lower()
+        return FIRST_CUT
+    key = str(topic).strip().lower().removeprefix("stimma.video.").removeprefix("p.")
     if key in _TOPICS:
         return _TOPICS[key]
     if key in ("all", "everything"):
-        return "\n\n".join((OVERVIEW, PROGRAM, EXAMPLE))
-    return f'Unknown topic {topic!r}. Topics: "program", "example" (or no topic for the overview).'
+        return "\n\n".join((FIRST_CUT, OVERVIEW, _LOOK, _MONTAGE, PROGRAM, EXAMPLE))
+    return f"Unknown topic {topic!r}. {_TOPIC_LIST}"
 
 
 # ---------------------------------------------------------------------------
@@ -595,8 +727,10 @@ REMINDER = (
     "Videos made of more than one clip, or with titles, captions, music or a voiceover, are built with "
     "stimma.video inside run_code, like the rest of the stimma SDK: generate the clips with the "
     "video tools, write a small program that places them on a timeline, then "
-    "stimma.video.check / .save and stimma.show with artifact=True. Before the first one, call run_code with "
-    "print(stimma.video.help()): it is the whole guide and lists the tools for clips, voices and music, so read nothing else first. Never deliver such a video as one flat file from ffmpeg, "
+    "stimma.video.check / .save and stimma.show with artifact=True. print(stimma.video.help()) gives a short "
+    "first-cut example. Pass 'tools' for available generators, 'shot' for trims, 'montage' to assemble saved shots "
+    "or 'music' for beat-aligned loops. "
+    "Never deliver such a video as one flat file from ffmpeg, "
     "stimma.join_video or seamkit.join, whatever a skill says about joining shots: the person could not open its shots, "
     "change its words or swap a take. seamkit is only for pieces that must play as one unbroken shot; "
     "use what it returns as a single take.\n"
@@ -604,7 +738,8 @@ REMINDER = (
     "trim it or put words or sound on it, use base=<asset id> (stimma.video.fetch(asset_id=...) writes its "
     "program), and show the result with revises=<asset id>, so it stays the same video. The person can "
     "change any video by hand too.\n"
-    "Show work early: look at the new clips once, together (stimma.video.look), put it in the video and show it. Remake a clip on your own only "
+    "Keep source and clip ids, lines, trims and rejections in stimma.state['shots'] as you go. Look at the clips "
+    "together once (stimma.video.look). Show the first usable cut before optional polish. Remake a clip on your own only "
     "when it plainly fails the request, and once at most; then show what you have, say what is off, and let "
     "the person judge. They would rather pick between takes than wait for a perfect one.\n"
     "</system-reminder>"
@@ -612,10 +747,15 @@ REMINDER = (
 
 QUICK_REF_LINE = (
     "\n  Videos from several clips: write video.py (@production), then await stimma.video.check('video.py', slots={...}) / "
-    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .look(*clips) / .frames(video); print(stimma.video.help()) first (sync)."
+    ".save('video.py', slots={...}, base=asset_id) / .fetch(asset_id=...) / .look(*clips) / .frames(video) / .beats(track). "
+    "print(stimma.video.help()) for a first cut or .help('music') for loops."
 )
 
 _METHODS = {
+    "video.beats": (
+        "await stimma.video.beats(music, *, loop_beats=None, at=0.0, until=None) -> dict",
+        "Inspect the same beat grid, tempo, loop period and crossfade as p.beats and p.music.",
+    ),
     "video.check": (
         "await stimma.video.check(file, *, slots=None, base=None, like=None, choose=None) -> dict",
         "Run a video program and summarize its timeline. Renders nothing.",
@@ -630,7 +770,7 @@ _METHODS = {
     ),
     "video.look": (
         "await stimma.video.look(*clips, count=None) -> str",
-        "Length, size, loudness and frames of several clips and sounds at once; names the pictures of them for view_image.",
+        "Review clips, sounds and stills together. Lists their details and labeled sheets for view_image.",
     ),
     "video.tighten": (
         "await stimma.video.tighten(voice) -> str",
@@ -642,7 +782,7 @@ _METHODS = {
     ),
     "video.help": (
         "stimma.video.help(topic=None) -> str",
-        "Everything about building a video from clips, and the tools to make the parts with.",
+        "First-cut example and topic list. Pass 'tools' for generators, 'all' for the full reference.",
     ),
 }
 
@@ -759,11 +899,14 @@ def gate_sdk_help(quick_ref, method_help, overview):
     @wraps(method_help)
     def get_sdk_method_help(name: str) -> str:
         if productions_enabled_cached():
-            key = str(name or "").strip().lower()
+            key = str(name or "").strip().lower().removeprefix("stimma.").removesuffix("()")
             if key in _METHODS:
                 signature, summary = _METHODS[key]
-                return f"{signature}\n\n{summary}\n\n{video_help('program' if key == 'video.check' else None)}"
-            if key in ("video", "stimma.video"):
+                topic = key.removeprefix("video.")
+                return f"{signature}\n\n{summary}\n\n{video_help(None if topic == 'help' else topic)}"
+            if key.startswith("video."):
+                return video_help(key.removeprefix("video."))
+            if key == "video":
                 lines = ["Video methods:", ""]
                 for signature, summary in _METHODS.values():
                     lines.append(f"  {signature}")
@@ -777,7 +920,7 @@ def gate_sdk_help(quick_ref, method_help, overview):
         if not productions_enabled_cached():
             return text
         marker = "\n  Library - "
-        line = "\n  Video - look, check, save, fetch, frames, help for videos built from clips with a program"
+        line = "\n  Video - look, beats, check, save, fetch, frames, help for videos built from clips with a program"
         return text.replace(marker, line + marker, 1) if marker in text else text + line
 
     return get_sdk_quick_ref, get_sdk_method_help, get_sdk_overview

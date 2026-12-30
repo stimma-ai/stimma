@@ -266,6 +266,10 @@ async def test_agent_hears_of_videos_only_while_switched_on(db_session):
         assert await H.video_reminder(session, SimpleNamespace(flow_id=None)) == H.REMINDER
         assert await H.video_reminder(session, SimpleNamespace(flow_id=7)) == ""
         assert "stimma.video.check" in sdk_help.get_sdk_quick_ref()
+        assert len(sdk_help.get_sdk_method_help("video.check")) < 3000
+        assert "loop_beats" in sdk_help.get_sdk_method_help("stimma.video.music")
+        assert 'stimma.video.help("tools")' in sdk_help.get_sdk_method_help("video.tools")
+        assert "await stimma.video.beats" in sdk_help.get_sdk_method_help("video.beats()")
         assert sdk_help.get_sdk_method_help("video.save").startswith("await stimma.video.save(")
         assert "Video - " in sdk_help.get_sdk_overview()
         await session.rollback()

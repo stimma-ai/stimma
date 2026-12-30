@@ -96,12 +96,21 @@ def format_summary(summary: dict[str, Any]) -> list[str]:
         head.append(f"{summary['fps']:g} fps" if isinstance(summary["fps"], (int, float)) else f"{summary['fps']} fps")
     if head:
         lines.append("Timeline: " + ", ".join(head))
+    middle_passes = set()
+    for loop in summary.get("music_loops") or []:
+        lines.append(f"Music {loop['id']} repeats every {loop['beats']} beats "
+                     f"({loop['period']:g} s) with a {loop['crossfade']:g} s crossfade, {loop['passes']} passes.")
+        # Keep the first and last pass and any hand edits in the printed
+        # report. All passes remain available in the structured summary.
+        middle_passes.update(f"{loop['id']}~{n}" for n in range(2, loop["passes"]))
     if summary.get("made_size"):
         w, h = summary["made_size"]
         lines.append(f"The person gave the video this shape by hand. The program goes on working in {w}x{h}; what it places "
                      "is fitted to the new shape by itself, so leave its size as it is.")
     for item in summary.get("items") or []:
         if not isinstance(item, dict):
+            continue
+        if item.get("id") in middle_passes and not (item.get("edited") or item.get("added")):
             continue
         start = item.get("start")
         length = item.get("length", item.get("duration"))
@@ -318,6 +327,39 @@ def _row_height(facts: dict[str, Any], frames: int) -> int:
 LOOK_SIDE = 1024  # a picture larger than this is scaled down before the agent sees it
 
 
+def _still_sheets(stills: list[tuple[str, Path]]) -> list[bytes]:
+    """Keep IDs legible in view_image and decode just one full-size still at a time."""
+    import io
+
+    from PIL import Image, ImageDraw
+    from utils.image_ops import open_oriented
+
+    pages = []
+    for start in range(0, len(stills), 16):
+        page = stills[start:start + 16]
+        cols = 2 if len(page) <= 4 else 3 if len(page) <= 9 else 4
+        side = LOOK_SIDE // cols
+        sheet = Image.new("RGB", (min(cols, len(page)) * side, -(-len(page) // cols) * side), "#1a1a1a")
+        draw = ImageDraw.Draw(sheet)
+        for i, (name, path) in enumerate(page):
+            x, y = (i % cols) * side, (i // cols) * side
+            title = " ".join(name.split())[:48]
+            while title and draw.textlength(title, font_size=15) > side - 10:
+                title = title[:-1]
+            draw.text((x + 5, y + 3), title, fill="#ffffff", font_size=15)
+            try:
+                with open_oriented(path) as src:
+                    src.thumbnail((side - 8, side - 26), Image.LANCZOS)
+                    tile = src.convert("RGBA")
+                sheet.paste(tile, (x + (side - tile.width) // 2, y + (side + 20 - tile.height) // 2), tile)
+            except OSError:
+                draw.text((x + 5, y + 30), "Preview unavailable", fill="#ffffff", font_size=14)
+        out = io.BytesIO()
+        sheet.save(out, "JPEG", quality=88)
+        pages.append(out.getvalue())
+    return pages
+
+
 def _look_sheets(rows: list[tuple[str, Path, list[float]]]) -> list[bytes]:
     """A row of frames for each clip, named, each frame with its time: as many pictures as it takes to see them well."""
     import io
@@ -482,21 +524,28 @@ class StimmaVideoAPI:
         """How to build a video from clips with a program, and the tools to make its parts with (sync)."""
         from productions.help import video_help
 
-        if topic is not None and str(topic).strip():
+        key = str(topic or "").strip().lower().removeprefix("stimma.video.")
+        if key not in ("tools", "all", "everything"):
             return video_help(topic)
         tools = part_tools(Path(self._sdk.workspace_dir) / ".stimma" / "tools")
+        if key == "tools":
+            return tools or "No video, voice or music tools were found in this workspace."
         return "\n\n".join(part for part in (video_help("all"), tools) if part)
 
     async def frames(self, video: Any, *, count: int = 6, times: list[float] | None = None) -> str:
         """Frames of a clip or video in one picture, each with its time; returns its workspace path for view_image."""
         from productions import probe, render
 
+        if isinstance(video, (list, tuple)):
+            if len(video) != 1:
+                raise TypeError("frames takes one video. Use await stimma.video.look(clips) for a list of clips.")
+            video = video[0]
         async with self._db_lock:
-            media = await self._media_for(video)
+            media, _, _ = await self._resolve_take(video)
             source = Path(media.file_path)
         facts = await probe.probe_media(source)
         if facts.get("kind") != "clip" or not facts.get("duration"):
-            raise ValueError("frames needs a video")
+            raise ValueError("frames needs a video. Use stimma.video.look for audio or stills.")
         duration = float(facts["duration"])
         if times:
             at = [min(max(float(t), 0.0), max(0.0, duration - 0.02)) for t in list(times)[:12]]
@@ -513,6 +562,31 @@ class StimmaVideoAPI:
         await asyncio.to_thread(out.write_bytes, data)
         return _rel(self._sdk, out)
 
+    async def beats(self, music: Any, *, loop_beats: int | None = None, at: float = 0.0,
+                    until: float | None = None) -> dict[str, Any]:
+        """The grid p.beats uses, without writing or rendering a program."""
+        from productions.beats import MOST_SECONDS
+        from productions.program import Take, _num as seconds, music_cycle
+
+        await self._require_on()
+        at = seconds(at, "beats at", minimum=0.0)
+        if until is not None:
+            until = seconds(until, "beats until", minimum=at, maximum=at + MOST_SECONDS)
+        async with self._db_lock:
+            media, _, _ = await self._resolve_take(music)
+        record = await B.take_record(media, take_id="t1", label=None, marks=None)
+        if record["kind"] != "audio" or not record["duration"]:
+            raise ValueError("beats needs an audio take with a known duration")
+        take = Take("music", "audio", record)
+        cycle = music_cycle(take, loop_beats)
+        if until is None:
+            until = at + min(MOST_SECONDS, take.heard[1] - take.heard[0] if take.heard else take.duration)
+        return {
+            "bpm": take.bpm, "beats": [t for t in cycle.beat_times(at) if t < until],
+            "loop_beats": cycle.loop_beats, "period": round(cycle.period, 6),
+            "crossfade": round(cycle.crossfade, 4), "measured": bool(cycle.offsets),
+        }
+
     # -- shared steps -------------------------------------------------------
 
     async def look(self, *clips: Any, count: int | None = None) -> str:
@@ -522,8 +596,10 @@ class StimmaVideoAPI:
         flat = [c for clip in clips for c in (clip if isinstance(clip, (list, tuple)) else [clip])]
         if not flat:
             raise ValueError("look needs at least one clip")
+        if len(flat) > 40:
+            raise ValueError(f"look takes up to 40 clips, sounds or stills at once. Split these {len(flat)} into batches.")
         async with self._db_lock:
-            media = [await self._media_for(c) for c in flat[:40]]
+            takes = [await self._resolve_take(c) for c in flat]
         gate = asyncio.Semaphore(4)
         n = min(max(int(count), 1), 8) if count else 5
 
@@ -548,10 +624,10 @@ class StimmaVideoAPI:
                 return facts, sound, None
 
         with tempfile.TemporaryDirectory(prefix="video-look-") as tmp:
-            strips = [Path(tmp) / f"{i}.jpg" for i in range(len(media))]
-            found = await asyncio.gather(*(one(m, p) for m, p in zip(media, strips)))
-            lines, rows = [], []
-            for item, strip, (facts, sound, times) in zip(media, strips, found):
+            strips = [Path(tmp) / f"{i}.jpg" for i in range(len(takes))]
+            found = await asyncio.gather(*(one(m, p) for (m, _, _), p in zip(takes, strips)))
+            lines, rows, stills = [], [], []
+            for (item, label, _), strip, (facts, sound, times) in zip(takes, strips, found):
                 said = [facts["kind"]]
                 if facts.get("duration"):
                     said.append(f"{_num(facts['duration'])} s")
@@ -569,20 +645,26 @@ class StimmaVideoAPI:
                     if facts["kind"] == "clip" and sound and sound.get("loudest") is not None:
                         said.append(f"loudest at {sound['loudest']:.1f} s")
                 file = item.original_filename or ""
-                lines.append(f"media {item.id}{f' ({file})' if file and not file.startswith('gen_job_') else ''}: " + ", ".join(said))
+                title = str(label or (file if not file.startswith("gen_job_") else ""))
+                lines.append(f"media {item.id}{f' ({title})' if title else ''}: " + ", ".join(said))
+                name = f"media {item.id}" + (f" {title[:24]}" if title else "")
                 if times:
-                    rows.append((f"media {item.id}" + (f" {Path(file).stem[:24]}" if file and not file.startswith("gen_job_") else ""), strip, times))
+                    rows.append((name, strip, times))
+                elif facts["kind"] == "still":
+                    stills.append((name, Path(item.file_path)))
             sheets = await asyncio.to_thread(_look_sheets, rows) if rows else []
+            if stills:
+                sheets.extend(await asyncio.to_thread(_still_sheets, stills))
         if sheets:
             stem, names = uuid.uuid4().hex[:6], []
             for i, data in enumerate(sheets):
                 out = _workspace_root(self._sdk) / f"look_{stem}{f'_{i + 1}' if len(sheets) > 1 else ''}.jpg"
                 await asyncio.to_thread(out.write_bytes, data)
                 names.append(_rel(self._sdk, out))
-            lines.append(f"Frames of each, in rows: view_image {', '.join(map(repr, names))}" + (" (all of them, in one go)" if names[1:] else ""))
-            if len(rows) > 3:
-                lines.append("Then write down in a few words what each one shows and its best moment: that is enough to cut from, "
-                             "and the pictures go out of view later.")
+            lines.append(f"Clip rows then still grids in input order. Use view_image {', '.join(map(repr, names))} "
+                         "with detail='high' for each page.")
+            if len(rows) + len(stills) > 3:
+                lines.append("Keep media ids, picks, rejections and trims in stimma.state['shots'] for later calls.")
         return "\n".join(lines)
 
     async def tighten(self, voice: Any) -> str:
@@ -667,8 +749,8 @@ class StimmaVideoAPI:
             value = int(value)
         if isinstance(value, bool) or not isinstance(value, int):
             raise TypeError(
-                f"A take is a tool result, a media id, or {{'media': ..., 'label': ..., 'marks': {{...}}}}; "
-                f"got {type(value).__name__}"
+                f"A take is a tool result, a media id, a workspace path, {{'media_id': ...}} or {{'media': ..., 'label': ...}}. "
+                f"Got {type(value).__name__}."
             )
         media = await session.get(MediaItem, value)
         if media is None or media.deleted_at is not None or not media.file_path or not Path(media.file_path).is_file():

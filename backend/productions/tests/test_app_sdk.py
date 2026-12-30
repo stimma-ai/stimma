@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+import textwrap
 
 import pytest
 from sqlalchemy import select
 
 from database import Asset, AssetRevision, Chat, ChatItem, MediaItem, MediaLineage, MediaOwner, UserPreference
 from productions import bundle as B
+from productions.help import video_help
 from productions.tests.app_support import (  # noqa: F401  (fixtures)
     PROGRAM,
     clip_media,
@@ -50,6 +52,189 @@ async def _setup(db_session, tmp_path, name: str):
                  for i, c in enumerate(("red", "blue", "green"))]
         await session.commit()
         return workspace, chat.id, [c.id for c in clips]
+
+
+def test_video_help_is_small_and_topics_share_the_reference(tmp_path):
+    from types import SimpleNamespace
+
+    from productions.sdk import StimmaVideoAPI
+
+    api = StimmaVideoAPI(SimpleNamespace(workspace_dir=tmp_path))
+    folder = tmp_path / ".stimma" / "tools" / "text-to-video"
+    folder.mkdir(parents=True)
+    (folder / "maker.py").write_text("async def make_scene(*, prompt, duration=4): pass")
+    start = api.help()
+    assert len(start) < 2500 and "stimma.state" in start and "stimma.show" in start
+    assert "make_scene" not in start and "make_scene" in api.help("tools")
+    assert api.help("stimma.video.tools") == api.help("tools")
+    assert api.help("music") == api.help("p.beats") == api.help("stimma.video.beats")
+    assert "loop_beats=16" in api.help("music") and "p.template" not in api.help("music")
+    assert "p.shot(id" in api.help("shot") and "p.music(" not in api.help("shot")
+    assert 'help("music")' in api.help("unknown")
+    full = api.help("all")
+    assert all(api.help(t) in full for t in ("tools", "montage", "music", "shot", "program", "text", "revisions", "example"))
+
+
+@pytest.mark.asyncio
+async def test_first_cut_in_help_runs_across_calls(db_session, tmp_path, switch_on):
+    from productions.tests.test_beats import drum_track
+
+    workspace, chat_id, (a, b, c) = await _setup(db_session, tmp_path, "guide")
+    drum_track(workspace / "song.wav")
+    guide = video_help()
+    source = textwrap.dedent(guide[guide.index("  @production"):].split("\n\n")[0])
+    (workspace / "video.py").write_text(source)
+    slots = {"gate": [a], "crowd": [b, c], "song": ["song.wav"]}
+    await _run(db_session, f"stimma.state['slots'] = {slots!r}", workspace, chat_id)
+    code = textwrap.dedent(guide[guide.index("  print(await stimma.video.check"):].split("\n\n")[0])
+    receipt = await _run(db_session, "slots = stimma.state['slots']\n" + code, workspace, chat_id)
+    assert "Timeline: length" in receipt and "items to user via stimma.show()" in receipt
+    assert (workspace / "Night_market.mp4").is_file()
+
+
+@pytest.mark.asyncio
+async def test_montage_guide_cuts_ready_shots_and_loops_music_in_one_call(db_session, tmp_path, switch_on):
+    from productions.tests.test_beats import drum_track
+
+    workspace, chat_id, ids = await _setup(db_session, tmp_path, "montage")
+    drum_track(workspace / "song.wav")
+    shots = [{"slot": f"part-{i}", "media_id": mid, "line": f"We're here! Take {i}"}
+             for i, mid in enumerate(ids * 2)]
+    shots[0]["src"] = [0.2, 1.8]
+    shots.insert(2, {"slot": "unwanted", "media_id": ids[1], "reject": True})
+    shots.append({"slot": "waiting", "source": 10})
+    await _run(db_session, f"stimma.state['shots'] = {shots!r}\nstimma.state['song'] = 'song.wav'", workspace, chat_id)
+    guide = video_help("montage")
+    code = textwrap.dedent(guide[guide.index("  ready = "):].split("\n\n")[0])
+    receipt = await _run(db_session, code, workspace, chat_id)
+    assert "items to user via stimma.show()" in receipt and "'beats': 16" in receipt, receipt
+    assert (workspace / "Night_market.mp4").is_file()
+    async with db_session() as session:
+        revision = await session.scalar(select(AssetRevision).join(Asset, Asset.id == AssetRevision.asset_id)
+                                        .where(Asset.title == "Night market").order_by(AssetRevision.id.desc()))
+        stored = await B.load_production_source(session, revision.primary_media_id, "default")
+    assert set(stored["slots"]) == {"song", *(f"part-{n}" for n in range(6))}
+    assert "stimma.state" not in stored["program_source"]
+    from productions.runner import run_program
+
+    timeline = await run_program(program_source=stored["program_source"], slots=stored["slots"], rules=stored["rules"])
+    items = next(track["items"] for track in timeline["tracks"] if track["id"] == "V1")
+    assert [i["media_id"] for i in items] == ids * 2
+    assert items[0]["label"] == shots[0]["line"] and items[0]["src_in"] == pytest.approx(0.2, abs=1/24)
+    assert timeline["duration"] == pytest.approx(11.6, abs=1/24) and timeline["music_loops"][0]["passes"] == 2
+
+
+@pytest.mark.asyncio
+async def test_beat_probe_agrees_with_checked_loop_and_video_cuts(db_session, tmp_path, switch_on):
+    from productions.tests.test_beats import drum_track
+
+    workspace, chat_id, _ = await _setup(db_session, tmp_path, "grid")
+    drum_track(workspace / "song.wav")
+    (workspace / "beat.py").write_text("""\
+@production(width=320, height=180, fps=24)
+def build(p):
+    grid = p.beats("song", loop_beats=16, at=1)
+    p.card("before", until=grid[160])
+    p.card("after", until=155)
+    p.music("bed", "song", loop_beats=16, at=1)
+""")
+    result = _payload(await _run(db_session, """\
+song = {"media": "song.wav", "label": "Groove"}
+g = await stimma.video.beats(song, loop_beats=16, at=1, until=155)
+s = await stimma.video.check("beat.py", slots={"song": [song]})
+print(json.dumps([g["bpm"], g["measured"], g["beats"][160], g["period"], g["loop_beats"], g["crossfade"],
+                  s["music_loops"][0], next(i["start"] for i in s["items"] if i["id"] == "after"), str(s)[:180]]))
+""", workspace, chat_id))
+    bpm, measured, beat, period, length, overlap, loop, cut, text = result
+    assert measured and bpm == pytest.approx(108, abs=1)
+    assert length == 16 and loop == {"id": "bed", "passes": 18, "beats": 16, "period": period, "crossfade": overlap}
+    assert beat == pytest.approx(cut, abs=1/24) and "every 16 beats" in text
+
+
+def test_printed_loops_show_bookends_and_every_hand_edit():
+    from productions.sdk import format_summary
+
+    summary = {
+        "music_loops": [{"id": "bed", "passes": 18, "beats": 16, "period": 8.9, "crossfade": 0.8}],
+        "items": [{"id": "bed" if n == 1 else f"bed~{n}", "track": "audio", "edited": ["gain_db"] if n == 3 else []}
+                  for n in range(1, 19)],
+    }
+    text = "\n".join(format_summary(summary))
+    assert text.count("[audio]") == 3 and "bed [audio]" in text and "bed~18 [audio]" in text
+    assert "bed~3 [audio]" in text and "gain_db" in text and len(summary["items"]) == 18
+
+
+@pytest.mark.asyncio
+async def test_look_and_frames_accept_slot_takes_and_explain_lists(db_session, tmp_path, switch_on):
+    workspace, chat_id, (a, b, _) = await _setup(db_session, tmp_path, "shapes")
+    out = await _run(db_session, f"""\
+print(await stimma.video.look([{{"media": {a}}}, {{"media_id": {b}}}]))
+print(await stimma.video.frames([{{"media_id": {a}}}], count=1))
+""", workspace, chat_id)
+    assert f"media {a}:" in out and f"media {b}:" in out and f"frames_{a}_" in out
+    out = await _run(db_session, f"await stimma.video.frames([{a}, {b}])", workspace, chat_id)
+    assert "stimma.video.look" in out
+    out = await _run(db_session, "await stimma.video.frames({'id': 3})", workspace, chat_id)
+    assert "'media_id'" in out and "workspace path" in out
+
+
+@pytest.mark.asyncio
+async def test_review_inventory_as_stills_then_resume_from_saved_ids(db_session, tmp_path, switch_on):
+    from PIL import Image
+    from tests.helpers.media import create_media_item, generate_test_image
+
+    workspace, chat_id, _ = await _setup(db_session, tmp_path, "shortlist")
+    ids = []
+    async with db_session() as session:
+        for i, color in enumerate(((240, 0, 0), (0, 0, 240))):
+            path = tmp_path / f"candidate-{i}.png"
+            digest = generate_test_image(path, width=80, height=130, color=color)
+            image = await create_media_item(session, file_path=path, file_hash=digest, file_format="png",
+                                            extracted_prompt=["lanterns", "market"][i], materialize_asset=True)
+            ids.append(image.id)
+        await session.commit()
+    receipt = await _run(db_session, f"""\
+page = await stimma.library.inventory(["market", "lantern"], filters={{"media_ids": {ids}}})
+rows = sorted(page["items"], key=lambda row: row.media_id)
+stimma.state["choices"] = rows
+print(await stimma.video.look(rows))
+""", workspace, chat_id)
+    assert receipt.index(f"media {ids[0]}") < receipt.index(f"media {ids[1]}")
+    name = receipt.split("view_image '")[1].split("'")[0]
+    with Image.open(workspace / name) as sheet:
+        assert sheet.size == (1024, 512)
+        assert sheet.getpixel((256, 256))[0] > 200
+        assert sheet.getpixel((768, 256))[2] > 200
+    out = await _run(db_session, """\
+rows = stimma.state["choices"]
+print([(r["media_id"], r["snippet"]) for r in rows])
+""", workspace, chat_id)
+    assert out == repr([(ids[0], "lanterns"), (ids[1], "market")])
+    out = await _run(db_session, "await stimma.video.look(stimma.state['choices'] * 21)", workspace, chat_id)
+    assert "Split these 42" in out
+
+
+def test_review_pages_stay_legible_and_upright(tmp_path):
+    import io
+
+    from PIL import Image
+
+    from productions.sdk import _still_sheets
+
+    path = tmp_path / "portrait.jpg"
+    img = Image.new("RGB", (350, 100), "red")
+    img.paste("blue", (175, 0, 350, 100))
+    exif = img.getexif()
+    exif[274] = 6
+    img.save(path, exif=exif)
+    pages = _still_sheets([(f"media {i}", path) for i in range(33)])
+    assert len(pages) == 3
+    for page in pages:
+        with Image.open(io.BytesIO(page)) as sheet:
+            assert max(sheet.size) <= 1024
+            x = min(sheet.width // 2, 128) if sheet.width > 512 else 256
+            y = 144 if sheet.width > 512 else 266
+            assert sheet.getpixel((x, y - 80))[0] > 200 and sheet.getpixel((x, y + 80))[2] > 200
 
 
 @pytest.mark.asyncio

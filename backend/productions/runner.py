@@ -273,6 +273,8 @@ def summarize_timeline(timeline: dict) -> dict:
         "orphans": list(timeline.get("orphans") or []),
         "warnings": list(timeline.get("warnings") or []),
     }
+    if timeline.get("music_loops"):
+        out["music_loops"] = timeline["music_loops"]
     out_removed = [r for r in timeline.get("removed") or [] if isinstance(r, dict)]
     # A template whose parts were all removed is named once, as a whole.
     shown = {(it.get("template") or {}).get("id") for track in timeline.get("tracks") or []
