@@ -340,6 +340,7 @@ async def test_monitor_media_changes_and_processing_stats_are_profile_scoped():
         profiles=[SimpleNamespace(id="alpha"), SimpleNamespace(id="beta")],
         clip=SimpleNamespace(enabled=False),
         face_detection=SimpleNamespace(enabled=True),
+        speech=SimpleNamespace(enabled=False),
     )
     registry = MagicMock()
     registry.has_profile.return_value = True
@@ -398,6 +399,10 @@ async def test_monitor_media_changes_and_processing_stats_are_profile_scoped():
                 face_detection_processing=0,
                 face_detection_completed=0,
                 face_detection_failed=0,
+                speech_pending=0,
+                speech_processing=0,
+                speech_completed=0,
+                speech_failed=0,
             )
             yield SimpleNamespace(
                 execute=AsyncMock(return_value=SimpleNamespace(one=lambda: row))

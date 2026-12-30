@@ -1,7 +1,7 @@
 import { reportActionError } from './useToasts'
 /**
  * Background work: library processing phases (metadata, CLIP, faces,
- * captions), permanent-delete progress and system warnings, as one shared
+ * speech), permanent-delete progress and system warnings, as one shared
  * state. The desktop top bar and the compact header both read it; whichever
  * mounts first calls `start()` once and the websocket keeps it fresh.
  */
@@ -18,12 +18,14 @@ export const PHASE_NAMES = {
   metadata: 'Reading Files',
   clip: 'Visual indexing',
   face_detection: 'Face analysis',
+  speech: 'Speech',
 }
 
 const stats = ref({
   metadata: { pending: 0, processing: 0, completed: 0, failed: 0 },
   clip: { pending: 0, processing: 0, completed: 0, failed: 0 },
   face_detection: { pending: 0, processing: 0, completed: 0, failed: 0 },
+  speech: { pending: 0, processing: 0, completed: 0, failed: 0 },
 })
 const systemWarnings = ref([])
 const statsLoading = ref(true)

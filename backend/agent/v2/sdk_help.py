@@ -610,6 +610,39 @@ Example — crop the main face:
         group="similarity",
         is_async=True,
     ),
+    "transcript": SDKMethodHelp(
+        name="transcript",
+        signature="await stimma.transcript(target) -> dict",
+        summary="What is said in audio or video, with a start and end for each word.",
+        details="""\
+target is a media id or a workspace audio or video path. The result is
+always final: something nobody has listened to yet, such as a voice made a
+moment ago, is listened to during the call, so there is nothing to poll or
+retry. The first use on a computer can take minutes, while it downloads
+what it needs. For a batch, use asyncio.gather.
+
+Returns {"state", "text", "words", "words_from"}.
+  state       "words"    somebody speaks (or sings)
+              "none"     nobody does, or it isn't audio or video
+              "unclear"  there is a voice, but it can't be made out, usually
+                         because of its language. European languages are
+                         understood, most others are not and may also come
+                         back as "none".
+  words       in order, each {"text", "start", "end", "sure", "time_sure"},
+              in seconds of the file. sure is 0 to 1 for the word itself. A
+              low one is often a name: check it before putting it on screen.
+              Starts are mostly right to within a frame of video. time_sure
+              is False where the time may be off, so don't cut on that word.
+  words_from  "text" for a voice made from a text: its words are exactly
+              that text and only the times come from the sound. Otherwise
+              "sound".
+
+Example: cut a clip right before a word:
+  said = await stimma.transcript(42)
+  at = next(w["start"] for w in said["words"] if w["text"].startswith("kiln"))""",
+        group="core",
+        is_async=True,
+    ),
     "face_similarity": SDKMethodHelp(
         name="face_similarity",
         signature="await stimma.face_similarity(a, b) -> dict",
@@ -1037,7 +1070,7 @@ _GROUP_LABELS = {
     "similarity": "Similarity",
 }
 _GROUP_DESCRIPTIONS = {
-    "core": "generated tools, parallel batches, progress, run times, shared project paths",
+    "core": "generated tools, parallel batches, progress, run times, shared project paths, transcript (what is said in audio and video)",
     "display": "show, show_grid",
     "draw": "preview, render, rerender, fetch, palette_ideas, fonts, help for prints (.py programs)",
     "library": "search, browse, get, by_hash, save, export, lineage, regeneration",

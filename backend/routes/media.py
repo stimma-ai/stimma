@@ -1266,6 +1266,23 @@ async def get_media_faces(
     return {"faces": [face.to_dict() for face in faces]}
 
 
+@router.get("/api/media/{media_id}/speech")
+async def get_media_speech(media_id: int, session: AsyncSession = Depends(get_db_session)):
+    """What is said in an audio or video item, with a time for each word.
+
+    ``state``: "words", "none" (nobody speaks), "unclear" (a voice, but not in a language that can be
+    made out), "pending" (not listened to yet), "failed", or "skipped" (it can't hold speech). Each word is
+    ``[text, start, end, sure, time_sure]``: seconds of the file, how sure the word is from 0 to 1,
+    and whether its time is sure enough to cut on.
+    """
+    from speech.store import as_answer, stored_speech
+
+    status = await session.scalar(select(MediaItem.speech_status).where(MediaItem.id == media_id))
+    if status is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return as_answer(status, await stored_speech(session, media_id))
+
+
 @router.get("/api/media/{media_id}/find-index", response_model=MediaIndexResponse)
 async def find_media_index(
     media_id: int,

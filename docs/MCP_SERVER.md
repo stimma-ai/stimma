@@ -191,7 +191,8 @@ reported against the requested action or format, before accepting any work.
   `media_export` downloads original media or a complete bundle ZIP.
 
 To revise a library asset, include `target_asset_ref` and `expected_current_revision`.
-A stale guard returns `revision_conflict`. `content_get` with `action: "revisions"`
+A stale guard returns `revision_conflict`. `content_get` with `action: "transcript"` returns what is said in an audio or
+video asset, with a start and end in seconds for each word. `content_get` with `action: "revisions"`
 lists saved states; `content_update` with `format: "restore"`, `revision_ref` and the
 same guard creates a new current revision without deleting history.
 

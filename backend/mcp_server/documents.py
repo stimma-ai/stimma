@@ -8,6 +8,8 @@ from database import Asset, AssetRevision
 from .access import access, McpError
 from .workspace import media_row
 
+LISTEN_SECONDS = 45  # an assistant's own request often gives up after a minute
+
 
 def sdk_for(session, chat, folder):
     from agent.v2.code_runtime import StimmaSDK
@@ -221,6 +223,21 @@ async def file_source(caller, entry, session, folder):
     return path
 
 
+async def transcript(media, session):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from agent.v2.speech import as_dict
+    from speech.store import speech_now
+
+    try:
+        return as_dict(await speech_now(
+            async_sessionmaker(session.bind, expire_on_commit=False), media.id, timeout=LISTEN_SECONDS))
+    except TimeoutError as exc:
+        raise McpError("not_ready", "Still listening to this one. Ask again in a minute.") from exc
+    except Exception as exc:
+        raise McpError("transcript_unavailable", f"This could not be listened to: {exc}") from exc
+
+
 async def inspect(caller, args, session):
     if args.get("action") == "print_help":
         from .prints import print_help
@@ -258,6 +275,8 @@ async def inspect(caller, args, session):
             current_revision_ref=access.ref(caller, "revision", asset.current_revision_id),
             title=asset.title,
         )
+    if args.get("action") == "transcript":
+        return {**result, **await transcript(media, session)}
     if args.get("action") == "revisions":
         if not revision:
             return {**result, "revisions": []}

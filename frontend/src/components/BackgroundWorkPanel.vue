@@ -223,6 +223,7 @@ const phases = computed(() => [
   { id: 'metadata', label: 'Processing media', pausable: false },
   { id: 'clip', label: 'Visual indexing', pausable: true },
   { id: 'face_detection', label: 'Face analysis', pausable: true },
+  { id: 'speech', label: 'Speech', pausable: true },
 ].filter((phase) => isPhaseEnabled(phase.id)))
 
 function getFileName(path) {

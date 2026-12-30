@@ -34,6 +34,7 @@ test('disabled analysis backlog stays idle and enabling a phase updates the pane
         metadata: phase(true, 0, 4266),
         clip: phase(false, 83, 4150),
         face_detection: phase(false, 874, 3359),
+        speech: phase(false, 310, 12),
       }
     })
     assert.equal(await page.getByTestId('indicator').count(), 0)
@@ -48,6 +49,7 @@ test('disabled analysis backlog stays idle and enabling a phase updates the pane
     }
     assert.equal(await page.getByTestId('indicator').count(), 1)
     assert.equal(await page.evaluate(() => window.backgroundWork.totalPending.value), 83)
+    assert.equal(await page.getByText('Speech', { exact: true }).count(), 0)
     await page.evaluate(() => { window.backgroundWork.stats.value.clip.enabled = false })
     await page.getByTestId('indicator').waitFor({ state: 'detached' })
     // Metadata remains visible and active independently of AI settings.

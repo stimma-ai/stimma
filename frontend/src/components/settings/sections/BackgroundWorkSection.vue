@@ -87,6 +87,23 @@
           <div class="w-9 h-5 bg-surface-hover peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-accent"></div>
         </label>
       </SettingRow>
+
+      <!-- Speech -->
+      <SettingRow
+        label="Speech"
+        description="Writes down what is said in your audio and video, with a time for each word. Chat and the video editor use it."
+      >
+        <label class="relative inline-flex flex-shrink-0 cursor-pointer items-center">
+          <input
+            type="checkbox"
+            aria-label="Speech"
+            :checked="localSettings.speech.enabled"
+            @change="updateSetting('speech', 'enabled', $event.target.checked)"
+            class="sr-only peer"
+          />
+          <div class="w-9 h-5 bg-surface-hover peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-accent"></div>
+        </label>
+      </SettingRow>
     </div>
 
     <!-- Saving indicator -->
@@ -105,7 +122,8 @@ const props = defineProps({
     type: Object,
     default: () => ({
       face_detection: { enabled: true, parallelism: 2, min_confidence: 0.5, max_faces: 10 },
-      clip: { enabled: true }
+      clip: { enabled: true },
+      speech: { enabled: true }
     })
   }
 })
@@ -114,14 +132,15 @@ const emit = defineEmits(['update'])
 
 const localSettings = ref({
   face_detection: { enabled: true, parallelism: 2, min_confidence: 0.5, max_faces: 10 },
-  clip: { enabled: true }
+  clip: { enabled: true },
+  speech: { enabled: true }
 })
 const saving = ref(false)
 let saveTimer = null
 
 // Deep copy settings on mount/change
 watch(() => props.backgroundWork, (newSettings) => {
-  localSettings.value = JSON.parse(JSON.stringify(newSettings))
+  localSettings.value = { speech: { enabled: true }, ...JSON.parse(JSON.stringify(newSettings)) }
 }, { immediate: true })
 
 function updateSetting(category, field, value) {
@@ -142,6 +161,9 @@ function debouncedSave() {
       }
       if (JSON.stringify(localSettings.value.clip) !== JSON.stringify(props.backgroundWork.clip)) {
         payload.clip = localSettings.value.clip
+      }
+      if (JSON.stringify(localSettings.value.speech) !== JSON.stringify(props.backgroundWork.speech)) {
+        payload.speech = localSettings.value.speech
       }
 
       if (Object.keys(payload).length > 0) {

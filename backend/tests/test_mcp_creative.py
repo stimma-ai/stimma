@@ -596,3 +596,18 @@ async def test_project_tool_discovery_honors_overrides(mcp_http, monkeypatch):
     monkeypatch.setattr(ProviderRegistry, "list_all_tools", lambda self: [("test:animate", provider, descriptor)])
     assert (await call(mcp_http, "tools_search", query="test:animate"))["total"] == 1
     assert (await call(mcp_http, "tools_search", project_ref=ref))["total"] == 0
+
+
+async def test_transcript_of_a_clip(mcp_http, monkeypatch, tmp_path):
+    import speech.listen
+    from speech.listen import Speech, Word
+
+    monkeypatch.setattr(speech.listen, "get_listener",
+                        lambda: lambda path, *, text=None: Speech("words", [Word("Hello.", 0.4, 0.9)]))
+    workspace = await call(mcp_http, "workspace_get")
+    response = await mcp_http.post(workspace["upload_url"], content=make_clip(tmp_path / "said.mp4").read_bytes(),
+                                   headers={"X-Filename": "said.mp4"})
+    said = await call(mcp_http, "content_get", action="transcript", ref=response.json()["asset_ref"])
+    assert said["state"] == "words" and said["words"][0]["text"] == "Hello." and said["media_ref"].startswith("media:")
+    picture = await product_upload(mcp_http, product_image_bytes("teal"))
+    assert (await call(mcp_http, "content_get", action="transcript", ref=picture["asset_ref"]))["state"] == "none"

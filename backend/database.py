@@ -35,6 +35,16 @@ from portable_path import PortableProfilePath
 
 Base = declarative_base()
 
+# What may have sound in it, as MediaItem.file_format spells it.
+SOUND_FORMATS = frozenset({"mp4", "webm", "mov", "avi", "mkv", "ogg", "mp3", "wav", "flac", "aac", "m4a"})
+
+
+def _first_speech_status(context) -> str:
+    """New audio and video waits to be listened to; nothing else can hold speech."""
+    given = context.get_current_parameters().get("file_format")
+    return "pending" if str(given or "").lower() in SOUND_FORMATS else "skipped"
+
+
 
 class MediaItem(Base):
     __tablename__ = "media_items"
@@ -121,16 +131,19 @@ class MediaItem(Base):
     metadata_config_version = Column(String, nullable=True)
     clip_config_version = Column(String, nullable=True)
     face_detection_config_version = Column(String, nullable=True)
+    speech_config_version = Column(String, nullable=True)
 
     # Per-phase status (pending/processing/completed/failed)
     metadata_status = Column(String, default='pending', index=True)
     clip_status = Column(String, default='pending', index=True)
     face_detection_status = Column(String, default='pending', index=True)
+    speech_status = Column(String, nullable=False, default=_first_speech_status, server_default='skipped', index=True)
 
     # Per-phase completion timestamps
     metadata_processed_at = Column(DateTime, nullable=True)
     clip_processed_at = Column(DateTime, nullable=True)
     face_detection_processed_at = Column(DateTime, nullable=True)
+    speech_processed_at = Column(DateTime, nullable=True)
 
     # Per-phase error tracking
     metadata_error = Column(String, nullable=True)
@@ -139,6 +152,8 @@ class MediaItem(Base):
     clip_retry_count = Column(Integer, default=0)
     face_detection_error = Column(String, nullable=True)
     face_detection_retry_count = Column(Integer, default=0)
+    speech_error = Column(String, nullable=True)
+    speech_retry_count = Column(Integer, nullable=False, default=0, server_default='0')
 
     # Additional indexes for common queries
     __table_args__ = (
@@ -237,6 +252,7 @@ class MediaItem(Base):
             "metadata_status": self.metadata_status,
             "clip_status": self.clip_status,
             "face_detection_status": self.face_detection_status,
+            "speech_status": self.speech_status,
         }
 
         # Include markers if relationship is loaded
@@ -949,6 +965,29 @@ class Face(Base):
             "has_embedding": self.auraface_embedding is not None,
             "created_at": self.created_at.isoformat(),
         }
+
+
+class MediaSpeech(Base):
+    """What is said in an audio or video file. One row per file that was listened to."""
+    __tablename__ = "media_speech"
+
+    id = Column(Integer, primary_key=True)
+    media_id = Column(Integer, ForeignKey('media_items.id', ondelete='CASCADE'), nullable=False, unique=True, index=True)
+    # "words": somebody speaks. "none": nobody does. "unclear": there is a voice, but not in a language
+    # that can be made out, so nothing was written down.
+    outcome = Column(String, nullable=False)
+    text = Column(Text, nullable=False, default="", server_default="")
+    # JSON: [[word as written, start, end, how sure of the word, how sure of its time], ...], in seconds and 0-1.
+    words = Column(Text, nullable=False, default="[]", server_default="[]")
+    language = Column(String, nullable=True)  # "en"; None when it isn't known
+    # "sound": the words were heard. "text": the voice was made from this text and only the times were heard.
+    words_from = Column(String, nullable=False, default="sound", server_default="sound")
+    engine = Column(String, nullable=False)
+    engine_version = Column(String, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = ({'sqlite_autoincrement': True},)
+
 
 class ControlFlag(Base):
     """Simple key-value table for inter-process communication flags."""

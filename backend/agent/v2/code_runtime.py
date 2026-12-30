@@ -2453,6 +2453,11 @@ class StimmaSDK:
         from . import embeddings
         return await embeddings.detect_faces(self, media_id if target is None else target)
 
+    async def transcript(self, target: Any) -> dict[str, Any]:
+        """What is said in an audio or video file, with a time for each word."""
+        from . import speech
+        return await speech.transcript(self, target)
+
     async def face_similarity(self, a: Any, b: Any) -> dict[str, Any]:
         """Identity similarity between two faces (media id, face, or workspace path)."""
         from . import embeddings

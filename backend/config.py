@@ -113,6 +113,9 @@ def _get_builtin_default_config() -> dict:
             'parallelism': 2,
             'similarity_threshold': 0.55
         },
+        'speech': {
+            'enabled': True
+        },
         'server': {
             'host': '127.0.0.1',
             'port': 8000
@@ -483,6 +486,11 @@ class FaceDetectionConfig(BaseModel):
     max_faces: int = 10
     parallelism: int = 2
     similarity_threshold: float = 0.55
+
+
+class SpeechConfig(BaseModel):
+    """Whether what is said in audio and video is written down in the background."""
+    enabled: bool = True
 
 
 class McpDirectConfig(BaseModel):
@@ -1119,6 +1127,7 @@ class Settings(BaseSettings):
     # Task-specific settings
     clip: CLIPConfig
     face_detection: FaceDetectionConfig
+    speech: SpeechConfig = SpeechConfig()
     server: ServerConfig
     agent: AgentConfig = AgentConfig()
     cloud: CloudConfig = CloudConfig()
@@ -1796,6 +1805,7 @@ def detect_config_changes(old: Settings, new: Settings) -> set[str]:
         'llms',
         'clip',
         'face_detection',
+        'speech',
         'server',
         'agent',
         'cloud',

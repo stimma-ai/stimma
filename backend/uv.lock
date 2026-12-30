@@ -37,7 +37,11 @@ resolution-markers = [
 ]
 
 [manifest]
-overrides = [{ name = "pillow", specifier = ">=12.2" }]
+overrides = [
+    { name = "pillow", specifier = ">=12.2" },
+    { name = "soundfile", marker = "sys_platform == 'never'" },
+    { name = "soxr", marker = "sys_platform == 'never'" },
+]
 
 [[package]]
 name = "aiohappyeyeballs"
@@ -1020,6 +1024,22 @@ version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/e0/ff6f3be9c24e94bdb957639392c49eec9696d13c70b87dcedad9401324de/doodla_fonts_cjk-1.0.0-py3-none-any.whl", hash = "sha256:57c69d19e1bda590314ef33fa93fa763a18399759fe2e4f9b45f2a1cb4470c49", size = 50012050, upload-time = "2026-12-08T16:48:37.114Z" },
+]
+
+[[package]]
+name = "fairforth-align"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "huggingface-hub" },
+    { name = "numpy" },
+    { name = "onnxruntime" },
+    { name = "soundfile", marker = "sys_platform == 'never'" },
+    { name = "soxr", marker = "sys_platform == 'never'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b7/53/8c4b1e751fd2d3ce6843ed7455ccf76b1a2594008743f1be02c91824a626/fairforth_align-0.2.0.tar.gz", hash = "sha256:6c9a0d9325db9a0c207d432e04bb87af0e01a3ddf639c0159278fe4d4bdaefa5", size = 17210, upload-time = "2026-12-20T19:53:15.847Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a7/ca/1637a2fba12907559628661de4bc177c230e8594f3888ec7445a3c764010/fairforth_align-0.2.0-py3-none-any.whl", hash = "sha256:3d8b44d4b0c8e5a63bf0441a3adfb7d35e65c75df31c5b26f4e141825a2e1067", size = 17825, upload-time = "2026-12-20T19:53:15.055Z" },
 ]
 
 [[package]]
@@ -2283,6 +2303,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/2f/24/36c505c2f8079186ac7c2d858a7fda3c5591418ae92d134e2bf56f6eee1f/onnx-1.23.2-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:77674dc4fda2bde9a13aee67fb9ff658080159eb516d3a5b3fb2418d44dc70be", size = 8886676, upload-time = "2026-10-06T04:25:52.852Z" },
     { url = "https://files.pythonhosted.org/packages/db/1f/d30025c6ef40c0e42977c933aceba59ca2f5e3ab8b72673136f99c70268e/onnx-1.23.2-cp314-cp314t-win_amd64.whl", hash = "sha256:16ef247e51dbf42e32bd92f47ad772d17dda77f64c4017e0ded9725ff9ab3922", size = 7910684, upload-time = "2026-10-06T04:25:55.135Z" },
     { url = "https://files.pythonhosted.org/packages/69/84/7bbd40fc36f701968351b4f4c14de5bde61ba8f75b88f93b23d013f32f3d/onnx-1.23.2-cp314-cp314t-win_arm64.whl", hash = "sha256:1e6cbca3d808f811141ed0a0939e71b3a6c9fdefb2435f4a862ec776336718fe", size = 8089708, upload-time = "2026-10-06T04:25:56.893Z" },
+]
+
+[[package]]
+name = "onnx-asr"
+version = "0.13.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2a/7e/769b3d2396cf668bd479943234ac967d82b051a8d9ac6ff350c477b971a0/onnx_asr-0.13.0.tar.gz", hash = "sha256:e095c2c4c45ed6f910e50a2d98ee40f2d99a1e7bdeb4a2355e83c14a19083fd1", size = 87076, upload-time = "2026-12-11T05:10:23.712Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/80/ae4dee0244d9053631764e3ee52493432c54e181fd37d777951329f39c30/onnx_asr-0.13.0-py3-none-any.whl", hash = "sha256:086b6b8caf6986e23d80a992dec4066e4427df315345a0bb0f342002861141cd", size = 340379, upload-time = "2026-12-11T05:10:21.994Z" },
 ]
 
 [[package]]
@@ -3617,6 +3649,21 @@ wheels = [
 ]
 
 [[package]]
+name = "soundfile"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cffi", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15' or platform_python_implementation == 'PyPy'" },
+    { name = "cffi", version = "2.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'" },
+    { name = "numpy" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d2/db/949331952a6fb1c5b12e9de80fd08747966c2039d1a61db4764fbd3981c2/soundfile-0.14.0.tar.gz", hash = "sha256:ba1c1a2d618bca5c406647c83b89f07cc8810fa506a50622a6993ba130c1de11", size = 47842, upload-time = "2026-06-06T08:58:47.869Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b1/d1/5e338af9ca6ed0786cd5bb03f6d60de1c325728c1189014f3b59aae7403c/soundfile-0.14.0-py2.py3-none-any.whl", hash = "sha256:8ba81ae3a89fd5ab3bef8a8eb481fbbe794e806309675a89b4df48b8d31908a8", size = 26799, upload-time = "2026-06-06T08:58:33.269Z" },
+]
+
+[[package]]
 name = "soupsieve"
 version = "2.10"
 source = { registry = "https://pypi.org/simple" }
@@ -3624,6 +3671,15 @@ sdist = { url = "https://files.pythonhosted.org/packages/71/c3/1b817965ac12dc002
 wheels = [
     { url = "https://files.pythonhosted.org/packages/66/87/5ed59e1d0290564e2027ed066c52b059892c4637741337fc0967183c8d4d/soupsieve-2.10-py3-none-any.whl", hash = "sha256:8596eb8967d744174820280fa62b4542a2e955bfaccca73ed8a13c6eb8e9b502", size = 38019, upload-time = "2026-09-24T02:36:33.709Z" },
 ]
+
+[[package]]
+name = "soxr"
+version = "1.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e4/a7/cd99c520343c2e080704912d1cf3c94afcbc4ff1e7c6f3360b9a0d272641/soxr-1.2.0.tar.gz", hash = "sha256:e48aa895fe907029c83b0c3b3e711514d99fc70caf5cb30e85f932b797fefeef", size = 175870, upload-time = "2026-11-29T11:56:19.488Z" }
 
 [[package]]
 name = "sqlalchemy"
@@ -3746,6 +3802,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "ddgs" },
     { name = "doodla", extra = ["cjk"] },
+    { name = "fairforth-align" },
     { name = "fastapi" },
     { name = "ffmpeg-python" },
     { name = "filelock" },
@@ -3755,6 +3812,7 @@ dependencies = [
     { name = "numpy" },
     { name = "onnx", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
     { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
+    { name = "onnx-asr" },
     { name = "onnx-clip" },
     { name = "onnxruntime" },
     { name = "osam" },
@@ -3806,6 +3864,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "ddgs", specifier = ">=8.0" },
     { name = "doodla", extras = ["cjk"], specifier = ">=0.2.2,<0.3" },
+    { name = "fairforth-align", specifier = "==0.2.0" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "ffmpeg-python", specifier = "==0.2.0" },
     { name = "filelock", specifier = ">=4.2.1,<5" },
@@ -3816,6 +3875,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26.2" },
     { name = "onnx", marker = "python_full_version < '3.13'", specifier = ">=1.22,<2" },
     { name = "onnx", marker = "python_full_version >= '3.13'", specifier = ">=1.18,<1.19" },
+    { name = "onnx-asr", specifier = "==0.13.0" },
     { name = "onnx-clip" },
     { name = "onnxruntime" },
     { name = "opencv-python-headless", marker = "extra == 'cv2-parity'", specifier = "==4.11.0.86" },
