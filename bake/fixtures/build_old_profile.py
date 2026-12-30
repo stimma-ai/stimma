@@ -22,6 +22,66 @@ import sys
 # even on releases that add zero new migrations.
 DEFAULT_OLD_REVISION = "collections01"
 
+DEFAULT_MARKERS = (
+    {
+        "name": "favorite",
+        "icon_svg": "heroicons:heart",
+        "color": "#ef4444",
+    },
+    {
+        "name": "library",
+        "icon_svg": "heroicons:bookmark",
+        "color": "#3b82f6",
+    },
+)
+
+
+def _build_old_config() -> dict:
+    """Return a pinned old-schema config accepted by prior releases and current HEAD.
+
+    Avoid loading the candidate checkout's config.default.yaml: newly added
+    top-level sections (such as ``speech``) fail Pydantic's ``extra="forbid"``
+    validation when an older release boots before upgrading.
+    """
+    return {
+        "profiles": [
+            {
+                "id": "default",
+                "name": "Default",
+                "folders": [],
+                "cloud_chat_models": False,
+                "markers": [dict(marker) for marker in DEFAULT_MARKERS],
+            },
+            {
+                "id": "bake-secondary",
+                "name": "Bake Secondary",
+                "folders": [],
+                "cloud_chat_models": False,
+                "markers": [dict(marker) for marker in DEFAULT_MARKERS],
+            },
+        ],
+        "llms": {
+            "agent": {"source": "auto"},
+            "agent-fast": {"source": "auto"},
+        },
+        "clip": {
+            "model": "ViT-g-14",
+            "pretrained": "laion2b_s12b_b42k",
+        },
+        "face_detection": {
+            "enabled": True,
+            "min_confidence": 0.5,
+            "max_faces": 10,
+            "parallelism": 2,
+            "similarity_threshold": 0.65,
+        },
+        "server": {
+            "host": "127.0.0.1",
+            "port": 8000,
+            "log_level": "INFO",
+        },
+    }
+
 
 def seed_profile(backend_dir: Path, profile_dir: Path, profile_id: str, revision: str) -> dict:
     from alembic import command
@@ -117,25 +177,7 @@ def build_fixture(data_dir: Path, backend_dir: Path, revision: str = DEFAULT_OLD
     for profile_id in ("default", "bake-secondary"):
         profiles.append(seed_profile(backend_dir, data_dir / profile_id, profile_id, revision))
 
-    template_path = backend_dir.parent / "config.default.yaml"
-    cfg = yaml.safe_load(template_path.read_text(encoding="utf-8")) or {}
-    default_markers = (cfg.get("profiles") or [{}])[0].get("markers", [])
-    cfg["profiles"] = [
-        {
-            "id": "default",
-            "name": "Default",
-            "folders": [],
-            "cloud_chat_models": False,
-            "markers": default_markers,
-        },
-        {
-            "id": "bake-secondary",
-            "name": "Bake Secondary",
-            "folders": [],
-            "cloud_chat_models": False,
-            "markers": default_markers,
-        },
-    ]
+    cfg = _build_old_config()
     (data_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
     manifest = {
