@@ -4018,7 +4018,7 @@ async def run_code_in_sandbox(
         control=control,
     )
 
-    from .code_execution import SDKBridge, CodeWorker
+    from .code_execution import SDKBridge, CodeWorker, add_loop_checkpoints
     sdk_bridge = SDKBridge(asyncio.get_running_loop(),
                            (StimmaSDK, *StimmaSDK.NAMESPACES.values(), PackageDraft, ContactSheetDraft))
     worker_sdk = sdk_bridge.wrap(sdk_instance)
@@ -4091,6 +4091,7 @@ async def run_code_in_sandbox(
     globals_dict: dict[str, Any] = {
         "__builtins__": builtins,
         "__name__": "__stimma_run_code__",
+        "__stimma_cancel__": None,
         "stimma": worker_sdk,
         "ControlNetInput": ControlNetInput,
         "tqdm": _BoundTqdm,
@@ -4136,6 +4137,7 @@ async def run_code_in_sandbox(
             declaration = ast.Global(names=["stimma"])
             ast.copy_location(declaration, candidate.body[0])
             candidate.body[0].body.insert(0, declaration)
+            add_loop_checkpoints(candidate)
             ast.fix_missing_locations(candidate)
             try:
                 compiled = compile(candidate, "<stimma_run_code>", "exec")
@@ -4164,6 +4166,13 @@ async def run_code_in_sandbox(
                 worker = CodeWorker(fn, lender=_CwdLender(
                     _cwd_state(), _code_cwd_owner.get(), asyncio.get_running_loop(), _stop_while_waiting))
             task = worker.start()
+
+            def stop_worker():
+                # The same globals are used by nested functions and code
+                # running in this worker's executor threads.
+                globals_dict["__stimma_cancel__"] = worker.cancel_at_checkpoint
+                worker.stop()
+
             interrupted = False
             try:
                 while not task.done():
@@ -4175,7 +4184,7 @@ async def run_code_in_sandbox(
                     stop_requested = sdk._control.stop_requested
                     if stop_requested or (callable(interrupt_checker) and interrupt_checker()):
                         interrupted = True
-                        worker.stop()
+                        stop_worker()
                         break
                 if interrupted:
                     try:
@@ -4200,7 +4209,7 @@ async def run_code_in_sandbox(
                 result = task.result()
 
             except BaseException:
-                worker.stop()
+                stop_worker()
                 # Do not restore process cwd or let the caller close its session
                 # while worker code / an in-flight SDK call still uses them.
                 while not task.done():
@@ -4213,6 +4222,8 @@ async def run_code_in_sandbox(
                 if task.done() and not task.cancelled():
                     task.exception()
                 raise
+            finally:
+                globals_dict["__stimma_cancel__"] = None
 
         await sdk.flush()
         await sdk._finalize_progress("completed")

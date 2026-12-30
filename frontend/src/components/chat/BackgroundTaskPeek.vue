@@ -75,7 +75,11 @@
         </p>
       </div>
     </div>
-    <p v-else class="px-3 pb-1 text-xs text-content-muted">{{ loaded ? 'Nothing made yet' : 'Loading…' }}</p>
+    <p v-else class="px-3 pb-1 text-xs text-content-muted">
+      <template v-if="!loaded">Loading…</template>
+      <template v-else-if="elapsed != null">{{ codeStatus }} · {{ shortDuration(elapsed) }} elapsed</template>
+      <template v-else>Nothing made yet</template>
+    </p>
     <p v-if="hidden > 0" class="px-3 text-[11px] text-content-muted">and {{ hidden }} earlier</p>
   </div>
 </template>
@@ -103,6 +107,7 @@ interface PeekItem {
 const props = defineProps<{
   chatId: number
   taskId: string
+  codeStatus: string
   /** Changes whenever the task's counts do: time to look again. */
   version: string
 }>()
@@ -118,6 +123,9 @@ const total = ref(0)
 const loaded = ref(false)
 const fetchedAt = ref(Date.now())
 const now = ref(Date.now())
+const elapsedAtFetch = ref<number | null>(null)
+const elapsed = computed(() => elapsedAtFetch.value == null ? null
+  : elapsedAtFetch.value + Math.max(0, now.value - fetchedAt.value) / 1000)
 const hidden = computed(() => Math.max(0, total.value - items.value.length))
 
 let request = 0
@@ -127,8 +135,10 @@ async function load() {
     const response = await fetch(`/api/chats/${props.chatId}/background/${encodeURIComponent(props.taskId)}/items`)
     if (!response.ok || mine !== request) return
     const data = await response.json()
+    if (mine !== request) return
     items.value = data.items || []
     total.value = data.total_items || 0
+    elapsedAtFetch.value = data.elapsed_s ?? null
     fetchedAt.value = Date.now()
   } catch (error) {
     console.warn('Could not load background task items', error)

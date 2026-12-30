@@ -15,24 +15,26 @@
           <Spinner size="sm" :value="line(task).fraction == null ? null : line(task).fraction! * 100" class="flex-shrink-0" />
           <span class="flex-1 min-w-0 text-sm truncate">
             <span class="text-content">{{ line(task).title }}</span>
-            <span v-if="line(task).summary" class="text-content-muted"> · {{ line(task).summary }}</span>
+            <span v-if="task.stopping" class="text-content-muted"> · Finishing current operation</span>
+            <span v-else-if="line(task).summary" class="text-content-muted"> · {{ line(task).summary }}</span>
           </span>
           <Caret :open="open.has(task.id)" class="text-content-tertiary" />
         </button>
         <button
           type="button"
           class="h-[26px] px-2.5 rounded-md border border-edge bg-surface-raised/50 text-xs text-content-secondary hover:bg-surface-raised hover:text-content transition-colors flex-shrink-0 disabled:opacity-50"
-          :disabled="stopping.has(task.id)"
+          :disabled="task.stopPending"
           title="Stop what's left of this; finished results stay"
-          @click="stop(task.id)"
+          @click="emit('stop', task.id)"
         >
-          {{ stopping.has(task.id) ? 'Stopping' : 'Stop' }}
+          {{ task.stopPending ? 'Stopping' : task.stopping ? 'Retry stop' : 'Stop' }}
         </button>
       </div>
       <BackgroundTaskPeek
         v-if="open.has(task.id) && chatId != null"
         :chat-id="chatId"
         :task-id="task.id"
+        :code-status="task.stopping ? 'Finishing current operation' : task.waiting_for ? line(task).summary : 'Running code'"
         :version="version(task)"
         @view="id => emit('view', id)"
         @view-list="(ids, index) => emit('viewList', ids, index)"
@@ -58,6 +60,8 @@ export interface BackgroundTask {
   id: string
   label: string
   state: string
+  stopping?: boolean
+  stopPending?: boolean
   counts: BackgroundTaskCounts
   items?: { kind?: string }[]
   progress?: BackgroundTaskProgress
@@ -67,7 +71,6 @@ export interface BackgroundTask {
 defineProps<{ tasks: BackgroundTask[]; chatId?: number | null }>()
 const emit = defineEmits<{ stop: [id: string]; view: [mediaId: number]; viewList: [mediaIds: number[], index: number] }>()
 
-const stopping = reactive(new Set<string>())
 const open = reactive(new Set<string>())
 
 const line = backgroundTaskLine
@@ -79,10 +82,5 @@ function version(task: BackgroundTask): string {
 function toggle(id: string) {
   if (open.has(id)) open.delete(id)
   else open.add(id)
-}
-
-function stop(id: string) {
-  stopping.add(id)
-  emit('stop', id)
 }
 </script>

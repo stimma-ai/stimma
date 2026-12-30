@@ -1577,7 +1577,7 @@ import PendingUserMessages from '../components/chat/PendingUserMessages.vue'
 import ChatAgentsBar from '../components/chat/ChatAgentsBar.vue'
 import { agentStatus as agentTaskStatus, useChatAgents } from '../composables/useChatAgents'
 import ChatActivityStrip from '../components/chat/ChatActivityStrip.vue'
-import type { BackgroundTask } from '../components/chat/BackgroundTasksBar.vue'
+import { useChatBackgroundTasks } from '../composables/useChatBackgroundTasks'
 import type { AgentTimer } from '../components/chat/AgentTimersBar.vue'
 import StopGeneratingDialog from '../components/chat/StopGeneratingDialog.vue'
 import {
@@ -1858,9 +1858,7 @@ const runningNodes = ref([]) // Track currently running nodes: [{node_id, node_t
 const nodeStates = ref({}) // Track node execution states: { node_id: { status, display_name } }
 // Work the agent started that runs on while the conversation continues,
 // keyed by task id (see backend agent/v2/background.py).
-const backgroundTasks = ref<Record<string, BackgroundTask>>({})
-const runningBackgroundTasks = computed(() =>
-  Object.values(backgroundTasks.value).filter(t => t.state === 'running'))
+const { running: runningBackgroundTasks, stop: stopBackgroundTask } = useChatBackgroundTasks(chatId, chatLiveScope)
 // Wake-ups the agent set for itself (backend agent/v2/timers.py).
 const agentTimers = ref<AgentTimer[]>([])
 // Non-zero while Stop asks whether to keep the turn's generations going.
@@ -6112,18 +6110,6 @@ function autoResizeTextarea() {
   chatInputBoxRef.value?.autoResize()
 }
 
-async function loadBackgroundTasks() {
-  const forChat = chatId.value
-  try {
-    const response = await fetch(`/api/chats/${forChat}/background`)
-    if (!response.ok || forChat !== chatId.value) return
-    const data = await response.json()
-    backgroundTasks.value = Object.fromEntries((data.tasks || []).map((t: BackgroundTask) => [t.id, t]))
-  } catch (error) {
-    console.warn('Could not load background tasks', error)
-  }
-}
-
 // Only the newest load applies, so a slow older response can't bring back a
 // cancelled timer.
 let agentTimersLoad = 0
@@ -6194,9 +6180,7 @@ function timerNotice(item) {
 watch(chatId, () => {
   agentTimers.value = []
   loadAgentTimers()
-  backgroundTasks.value = {}
   cancelPendingStopAction()
-  loadBackgroundTasks()
 }, { immediate: true })
 
 watch([chatId, chatLiveScope], ([id]) => {
@@ -6218,19 +6202,6 @@ onUnmounted(() => {
     window.removeEventListener('workspace-loaded', handleWorkspaceLoadedForRecalls)
   }
 })
-
-async function stopBackgroundTask(taskId: string) {
-  try {
-    const response = await fetch(`/api/chats/${chatId.value}/background/${taskId}/cancel`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    })
-    if (!response.ok) reportActionError("Couldn't stop it.", await response.text())
-  } catch (error) {
-    reportActionError("Couldn't stop it.", error)
-  }
-}
 
 function compactionNotice(item) {
   const info = getItemMetadata(item)?.compaction || {}
@@ -7148,13 +7119,6 @@ function setupWebSocketSubscriptions() {
     adoptSavedChatModel().catch(err => console.warn('Failed to read switched chat model:', err))
   }))
 
-  // Background work: status while it runs, and when it ends.
-  const onBackgroundTask = (data) => {
-    if (data.chat_id !== chatId.value || !data.task) return
-    backgroundTasks.value = { ...backgroundTasks.value, [data.task.id]: data.task }
-  }
-  wsUnsubscribes.push(onWsEvent('background_task_updated', onBackgroundTask))
-  wsUnsubscribes.push(onWsEvent('background_task_finished', onBackgroundTask))
   wsUnsubscribes.push(onWsEvent('agent_timers_changed', (data) => {
     if (data.chat_id === chatId.value) loadAgentTimers()
   }))

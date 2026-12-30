@@ -3436,7 +3436,7 @@ async def get_background_task_items(chat_id: int, task_id: str):
         raise HTTPException(status_code=404, detail="Background task not found")
     items = await run.control.snapshot_items(detail=True)
     newest = list(reversed(items))[:BACKGROUND_ITEMS_LIMIT]
-    return {"id": run.id, "state": run.state, "items": newest, "total_items": len(items)}
+    return {"id": run.id, "state": run.state, "items": newest, "total_items": len(items), "elapsed_s": run.elapsed_s}
 
 
 class CancelBackgroundRequest(PydanticBaseModel):
@@ -3450,6 +3450,8 @@ async def cancel_background_task(chat_id: int, task_id: str, request: Optional[C
     run = bg.get_run(chat_id, task_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Background task not found")
+    if run.state != "running":
+        return await run.snapshot()
     items = request.items if request else None
     if items is None:
         # The user stopped the whole task: they know it ended, so its receipt
@@ -3459,6 +3461,14 @@ async def cancel_background_task(chat_id: int, task_id: str, request: Optional[C
         await run.control.cancel(items)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    if items is None:
+        # Normally the worker sees Stop within half a second. Return its
+        # settled state even if the socket misses the final broadcast. A
+        # native call still unwinding must stay visible and keep its lease.
+        try:
+            await asyncio.wait_for(run.finished.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
     return await run.snapshot()
 
 

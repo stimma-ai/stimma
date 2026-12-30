@@ -98,6 +98,7 @@ async def test_items_endpoint_lists_newest_first_with_inputs(client, db_session,
         assert response.status_code == 200
         data = response.json()
         assert data["total_items"] == 3
+        assert 0 <= data["elapsed_s"] <= run.elapsed_s
         items = data["items"]
         assert [i["prompt"] for i in items] == ["third", "second", "first"]
         assert [i["state"] for i in items] == ["preparing", "failed", "done"]

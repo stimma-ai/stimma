@@ -352,6 +352,37 @@ async def test_stop_drains_active_sync_work_without_blocking_backend(session, te
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("loop", [
+    "while np.linalg.det(None): pass",
+    "sum(n for n in range(100000) if not np.linalg.det(None))",
+    "await asyncio.to_thread(lambda: [np.linalg.det(None) for _ in range(100000)])",
+])
+async def test_stop_reaches_sync_loops_in_the_worker_and_helpers(session, test_chat, tmp_path, monkeypatch, loop):
+    entered, release = threading.Event(), threading.Event()
+
+    def step(_):
+        entered.set()
+        if release.wait(0.001):
+            raise RuntimeError("test released a stuck loop")
+        return True
+
+    monkeypatch.setattr("numpy.linalg.det", step)
+    task = asyncio.create_task(run_code(code=f"import numpy as np\n{loop}\nstimma.state['finished'] = True",
+                                       session=session, chat_id=test_chat.id, workspace_dir=tmp_path,
+                                       interrupt_checker=entered.is_set))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=3)
+        assert done
+        assert entered.is_set()
+        assert await task == "Error: execution interrupted by user"
+        assert not (tmp_path / "_state.json").exists()
+    finally:
+        release.set()
+        if not task.done():
+            await asyncio.wait_for(task, 3)
+
+
+@pytest.mark.asyncio
 async def test_proxy_introspection_does_not_expose_backend_objects(session, test_chat, tmp_path):
     result = await run_code(code="""
 import copy

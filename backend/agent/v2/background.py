@@ -288,6 +288,11 @@ class BackgroundRun:
     started_at: float = field(default_factory=time.monotonic)
     finished_at: Optional[float] = None
     ws_manager: Any = None
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def elapsed_s(self) -> int:
+        return int((self.finished_at or time.monotonic()) - self.started_at)
 
     async def snapshot(self) -> dict[str, Any]:
         items = await self.control.snapshot_items()
@@ -295,12 +300,14 @@ class BackgroundRun:
             "id": self.id,
             "label": self.label,
             "state": self.state,
-            "elapsed_s": int((self.finished_at or time.monotonic()) - self.started_at),
+            "elapsed_s": self.elapsed_s,
             "counts": _counts(items, self.control.waiting),
             "items": _recent(items),
         }
         if self.error:
             snap["error"] = self.error
+        if self.state == "running" and self.control.stop_requested:
+            snap["stopping"] = True
         if self.control.waiting_for:
             snap["waiting_for"] = self.control.waiting_for
         if self.control.progress:
@@ -473,7 +480,8 @@ async def _watch(run: BackgroundRun, on_finished) -> None:
         if run.task.done():
             break
         snap = await run.snapshot()
-        marker = json.dumps([snap["counts"], snap.get("progress"), snap.get("waiting_for")], sort_keys=True)
+        marker = json.dumps([snap["counts"], snap.get("progress"), snap.get("waiting_for"), snap.get("stopping")],
+                            sort_keys=True)
         if marker != last:
             last = marker
             await _broadcast(run, "background_task_updated")
@@ -493,6 +501,7 @@ async def _watch(run: BackgroundRun, on_finished) -> None:
         # The first paragraph: the error itself, without the receipt or quick reference.
         run.error = output.removeprefix("Error: ").strip().split("\n\n", 1)[0][:600]
     run.finished_at = time.monotonic()
+    run.finished.set()
     await _broadcast_state(run)
     await _broadcast(run, "background_task_finished")
 

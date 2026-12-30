@@ -1,5 +1,6 @@
 """Background work: run_code that outlives its turn, and stimma.tasks controls."""
 import asyncio
+import threading
 import time
 from pathlib import Path
 
@@ -382,6 +383,97 @@ async def test_stopping_a_whole_task_from_the_bar_does_not_wake_the_agent(sessio
     await chats.cancel_background_task(test_chat.id, run.id, None)
     run, output = await asyncio.wait_for(finished, 3)
     assert run.wake is False and output.startswith("Stopped:")
+
+
+@pytest.mark.asyncio
+async def test_stop_from_chat_interrupts_a_numerical_loop_with_no_generations(
+    session, test_chat, tmp_path, monkeypatch,
+):
+    """The thread never awaits. Cancelling the asyncio task by itself can't break the loop."""
+    from routes import chats
+
+    monkeypatch.setattr(bg, "EXPLICIT_DETACH_GRACE_SECONDS", 0)
+    finished = asyncio.get_running_loop().create_future()
+    entered, release = threading.Event(), threading.Event()
+    ws = _RecordingWs()
+    original = Path.cwd()
+
+    def sample(_):
+        entered.set()
+        if release.wait(0.001):
+            raise RuntimeError("test released a stuck worker")
+        return 1
+
+    monkeypatch.setattr("numpy.linalg.det", sample)
+
+    async def on_finished(run, output):
+        finished.set_result((run, output))
+
+    try:
+        message = await run_code_detachable("""
+import numpy as np
+x = np.arange(2048, dtype=np.float32)
+try:
+    for segment in range(100):
+        for offset in range(100000):
+            np.linalg.det(None)
+            score = np.dot(x, x) / np.linalg.norm(x)
+    stimma.state["too_late"] = True
+finally:
+    await asyncio.sleep(0.01)
+    for i in range(2):
+        stimma.state["cleaned"] = i
+""", session=session, chat_id=test_chat.id, workspace_dir=tmp_path, background=True,
+            _on_background_finished=on_finished, _ws_manager=ws)
+        await _until(entered.is_set)
+        run, = bg.list_runs(test_chat.id, include_finished=False)
+        assert run.id in message and not run.control.items
+        stopped = await chats.cancel_background_task(test_chat.id, run.id, None)
+        assert stopped["state"] == "completed" and "stopping" not in stopped
+        assert (await chats.cancel_background_task(test_chat.id, run.id, None))["state"] == "completed"
+        await _until(finished.done, timeout=2)
+        run, output = finished.result()
+        assert output.startswith("Stopped:") and not run.wake and run.task.done()
+        assert Path.cwd() == original
+        assert test_chat.id not in bg.running_task_ids_by_chat()
+        assert (await chats.get_background_work(test_chat.id))["tasks"][-1]["state"] == "completed"
+        assert any(event == "background_task_finished" and data["task"]["id"] == run.id for event, data in ws.events)
+        from agent.v2.working_state import WorkingState
+        assert dict(WorkingState(tmp_path)) == {"cleaned": 1}
+    finally:
+        release.set()
+        if entered.is_set() and not finished.done():
+            await asyncio.wait_for(finished, 3)
+
+
+@pytest.mark.asyncio
+async def test_stop_reports_pending_while_a_native_call_still_owns_the_workspace(
+    session, test_chat, tmp_path, monkeypatch,
+):
+    from routes import chats
+
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(bg, "EXPLICIT_DETACH_GRACE_SECONDS", 0)
+    original = Path.cwd()
+
+    def blocked(_):
+        entered.set()
+        assert release.wait(6)
+
+    monkeypatch.setattr("numpy.linalg.det", blocked)
+    try:
+        await run_code_detachable("import numpy as np\nnp.linalg.det(None)", session=session,
+                                  chat_id=test_chat.id, workspace_dir=tmp_path, background=True)
+        await _until(entered.is_set)
+        run, = bg.list_runs(test_chat.id, include_finished=False)
+        snapshot = await chats.cancel_background_task(test_chat.id, run.id)
+        assert snapshot["state"] == "running" and snapshot["stopping"]
+        assert Path.cwd() == tmp_path and not run.task.done()
+    finally:
+        release.set()
+    await asyncio.wait_for(run.finished.wait(), 3)
+    assert run.state == "completed" and Path.cwd() == original
+    assert "stopping" not in await run.snapshot()
 
 
 def test_a_long_task_lists_only_its_latest_finished_items():

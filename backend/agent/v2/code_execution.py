@@ -5,12 +5,36 @@ Cancellation is cooperative; this worker cannot forcibly terminate a thread.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import concurrent.futures
 import contextvars
 import inspect
+import sys
 import threading
 from functools import wraps
+
+
+def add_loop_checkpoints(tree):
+    """Let synchronous agent code observe Stop between iterations.
+
+    Task.cancel() needs a turn on the worker loop. A numerical search can
+    run for minutes without yielding, even when every library call is short.
+    Check a per-execution global in the code we compile, without tracing
+    libraries or interrupting a native operation. Comprehensions need a
+    predicate before their filters (a filter can reject every item).
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.comprehension)):
+            continue
+        stopping = ast.Name(id="__stimma_cancel__", ctx=ast.Load())
+        cancel = ast.Call(func=ast.Name(id="__stimma_cancel__", ctx=ast.Load()), args=[], keywords=[])
+        if isinstance(node, ast.comprehension):
+            guard = ast.BoolOp(op=ast.Or(), values=[ast.UnaryOp(op=ast.Not(), operand=stopping), cancel])
+            node.ifs.insert(0, ast.copy_location(guard, node.target))
+        else:
+            guard = ast.If(test=stopping, body=[ast.Expr(value=cancel)], orelse=[])
+            node.body.insert(0, ast.copy_location(guard, node.body[0]))
 
 
 class SDKBridge:
@@ -203,8 +227,8 @@ async def _guard_code(coroutine):
 class CodeWorker:
     """One execution with a private asyncio loop and inherited profile context.
 
-    Cancellation is cooperative. Async work is cancelled; active synchronous
-    Python/native work finishes before the workspace or session is released.
+    Cancellation is cooperative. Async work is cancelled, compiled agent
+    loops check for Stop, and native calls drain before releasing resources.
     We never inject exceptions into another thread or trace normal computation.
     """
 
@@ -212,6 +236,7 @@ class CodeWorker:
         self._function = function
         self._lender = lender
         self._stop = threading.Event()
+        self._cancel_delivered = False
         self._loop = None
         self._task = None
         self._future = concurrent.futures.Future()
@@ -265,11 +290,28 @@ class CodeWorker:
         self._thread.start()
         return asyncio.wrap_future(self._future)
 
+    def cancel_at_checkpoint(self):
+        # Loops in a finally block must be able to clean up. A helper
+        # stopping doesn't mean the main task has seen its cancellation.
+        if isinstance(sys.exception(), asyncio.CancelledError):
+            return True
+        if threading.current_thread() is self._thread and asyncio.current_task() is self._task:
+            self._cancel_delivered = True
+        raise asyncio.CancelledError()
+
     def stop(self):
+        if self._stop.is_set():
+            return
         self._stop.set()
         loop, task = self._loop, self._task
         if loop is not None and task is not None and not loop.is_closed():
+            def cancel_if_needed():
+                # A synchronous checkpoint can run before this callback
+                # gets a turn. Don't cancel the task again in async cleanup.
+                if not self._cancel_delivered:
+                    task.cancel()
+
             try:
-                loop.call_soon_threadsafe(task.cancel)
+                loop.call_soon_threadsafe(cancel_if_needed)
             except RuntimeError:
                 pass  # The loop finished between the check and the callback.

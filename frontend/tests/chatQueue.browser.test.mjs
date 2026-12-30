@@ -76,6 +76,165 @@ const MODELS = {
   llm_configured: true,
 }
 
+async function backgroundChat(t) {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.addInitScript(installFakeWebSocket)
+  const task = { id: 'bg-1', label: 'Analyzing rhythm', state: 'running', counts: {}, items: [] }
+  const server = {
+    tasks: [task], loads: 0, stops: [], hold: null,
+    cancel: route => route.fulfill({ json: { ...task, state: 'completed' } }),
+  }
+  await page.route('**/*', async route => {
+    const req = route.request()
+    const path = new URL(req.url()).pathname
+    const id = Number(path.split('/')[3])
+    const reply = json => route.fulfill({ json })
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="app"></div>' })
+    if (/^\/api\/chats\/\d+$/.test(path)) return reply({ id, name: 'Music', model_slug: 'test', generation_settings: {} })
+    if (path.endsWith('/background')) {
+      server.loads++
+      const tasks = server.tasks
+      if (server.hold) await server.hold
+      return reply({ tasks })
+    }
+    if (path.endsWith('/background/bg-1/cancel') && req.method() === 'POST') {
+      server.stops.push(id)
+      return server.cancel(route)
+    }
+    if (path.endsWith('/background/bg-1/items')) return reply({ items: [], total_items: 0, elapsed_s: 420 })
+    if (path.endsWith('/items')) return reply({ items: [], has_more: false })
+    if (path === '/api/models/available') return reply(MODELS)
+    if (path.includes('skills') || path.includes('markers')) return reply([])
+    return reply({})
+  })
+  await page.goto('http://chat-queue.test/')
+  await page.addScriptTag({ content: bundle })
+  const strip = page.locator('[data-chat-activity]')
+  const stop = strip.getByRole('button', { name: 'Stop', exact: true })
+  await expect(strip).toContainText(task.label)
+  await page.evaluate(() => window.queueTest.useWebSocket().connect())
+  await expect.poll(() => server.loads).toBeGreaterThanOrEqual(2)
+  return { page, server, task, strip, stop, errors }
+}
+
+test('a failed stop can be retried, and a missing background task disappears without a socket event', async t => {
+  const { server, strip, stop, errors } = await backgroundChat(t)
+  let release
+  server.cancel = async route => {
+    await new Promise(resolve => { release = resolve })
+    await route.fulfill({ status: 503, json: { detail: 'Unavailable' } })
+  }
+  await stop.click()
+  await expect(strip.getByRole('button', { name: 'Stopping' })).toBeDisabled()
+  await expect.poll(() => typeof release).toBe('function')
+  release()
+  await expect(stop).toBeEnabled()
+  server.cancel = route => route.fulfill({ status: 404, json: { detail: 'Gone' } })
+  await stop.click()
+  await expect(strip).toHaveCount(0)
+  assert.deepEqual(server.stops, [1, 1])
+  assert.deepEqual(errors, [])
+})
+
+test('code-only tasks show elapsed time, and an unconfirmed stop never hides the work', async t => {
+  const { server, strip, stop, task, errors } = await backgroundChat(t)
+  await strip.getByRole('button', { name: task.label }).click()
+  await expect(strip).toContainText('Running code · 7m elapsed')
+  server.cancel = route => route.fulfill({ json: {} })
+  await stop.click()
+  await expect(stop).toBeEnabled()
+  await expect(strip).toContainText(task.label)
+  assert.deepEqual(server.stops, [1])
+  assert.deepEqual(errors, [])
+})
+
+test('a stalled stop request times out and releases the button for a retry', async t => {
+  const { page, server, strip, stop, errors } = await backgroundChat(t)
+  await page.clock.install()
+  let release
+  const complete = server.cancel
+  server.cancel = async route => {
+    await new Promise(resolve => { release = resolve })
+    await route.abort().catch(() => {})
+  }
+  await stop.click()
+  await expect.poll(() => typeof release).toBe('function')
+  await expect(strip.getByRole('button', { name: 'Stopping' })).toBeDisabled()
+  await page.clock.fastForward(10_001)
+  await expect(stop).toBeEnabled()
+  release()
+  server.cancel = complete
+  await stop.click()
+  await expect(strip).toHaveCount(0)
+  assert.deepEqual(server.stops, [1, 1])
+  assert.deepEqual(errors, [])
+})
+
+test('accepted stops stay visible while native work drains, then clear even if the finish event is lost', async t => {
+  const { server, task, strip, stop, errors } = await backgroundChat(t)
+  server.cancel = route => route.fulfill({ json: { ...task, stopping: true } })
+  await stop.click()
+  await expect(strip.getByRole('button', { name: 'Retry stop' })).toBeEnabled()
+  server.tasks = [{ ...task, state: 'completed' }]
+  await expect(strip).toHaveCount(0, { timeout: 8000 })
+  assert.deepEqual(server.stops, [1])
+  assert.deepEqual(errors, [])
+})
+
+test('an old chat stop response cannot clear the same task id in the next chat', async t => {
+  const { page, server, task, strip, stop, errors } = await backgroundChat(t)
+  let release
+  server.cancel = async route => {
+    await new Promise(resolve => { release = resolve })
+    await route.fulfill({ json: { ...task, state: 'completed' } })
+  }
+  await stop.click()
+  await expect.poll(() => typeof release).toBe('function')
+  server.tasks = [{ ...task, label: 'Analyzing another song' }]
+  await page.evaluate(() => window.queueTest.router.push('/chat/2'))
+  await expect(strip).toContainText('Analyzing another song')
+  const response = page.waitForResponse('**/chats/1/background/bg-1/cancel')
+  release()
+  await (await response).finished()
+  await expect(stop).toBeEnabled()
+  server.cancel = route => route.fulfill({ json: { ...task, state: 'completed' } })
+  await stop.click()
+  await expect(strip).toHaveCount(0)
+  assert.deepEqual(server.stops, [1, 2])
+  assert.deepEqual(errors, [])
+})
+
+test('a reconnect reconciles the strip without resurrecting a task finished during the read', async t => {
+  const { page, server, task, strip, errors } = await backgroundChat(t)
+  const other = { ...task, id: 'bg-2', label: 'Checking edits' }
+  server.tasks = [task, other]
+  let release
+  server.hold = new Promise(resolve => { release = resolve })
+  const reconnect = () => page.evaluate(() => {
+    const socket = window.queueTest.useWebSocket()
+    socket.disconnect()
+    socket.connect()
+  })
+  const before = server.loads
+  await reconnect()
+  await expect.poll(() => server.loads).toBeGreaterThan(before)
+  await page.evaluate(() => window.__emitWsEvent('background_task_finished', {
+    chat_id: 1, task: { id: 'bg-1', state: 'completed' },
+  }))
+  await expect(strip).toHaveCount(0)
+  release()
+  await expect(strip).toContainText(other.label)
+  await expect(strip).not.toContainText(task.label)
+  server.tasks = []
+  await reconnect()
+  await expect(strip).toHaveCount(0)
+  assert.deepEqual(errors, [])
+})
+
 function queueItem(id, text, { mode = 'steer', editable = mode !== 'steer', held = false } = {}) {
   return {
     id,
