@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import codecs
 import concurrent.futures
+import functools
 import hashlib
 import json
 import mmap
@@ -30,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 import zlib
 from collections import Counter, defaultdict
@@ -37,7 +40,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 import piexif
 from filelock import FileLock, Timeout
@@ -219,12 +222,559 @@ class Rule:
     new: str
 
 
+_EXTRA_DASH_VARIANT_CHARS = frozenset({
+    "\u2212",  # MINUS SIGN (Sm)
+    "\U00010d6e",  # GARAY HYPHEN (Unicode 16.0 Pd; included explicitly for older unicodedata)
+})
+_UNICODE_TABLES: tuple[
+    frozenset[str],
+    dict[int, str],
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[str, ...]],
+] | None = None
+_JSON_ALL_ESCAPES_RE = re.compile(
+    r'\\\\|\\(["/bfnrt])|\\u([dD][89aAbB][0-9a-fA-F]{2})\\u([dD][cCdDeEfF][0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})'
+)
+_JSON_U_ONLY_ESCAPES_RE = re.compile(
+    r"\\\\|\\u([dD][89aAbB][0-9a-fA-F]{2})\\u([dD][cCdDeEfF][0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})"
+)
+_JSON_SIMPLE_ESCAPES = {
+    '"': '"',
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _get_unicode_tables() -> tuple[
+    frozenset[str],
+    dict[int, str],
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[str, ...]],
+]:
+    """Lazily build dash folding, reverse canonical/NFKD, and IGNORECASE tables from unicodedata."""
+    global _UNICODE_TABLES
+    if _UNICODE_TABLES is not None:
+        return _UNICODE_TABLES
+
+    dash_chars: set[str] = set(_EXTRA_DASH_VARIANT_CHARS)
+    reverse_map: dict[str, list[str]] = defaultdict(list)
+    ic_sets: dict[str, set[str]] = defaultdict(set)
+
+    for cp in range(0x0000, 0x110000):
+        ch = chr(cp)
+        cat = unicodedata.category(ch)
+        if cat in ("Cn", "Cs", "Co"):
+            continue
+        is_dash = (cat == "Pd" and cp != 0x002D) or ch in _EXTRA_DASH_VARIANT_CHARS
+        if is_dash:
+            dash_chars.add(ch)
+        if cp >= 0x0080:
+            nfkc = unicodedata.normalize("NFKC", ch)
+            nfkd = unicodedata.normalize("NFKD", ch)
+            if is_dash or nfkc != ch or nfkd != ch:
+                targets = set(nfkc) | set(nfkd)
+                if is_dash:
+                    targets.add("-")
+                for target in targets:
+                    if target != ch:
+                        reverse_map[target].append(ch)
+        lo = ch.lower()
+        up = ch.upper()
+        cf = ch.casefold()
+        if lo != ch or up != ch or (len(cf) == 1 and cf != ch):
+            members = {ch}
+            if len(lo) == 1:
+                members.add(lo)
+            elif len(lo) > 1 and re.fullmatch(re.escape(ch), lo[0], re.IGNORECASE):
+                members.add(lo[0])
+            if len(up) == 1:
+                members.add(up)
+                ul = up.lower()
+                if len(ul) == 1:
+                    members.add(ul)
+            if len(cf) == 1:
+                members.add(cf)
+            if len(members) > 1:
+                for member in members:
+                    ic_sets[member].update(members)
+
+    # Transitive closure so multi-hop IGNORECASE groups (e.g. İ <-> i <-> I <-> ı) merge.
+    ic_closed: dict[str, tuple[str, ...]] = {}
+    visited_ic: set[str] = set()
+    for seed in ic_sets:
+        if seed in visited_ic:
+            continue
+        component: set[str] = set()
+        stack = [seed]
+        while stack:
+            cur = stack.pop()
+            if cur in component:
+                continue
+            component.add(cur)
+            for nxt in ic_sets.get(cur, ()):
+                if nxt not in component:
+                    stack.append(nxt)
+        visited_ic.update(component)
+        frozen_comp = tuple(sorted(component))
+        for member in component:
+            ic_closed[member] = frozen_comp
+
+    for extra_dash in _EXTRA_DASH_VARIANT_CHARS:
+        if extra_dash not in reverse_map["-"]:
+            reverse_map["-"].append(extra_dash)
+
+    frozen_dashes = frozenset(dash_chars)
+    dash_table = str.maketrans({ch: "-" for ch in frozen_dashes})
+    frozen_reverse = {k: tuple(v) for k, v in reverse_map.items()}
+    _UNICODE_TABLES = (frozen_dashes, dash_table, frozen_reverse, ic_closed)
+    return _UNICODE_TABLES
+
+
+def _canonicalize_for_match(text: str) -> str:
+    """Apply NFKC compatibility normalization and fold Unicode dash/hyphen variants to ASCII '-'."""
+    if text.isascii():
+        return text
+    dash_table = _get_unicode_tables()[1]
+    return unicodedata.normalize("NFKC", text).translate(dash_table)
+
+
+def _is_nfkc_continuation(ch: str) -> bool:
+    """Return True if ch may compose or reorder with a preceding character under NFKC."""
+    if ch.isascii():
+        return False
+    if unicodedata.combining(ch) != 0:
+        return True
+    if unicodedata.category(ch) in ("Mn", "Mc", "Me"):
+        return True
+    cp = ord(ch)
+    if 0x1160 <= cp <= 0x11FF:
+        return True
+    decomposed = unicodedata.normalize("NFKD", ch)
+    if decomposed:
+        first = decomposed[0]
+        if (
+            unicodedata.combining(first) != 0
+            or unicodedata.category(first) in ("Mn", "Mc", "Me")
+            or 0x1160 <= ord(first) <= 0x11FF
+        ):
+            return True
+    return False
+
+
+def _canonicalize_with_spans(
+    text: str,
+) -> tuple[str, list[tuple[int, int, int, int]] | None]:
+    """Return (canonical_text, segments) where segments map (orig_start, orig_end, canon_start, canon_end).
+
+    Returns segments=None when canonical_text has exact 1:1 character index alignment with text.
+    """
+    if text.isascii():
+        return text, None
+    dash_table = _get_unicode_tables()[1]
+    if unicodedata.is_normalized("NFKC", text):
+        return text.translate(dash_table), None
+
+    segments: list[tuple[int, int, int, int]] = []
+    parts: list[str] = []
+    n = len(text)
+    i = 0
+    c_pos = 0
+    while i < n:
+        j = i + 1
+        while j < n and _is_nfkc_continuation(text[j]):
+            j += 1
+        # Split into the finest NFKC-independent sub-segments so unmatched trailing
+        # combining marks (e.g. U+2014 + U+0315 + U+0300) stay in their own segment
+        # and retain their original order verbatim.
+        sub_i = i
+        while sub_i < j:
+            rem = text[sub_i:j]
+            rem_c = _canonicalize_for_match(rem)
+            sub_j = j
+            if len(rem) > 1:
+                for k in range(1, len(rem)):
+                    left_c = _canonicalize_for_match(rem[:k])
+                    right_c = _canonicalize_for_match(rem[k:])
+                    if left_c + right_c == rem_c:
+                        sub_j = sub_i + k
+                        rem_c = left_c
+                        break
+            c_end = c_pos + len(rem_c)
+            segments.append((sub_i, sub_j, c_pos, c_end))
+            parts.append(rem_c)
+            c_pos = c_end
+            sub_i = sub_j
+        i = j
+
+    canon = "".join(parts)
+    full_canon = _canonicalize_for_match(text)
+    if canon != full_canon:
+        return full_canon, [(0, n, 0, len(full_canon))]
+    return canon, segments
+
+
+def _canonical_span_to_original(
+    segments: list[tuple[int, int, int, int]] | None,
+    c_start: int,
+    c_end: int,
+    *,
+    text: str | None = None,
+    canon: str | None = None,
+    start_seg_idx: int = 0,
+) -> tuple[int, int, int]:
+    """Map [c_start, c_end) in canonical text to (orig_start, orig_end, next_seg_idx)."""
+    if segments is None:
+        return c_start, c_end, 0
+    num_segs = len(segments)
+    idx = start_seg_idx
+    while idx < num_segs and segments[idx][3] <= c_start:
+        idx += 1
+    first_idx = idx
+    o_start: int | None = None
+    o_end = 0
+    matched_segs: list[tuple[int, int, int, int]] = []
+    scan = idx
+    while scan < num_segs and segments[scan][2] < c_end:
+        seg = segments[scan]
+        matched_segs.append(seg)
+        if o_start is None:
+            o_start = seg[0]
+        o_end = seg[1]
+        scan += 1
+    if o_start is None:
+        return 0, 0, first_idx
+    # Refine start/end within partially-matched multi-char clusters using provenance.
+    if text is not None and canon is not None and matched_segs:
+        dash_table = _get_unicode_tables()[1]
+        first = matched_segs[0]
+        if first[1] - first[0] > 1 and (c_start > first[2] or c_end < first[3]):
+            prov = _cluster_provenance(text[first[0]:first[1]], dash_table)
+            if "".join(ch for ch, _ in prov) == canon[first[2]:first[3]]:
+                rel0 = max(first[2], c_start) - first[2]
+                rel1 = min(first[3], c_end) - first[2]
+                claimed = {oi for i in range(rel0, rel1) for oi, _sub in prov[i][1]}
+                if claimed:
+                    o_start = first[0] + min(claimed)
+                    if len(matched_segs) == 1:
+                        o_end = first[0] + max(claimed) + 1
+        if len(matched_segs) > 1:
+            last = matched_segs[-1]
+            if last[1] - last[0] > 1 and c_end < last[3]:
+                prov = _cluster_provenance(text[last[0]:last[1]], dash_table)
+                if "".join(ch for ch, _ in prov) == canon[last[2]:last[3]]:
+                    rel1 = min(last[3], c_end) - last[2]
+                    claimed = {oi for i in range(0, rel1) for oi, _sub in prov[i][1]}
+                    if claimed:
+                        o_end = last[0] + max(claimed) + 1
+    return o_start, o_end, first_idx
+
+
+def _cluster_provenance(
+    seg_orig: str, dash_table: dict[int, str]
+) -> list[tuple[str, set[tuple[int, int]]]]:
+    """Map each canonical char of seg_orig to {(orig_idx, nfkd_sub_idx), ...} that produced it."""
+    items: list[tuple[str, tuple[int, int]]] = []
+    for orig_idx, ch in enumerate(seg_orig):
+        for sub_idx, decomposed_ch in enumerate(unicodedata.normalize("NFKD", ch)):
+            items.append((decomposed_ch, (orig_idx, sub_idx)))
+
+    n = len(items)
+    i = 0
+    while i < n:
+        if unicodedata.combining(items[i][0]) == 0:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and unicodedata.combining(items[j][0]) != 0:
+            j += 1
+        items[i:j] = sorted(items[i:j], key=lambda pair: unicodedata.combining(pair[0]))
+        i = j
+
+    out: list[tuple[str, set[tuple[int, int]]]] = []
+    starter_idx: int | None = None
+    last_ccc = -1
+    for ch, piece_id in items:
+        ccc = unicodedata.combining(ch)
+        if starter_idx is not None and (last_ccc < ccc or last_ccc == -1):
+            composed = unicodedata.normalize("NFC", out[starter_idx][0] + ch)
+            if len(composed) == 1:
+                out[starter_idx] = (composed, out[starter_idx][1] | {piece_id})
+                continue
+        if ccc == 0:
+            starter_idx = len(out)
+            last_ccc = -1
+        else:
+            last_ccc = ccc
+        out.append((ch, {piece_id}))
+
+    return [(ch.translate(dash_table), prov) for ch, prov in out]
+
+
+def _rewrite_partial_cluster(
+    seg_orig: str,
+    seg_canon: str,
+    c0: int,
+    c1: int,
+    overlapping: Sequence[tuple[int, int, int, str]],
+) -> tuple[str, set[int]] | None:
+    """Apply matches overlapping a cluster while keeping untouched original chars/marks intact."""
+    dash_table = _get_unicode_tables()[1]
+    prov = _cluster_provenance(seg_orig, dash_table)
+    if "".join(ch for ch, _ in prov) != seg_canon:
+        return None
+
+    repl_at_piece: dict[tuple[int, int], str] = {}
+    append_after: list[str] = []
+    dropped_pieces: set[tuple[int, int]] = set()
+    emitted: set[int] = set()
+    matched_c_indices: set[int] = set()
+    for match_idx, m_start, m_end, replacement in overlapping:
+        rel_start = max(c0, m_start) - c0
+        rel_end = min(c1, m_end) - c0
+        claimed: set[tuple[int, int]] = set()
+        for idx in range(rel_start, rel_end):
+            claimed.update(prov[idx][1])
+            matched_c_indices.add(idx)
+        if not claimed or (claimed & dropped_pieces):
+            return None
+        dropped_pieces.update(claimed)
+        if m_start >= c0:
+            if m_end <= c1:
+                repl_at_piece[min(claimed)] = replacement
+            else:
+                append_after.append(replacement)
+            emitted.add(match_idx)
+
+    for idx in range(len(prov)):
+        if idx not in matched_c_indices and (prov[idx][1] & dropped_pieces):
+            return None
+
+    pieces: list[str] = []
+    for orig_idx, ch in enumerate(seg_orig):
+        nfkd_str = unicodedata.normalize("NFKD", ch)
+        piece_ids = [(orig_idx, sub_idx) for sub_idx in range(len(nfkd_str))]
+        if not any(pid in dropped_pieces for pid in piece_ids):
+            pieces.append(ch)
+            continue
+        for sub_idx, nfkd_ch in enumerate(nfkd_str):
+            pid = (orig_idx, sub_idx)
+            if pid in repl_at_piece:
+                pieces.append(repl_at_piece[pid])
+            elif pid not in dropped_pieces:
+                pieces.append(nfkd_ch)
+    pieces.extend(append_after)
+    return "".join(pieces), emitted
+
+
+def _apply_canonical_replacements(
+    text: str,
+    canon: str,
+    segments: list[tuple[int, int, int, int]] | None,
+    matches: Sequence[tuple[int, int, str]],
+) -> str:
+    """Apply canonical-index replacements onto text while preserving untouched characters verbatim."""
+    if segments is None:
+        out: list[str] = []
+        last = 0
+        for m_start, m_end, replacement in matches:
+            out.append(text[last:m_start])
+            out.append(replacement)
+            last = m_end
+        out.append(text[last:])
+        return "".join(out)
+
+    out: list[str] = []
+    emitted_matches: set[int] = set()
+    m_cursor = 0
+    num_matches = len(matches)
+    batch_o0: int | None = None
+    batch_o1 = 0
+
+    def _flush_batch() -> None:
+        nonlocal batch_o0
+        if batch_o0 is not None:
+            out.append(text[batch_o0:batch_o1])
+            batch_o0 = None
+
+    for o0, o1, c0, c1 in segments:
+        while m_cursor < num_matches and matches[m_cursor][1] <= c0:
+            m_cursor += 1
+        overlapping: list[tuple[int, int, int, str]] = []
+        scan = m_cursor
+        while scan < num_matches and matches[scan][0] < c1:
+            m_start, m_end, replacement = matches[scan]
+            overlapping.append((scan, m_start, m_end, replacement))
+            scan += 1
+
+        if not overlapping:
+            if batch_o0 is None:
+                batch_o0 = o0
+                batch_o1 = o1
+            elif batch_o1 == o0:
+                batch_o1 = o1
+            else:
+                out.append(text[batch_o0:batch_o1])
+                batch_o0 = o0
+                batch_o1 = o1
+            continue
+
+        _flush_batch()
+        if len(overlapping) == 1 and overlapping[0][1] <= c0 and overlapping[0][2] >= c1:
+            match_idx, _m_start, _m_end, replacement = overlapping[0]
+            if match_idx not in emitted_matches:
+                out.append(replacement)
+                emitted_matches.add(match_idx)
+            continue
+
+        cluster_result = _rewrite_partial_cluster(
+            text[o0:o1], canon[c0:c1], c0, c1, overlapping
+        )
+        if cluster_result is not None:
+            rewritten_seg, newly_emitted = cluster_result
+            out.append(rewritten_seg)
+            emitted_matches.update(newly_emitted)
+            continue
+
+        # Fallback for 1-to-many single-character splits (e.g. matching 'i' inside 'ﬁ'):
+        pos_c = c0
+        for match_idx, m_start, m_end, replacement in overlapping:
+            clamped_start = max(c0, m_start)
+            clamped_end = min(c1, m_end)
+            if clamped_start > pos_c:
+                out.append(canon[pos_c:clamped_start])
+            if match_idx not in emitted_matches:
+                out.append(replacement)
+                emitted_matches.add(match_idx)
+            pos_c = max(pos_c, clamped_end)
+        if pos_c < c1:
+            out.append(canon[pos_c:c1])
+
+    _flush_batch()
+    return "".join(out)
+
+
+def _unescape_json_escapes_with_map(
+    text: str,
+    *,
+    include_control_escapes: bool = True,
+    leading_bs_parity: int = 0,
+) -> tuple[str, list[int], list[int]]:
+    """Decode JSON escapes while preserving escaped backslashes and tracking source char spans."""
+    regex = _JSON_ALL_ESCAPES_RE if include_control_escapes else _JSON_U_ONLY_ESCAPES_RE
+    parts: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    last = 0
+    if leading_bs_parity % 2 == 1 and text.startswith("\\"):
+        # The leading '\' completes an escaped backslash pair started before this window.
+        parts.append("\\")
+        starts.append(0)
+        ends.append(1)
+        last = 1
+    for match in regex.finditer(text, last):
+        m_start, m_end = match.span()
+        if m_start > last:
+            chunk = text[last:m_start]
+            parts.append(chunk)
+            starts.extend(range(last, m_start))
+            ends.extend(range(last + 1, m_start + 1))
+        if include_control_escapes:
+            simple = match.group(1)
+            hi_hex = match.group(2)
+            lo_hex = match.group(3)
+            bmp_hex = match.group(4)
+        else:
+            simple = None
+            hi_hex = match.group(1)
+            lo_hex = match.group(2)
+            bmp_hex = match.group(3)
+
+        if simple is not None:
+            parts.append(_JSON_SIMPLE_ESCAPES[simple])
+            starts.append(m_start)
+            ends.append(m_end)
+        elif hi_hex is not None and lo_hex is not None:
+            hi = int(hi_hex, 16)
+            lo = int(lo_hex, 16)
+            parts.append(chr(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)))
+            starts.append(m_start)
+            ends.append(m_end)
+        elif bmp_hex is not None:
+            cp = int(bmp_hex, 16)
+            if not (0xD800 <= cp <= 0xDFFF):
+                parts.append(chr(cp))
+                starts.append(m_start)
+                ends.append(m_end)
+            else:
+                raw_sur = text[m_start:m_end]
+                parts.append(raw_sur)
+                starts.extend(range(m_start, m_end))
+                ends.extend(range(m_start + 1, m_end + 1))
+        else:
+            # Escaped backslash pair (\\): emit a single literal backslash so a
+            # following uXXXX is never mistaken for a Unicode escape.
+            parts.append("\\")
+            starts.append(m_start)
+            ends.append(m_end)
+        last = m_end
+
+    if last < len(text):
+        tail = text[last:]
+        parts.append(tail)
+        starts.extend(range(last, len(text)))
+        ends.extend(range(last + 1, len(text) + 1))
+    return "".join(parts), starts, ends
+
+
+def _utf8_char_to_byte_offset(raw: bytes, target_char_idx: int) -> int:
+    """Return the exact byte offset in raw for target_char_idx in raw.decode('utf-8', 'replace') in O(N)."""
+    if target_char_idx <= 0:
+        return 0
+    try:
+        return len(raw.decode("utf-8")[:target_char_idx].encode("utf-8"))
+    except UnicodeDecodeError:
+        pass
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    pos = 0
+    chars = 0
+    n = len(raw)
+    step = 4096
+    while pos < n:
+        end = min(n, pos + step)
+        state = decoder.getstate()
+        chunk_text = decoder.decode(raw[pos:end], final=(end == n))
+        if chars + len(chunk_text) >= target_char_idx:
+            # Exact single-byte walk inside just this <=4 KiB chunk.
+            decoder.setstate(state)
+            sub_pos = pos
+            while sub_pos < end:
+                # Re-sync: decode 1 byte at a time using incremental decoder.
+                piece = decoder.decode(raw[sub_pos:sub_pos + 1], final=(sub_pos + 1 == n))
+                if piece:
+                    if chars + len(piece) > target_char_idx:
+                        # The target character began at the buffered sequence start.
+                        return sub_pos - len(decoder.getstate()[0])
+                    chars += len(piece)
+                    if chars == target_char_idx:
+                        return sub_pos + 1 - len(decoder.getstate()[0])
+                sub_pos += 1
+            return end
+        chars += len(chunk_text)
+        pos = end
+    return n
+
+
 def _rule_pattern_fragment(term: str, *, word_boundary: bool) -> str:
-    escaped = re.escape(term)
+    canonical = _canonicalize_for_match(term)
+    escaped = re.escape(canonical)
     if not word_boundary:
         return escaped
-    prefix = r"(?<![^\W_])" if term and term[0].isalnum() else ""
-    suffix = r"(?![^\W_])" if term and term[-1].isalnum() else ""
+    prefix = r"(?<![^\W_])" if canonical and canonical[0].isalnum() else ""
+    suffix = r"(?![^\W_])" if canonical and canonical[-1].isalnum() else ""
     return f"{prefix}{escaped}{suffix}"
 
 
@@ -234,7 +784,7 @@ def _strip_diacritics(text: str) -> str:
 
 
 class ReplacementPlan:
-    """A non-cascading literal multi-replacement plan."""
+    """A non-cascading canonical multi-replacement plan."""
 
     def __init__(
         self,
@@ -248,43 +798,53 @@ class ReplacementPlan:
         if any(rule.old == "" for rule in rules):
             raise RewriteError("Search terms may not be empty")
 
+        canonical_rules = [(rule, _canonicalize_for_match(rule.old)) for rule in rules]
         normalize = str.casefold if ignore_case else (lambda value: value)
-        normalized = [normalize(rule.old) for rule in rules]
+        normalized = [normalize(canon_old) for _rule, canon_old in canonical_rules]
         if len(set(normalized)) != len(normalized):
             raise RewriteError("Search terms must be unique")
 
         flags = re.IGNORECASE if ignore_case else 0
-        ordered = sorted(rules, key=lambda rule: len(rule.old), reverse=True)
+        ordered_pairs = sorted(
+            canonical_rules,
+            key=lambda pair: (len(pair[1]), len(pair[0].old)),
+            reverse=True,
+        )
+        ordered = [rule for rule, _canon_old in ordered_pairs]
+        ordered_canon = [canon_old for _rule, canon_old in ordered_pairs]
         self.rules = tuple(rules)
         self.ignore_case = ignore_case
         self.word_boundary = word_boundary
         self._ordered = ordered
+        self._ordered_canon = tuple(ordered_canon)
         self._pattern = re.compile(
             "|".join(
-                f"({_rule_pattern_fragment(rule.old, word_boundary=word_boundary)})"
-                for rule in ordered
+                f"({_rule_pattern_fragment(canon_old, word_boundary=word_boundary)})"
+                for canon_old in ordered_canon
             ),
             flags,
         )
 
         # A successful verification is impossible if replacement output itself
-        # contains a search term.  Refuse swaps/cascades instead of claiming the
-        # old value has disappeared when it has merely been reintroduced.
+        # contains a search term (or canonical equivalent).  Refuse swaps/cascades
+        # instead of claiming the old value has disappeared when it has merely
+        # been reintroduced.
         for rule in rules:
-            match = self._pattern.search(rule.new)
+            match = self._pattern.search(_canonicalize_for_match(rule.new))
             if match is not None:
                 matched_old = self._ordered[match.lastindex - 1].old
                 raise RewriteError(
                     f"A replacement contains a search term ({rule.new!r} for {rule.old!r} "
                     f"contains {matched_old!r}); the requested rewrite cannot finish with zero matches"
                 )
-        self._literals = tuple(rule.old for rule in ordered)
-        self._lower_literals = tuple(rule.old.lower() for rule in ordered)
-        self._folded_literals = tuple(rule.old.casefold() for rule in ordered)
+        self._literals = tuple(ordered_canon)
+        self._lower_literals = tuple(canon_old.lower() for canon_old in ordered_canon)
+        self._folded_literals = tuple(canon_old.casefold() for canon_old in ordered_canon)
         self._has_json_escapable = any(
-            any(ch in '\\"/\b\f\n\r\t' for ch in rule.old) for rule in ordered
+            any(ch in '\\"/\b\f\n\r\t' for ch in canon_old) for canon_old in ordered_canon
         )
-        self._has_non_ascii = any(not rule.old.isascii() for rule in ordered)
+        self._has_non_ascii = any(not canon_old.isascii() for canon_old in ordered_canon)
+        _dashes, _dash_table, reverse_map, ic_map = _get_unicode_tables()
         byte_needles: list[bytes] = []
         seen_needles: set[bytes] = set()
         lower_byte_needles: list[bytes] = []
@@ -296,50 +856,66 @@ class ReplacementPlan:
         lower_escaped_bytes: list[bytes] = []
         seen_escaped: set[bytes] = set()
         u_escapes: set[str] = set()
-        for rule in ordered:
-            utf8 = rule.old.encode("utf-8")
-            text_candidates = [utf8]
-            candidates = [
-                utf8,
-                rule.old.encode("utf-16-le"),
-                rule.old.encode("utf-16-be"),
-            ]
-            try:
-                latin1 = rule.old.encode("latin-1")
-                candidates.append(latin1)
-                if latin1 != utf8:
-                    text_candidates.append(latin1)
-            except UnicodeEncodeError:
-                pass
-            for needle in text_candidates:
-                if needle not in seen_text_needles:
-                    seen_text_needles.add(needle)
-                    text_byte_needles.append(needle)
-                low_needle = needle.lower()
-                if low_needle not in seen_lower_text_needles:
-                    seen_lower_text_needles.add(low_needle)
-                    lower_text_byte_needles.append(low_needle)
-            for needle in candidates:
-                if needle not in seen_needles:
-                    seen_needles.add(needle)
-                    byte_needles.append(needle)
-                low_needle = needle.lower()
-                if low_needle not in seen_lower_needles:
-                    seen_lower_needles.add(low_needle)
-                    lower_byte_needles.append(low_needle)
-            escaped = json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii")
-            if escaped != utf8:
-                low_escaped = escaped.lower()
-                if low_escaped not in seen_escaped:
-                    seen_escaped.add(low_escaped)
-                    lower_escaped_bytes.append(low_escaped)
-            for ch in rule.old:
-                variants = (ch, ch.lower(), ch.upper()) if ignore_case else (ch,)
+
+        def _add_u_escape(ch: str) -> None:
+            if len(ch) == 1 and ord(ch) <= 0xFFFF:
+                u_escapes.add(f"\\u{ord(ch):04x}")
+            else:
+                # Supplementary-plane characters serialize as surrogate pairs in JSON.
+                escaped_pair = json.dumps(ch, ensure_ascii=True)[1:-1].lower()
+                u_escapes.add(escaped_pair)
+
+        for rule, canon_old in ordered_pairs:
+            for form in dict.fromkeys((canon_old, rule.old)):
+                utf8 = form.encode("utf-8")
+                text_candidates = [utf8]
+                candidates = [
+                    utf8,
+                    form.encode("utf-16-le"),
+                    form.encode("utf-16-be"),
+                ]
+                try:
+                    latin1 = form.encode("latin-1")
+                    candidates.append(latin1)
+                    if latin1 != utf8:
+                        text_candidates.append(latin1)
+                except UnicodeEncodeError:
+                    pass
+                for needle in text_candidates:
+                    if needle not in seen_text_needles:
+                        seen_text_needles.add(needle)
+                        text_byte_needles.append(needle)
+                    low_needle = needle.lower()
+                    if low_needle not in seen_lower_text_needles:
+                        seen_lower_text_needles.add(low_needle)
+                        lower_text_byte_needles.append(low_needle)
+                for needle in candidates:
+                    if needle not in seen_needles:
+                        seen_needles.add(needle)
+                        byte_needles.append(needle)
+                    low_needle = needle.lower()
+                    if low_needle not in seen_lower_needles:
+                        seen_lower_needles.add(low_needle)
+                        lower_byte_needles.append(low_needle)
+                escaped = json.dumps(form, ensure_ascii=True)[1:-1].encode("ascii")
+                if escaped != utf8:
+                    low_escaped = escaped.lower()
+                    if low_escaped not in seen_escaped:
+                        seen_escaped.add(low_escaped)
+                        lower_escaped_bytes.append(low_escaped)
+
+            for ch in canon_old:
+                if ignore_case:
+                    variants = set(ic_map.get(ch, (ch,)))
+                    variants.update((ch, ch.lower(), ch.upper(), ch.upper().lower()))
+                else:
+                    variants = {ch}
                 for variant in variants:
-                    if len(variant) == 1 and ord(variant) <= 0xFFFF:
-                        u_escapes.add(f"\\u{ord(variant):04x}")
-                    else:
-                        u_escapes.add(json.dumps(variant, ensure_ascii=True)[1:-1].lower())
+                    bases = set(variant) | set(unicodedata.normalize("NFD", variant))
+                    for base in bases:
+                        _add_u_escape(base)
+                        for compat_ch in reverse_map.get(base, ()):
+                            _add_u_escape(compat_ch)
         self._byte_needles = tuple(byte_needles)
         self._lower_byte_needles = tuple(lower_byte_needles)
         self._text_byte_needles = tuple(text_byte_needles)
@@ -350,94 +926,179 @@ class ReplacementPlan:
         self._rule_u_prefixes = tuple(sorted({s[:4] for s in self._rule_u_escapes}))
         self._rule_u_prefixes_bytes = tuple(s.encode("ascii") for s in self._rule_u_prefixes)
 
+    def _has_canonical_match(self, canon: str) -> bool:
+        if not self.ignore_case:
+            if not any(needle in canon for needle in self._literals):
+                return False
+            return self._pattern.search(canon) is not None if self.word_boundary else True
+        if not self._has_non_ascii and canon.isascii():
+            low = canon.lower()
+            if not any(needle in low for needle in self._lower_literals):
+                return False
+            return self._pattern.search(canon) is not None if self.word_boundary else True
+        return self._pattern.search(canon) is not None
+
     def replace(self, value: str) -> tuple[str, Counter[str]]:
         counts: Counter[str] = Counter()
-        def substitute(match: re.Match[str]) -> str:
+        if value.isascii():
+            def substitute(match: re.Match[str]) -> str:
+                rule = self._ordered[match.lastindex - 1]
+                counts[rule.old] += 1
+                return rule.new
+
+            return self._pattern.sub(substitute, value), counts
+
+        canon = _canonicalize_for_match(value)
+        if not self._has_canonical_match(canon):
+            return value, counts
+
+        canon_mapped, segments = _canonicalize_with_spans(value)
+        matches: list[tuple[int, int, str]] = []
+        for match in self._pattern.finditer(canon_mapped):
             rule = self._ordered[match.lastindex - 1]
             counts[rule.old] += 1
-            return rule.new
+            matches.append((match.start(), match.end(), rule.new))
+        if not matches:
+            return value, counts
+        return _apply_canonical_replacements(value, canon_mapped, segments, matches), counts
 
-        return self._pattern.sub(substitute, value), counts
+    def iter_matches(
+        self,
+        value: str,
+        *,
+        rule_old: str | None = None,
+    ) -> Iterator[tuple[str, int, int]]:
+        """Yield (rule.old, orig_start, orig_end) lazily in O(N + M) across ordered matches."""
+        if rule_old is not None:
+            flags = re.IGNORECASE if self.ignore_case else 0
+            pattern = re.compile(
+                _rule_pattern_fragment(rule_old, word_boundary=self.word_boundary),
+                flags,
+            )
+            canon, segments = _canonicalize_with_spans(value)
+            seg_idx = 0
+            for match in pattern.finditer(canon):
+                o_start, o_end, seg_idx = _canonical_span_to_original(
+                    segments,
+                    match.start(),
+                    match.end(),
+                    text=value,
+                    canon=canon,
+                    start_seg_idx=seg_idx,
+                )
+                yield rule_old, o_start, o_end
+            return
+
+        if not self.has_match(value):
+            return
+        canon, segments = _canonicalize_with_spans(value)
+        seg_idx = 0
+        for match in self._pattern.finditer(canon):
+            matched_old = self._ordered[match.lastindex - 1].old
+            o_start, o_end, seg_idx = _canonical_span_to_original(
+                segments,
+                match.start(),
+                match.end(),
+                text=value,
+                canon=canon,
+                start_seg_idx=seg_idx,
+            )
+            yield matched_old, o_start, o_end
+
+    def find_matches(
+        self,
+        value: str,
+        *,
+        rule_old: str | None = None,
+        limit: int | None = None,
+    ) -> list[tuple[str, int, int]]:
+        """Return [(rule.old, orig_start, orig_end), ...] for canonical matches in value."""
+        results: list[tuple[str, int, int]] = []
+        for item in self.iter_matches(value, rule_old=rule_old):
+            results.append(item)
+            if limit is not None and len(results) >= limit:
+                break
+        return results
 
     def count(self, value: str) -> Counter[str]:
         return self.replace(value)[1]
 
     def has_match(self, value: str) -> bool:
-        if not self.ignore_case:
-            if not any(needle in value for needle in self._literals):
-                return False
-            return self._pattern.search(value) is not None if self.word_boundary else True
-        if not self._has_non_ascii and value.isascii():
-            low = value.lower()
-            if not any(needle in low for needle in self._lower_literals):
-                return False
-            return self._pattern.search(value) is not None if self.word_boundary else True
-        folded = value.casefold()
-        if not any(needle in folded for needle in self._folded_literals):
-            return False
-        return self._pattern.search(value) is not None
+        if value.isascii():
+            return self._has_canonical_match(value)
+        return self._has_canonical_match(_canonicalize_for_match(value))
 
-    def may_match_text(self, value: str) -> bool:
-        if not self.ignore_case:
-            if any(needle in value for needle in self._literals):
-                return True
-            if "\\" not in value:
-                return False
-            if self._has_json_escapable:
-                return True
-            if "\\u" not in value:
-                return False
-            low = value.lower()
-            return (
-                any(prefix in low for prefix in self._rule_u_prefixes)
-                and any(esc in low for esc in self._rule_u_escapes)
-            )
-        if not self._has_non_ascii and value.isascii():
-            low = value.lower()
-            if any(needle in low for needle in self._lower_literals):
-                return True
-            if "\\" not in value:
-                return False
-            if self._has_json_escapable:
-                return True
-            if "\\u" not in value:
-                return False
-            return (
-                any(prefix in low for prefix in self._rule_u_prefixes)
-                and any(esc in low for esc in self._rule_u_escapes)
-            )
-        if self.has_match(value):
-            return True
+    def _has_json_escape_candidate(self, value: str, *, lowered: str | None = None) -> bool:
         if "\\" not in value:
             return False
         if self._has_json_escapable:
             return True
         if "\\u" not in value:
             return False
-        low = value.lower()
+        low = value.lower() if lowered is None else lowered
         return (
             any(prefix in low for prefix in self._rule_u_prefixes)
             and any(esc in low for esc in self._rule_u_escapes)
         )
+
+    def may_match_text(self, value: str) -> bool:
+        if value.isascii():
+            if not self.ignore_case:
+                if any(needle in value for needle in self._literals):
+                    return True
+                return self._has_json_escape_candidate(value)
+            if not self._has_non_ascii:
+                low = value.lower()
+                if any(needle in low for needle in self._lower_literals):
+                    return True
+                return self._has_json_escape_candidate(value, lowered=low)
+        if self.has_match(value):
+            return True
+        return self._has_json_escape_candidate(value)
 
     def bytes_may_match(self, data: bytes | mmap.mmap, *, is_text: bool = False) -> bool:
         if not self.ignore_case:
             needles = self._text_byte_needles if is_text else self._byte_needles
             if any(data.find(needle) >= 0 for needle in needles):
                 return True
-            if self._lower_json_escaped_bytes and data.find(b"\\") >= 0:
-                low = bytes(data).lower()
-                if any(low.find(needle) >= 0 for needle in self._lower_json_escaped_bytes):
+            raw: bytes | None = None
+            low: bytes | None = None
+            has_backslash = data.find(b"\\") >= 0
+            if has_backslash:
+                if self._has_json_escapable and is_text:
                     return True
-            if is_text:
-                if self._has_json_escapable and data.find(b"\\") >= 0:
-                    return True
+                if self._lower_json_escaped_bytes:
+                    raw = bytes(data) if isinstance(data, mmap.mmap) else data
+                    low = raw.lower()
+                    if any(low.find(needle) >= 0 for needle in self._lower_json_escaped_bytes):
+                        return True
                 if data.find(b"\\u") >= 0:
-                    low = bytes(data).lower()
+                    if low is None:
+                        raw = bytes(data) if isinstance(data, mmap.mmap) else data
+                        low = raw.lower()
                     if (
                         any(low.find(prefix) >= 0 for prefix in self._rule_u_prefixes_bytes)
                         and any(low.find(esc) >= 0 for esc in self._rule_u_escapes_bytes)
                     ):
+                        return True
+            if raw is None:
+                raw = bytes(data) if isinstance(data, mmap.mmap) else data
+            if is_text:
+                if raw.isascii():
+                    return False
+                if self.has_match(raw.decode("utf-8", errors="replace")):
+                    return True
+                return self.has_match(raw.decode("latin-1"))
+            if not raw.isascii():
+                if self.has_match(raw.decode("utf-8", errors="replace")):
+                    return True
+                if self.has_match(raw.decode("latin-1")):
+                    return True
+            for encoding in ("utf-16-be", "utf-16-le"):
+                for offset in (0, 1):
+                    aligned = raw[offset:]
+                    aligned = aligned[:len(aligned) & ~1]
+                    if aligned and self.has_match(aligned.decode(encoding, errors="replace")):
                         return True
             return False
 
@@ -446,11 +1107,11 @@ class ReplacementPlan:
         needles = self._lower_text_byte_needles if is_text else self._lower_byte_needles
         if any(low.find(needle) >= 0 for needle in needles):
             return True
-        if self._lower_json_escaped_bytes and low.find(b"\\") >= 0:
-            if any(low.find(needle) >= 0 for needle in self._lower_json_escaped_bytes):
-                return True
-        if is_text:
-            if self._has_json_escapable and low.find(b"\\") >= 0:
+        if low.find(b"\\") >= 0:
+            if self._lower_json_escaped_bytes:
+                if any(low.find(needle) >= 0 for needle in self._lower_json_escaped_bytes):
+                    return True
+            if is_text and self._has_json_escapable:
                 return True
             if (
                 raw.find(b"\\u") >= 0
@@ -458,10 +1119,22 @@ class ReplacementPlan:
                 and any(low.find(esc) >= 0 for esc in self._rule_u_escapes_bytes)
             ):
                 return True
-        if self._has_non_ascii:
-            encodings = ("utf-8", "latin-1") if is_text else ("utf-8", "latin-1", "utf-16-be", "utf-16-le")
-            for encoding in encodings:
-                if self.has_match(raw.decode(encoding, errors="ignore")):
+        if is_text:
+            if raw.isascii():
+                return self._has_non_ascii and self.has_match(raw.decode("ascii"))
+            if self.has_match(raw.decode("utf-8", errors="replace")):
+                return True
+            return self.has_match(raw.decode("latin-1"))
+        if not raw.isascii() or self._has_non_ascii:
+            if self.has_match(raw.decode("utf-8", errors="replace")):
+                return True
+            if not raw.isascii() and self.has_match(raw.decode("latin-1")):
+                return True
+        for encoding in ("utf-16-be", "utf-16-le"):
+            for offset in (0, 1):
+                aligned = raw[offset:]
+                aligned = aligned[:len(aligned) & ~1]
+                if aligned and self.has_match(aligned.decode(encoding, errors="replace")):
                     return True
         return False
 
@@ -673,21 +1346,11 @@ def _sanitize_excerpt(text: str, start: int, end: int, *, radius: int = 32) -> s
 def _find_rule_snippet_in_text(
     text: str, plan: ReplacementPlan, rule_old: str | None = None, *, radius: int = 32
 ) -> tuple[str, str] | None:
-    """Return (rule.old, context_snippet) for the first match in text (including JSON strings)."""
-    if rule_old is not None:
-        flags = re.IGNORECASE if plan.ignore_case else 0
-        match = re.search(
-            _rule_pattern_fragment(rule_old, word_boundary=plan.word_boundary),
-            text,
-            flags,
-        )
-        if match is not None:
-            return rule_old, _sanitize_excerpt(text, match.start(), match.end(), radius=radius)
-    else:
-        match = plan._pattern.search(text)
-        if match is not None:
-            matched_rule = plan._ordered[match.lastindex - 1].old
-            return matched_rule, _sanitize_excerpt(text, match.start(), match.end(), radius=radius)
+    """Return (rule.old, context_snippet) for the first canonical match in text (including JSON strings)."""
+    hits = plan.find_matches(text, rule_old=rule_old, limit=1)
+    if hits:
+        matched_rule, start, end = hits[0]
+        return matched_rule, _sanitize_excerpt(text, start, end, radius=radius)
 
     # Check JSON-decoded strings/keys (handles \uXXXX-escaped matches).
     stripped = text.strip()
@@ -726,12 +1389,11 @@ def _matched_rule_snippets(
     """Return [(rule_old, snippet), ...] for distinct rules matching text."""
     results: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for match in plan._pattern.finditer(text):
-        rule_old = plan._ordered[match.lastindex - 1].old
+    for rule_old, start, end in plan.find_matches(text):
         if rule_old in seen:
             continue
         seen.add(rule_old)
-        results.append((rule_old, _sanitize_excerpt(text, match.start(), match.end())))
+        results.append((rule_old, _sanitize_excerpt(text, start, end)))
         if len(results) >= limit:
             return results
     if not results:
@@ -1389,12 +2051,17 @@ def _column_text_has_match(
     return structured_text_has_match(text, plan)
 
 
-def _fts_phrase_query(term: str) -> str | None:
-    """Build an exact FTS5 phrase MATCH query for the word tokens in term."""
-    tokens = re.findall(r"[^\W_]+", term, flags=re.UNICODE)
-    if not tokens:
-        return None
-    return '"' + " ".join(tokens).replace('"', '""') + '"'
+def _fts_phrase_queries(term: str) -> list[str]:
+    """Return deduplicated FTS5 phrase queries for both canonical and raw tokenizations of term."""
+    queries: list[str] = []
+    for candidate in (_canonicalize_for_match(term), term):
+        tokens = re.findall(r"[^\W_]+", candidate, flags=re.UNICODE)
+        if not tokens:
+            continue
+        phrase = '"' + " ".join(tokens).replace('"', '""') + '"'
+        if phrase not in queries:
+            queries.append(phrase)
+    return queries
 
 
 def _fts_indexed_texts(
@@ -1436,36 +2103,124 @@ def _fts_indexed_texts(
 
 
 def _fts_text_matches_rule(text: str, rule_old: str, *, word_boundary: bool) -> bool:
-    """Confirm rule_old (including punctuation like '|') matches diacritic/case-folded text."""
-    folded_term = _strip_diacritics(rule_old)
-    folded_text = _strip_diacritics(text)
+    """Confirm rule_old (including punctuation like '|' or Unicode dashes) matches canonical folded text."""
+    folded_term = _strip_diacritics(_canonicalize_for_match(rule_old))
+    folded_text = _strip_diacritics(_canonicalize_for_match(text))
     pattern = _rule_pattern_fragment(folded_term, word_boundary=word_boundary)
     return re.search(pattern, folded_text, re.IGNORECASE) is not None
 
 
-def _media_text_search_hit_id(
+_FTS5_TOKEN_PROBE_LOCAL = threading.local()
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_fts5_token_char(ch: str) -> bool:
+    """Return True if SQLite FTS5 unicode61 treats ch as part of a word token."""
+    if ch.isascii():
+        return ch.isalnum()
+    if 0xD800 <= ord(ch) <= 0xDFFF:
+        return False
+    conn = getattr(_FTS5_TOKEN_PROBE_LOCAL, "conn", None)
+    if conn is None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE VIRTUAL TABLE t USING fts5(b, tokenize='unicode61 remove_diacritics 2')"
+        )
+        _FTS5_TOKEN_PROBE_LOCAL.conn = conn
+    conn.execute("DELETE FROM t")
+    conn.execute("INSERT INTO t(b) VALUES (?)", (f"{ch}a",))
+    return conn.execute('SELECT 1 FROM t WHERE t MATCH \'"a"\'').fetchone() is None
+
+
+def _fts_canonical_phrase_matches(
+    folded_text: str, pattern: re.Pattern[str], folded_term: str
+) -> bool:
+    """Check whether pattern matches folded_text on SQLite FTS5 unicode61 whole-token boundaries."""
+    need_left = bool(folded_term) and _is_fts5_token_char(folded_term[0])
+    need_right = bool(folded_term) and _is_fts5_token_char(folded_term[-1])
+    for match in pattern.finditer(folded_text):
+        start, end = match.span()
+        if need_left and start > 0 and _is_fts5_token_char(folded_text[start - 1]):
+            continue
+        if need_right and end < len(folded_text) and _is_fts5_token_char(folded_text[end]):
+            continue
+        return True
+    return False
+
+
+def _media_text_search_hits_by_rule(
     connection: sqlite3.Connection,
-    term: str,
+    rules: Sequence[Rule],
     *,
     word_boundary: bool = False,
-) -> int | None:
-    """Return the first active asset id whose indexed media_text_search fields match term."""
-    phrase = _fts_phrase_query(term)
-    if phrase is None:
-        return None
-    for asset_id, title, extracted_prompt, generation_metadata in connection.execute(
-        "SELECT a.id, a.title, m.extracted_prompt, m.generation_metadata "
-        "FROM assets a "
-        "JOIN asset_revisions r ON r.id = a.current_revision_id "
-        "JOIN media_items m ON m.id = r.primary_media_id "
-        "WHERE a.deleted_at IS NULL "
-        "AND m.id IN (SELECT rowid FROM media_text_search WHERE media_text_search MATCH ?)",
-        (phrase,),
-    ):
-        for _fname, ftext in _fts_indexed_texts(title, extracted_prompt, generation_metadata):
-            if _fts_text_matches_rule(ftext, term, word_boundary=word_boundary):
-                return int(asset_id)
-    return None
+) -> dict[str, int]:
+    """Return {rule.old: first_asset_id} for rules with active media_text_search canonical hits."""
+    hits: dict[str, int] = {}
+    remaining_rules: list[Rule] = []
+    for rule in rules:
+        phrases = _fts_phrase_queries(rule.old)
+        if not phrases:
+            continue
+        matched_id: int | None = None
+        for phrase in phrases:
+            for asset_id, title, extracted_prompt, generation_metadata in connection.execute(
+                "SELECT a.id, a.title, m.extracted_prompt, m.generation_metadata "
+                "FROM assets a "
+                "JOIN asset_revisions r ON r.id = a.current_revision_id "
+                "JOIN media_items m ON m.id = r.primary_media_id "
+                "WHERE a.deleted_at IS NULL "
+                "AND m.id IN (SELECT rowid FROM media_text_search WHERE media_text_search MATCH ?)",
+                (phrase,),
+            ):
+                for _fname, ftext in _fts_indexed_texts(title, extracted_prompt, generation_metadata):
+                    if _fts_text_matches_rule(ftext, rule.old, word_boundary=word_boundary):
+                        matched_id = int(asset_id)
+                        break
+                if matched_id is not None:
+                    break
+            if matched_id is not None:
+                break
+        if matched_id is not None:
+            hits[rule.old] = matched_id
+        else:
+            remaining_rules.append(rule)
+
+    if remaining_rules:
+        # FTS5 unicode61 matches whole tokens (including Co/Cn) and does not NFKC-fold
+        # fullwidth/compatibility letters or digits (e.g. 'ｗｅｌｌ－ｋｎｏｗｎ' or '１９').
+        # Enforce full unicode61 token boundaries in this fallback so neither non-ASCII
+        # text elsewhere ('café unwell-known') nor adjacent private-use chars ('\uE000ｗｅｌｌ－ｋｎｏｗｎ')
+        # cause false positives.
+        pending: dict[str, tuple[re.Pattern[str], str]] = {}
+        for rule in remaining_rules:
+            folded_term = _strip_diacritics(_canonicalize_for_match(rule.old))
+            pending[rule.old] = (
+                re.compile(
+                    _rule_pattern_fragment(folded_term, word_boundary=True),
+                    re.IGNORECASE,
+                ),
+                folded_term,
+            )
+        for asset_id, title, extracted_prompt, generation_metadata in connection.execute(
+            "SELECT a.id, a.title, m.extracted_prompt, m.generation_metadata "
+            "FROM assets a "
+            "JOIN asset_revisions r ON r.id = a.current_revision_id "
+            "JOIN media_items m ON m.id = r.primary_media_id "
+            "WHERE a.deleted_at IS NULL"
+        ):
+            if not pending:
+                break
+            for _fname, ftext in _fts_indexed_texts(title, extracted_prompt, generation_metadata):
+                if ftext.isascii():
+                    continue
+                folded_text = _strip_diacritics(_canonicalize_for_match(ftext))
+                for rule_old, (pat, folded_term) in list(pending.items()):
+                    if _fts_canonical_phrase_matches(folded_text, pat, folded_term):
+                        hits[rule_old] = int(asset_id)
+                        del pending[rule_old]
+                if not pending:
+                    break
+    return hits
 
 
 def _collect_media_text_search_blockers(
@@ -1479,24 +2234,35 @@ def _collect_media_text_search_blockers(
     label = db_label or database.name
     candidates: dict[int, tuple[int, int, object, int, str | None, object, object]] = {}
     for rule in plan.rules:
-        phrase = _fts_phrase_query(rule.old)
-        if phrase is None:
-            continue
-        for row in connection.execute(
-            "SELECT a.id, a.current_revision_id, a.title, m.id, m.file_format, "
-            "m.extracted_prompt, m.generation_metadata "
-            "FROM assets a JOIN asset_revisions r ON r.id = a.current_revision_id "
-            "JOIN media_items m ON m.id = r.primary_media_id "
-            "WHERE a.deleted_at IS NULL "
-            "AND m.id IN (SELECT rowid FROM media_text_search WHERE media_text_search MATCH ?)",
-            (phrase,),
-        ):
-            candidates[row[0]] = row
+        for phrase in _fts_phrase_queries(rule.old):
+            for row in connection.execute(
+                "SELECT a.id, a.current_revision_id, a.title, m.id, m.file_format, "
+                "m.extracted_prompt, m.generation_metadata "
+                "FROM assets a JOIN asset_revisions r ON r.id = a.current_revision_id "
+                "JOIN media_items m ON m.id = r.primary_media_id "
+                "WHERE a.deleted_at IS NULL "
+                "AND m.id IN (SELECT rowid FROM media_text_search WHERE media_text_search MATCH ?)",
+                (phrase,),
+            ):
+                candidates[row[0]] = row
 
     def _decoded_text(raw: object) -> str | None:
         decoded = _database_value_text(raw)
         return decoded[0] if decoded is not None else None
 
+    non_ascii_rule_patterns = [
+        (
+            re.compile(
+                _rule_pattern_fragment(
+                    folded_term := _strip_diacritics(_canonicalize_for_match(rule.old)),
+                    word_boundary=True,
+                ),
+                re.IGNORECASE,
+            ),
+            folded_term,
+        )
+        for rule in plan.rules
+    ]
     for row in connection.execute(
         "SELECT a.id, a.current_revision_id, a.title, m.id, m.file_format, "
         "m.extracted_prompt, m.generation_metadata "
@@ -1505,11 +2271,24 @@ def _collect_media_text_search_blockers(
     ):
         if row[0] in candidates:
             continue
+        matched_candidate = False
         for field in (row[2], row[5], row[6]):
             text = _decoded_text(field)
             if text is not None and plan.may_match_text(text):
-                candidates[row[0]] = row
+                matched_candidate = True
                 break
+        if not matched_candidate:
+            for _fname, ftext in _fts_indexed_texts(row[2], row[5], row[6]):
+                if not ftext.isascii():
+                    folded = _strip_diacritics(_canonicalize_for_match(ftext))
+                    if any(
+                        _fts_canonical_phrase_matches(folded, pat, folded_term)
+                        for pat, folded_term in non_ascii_rule_patterns
+                    ):
+                        matched_candidate = True
+                        break
+        if matched_candidate:
+            candidates[row[0]] = row
 
     if not candidates:
         return []
@@ -1588,10 +2367,11 @@ def _collect_media_text_search_blockers(
                     new_title or "",
                 ),
             )
+        hits_by_rule = _media_text_search_hits_by_rule(
+            mem, plan.rules, word_boundary=plan.word_boundary
+        )
         for rule in plan.rules:
-            hit_asset_id = _media_text_search_hit_id(
-                mem, rule.old, word_boundary=plan.word_boundary
-            )
+            hit_asset_id = hits_by_rule.get(rule.old)
             if hit_asset_id is not None:
                 hint = " (try --ignore-case)" if not plan.ignore_case else ""
                 detail = f"asset_id={hit_asset_id}"
@@ -2404,7 +3184,7 @@ def _rewrite_exif_payload(payload: bytes, plan: ReplacementPlan, *, png: bool) -
     except Exception as exc:
         # Fail closed only when the unreadable EXIF payload visibly contains a
         # target UTF-8 term.  Unrelated malformed camera EXIF is preserved.
-        decoded = payload.decode("utf-8", errors="ignore")
+        decoded = payload.decode("utf-8", errors="replace")
         if plan.has_match(decoded):
             raise RewriteError("Matched text exists in EXIF that could not be safely rewritten") from exc
         return payload, 0
@@ -3233,16 +4013,16 @@ def fts_tables(connection: sqlite3.Connection) -> list[str]:
     ]
 
 
-def _opaque_payload_contains_rule(
-    connection: sqlite3.Connection, rule_old: str, ignore_case: bool
-) -> bool:
-    """Return True if rule_old appears inside an opaque base64 image block or binary BLOB."""
+def _collect_opaque_payloads(
+    connection: sqlite3.Connection,
+) -> tuple[list[bytes], list[bytes]]:
+    """Return (base64_receipt_bytes, binary_blob_bytes) for preserved opaque DB payloads."""
     tables = {
         row[0] for row in connection.execute(
             "SELECT name FROM sqlite_schema WHERE type='table'"
         )
     }
-    needle_str = rule_old.casefold() if ignore_case else rule_old
+    base64_payloads: list[bytes] = []
     if "runtime_jobs" in tables:
         cols = {row[1] for row in connection.execute("PRAGMA table_info(runtime_jobs)")}
         if "receipt" in cols:
@@ -3255,26 +4035,129 @@ def _opaque_payload_contains_rule(
                     continue
                 if not isinstance(parsed, dict):
                     continue
-                for block in parsed.get("content") or ():
+                content = parsed.get("content")
+                if not isinstance(content, list):
+                    continue
+                for block in content:
                     if isinstance(block, dict) and block.get("type") == "image":
                         source = block.get("source")
                         data = source.get("data") if isinstance(source, dict) else None
-                        if isinstance(data, str):
-                            hay = data.casefold() if ignore_case else data
-                            if needle_str in hay:
-                                return True
-    needle_bytes = rule_old.encode("utf-8")
-    if ignore_case:
-        needle_bytes = needle_bytes.lower()
+                        if isinstance(data, str) and data:
+                            base64_payloads.append(data.encode("utf-8"))
+    binary_blobs: list[bytes] = []
     for table_name, column_name, _is_structural in _iter_classified_columns(connection):
         qc = _quote(column_name)
         qt = _quote(table_name)
         for (blob,) in connection.execute(
             f"SELECT {qc} FROM {qt} WHERE typeof({qc}) = 'blob' AND instr({qc}, x'00') > 0"
         ):
-            hay_b = blob.lower() if ignore_case else blob
-            if needle_bytes in hay_b:
+            if blob:
+                binary_blobs.append(blob)
+    return base64_payloads, binary_blobs
+
+
+def _opaque_payload_contains_rule(
+    connection: sqlite3.Connection,
+    rule_old: str,
+    plan: ReplacementPlan,
+    *,
+    encoding: str | None = None,
+) -> bool:
+    """Return True if rule_old (or a canonical equivalent) appears in an opaque base64 block or binary BLOB."""
+    base64_payloads, binary_blobs = _collect_opaque_payloads(connection)
+    canon_old = _canonicalize_for_match(rule_old)
+    flags = re.IGNORECASE if plan.ignore_case else 0
+    canon_pattern = re.compile(
+        _rule_pattern_fragment(canon_old, word_boundary=plan.word_boundary),
+        flags,
+    )
+    check_utf8 = encoding in (None, "utf-8", "json-escaped")
+    check_utf16_le = encoding in (None, "utf-16-le")
+    check_utf16_be = encoding in (None, "utf-16-be")
+    if check_utf8:
+        for data_bytes in base64_payloads:
+            data = data_bytes.decode("utf-8", errors="replace")
+            if canon_pattern.search(_canonicalize_for_match(data)) is not None:
                 return True
+    raw_needles = []
+    if check_utf8:
+        for form in dict.fromkeys((canon_old, rule_old)):
+            nb = form.encode("utf-8")
+            if plan.ignore_case:
+                nb = nb.lower()
+            if nb not in raw_needles:
+                raw_needles.append(nb)
+    utf16_encs = [
+        enc
+        for enc, enabled in (("utf-16-le", check_utf16_le), ("utf-16-be", check_utf16_be))
+        if enabled
+    ]
+    for blob in binary_blobs:
+        if check_utf8:
+            hay_b = blob.lower() if plan.ignore_case else blob
+            if any(nb in hay_b for nb in raw_needles):
+                return True
+            if canon_pattern.search(_canonicalize_for_match(blob.decode("utf-8", errors="replace"))) is not None:
+                return True
+        for enc in utf16_encs:
+            for align in (0, 1):
+                aligned = blob[align:]
+                aligned = aligned[:len(aligned) & ~1]
+                if aligned and canon_pattern.search(
+                    _canonicalize_for_match(aligned.decode(enc, errors="replace"))
+                ) is not None:
+                    return True
+    return False
+
+
+def _bytes_contained_in_payload(
+    window: bytes, start_byte: int, end_byte: int, payload: bytes
+) -> bool:
+    """Return True iff window[start_byte:end_byte] lies strictly within an occurrence of payload in window."""
+    matched = window[start_byte:end_byte]
+    if not matched or matched not in payload:
+        return False
+    p_len = len(payload)
+    # If the entire payload fits near the hit, require exact byte-range containment.
+    if p_len <= 4096:
+        search_lo = max(0, end_byte - p_len)
+        search_hi = min(len(window), start_byte + p_len)
+        pos = window.find(payload, search_lo, search_hi)
+        while pos >= 0:
+            if pos <= start_byte and end_byte <= pos + p_len:
+                return True
+            pos = window.find(payload, pos + 1, search_hi)
+        return False
+    # For large payloads (>4 KiB, e.g. overflow-page BLOBs / large base64 images),
+    # check a wider anchored slice containing the match inside payload.
+    ctx_left = max(0, start_byte - 16)
+    ctx_right = min(len(window), end_byte + 16)
+    if ctx_left < start_byte and ctx_right > end_byte:
+        if window[ctx_left:ctx_right] in payload:
+            return True
+    if window[ctx_left:end_byte] in payload and payload.endswith(window[ctx_left:end_byte]):
+        return True
+    if window[start_byte:ctx_right] in payload and payload.startswith(window[start_byte:ctx_right]):
+        return True
+    return False
+
+
+def _hit_in_opaque_payloads(
+    window: bytes,
+    start_byte: int,
+    end_byte: int,
+    encoding: str,
+    base64_payloads: Sequence[bytes],
+    binary_blobs: Sequence[bytes],
+) -> bool:
+    """Return True if window[start_byte:end_byte] lies strictly inside one of the preserved opaque payloads."""
+    if encoding in ("utf-8", "json-escaped"):
+        for payload in base64_payloads:
+            if _bytes_contained_in_payload(window, start_byte, end_byte, payload):
+                return True
+    for blob in binary_blobs:
+        if _bytes_contained_in_payload(window, start_byte, end_byte, blob):
+            return True
     return False
 
 
@@ -3287,36 +4170,94 @@ def verify_database(
         if remaining.occurrences:
             locs = ", ".join(f"{item.location} ({item.occurrences})" for item in remaining.locations[:5])
             raise RewriteError(f"{label}: {remaining.occurrences} remaining SQLite matches ({locs})")
+        structural_by_table: dict[str, list[str]] = defaultdict(list)
+        for table_name, column_name, is_structural in _iter_classified_columns(connection):
+            if is_structural:
+                structural_by_table[table_name].append(column_name)
+        may_match = plan.may_match_text
+        for table_name, col_names in structural_by_table.items():
+            sql, params = _build_table_select_sql(table_name, col_names, "", None)
+            for row in connection.execute(sql, params):
+                for idx, value in enumerate(row):
+                    if value is None:
+                        continue
+                    if isinstance(value, str):
+                        text = value
+                    else:
+                        decoded = _database_value_text(value)
+                        if decoded is None:
+                            continue
+                        text = decoded[0]
+                    if not may_match(text):
+                        continue
+                    if plan.has_match(text) or structured_text_has_match(text, plan):
+                        raise RewriteError(
+                            f"{label}: remaining match in structural column {table_name}.{col_names[idx]}"
+                        )
         for table in fts_tables(connection):
             quoted = _quote(table)
-            for rule in plan.rules:
-                if table == "media_text_search":
-                    hit_id = _media_text_search_hit_id(
-                        connection, rule.old, word_boundary=plan.word_boundary
-                    )
+            if table == "media_text_search":
+                hits_by_rule = _media_text_search_hits_by_rule(
+                    connection, plan.rules, word_boundary=plan.word_boundary
+                )
+                for rule in plan.rules:
+                    hit_id = hits_by_rule.get(rule.old)
                     if hit_id is not None:
                         raise RewriteError(
                             f"{label}: {table} still returns a target search hit for {rule.old!r} "
                             f"(asset_id={hit_id})"
                         )
-                else:
-                    phrase = '"' + rule.old.replace('"', '""') + '"'
-                    found = connection.execute(
-                        f"SELECT rowid FROM {quoted} WHERE {quoted} MATCH ? LIMIT 1", (phrase,)
-                    ).fetchone()
-                    if found:
-                        raise RewriteError(
-                            f"{label}: {table} still returns a target search hit for {rule.old!r} "
-                            f"(rowid={found[0]})"
-                        )
-        raw_hit = raw_match_detail(path, plan)
+            else:
+                for rule in plan.rules:
+                    phrases = _fts_phrase_queries(rule.old) or [
+                        '"' + rule.old.replace('"', '""') + '"'
+                    ]
+                    for phrase in phrases:
+                        found = connection.execute(
+                            f"SELECT rowid FROM {quoted} WHERE {quoted} MATCH ? LIMIT 1", (phrase,)
+                        ).fetchone()
+                        if found:
+                            raise RewriteError(
+                                f"{label}: {table} still returns a target search hit for {rule.old!r} "
+                                f"(rowid={found[0]})"
+                            )
+        for obj_type, obj_name, sql in connection.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL"
+        ):
+            if plan.has_match(sql):
+                raise RewriteError(
+                    f"{label}: remaining match in SQLite schema definition ({obj_type} {obj_name})"
+                )
+        db_encoding = str(connection.execute("PRAGMA encoding").fetchone()[0]).lower()
+        utf16_mode: bool | str = (
+            "utf-16-le"
+            if "utf-16le" in db_encoding
+            else ("utf-16-be" if "utf-16be" in db_encoding else ("utf-16" in db_encoding))
+        )
+        opaque_cache: tuple[list[bytes], list[bytes]] | None = None
+
+        def _is_exempt(
+            _rule_old: str, encoding: str, window: bytes, start_byte: int, end_byte: int
+        ) -> bool:
+            nonlocal opaque_cache
+            if opaque_cache is None:
+                opaque_cache = _collect_opaque_payloads(connection)
+            base64_payloads, binary_blobs = opaque_cache
+            if not base64_payloads and not binary_blobs:
+                return False
+            return _hit_in_opaque_payloads(
+                window, start_byte, end_byte, encoding, base64_payloads, binary_blobs
+            )
+
+        raw_hit = raw_match_detail(
+            path, plan, check_utf16_canonical=utf16_mode, is_exempt_hit=_is_exempt
+        )
         if raw_hit is not None:
             rule_old, encoding, byte_offset, snippet = raw_hit
-            if not _opaque_payload_contains_rule(connection, rule_old, plan.ignore_case):
-                raise RewriteError(
-                    f"{label}: target bytes remain after vacuum for {rule_old!r} "
-                    f"({encoding} at offset {byte_offset}: {snippet}) (possibly a structural value)"
-                )
+            raise RewriteError(
+                f"{label}: target bytes remain after vacuum for {rule_old!r} "
+                f"({encoding} at offset {byte_offset}: {snippet}) (possibly a structural value)"
+            )
 
 
 def _library_search_hit_id(connection: sqlite3.Connection, term: str) -> int | None:
@@ -3346,70 +4287,213 @@ def library_search_hit(connection: sqlite3.Connection, term: str) -> bool:
 
 
 def raw_match_detail(
-    path: Path, plan: ReplacementPlan
+    path: Path,
+    plan: ReplacementPlan,
+    *,
+    check_utf16_canonical: bool | str | None = None,
+    is_exempt_hit: Callable[[str, str, bytes, int, int], bool] | None = None,
 ) -> tuple[str, str, int, str] | None:
-    """Return (rule_old, encoding, byte_offset, snippet) for the first literal match, or None."""
+    """Return (rule_old, encoding, byte_offset, snippet) for the first non-exempt canonical match, or None."""
     file_size = path.stat().st_size
     if not file_size:
         return None
     specs: list[tuple[bytes, str, str]] = []
     seen: set[bytes] = set()
-    for rule in plan.rules:
-        candidates = (
-            (rule.old.encode("utf-8"), "utf-8"),
-            (rule.old.encode("utf-16-le"), "utf-16-le"),
-            (rule.old.encode("utf-16-be"), "utf-16-be"),
-            (json.dumps(rule.old, ensure_ascii=True)[1:-1].encode("ascii"), "json-escaped"),
-        )
-        for needle, encoding in candidates:
-            key = needle.lower() if plan.ignore_case else needle
-            if key not in seen:
-                seen.add(key)
-                specs.append((key, rule.old, encoding))
-    overlap = max(len(needle) for needle, _, _ in specs) + (4 if plan.word_boundary else 0)
+    for rule, canon_old in zip(plan._ordered, plan._ordered_canon):
+        for form in dict.fromkeys((canon_old, rule.old)):
+            candidates = (
+                (form.encode("utf-8"), "utf-8"),
+                (form.encode("utf-16-le"), "utf-16-le"),
+                (form.encode("utf-16-be"), "utf-16-be"),
+                (json.dumps(form, ensure_ascii=True)[1:-1].encode("ascii"), "json-escaped"),
+            )
+            for needle, encoding in candidates:
+                key = needle.lower() if plan.ignore_case else needle
+                if key not in seen:
+                    seen.add(key)
+                    specs.append((key, rule.old, encoding))
+    max_match_bytes = max(
+        max(len(needle) for needle, _, _ in specs),
+        max(len(lit) for lit in plan._literals) * 24,
+    )
+    left_guard = 32
+    right_guard = 32
+    overlap = max_match_bytes + left_guard + right_guard + 16
 
-    def _is_alnum_byte(buf: bytes, index: int, step: int, encoding: str) -> bool:
-        if index < 0 or index + step > len(buf):
-            return False
-        if step == 1:
-            b = buf[index]
-            return (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122)
-        try:
-            ch = buf[index:index + step].decode(encoding)
-        except UnicodeDecodeError:
-            return False
-        return len(ch) == 1 and ch.isalnum()
+    if isinstance(check_utf16_canonical, str):
+        utf16_encodings: tuple[str, ...] = (check_utf16_canonical,)
+        utf16_require_evidence = False
+    elif check_utf16_canonical is True:
+        utf16_encodings = ("utf-16-le", "utf-16-be")
+        utf16_require_evidence = False
+    elif check_utf16_canonical is False:
+        utf16_encodings = ()
+        utf16_require_evidence = False
+    else:
+        utf16_encodings = ("utf-16-le", "utf-16-be")
+        utf16_require_evidence = True
+
+    def _confirm_raw_candidate(
+        buf: bytes,
+        pos: int,
+        needle_len: int,
+        encoding: str,
+        rule_old: str,
+        *,
+        window_bs_parity: int = 0,
+    ) -> tuple[int, int] | None:
+        """Confirm a raw byte candidate against the canonical matcher and return exact (start_byte, end_byte)."""
+        if encoding in ("utf-16-le", "utf-16-be"):
+            align = pos % 2
+            left_start = max(align, pos - 32)
+            if (left_start - align) % 2:
+                left_start += 1
+            right_end = min(len(buf), pos + needle_len + 32)
+            # Extend past long trailing combining-mark runs in UTF-16.
+            while right_end + 2 <= len(buf) and right_end - (pos + needle_len) < 4096:
+                nxt_ch = buf[right_end:right_end + 2].decode(encoding, errors="replace")
+                if nxt_ch and (not nxt_ch.isascii() or nxt_ch == "\\"):
+                    right_end += 2
+                else:
+                    break
+            if (right_end - (pos + needle_len)) % 2:
+                right_end -= 1
+            left_text = buf[left_start:pos].decode(encoding, errors="replace")
+            match_text = buf[pos:pos + needle_len].decode(encoding, errors="replace")
+            right_text = buf[pos + needle_len:right_end].decode(encoding, errors="replace")
+            combined = left_text + match_text + right_text
+            m_start = len(left_text)
+            m_end = m_start + len(match_text)
+            for _r, hit_start, hit_end in plan.iter_matches(combined, rule_old=rule_old):
+                if hit_start < m_end and hit_end > m_start:
+                    c_start = left_start + len(combined[:hit_start].encode(encoding))
+                    c_end = left_start + len(combined[:hit_end].encode(encoding))
+                    return c_start, c_end
+            return None
+
+        # For JSON-escaped needles beginning with '\', an odd run of preceding backslashes
+        # means the leading '\' is itself escaped regardless of how long the run is.
+        if encoding == "json-escaped" and pos < len(buf) and buf[pos] == 0x5C:
+            bs = 0
+            p = pos - 1
+            while p >= 0 and buf[p] == 0x5C:
+                bs += 1
+                p -= 1
+            if p < 0:
+                bs += window_bs_parity
+            if bs % 2 == 1:
+                return None
+
+        left_start = max(0, pos - 32)
+        # Preserve exact backslash parity at the left slice edge across arbitrary runs.
+        slice_bs_parity = 0
+        if buf[left_start] == 0x5C:
+            bs_before = 0
+            p = left_start - 1
+            while p >= 0 and buf[p] == 0x5C:
+                bs_before += 1
+                p -= 1
+            if p < 0:
+                bs_before += window_bs_parity
+            slice_bs_parity = bs_before % 2
+        right_end = min(len(buf), pos + needle_len + 32)
+        # Extend past long runs of combining marks or \uXXXX escapes so NFKC reordering
+        # cannot be truncated by a fixed 32-byte window.
+        while right_end < len(buf) and right_end - (pos + needle_len) < 4096:
+            b = buf[right_end]
+            if b >= 0x80:
+                right_end += 1
+            elif buf[right_end:right_end + 2] == b"\\u" and right_end + 6 <= len(buf):
+                right_end += 6
+            else:
+                break
+        slice_bytes = buf[left_start:right_end]
+        left_raw = buf[left_start:pos].decode("utf-8", errors="replace")
+        match_raw = buf[pos:pos + needle_len].decode("utf-8", errors="replace")
+        right_raw = buf[pos + needle_len:right_end].decode("utf-8", errors="replace")
+        combined_raw = left_raw + match_raw + right_raw
+        m_char_start = len(left_raw)
+        m_char_end = m_char_start + len(match_raw)
+        unescaped, starts, ends = _unescape_json_escapes_with_map(
+            combined_raw,
+            include_control_escapes=(encoding == "json-escaped"),
+            leading_bs_parity=slice_bs_parity,
+        )
+        for _r, hit_start, hit_end in plan.iter_matches(unescaped, rule_old=rule_old):
+            if hit_start >= len(starts) or hit_end <= 0:
+                continue
+            src_start = starts[hit_start]
+            src_end = ends[min(hit_end - 1, len(ends) - 1)]
+            if src_start < m_char_end and src_end > m_char_start:
+                c_start = left_start + _utf8_char_to_byte_offset(slice_bytes, src_start)
+                c_end = left_start + _utf8_char_to_byte_offset(slice_bytes, src_end)
+                return c_start, c_end
+        return None
+
+    def _format_raw_snippet(text: str, start: int, end: int) -> str:
+        left = max(0, start - 32)
+        right = min(len(text), end + 32)
+        return (
+            text[left:right]
+            .replace("\x00", "\\0")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\t", "\\t")
+        )
 
     chunk_size = 4 * 1024 * 1024
     fd, _size, times = _open_scan_fd(path)
     try:
         tail = b""
+        tail_bs_parity = 0
         offset = 0
+        has_utf16_bom = False
         while offset < file_size:
             chunk = _pread_exact(fd, min(chunk_size, file_size - offset), offset)
             if not chunk:
                 break
+            if offset == 0 and len(chunk) >= 2 and chunk[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                has_utf16_bom = True
             window_start = offset - len(tail)
             offset += len(chunk)
+            has_more = offset < file_size
             window = tail + chunk
+            window_bs_parity = tail_bs_parity
+            safe_start_byte = left_guard if window_start > 0 else 0
+            safe_end_byte = len(window) - right_guard if has_more else len(window)
             haystack = window.lower() if plan.ignore_case else window
             for needle, rule_old, encoding in specs:
-                step = 2 if encoding in ("utf-16-le", "utf-16-be") else 1
-                need_left = plan.word_boundary and bool(rule_old) and rule_old[0].isalnum()
-                need_right = plan.word_boundary and bool(rule_old) and rule_old[-1].isalnum()
                 search_from = 0
                 while True:
                     pos = haystack.find(needle, search_from)
                     if pos < 0:
                         break
-                    if need_left and _is_alnum_byte(window, pos - step, step, encoding):
+                    end_pos = pos + len(needle)
+                    if pos < safe_start_byte or (has_more and end_pos > safe_end_byte):
                         search_from = pos + 1
                         continue
-                    if need_right and _is_alnum_byte(window, pos + len(needle), step, encoding):
+                    confirmed = _confirm_raw_candidate(
+                        window,
+                        pos,
+                        len(needle),
+                        encoding,
+                        rule_old,
+                        window_bs_parity=window_bs_parity,
+                    )
+                    if confirmed is None:
                         search_from = pos + 1
                         continue
-                    left = max(0, pos - 32)
-                    right = min(len(window), pos + len(needle) + 32)
+                    c_start, c_end = confirmed
+                    if c_start < safe_start_byte or (has_more and c_end > safe_end_byte):
+                        search_from = pos + 1
+                        continue
+                    if is_exempt_hit is not None and is_exempt_hit(
+                        rule_old, encoding, window, c_start, c_end
+                    ):
+                        search_from = pos + 1
+                        continue
+                    left = max(0, c_start - 32)
+                    right = min(len(window), c_end + 32)
                     decode_enc = encoding if encoding in ("utf-8", "utf-16-le", "utf-16-be") else "utf-8"
                     raw_slice = window[left:right]
                     snippet = raw_slice.decode(decode_enc, errors="replace")
@@ -3419,8 +4503,139 @@ def raw_match_detail(
                         .replace("\n", "\\n")
                         .replace("\t", "\\t")
                     )
-                    return rule_old, encoding, window_start + pos, snippet
-            tail = window[-overlap:] if overlap > 1 else b""
+                    return rule_old, encoding, window_start + c_start, snippet
+
+            decoded_utf8: str | None = None
+            if not window.isascii() or (plan.ignore_case and plan._has_non_ascii):
+                decoded_utf8 = window.decode("utf-8", errors="replace")
+                for matched_rule, start, end in plan.iter_matches(decoded_utf8):
+                    byte_pos = _utf8_char_to_byte_offset(window, start)
+                    end_byte = _utf8_char_to_byte_offset(window, end)
+                    if byte_pos < safe_start_byte or (has_more and end_byte > safe_end_byte):
+                        continue
+                    if b"\\u" in window[max(0, byte_pos - 16):min(len(window), end_byte + 64)]:
+                        confirmed = _confirm_raw_candidate(
+                            window,
+                            byte_pos,
+                            end_byte - byte_pos,
+                            "utf-8",
+                            matched_rule,
+                            window_bs_parity=window_bs_parity,
+                        )
+                        if confirmed is None:
+                            continue
+                        byte_pos, end_byte = confirmed
+                    if is_exempt_hit is not None and is_exempt_hit(
+                        matched_rule, "utf-8", window, byte_pos, end_byte
+                    ):
+                        continue
+                    return (
+                        matched_rule,
+                        "utf-8",
+                        window_start + byte_pos,
+                        _format_raw_snippet(decoded_utf8, start, end),
+                    )
+            has_json_backslash = window.find(b"\\") >= 0
+            needs_json_unescape = False
+            if has_json_backslash:
+                if plan._has_json_escapable:
+                    needs_json_unescape = True
+                elif window.find(b"\\u") >= 0:
+                    low_bytes = haystack if plan.ignore_case else window.lower()
+                    if (
+                        any(low_bytes.find(prefix) >= 0 for prefix in plan._rule_u_prefixes_bytes)
+                        and any(low_bytes.find(esc) >= 0 for esc in plan._rule_u_escapes_bytes)
+                    ):
+                        needs_json_unescape = True
+            if needs_json_unescape:
+                if decoded_utf8 is None:
+                    decoded_utf8 = window.decode("utf-8", errors="replace")
+                unescaped, starts, ends = _unescape_json_escapes_with_map(
+                    decoded_utf8,
+                    include_control_escapes=True,
+                    leading_bs_parity=window_bs_parity,
+                )
+                for matched_rule, start, end in plan.iter_matches(unescaped):
+                    if start >= len(starts) or end <= 0:
+                        continue
+                    src_start = starts[start]
+                    src_end = ends[min(end - 1, len(ends) - 1)]
+                    byte_pos = _utf8_char_to_byte_offset(window, src_start)
+                    end_byte = _utf8_char_to_byte_offset(window, src_end)
+                    if byte_pos < safe_start_byte or (has_more and end_byte > safe_end_byte):
+                        continue
+                    if is_exempt_hit is not None and is_exempt_hit(
+                        matched_rule, "json-escaped", window, byte_pos, end_byte
+                    ):
+                        continue
+                    return (
+                        matched_rule,
+                        "json-escaped",
+                        window_start + byte_pos,
+                        _format_raw_snippet(unescaped, start, end),
+                    )
+            if utf16_encodings and (
+                not utf16_require_evidence or has_utf16_bom or window.find(b"\x00") >= 0
+            ):
+                for encoding in utf16_encodings:
+                    for align in (0, 1):
+                        aligned = window[align:]
+                        aligned = aligned[:len(aligned) & ~1]
+                        if not aligned:
+                            continue
+                        decoded_u16 = aligned.decode(encoding, errors="replace")
+                        for matched_rule, start, end in plan.iter_matches(decoded_u16):
+                            byte_pos = align + len(decoded_u16[:start].encode(encoding))
+                            end_byte = align + len(decoded_u16[:end].encode(encoding))
+                            if byte_pos < safe_start_byte or (has_more and end_byte > safe_end_byte):
+                                continue
+                            if is_exempt_hit is not None and is_exempt_hit(
+                                matched_rule, encoding, window, byte_pos, end_byte
+                            ):
+                                continue
+                            return (
+                                matched_rule,
+                                encoding,
+                                window_start + byte_pos,
+                                _format_raw_snippet(decoded_u16, start, end),
+                            )
+                        if "\\" in decoded_u16 and plan._has_json_escape_candidate(decoded_u16):
+                            unescaped_u16, starts_u16, ends_u16 = _unescape_json_escapes_with_map(
+                                decoded_u16, include_control_escapes=True
+                            )
+                            for matched_rule, start, end in plan.iter_matches(unescaped_u16):
+                                if start >= len(starts_u16) or end <= 0:
+                                    continue
+                                src_start = starts_u16[start]
+                                src_end = ends_u16[min(end - 1, len(ends_u16) - 1)]
+                                byte_pos = align + len(decoded_u16[:src_start].encode(encoding))
+                                end_byte = align + len(decoded_u16[:src_end].encode(encoding))
+                                if byte_pos < safe_start_byte or (has_more and end_byte > safe_end_byte):
+                                    continue
+                                if is_exempt_hit is not None and is_exempt_hit(
+                                    matched_rule, encoding, window, byte_pos, end_byte
+                                ):
+                                    continue
+                                return (
+                                    matched_rule,
+                                    encoding,
+                                    window_start + byte_pos,
+                                    _format_raw_snippet(unescaped_u16, start, end),
+                                )
+            if overlap > 1:
+                tail_start = max(0, len(window) - overlap)
+                bs_before_tail = 0
+                p = tail_start - 1
+                while p >= 0 and window[p] == 0x5C:
+                    bs_before_tail += 1
+                    p -= 1
+                if p < 0:
+                    bs_before_tail += window_bs_parity
+                tail_bs_parity = bs_before_tail % 2
+                tail = window[tail_start:]
+            else:
+                tail = b""
+                tail_bs_parity = 0
         return None
     finally:
         os.close(fd)
