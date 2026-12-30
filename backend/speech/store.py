@@ -157,6 +157,11 @@ async def speech_now(session_maker, media_id: int, *, timeout: float | None = No
         raise FileNotFoundError(f"The file for media {media_id} is missing, so it can't be listened to.")
 
     async def listen() -> Speech:
+        # Another caller's pass may have finished since the look above, and it stored before it left.
+        async with session_maker() as session:
+            stored = await stored_speech(session, media_id)
+        if stored is not None:
+            return stored
         found = await listen_now(path, text=made_from(row.generation_metadata))
         if row.speech_status == "skipped" or row.ephemeral_run_id is not None or row.deleted_at is not None:
             return found  # a run's own file, or on its way out: not kept
