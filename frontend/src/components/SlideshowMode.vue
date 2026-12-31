@@ -3128,10 +3128,17 @@ const mediaMargins = computed(() => {
   }
 })
 
-// Full screen has no top bar, but its drag region and title still sit up there.
+// Full screen reserves nothing for the title, the drag region or a docked band,
+// so the grid's toggles step aside for them.
 const gridTogglesInset = computed(() => {
-  if (slideshowCompact.value) return compactImmersive.value ? 'calc(var(--safe-top, 0px) + 56px)' : '0px'
-  return focusMode.value ? `${TOP_BAND_HEIGHT}px` : '0px'
+  if (slideshowCompact.value) return compactImmersive.value ? { marginTop: 'calc(var(--safe-top, 0px) + 56px)' } : undefined
+  if (!focusMode.value) return undefined
+  const edge = barDocked.value ? shownDock.value : null
+  return {
+    marginTop: `${TOP_BAND_HEIGHT}px`, // a band docked on top is as tall
+    marginLeft: edge === 'left' ? `${DOCK_BAR_HEIGHT}px` : '0px',
+    marginRight: edge === 'right' ? `${DOCK_BAR_HEIGHT}px` : '0px',
+  }
 })
 
 // Video transport bar: centered over the media area (sidebar-aware) and lifted

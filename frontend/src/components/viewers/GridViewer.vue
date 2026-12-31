@@ -11,7 +11,7 @@
       :groups="groups"
       :off="off"
       class="relative z-20 flex-none"
-      :style="{ marginTop: togglesInset }"
+      :style="togglesInset"
       :class="inPanel ? 'px-3 pb-3' : 'px-4 pt-3 pb-3 compact:px-3 compact:pt-[68px]'"
       @update:off="setOff"
     />
@@ -219,11 +219,10 @@ const props = defineProps({
     type: Boolean,
     default: false
   },
-  // Room the toggles leave above themselves, when the slideshow's top bar isn't
-  // taking any and its buttons float over the grid.
+  // Margins that keep the toggles clear of slideshow controls floating over the grid.
   togglesInset: {
-    type: String,
-    default: '0px'
+    type: Object,
+    default: undefined
   },
   // In the artifact panel there is no slideshow chrome to clear at the top.
   inPanel: {
