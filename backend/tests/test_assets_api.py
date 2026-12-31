@@ -568,12 +568,14 @@ async def test_revision_history_hides_legacy_non_head_autosaves(client, db_sessi
         auto_media = await create_media_item(session, file_hash="legacy-autosave")
         saved_media = await create_media_item(session, file_hash="autosave-saved")
         asset = await create_asset_from_media(session, media_id=base_media.id)
-        await commit_revision(
+        legacy = await commit_revision(
             session, asset_id=asset.id, media_id=auto_media.id, autosave=True,
         )
         saved = await commit_revision(
             session, asset_id=asset.id, media_id=saved_media.id,
         )
+        # Saves once left the autosave they replaced behind.
+        legacy.autosave = True
         asset_id = asset.id
         await session.commit()
 

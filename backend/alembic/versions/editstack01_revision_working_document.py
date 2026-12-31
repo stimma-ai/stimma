@@ -5,6 +5,9 @@ started on, so a version has to say which stack it came from. Until now an
 Asset had one stack: its editor-made versions are the ones saved from that
 stack's base.
 
+An autosave another version was made from becomes one like any other, so the
+edits in it can be reached.
+
 Revision ID: editstack01
 Revises: speech01
 """
@@ -37,6 +40,15 @@ def upgrade():
           AND (autosave = 1 OR primary_media_id IN (
               SELECT id FROM media_items WHERE tool_id = 'builtin:stimma:image-editor'
           ))
+        """
+    )
+    op.execute(
+        """
+        UPDATE asset_revisions SET autosave = 0, note = 'Image editor save'
+        WHERE autosave = 1 AND deleted_at IS NULL AND id IN (
+            SELECT parent_revision_id FROM asset_revisions
+            WHERE parent_revision_id IS NOT NULL AND deleted_at IS NULL
+        )
         """
     )
 

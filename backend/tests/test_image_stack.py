@@ -1183,6 +1183,17 @@ class TestStackPerVersion:
         again = await self._open(client, asset_id, crop["base"]["revision_id"])
         assert again["document"]["edits"][0]["id"] == "crop"
 
+    async def test_an_autosave_built_on_is_a_version(self, client, db_session, tmp_path):
+        asset_id, _, _ = await _asset(db_session, tmp_path, name="built-on")
+        crop = await self._open(client, asset_id)
+        await self._write(client, crop)
+        auto = (await self._save(client, crop, autosave=True)).json()
+        await self._outside(db_session, tmp_path, asset_id, "built-on-up")
+        versions = (await client.get(f"/api/assets/{asset_id}/revisions")).json()["items"]
+        assert auto["revision_id"] in [version["id"] for version in versions]
+        again = await self._open(client, asset_id, auto["revision_id"])
+        assert again["document"]["edits"][0]["id"] == "crop"
+
     async def test_an_older_version_opens_on_its_own_pixels(self, client, db_session, tmp_path):
         """The stack moved on since: these pixels are the version that was picked."""
         asset_id, original_media_id, _ = await _asset(db_session, tmp_path, name="older")
@@ -1246,18 +1257,18 @@ class TestStackPerVersion:
             for statement in (
                 "CREATE TABLE media_items (id INTEGER PRIMARY KEY, tool_id TEXT)",
                 "CREATE TABLE working_documents (id INTEGER PRIMARY KEY, asset_id INT, editor_type TEXT, base_revision_id INT, deleted_at TEXT)",
-                "CREATE TABLE asset_revisions (id INTEGER PRIMARY KEY, asset_id INT, parent_revision_id INT, primary_media_id INT, autosave INT)",
+                "CREATE TABLE asset_revisions (id INTEGER PRIMARY KEY, asset_id INT, parent_revision_id INT, primary_media_id INT, autosave INT, note TEXT, deleted_at TEXT)",
                 "INSERT INTO media_items VALUES (1, NULL), (2, 'builtin:stimma:image-editor'), (3, 'x:upscale')",
                 "INSERT INTO working_documents VALUES (7, 1, 'image-stack', 1, NULL)",
-                "INSERT INTO asset_revisions VALUES (1, 1, NULL, 1, 0), (2, 1, 1, 2, 0), (3, 1, 1, 3, 0)",
+                "INSERT INTO asset_revisions VALUES (1, 1, NULL, 1, 0, NULL, NULL), (2, 1, 1, 2, 1, NULL, NULL), (3, 1, 2, 3, 0, NULL, NULL), (4, 1, 1, 4, 1, NULL, NULL)",
             ):
                 connection.execute(text(statement))
             with Operations.context(MigrationContext.configure(connection)):
                 migration.upgrade()
             rows = connection.execute(text(
-                "SELECT id, working_document_id FROM asset_revisions ORDER BY id"
+                "SELECT id, working_document_id, autosave FROM asset_revisions ORDER BY id"
             )).all()
-        assert rows == [(1, None), (2, 7), (3, None)]
+        assert rows == [(1, None, 0), (2, 7, 0), (3, None, 0), (4, 7, 1)]
 
 
 class TestStepNaming:

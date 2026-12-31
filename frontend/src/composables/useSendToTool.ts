@@ -104,7 +104,9 @@ export function useSendToTool() {
     // edited picture, not the one it is about to replace.
     const fetchItem = async (v: number | MediaItem): Promise<MediaItem> => {
       const item = await readItem(v)
-      const save = (await settleEditorEdits([item.asset_id])).find(s => s.previousMediaId === item.id)
+      const save = (await settleEditorEdits([item.asset_id]).catch(() => {
+        throw new ToolHandoffError('Your edits to this image couldn’t be saved. Try again.')
+      })).find(s => s.previousMediaId === item.id)
       return save ? readItem(save.mediaId) : item
     }
     let mediaItems: MediaItem[]

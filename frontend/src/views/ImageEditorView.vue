@@ -8268,7 +8268,7 @@ async function runSave(asNew: boolean): Promise<EditorSave | null> {
     savedCursor.value = stack.cursor.value
     // The version commit already succeeded. Persist its working-state boundary
     // separately so a reload cannot turn that state back into "unsaved."
-    void stack.flush().catch((persistError) => {
+    await stack.flush().catch((persistError) => {
       console.error('[imageStack] could not persist commit boundary', persistError)
     })
     if (!asNew) setOnCurrentVersion(true)
@@ -8334,7 +8334,7 @@ async function discardEmptyAutosaveIfPossible(): Promise<EditorSave | null> {
 
     savedRevisionId.value = data.revision_id
     stack.markCommitted(data.asset_id, data.revision_id)
-    void stack.flush().catch((persistError) => {
+    await stack.flush().catch((persistError) => {
       console.error('[imageStack] could not persist cleared autosave boundary', persistError)
     })
     return { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
@@ -8398,7 +8398,7 @@ async function runAutosave(force: boolean): Promise<EditorSave | null> {
     savedRevisionId.value = data.revision_id
     stack.markCommitted(data.asset_id, data.revision_id, true, committedDoc)
     if (sidebarTab.value === 'info') void loadEditorMediaInfo()
-    void stack.flush().catch(() => {})
+    await stack.flush().catch(() => {})
     return { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
   } catch (err) {
     // Declined (the Asset moved on) or failed: the composition is persisted and
@@ -8589,8 +8589,8 @@ let versionCheck = 0
 
 async function refreshOnCurrentVersion() {
   const id = stack.documentId.value
-  if (!id) return
   const check = ++versionCheck
+  if (!id) return // Opening; it checks again once it has read the version.
   try {
     const { data } = await axios.get(`/api/image-stack/${id}/standing`)
     if (check === versionCheck) setOnCurrentVersion(data.current !== false)
@@ -8602,7 +8602,11 @@ async function refreshOnCurrentVersion() {
 const stopWatchingVersions = useWebSocket().on('asset_current_revision_changed', (data: any) => {
   if (Number(data?.asset_id) === Number(props.assetId)) void refreshOnCurrentVersion()
 })
-const unregisterEditor = registerEditor(props.assetId, () => autosaveEdits())
+const unregisterEditor = registerEditor(props.assetId, async () => {
+  const saved = await autosaveEdits()
+  if (editorDirty.value && onCurrentVersion.value) throw new Error('The edits were not saved')
+  return saved
+})
 
 const migrationNote = ref<string | null>(null)
 
@@ -8954,6 +8958,8 @@ onMounted(async () => {
   try {
     const opened = await stack.open(Number(props.assetId), props.revisionId ? Number(props.revisionId) : undefined)
     setOnCurrentVersion(opened.current)
+    // A version landed while this one was being read.
+    if (versionCheck) void refreshOnCurrentVersion()
     // Repair an older sticky autosave as soon as its empty document opens;
     // waiting to leave would keep the Asset badged Edited throughout the
     // session even though the sidebar contains only Original image.

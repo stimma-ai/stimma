@@ -34,6 +34,16 @@ async function cropTo(page: Page, aspect: string) {
   await expect(page.locator('[data-op-id]')).toHaveCount(1);
 }
 
+/** Open an older version from the slideshow's list and find its crop still editable. */
+async function editVersion(page: Page, number: number) {
+  const version = page.getByTestId('media-info-panel').getByLabel(`View version ${number}`, { exact: true });
+  await version.hover();
+  await version.getByRole('button', { name: 'More actions' }).click();
+  await page.getByText('Edit from this version', { exact: true }).click();
+  await expect(page.locator('[data-older-version]')).toBeVisible();
+  await expect(page.locator('[data-op-id]')).toHaveCount(1);
+}
+
 test('an upscale gets the crop still open in the editor, and editing starts fresh on it', async ({ page }) => {
   await page.goto('/browse');
   await waitForShell(page);
@@ -76,6 +86,8 @@ test('an upscale gets the crop still open in the editor, and editing starts fres
   await visit(page, '/browse');
   await expect.poll(async () => ratio(await item(page, assetId))).toBe(1);
   expect((await item(page, assetId)).height).toBe(upscaled.height);
+
+  await editVersion(page, 2);
 });
 
 test('an upscale landing under an open crop shows everywhere, and says so in the editor', async ({ page }) => {
@@ -117,10 +129,32 @@ test('an upscale landing under an open crop shows everywhere, and says so in the
   await expect(page.locator('[data-older-version]')).toHaveCount(0);
   await expect(page.locator('[data-op-id]')).toHaveCount(0);
   await visit(page, '/browse');
-  const panel = page.getByTestId('media-info-panel');
-  await panel.getByLabel('View version 1', { exact: true }).hover();
-  await panel.getByRole('button', { name: 'More actions' }).last().click();
-  await page.getByText('Edit from this version', { exact: true }).click();
-  await expect(page.locator('[data-older-version]')).toBeVisible();
-  await expect(page.locator('[data-op-id]')).toHaveCount(1);
+  await editVersion(page, 1);
+});
+
+test('a run waits when the open edits cannot be saved', async ({ page }) => {
+  await page.goto('/browse');
+  await waitForShell(page);
+  const source = await generateMedia(page, `acceptance unsaved edits ${Date.now()}`);
+  const assetId = (await apiJSON<Item>(page, `/api/media/${source.id}`)).asset_id;
+  await seedPendingToolInput(page, TEST_UPSCALE_TOOL_ID, [source.id]);
+  await openToolWithPendingInput(page, TEST_UPSCALE_TOOL_ID);
+  await expect(page.locator('[data-drop-zone="media-picker-image"]').getByText('1/1')).toBeVisible();
+  const toolPath = await page.evaluate(() => location.pathname + location.search);
+
+  const runs: string[] = [];
+  page.on('request', (request) => { if (request.url().includes('/api/generate/submit')) runs.push(request.url()); });
+  await page.route('**/api/media/save-edit', route => route.fulfill({ status: 500, json: { detail: 'disk full' } }));
+  await visit(page, `/edit-image/${assetId}`);
+  await cropTo(page, '16:9');
+  await visit(page, toolPath);
+  await toolRunButton(page).click();
+  await expect(page.getByText(/edits to this image couldn’t be saved/).first()).toBeVisible();
+  expect(runs).toEqual([]);
+
+  // Once saving works again, the same Run upscales the crop.
+  await page.unroute('**/api/media/save-edit');
+  await toolRunButton(page).click();
+  await expect.poll(async () => (await item(page, assetId)).revision_count, { timeout: 30000 }).toBe(3);
+  expect(ratio(await item(page, assetId))).toBe(1.8);
 });

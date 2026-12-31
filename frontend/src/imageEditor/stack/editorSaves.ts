@@ -20,13 +20,23 @@ export interface EditorSave {
 type Save = () => Promise<EditorSave | null>
 
 const editors = new Map<string, Save>()
+const followers = new Set<(save: EditorSave) => void>()
 const inFlight = new Map<string, Set<Promise<EditorSave | null>>>()
 
-/** Let others ask this open editor to save. Returns the unregister function. */
+/**
+ * Let others ask this open editor to save. `save` rejects when edits of the
+ * current version could not be saved. Returns the unregister function.
+ */
 export function registerEditor(assetId: string | number, save: Save): () => void {
   const key = String(assetId)
   editors.set(key, save)
   return () => { if (editors.get(key) === save) editors.delete(key) }
+}
+
+/** Hear of every save as it lands. Returns the unsubscribe function. */
+export function onEditorSaved(follow: (save: EditorSave) => void): () => void {
+  followers.add(follow)
+  return () => { followers.delete(follow) }
 }
 
 /** Follow a save to its end. It outlives the editor that started it. */
@@ -37,11 +47,12 @@ export function trackEditorSave(
   const key = String(assetId)
   const saves = inFlight.get(key) ?? new Set()
   inFlight.set(key, saves.add(save))
-  const done = () => {
+  const done = (made?: EditorSave | null) => {
+    if (made) for (const follow of followers) follow(made)
     saves.delete(save)
     if (!saves.size && inFlight.get(key) === saves) inFlight.delete(key)
   }
-  save.then(done, done)
+  save.then(done, () => done())
   return save
 }
 
@@ -51,8 +62,8 @@ export function hasPendingEditorSaves(): boolean {
 
 /**
  * Finish the pending saves of these Assets and say what each one replaced.
- * A save that fails or is declined leaves its Asset out: its edits stay in the
- * editor, which reports them.
+ * Rejects when an Asset's edits could not be saved: its picture isn't the one
+ * the editor shows.
  */
 export async function settleEditorEdits(
   assetIds: Iterable<string | number | null | undefined>,
@@ -62,7 +73,7 @@ export async function settleEditorEdits(
     const saves: Array<EditorSave | null | undefined> = await Promise.all(
       [...inFlight.get(key) ?? []].map(save => save.catch(() => null)),
     )
-    if (isEditorDirty(key)) saves.push(await editors.get(key)?.().catch(() => null))
+    if (isEditorDirty(key)) saves.push(await editors.get(key)?.())
     const made = saves.filter((save): save is EditorSave => !!save)
     const latest = made[made.length - 1]
     // Whatever was current before any of them is now the last one's picture.

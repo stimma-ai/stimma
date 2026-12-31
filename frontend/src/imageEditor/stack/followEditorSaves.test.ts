@@ -21,3 +21,17 @@ test('inputs adjusted in place, or replaced while loading, are left alone', asyn
   const slow = async (id: number) => { items = [input(9)]; return load(id) }
   assert.deepEqual(await followEditorSaves(() => items, saves, slow), [input(9)])
 })
+
+test('saves are followed to the last one, and undone ones lead back', async () => {
+  const saves = [{ previousMediaId: 1, mediaId: 2 }, { previousMediaId: 2, mediaId: 3 }]
+  assert.equal((await followEditorSaves(() => [input(1)], saves, load))?.[0].mediaId, 3)
+  assert.equal(await followEditorSaves(() => [input(1)], [saves[0], { previousMediaId: 2, mediaId: 1 }], load), null)
+})
+
+test('a slot masked while its edit loads keeps its picture; the others move', async () => {
+  let masked = false
+  const slow = async (id: number) => { masked = true; return load(id) }
+  const moved = await followEditorSaves(
+    () => [input(1), input(1)], [{ previousMediaId: 1, mediaId: 2 }], slow, index => masked && index === 0)
+  assert.deepEqual(moved?.map(item => item.mediaId), [1, 2])
+})

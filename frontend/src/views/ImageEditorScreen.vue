@@ -34,7 +34,7 @@ async function restart(next: string | undefined) {
   restarting = true
   // Closing saves. The next editor may open the same stack, so it waits.
   await nextTick()
-  await settleEditorEdits([props.assetId])
+  await settleEditorEdits([props.assetId]).catch(() => {})
   restarting = false
   if (active) open.value = true
 }

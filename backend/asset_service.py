@@ -313,6 +313,12 @@ async def commit_revision(
         working_document_id=working_document_id,
     )
     session.add(revision)
+    # An autosave is provisional only while it's the head. With a version after
+    # it, it's part of the history, and where its edits are found again.
+    head = await session.get(AssetRevision, asset.current_revision_id) if asset.current_revision_id else None
+    if head is not None and head.autosave:
+        head.autosave = False
+        head.note = "Image editor save"
     await session.flush()
     await acquire_media_owner(
         session,
