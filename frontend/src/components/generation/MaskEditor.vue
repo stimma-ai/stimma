@@ -289,6 +289,7 @@ import Spinner from '../ui/Spinner.vue'
 import InpaintPrepRows from './InpaintPrepRows.vue'
 import type { InpaintPrepImage } from './InpaintPrepRows.vue'
 import { syncedStorage } from '../../utils/workspaceStore'
+import { settleDroppedMedia } from '../../stores/dragStore'
 
 const API_BASE = '/api'
 const { getMediaItem, getMediaFileUrl } = useMediaApi()
@@ -817,7 +818,8 @@ async function onDrop(event: DragEvent) {
   const mediaId = event.dataTransfer?.getData('application/x-media-id')
   console.log('[MaskEditor] mediaId from drag:', mediaId)
   if (mediaId) {
-    await addFromMediaId(parseInt(mediaId))
+    const [settled] = await settleDroppedMedia([parseInt(mediaId)])
+    if (settled) await addFromMediaId(settled)
     return
   }
 
@@ -839,10 +841,12 @@ async function onDropReplace(event: DragEvent) {
   const mediaId = event.dataTransfer?.getData('application/x-media-id')
   console.log('[MaskEditor] mediaId from drag:', mediaId)
   if (mediaId) {
+    const [settled] = await settleDroppedMedia([parseInt(mediaId)])
+    if (!settled) return
     // Clear the mask first
     emit('update:modelValue', null)
     pendingMaskToLoad.value = null
-    await addFromMediaId(parseInt(mediaId))
+    await addFromMediaId(settled)
     return
   }
 

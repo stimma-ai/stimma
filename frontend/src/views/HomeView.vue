@@ -388,6 +388,7 @@ import { computeFlowOutputs } from '../composables/useFlowOutputs'
 import { useEntityContextMenu } from '../composables/useEntityContextMenu'
 import { useToasts, reportActionError } from '../composables/useToasts'
 import { getDroppedAssetRefs, getDroppedMediaIds } from '../composables/useDragPreview'
+import { settleDroppedMedia } from '../stores/dragStore'
 import { pendingMedia, consumePendingMedia } from '../composables/usePendingMedia'
 import { useAgentModelAvailability } from '../composables/useAgentModelAvailability'
 import { useAvailableModels } from '../composables/useAvailableModels'
@@ -1248,8 +1249,8 @@ async function deleteChatEntry(id) {
 
 async function handleCollectionDrop(collectionId, event) {
   dragOverCollectionId.value = null
-  const mediaIds = getDroppedMediaIds(event.dataTransfer)
   const assetIds = getDroppedAssetRefs(event.dataTransfer).map((item) => item.asset_id)
+  const mediaIds = await settleDroppedMedia(getDroppedMediaIds(event.dataTransfer))
   if (mediaIds.length === 0) return
   try {
     if (assetIds.length > 0) await addAssetsToCollection(collectionId, assetIds)

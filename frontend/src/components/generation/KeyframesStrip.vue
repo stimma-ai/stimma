@@ -258,6 +258,7 @@ import { getCachedPin } from '../../composables/usePinLock'
 import { getApiBase } from '../../apiConfig'
 import { useVideoFrameExtraction, type FramePosition } from '../../composables/useVideoFrameExtraction'
 import { createDragPreview, getDroppedMediaIds, handleDragEnd as clearDragPreview } from '../../composables/useDragPreview'
+import { settleDroppedMedia } from '../../stores/dragStore'
 import { addToast } from '../../composables/useToasts'
 import { useViewport } from '../../composables/useViewport'
 import { recordMediaInputUse } from '../../composables/useRecentMediaInputs'
@@ -525,7 +526,7 @@ async function onDrop(event: DragEvent) {
     draggingPinId = null
     return
   }
-  const [mediaId] = getDroppedMediaIds(event.dataTransfer)
+  const [mediaId] = await settleDroppedMedia(getDroppedMediaIds(event.dataTransfer))
   if (mediaId) await addMedia(mediaId, at)
 }
 function onPinDragStart(event: DragEvent, item: KeyframeItem) {

@@ -926,6 +926,7 @@ import Modal from '../ui/Modal.vue'
 import { useOwnerProject } from '../../composables/useProjectScope'
 import { appendProjectId } from '../../utils/projectScope'
 import { syncedStorage } from '../../utils/workspaceStore'
+import { settleDroppedMedia } from '../../stores/dragStore'
 import { sentenceCaseLabel } from './displayLabel'
 
 const { getMediaItem, getMediaFileUrl, getThumbnailUrl } = useMediaApi()
@@ -1521,7 +1522,8 @@ async function onDrop(event: DragEvent, replaceIndex?: number) {
     if (replaceIndex === undefined && items.value.length >= props.maxItems) {
       return
     }
-    await addFromMediaId(parseInt(mediaId), replaceIndex)
+    const [settled] = await settleDroppedMedia([parseInt(mediaId)])
+    if (settled) await addFromMediaId(settled, replaceIndex)
     return
   }
 

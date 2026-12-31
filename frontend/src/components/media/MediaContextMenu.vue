@@ -91,6 +91,7 @@
           :kind="askKind"
           :project-id="currentProjectId ?? null"
           :tools="askTools"
+          :settle="contextMenu.state.value.settle"
           @sent="onAskSent"
           @tool="handleAskTool"
         />
@@ -180,7 +181,7 @@
              Darkroom. Editing is a primary action on an image, not a routing
              operation, so it leads the menu. -->
         <button
-          v-if="(isImage || (isVideo && canEditVideos)) && !isMultiple"
+          v-if="(isImage || (isVideo && canEditVideos)) && !isMultiple && !inOwnEditor"
           @click="handleEditImage"
           class="w-full px-3 py-2 text-left text-xs text-content hover:bg-overlay-subtle flex items-center gap-2"
         >
@@ -1456,6 +1457,11 @@ const targetAssetIds = computed<number[]>(() => (
 const targetIds = computed(() => targetAssetIds.value.length > 0 ? targetAssetIds.value : targetMediaIds.value)
 const selectedItems = computed(() => contextMenu.state.value.selectedItems || [])
 const isMultiple = computed(() => targetIds.value.length > 1)
+/** Opened in the image editor, on the image being edited. */
+const inOwnEditor = computed(() => {
+  const route = router.currentRoute.value
+  return route.name === 'edit-image' && !isMultiple.value && String(route.params.assetId) === String(targetAssetIds.value[0])
+})
 const viewActions = computed(() => (isMultiple.value ? [] : mediaMenuActions(contextMenu.state.value.mediaId)))
 function runViewAction(a: MediaMenuAction) {
   const at = menuRef.value?.getBoundingClientRect() ?? new DOMRect(contextMenu.state.value.x, contextMenu.state.value.y, 1, 1)
@@ -2452,9 +2458,18 @@ async function handleCreateCollectionQuickAdd() {
   }
 }
 
-function sendToGenerateTool(tool: GenerateMoreTool) {
-  const mediaId = contextMenu.state.value.mediaId
+/** The items as an action takes them: with changes on screen that are not saved yet, the version they become. Closes the menu. */
+async function settledMediaIds(): Promise<number[]> {
+  const ids = [...targetMediaIds.value]
+  const settle = contextMenu.state.value.settle
   contextMenu.hide()
+  if (!settle || ids.length === 0) return ids
+  const now = await settle()
+  return now == null ? [] : [now]
+}
+
+async function sendToGenerateTool(tool: GenerateMoreTool) {
+  const [mediaId] = await settledMediaIds()
   if (!mediaId) return
 
   trackTelemetry('remix_used')
@@ -2472,9 +2487,8 @@ function sendToGenerateTool(tool: GenerateMoreTool) {
   }))
 }
 
-function sendToGenerateToolInstance(row: { tab: WorkspaceTab; tool: GenerateMoreTool }) {
-  const mediaId = contextMenu.state.value.mediaId
-  contextMenu.hide()
+async function sendToGenerateToolInstance(row: { tab: WorkspaceTab; tool: GenerateMoreTool }) {
+  const [mediaId] = await settledMediaIds()
   if (!mediaId) return
 
   trackTelemetry('remix_used')
@@ -2485,16 +2499,21 @@ function sendToGenerateToolInstance(row: { tab: WorkspaceTab; tool: GenerateMore
   }))
 }
 
+/** What a tool is sent. Full items spare it a round trip; changes saved just now have only their ID. */
+async function settledToolItems(): Promise<any[]> {
+  if (!contextMenu.state.value.settle && selectedItems.value.length === targetMediaIds.value.length) {
+    const items = selectedItems.value.map(item => ({ ...item, id: mediaIdOf(item) }))
+    contextMenu.hide()
+    return items
+  }
+  return settledMediaIds()
+}
+
 // Shift-click adds to the tool's existing inputs; plain click replaces them
 // (mirrors shift-drop on the sidebar).
-function handleToolSelect(tool: ProviderToolSummary, targetTaskType: string, event?: MouseEvent | KeyboardEvent) {
-  contextMenu.hide()
+async function handleToolSelect(tool: ProviderToolSummary, targetTaskType: string, event?: MouseEvent | KeyboardEvent) {
   activeSubmenu.value = null
-
-  // Use selectedItems for multi-selection, fall back to mediaItem for single
-  const items = selectedItems.value.length === targetMediaIds.value.length && selectedItems.value.length > 0
-    ? selectedItems.value.map(item => ({ ...item, id: mediaIdOf(item) }))
-    : targetMediaIds.value
+  const items = await settledToolItems()
   if (items.length === 0) return
 
   trackTelemetry('send_to_tool_used')
@@ -2504,13 +2523,9 @@ function handleToolSelect(tool: ProviderToolSummary, targetTaskType: string, eve
     .catch(error => addToast(error instanceof Error ? error.message : 'Failed to send assets to tool', 'warning'))
 }
 
-function handleToolInstanceSelect(tab: WorkspaceTab, tool: ProviderToolSummary, targetTaskType: string, event?: MouseEvent | KeyboardEvent) {
-  contextMenu.hide()
+async function handleToolInstanceSelect(tab: WorkspaceTab, tool: ProviderToolSummary, targetTaskType: string, event?: MouseEvent | KeyboardEvent) {
   activeSubmenu.value = null
-
-  const items = selectedItems.value.length === targetMediaIds.value.length && selectedItems.value.length > 0
-    ? selectedItems.value.map(item => ({ ...item, id: mediaIdOf(item) }))
-    : targetMediaIds.value
+  const items = await settledToolItems()
   if (items.length === 0) return
 
   trackTelemetry('send_to_tool_used')
@@ -2525,8 +2540,7 @@ function handleAskTool(entry: ToolEntry, event: MouseEvent | KeyboardEvent) {
 }
 
 async function sendToNewChat() {
-  const ids = targetMediaIds.value
-  contextMenu.hide()
+  const ids = await settledMediaIds()
   if (ids.length === 0) return
 
   trackTelemetry('send_to_chat_used')
@@ -2550,9 +2564,8 @@ async function sendToNewChat() {
   }
 }
 
-function sendToChat(chat: Chat) {
-  const ids = targetMediaIds.value
-  contextMenu.hide()
+async function sendToChat(chat: Chat) {
+  const ids = await settledMediaIds()
   if (ids.length === 0) return
 
   trackTelemetry('send_to_chat_used')
@@ -2585,9 +2598,8 @@ async function resolveFlowChatId(flowId: number): Promise<number | null> {
 }
 
 async function sendToNewFlow() {
-  const ids = [...targetMediaIds.value]
   const projectId = currentProjectId.value
-  contextMenu.hide()
+  const ids = await settledMediaIds()
   activeSubmenu.value = null
   clearFlowDestination()
   if (ids.length === 0) return
@@ -2604,8 +2616,7 @@ async function sendToNewFlow() {
 }
 
 async function sendToFlowChat(flow: Flow) {
-  const ids = [...targetMediaIds.value]
-  contextMenu.hide()
+  const ids = await settledMediaIds()
   activeSubmenu.value = null
   clearFlowDestination()
   if (ids.length === 0) return
@@ -2620,8 +2631,7 @@ async function sendToFlowChat(flow: Flow) {
 }
 
 async function sendToFlowInput(flow: Flow, field: FlowMediaInputField) {
-  const ids = [...targetMediaIds.value]
-  contextMenu.hide()
+  const ids = await settledMediaIds()
   activeSubmenu.value = null
   clearFlowDestination()
   if (ids.length === 0) return
@@ -2839,7 +2849,10 @@ async function handleDownload() {
   if (contextMenu.state.value.settle) {
     const it = await settledItem()
     if (!it) return
-    if (it.id !== ids[0]) items = items.map(item => ({ ...item, id: it.id, file_format: 'mp4' }))
+    if (it.id !== ids[0]) {
+      const saved = await getMediaItem(it.id)
+      items = items.map(item => ({ ...item, ...saved, id: it.id }))
+    }
     ids = [it.id]
   } else {
     contextMenu.hide()
@@ -2853,10 +2866,16 @@ async function handleDownload() {
   }
 }
 
-function handlePrint() {
+async function handlePrint() {
   const items = (contextMenu.state.value.selectedItems || []).map(item => ({ ...item, id: mediaIdOf(item) }))
-  const item = mediaItem.value ? { ...mediaItem.value, id: mediaIdOf(mediaItem.value) } : null
-  contextMenu.hide()
+  let item = mediaItem.value ? { ...mediaItem.value, id: mediaIdOf(mediaItem.value) } : null
+  if (contextMenu.state.value.settle) {
+    const it = await settledItem()
+    if (!it) return
+    if (it.id !== item?.id) item = await getMediaItem(it.id)
+  } else {
+    contextMenu.hide()
+  }
 
   trackTelemetry('print_used')
   if (items.length > 1) {

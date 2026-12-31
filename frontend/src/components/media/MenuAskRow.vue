@@ -20,6 +20,8 @@ const props = defineProps<{
   projectId: number | null
   /** Tools the media can be sent to, best first. */
   tools?: ToolEntry[]
+  /** Save what is changed on screen first; the media to ask about, null when it could not be saved. */
+  settle?: () => Promise<number | null>
 }>()
 const emit = defineEmits<{ sent: [chatId: number]; tool: [entry: ToolEntry, event: MouseEvent | KeyboardEvent] }>()
 const active = defineModel<boolean>('active', { default: false })
@@ -61,7 +63,10 @@ const placeholder = computed(() => props.mediaIds.length === 1 ? 'Do something w
 
 async function send(prompt: string, open = false) {
   if (!prompt.trim()) return
-  const chatId = await startQuickAsk({ prompt, mediaIds: props.mediaIds, projectId: props.projectId, kind: props.kind, open })
+  const settled = props.settle ? await props.settle() : undefined
+  if (settled === null) return
+  const mediaIds = settled === undefined ? props.mediaIds : [settled]
+  const chatId = await startQuickAsk({ prompt, mediaIds, projectId: props.projectId, kind: props.kind, open })
   if (chatId != null) emit('sent', chatId)
 }
 
