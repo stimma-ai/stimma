@@ -237,6 +237,46 @@ export function featherSelection(
 }
 
 /**
+ * Feather a brush stroke outward: everything the stroke covered stays fully
+ * selected, and coverage fades to nothing `feather` pixels beyond its edge. The
+ * fade comes from a wider copy of the path, so it starts at full strength under
+ * a brush of any size; blurring the stroke itself would wash a thin one out.
+ */
+export function featherBrushStroke(
+  strokeCtx: CanvasRenderingContext2D,
+  points: Point[],
+  radius: number,
+  feather: number
+): void {
+  if (feather <= 0 || !points.length) return;
+
+  // Room past the frame, or the blur would fade the halo along the image's edge.
+  const pad = Math.ceil(feather);
+  const { width, height } = strokeCtx.canvas;
+  const halo = createSelectionMask({ width: width + pad * 2, height: height + pad * 2 });
+  const haloCtx = halo.getContext('2d', { willReadFrequently: true })!;
+  haloCtx.translate(pad, pad);
+  haloCtx.strokeStyle = 'white';
+  haloCtx.lineWidth = 2 * radius + feather;
+  haloCtx.lineCap = 'round';
+  haloCtx.lineJoin = 'round';
+  haloCtx.beginPath();
+  haloCtx.moveTo(points[0].x, points[0].y);
+  // A tap has one point; the lineTo-self plus round caps makes it a dot.
+  for (const point of points.length > 1 ? points.slice(1) : points) {
+    haloCtx.lineTo(point.x, point.y);
+  }
+  haloCtx.stroke();
+  haloCtx.resetTransform();
+  // The halo's edge sits midway through the fade, two blur radii from each end.
+  featherSelection(haloCtx, feather / 4);
+
+  strokeCtx.globalCompositeOperation = 'destination-over';
+  strokeCtx.drawImage(halo, -pad, -pad);
+  strokeCtx.globalCompositeOperation = 'source-over';
+}
+
+/**
  * Invert the selection mask
  *
  * The selection mask uses the alpha channel to determine selected areas:
@@ -419,10 +459,9 @@ export function getMarchingAntsPath(
     contour.push({ ...currentPoint });
     visitedEdges.add(startKey);
 
-    const maxIterations = (width + height) * 4;
-    let iterations = 0;
-
-    while (iterations++ < maxIterations) {
+    // Ends on its own: every step consumes an edge. A length cap here cut long
+    // scribbled outlines short, and the ants then closed them with a chord.
+    while (true) {
       // Find connected edges from current point
       const connected = getConnectedEdges(currentPoint);
 

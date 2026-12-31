@@ -8,7 +8,11 @@ import { ref, shallowRef, markRaw } from 'vue';
 import type { Size, Point, Color } from './geometry';
 import type { SelectionMode } from './geometry';
 import type { WandMaskOptions } from '../stack/wandMask';
-import { applySelectionBrushSegment } from '../stack/selectionBrush';
+import {
+  combineSelectionBrushCoverage,
+  findSelectionBrushSlivers,
+  paintSelectionBrushSegment,
+} from '../stack/selectionBrush';
 import { morphSelectionPixels } from '../stack/selectionMorphology';
 import {
   createSelectionMask,
@@ -39,6 +43,9 @@ type BaseShape =
   | { type: 'ellipse'; centerX: number; centerY: number; radiusX: number; radiusY: number }
   | { type: 'lasso'; points: Point[] }
   | { type: 'magnetic-lasso'; points: Point[] };
+
+/** Smooths traced pixel stairs while staying under the ants' own line width. */
+const PIXEL_TRACE_TOLERANCE = 1;
 
 /**
  * Composable for managing selection mask
@@ -309,14 +316,14 @@ export function useSelection() {
         } else if (shape.type === 'pixels') {
           // Fall back to pixel tracing for pixel-based selections
           const pixelPaths = getMarchingAntsPath(selectionCtx.value!);
-          paths.push(...pixelPaths.map((p) => simplifyPath(p, 2)));
+          paths.push(...pixelPaths.map((p) => simplifyPath(p, PIXEL_TRACE_TOLERANCE)));
         }
       }
       marchingAntsPaths.value = paths;
     } else {
       // Fallback to pixel tracing
       const pixelPaths = getMarchingAntsPath(selectionCtx.value);
-      marchingAntsPaths.value = pixelPaths.map((p) => simplifyPath(p, 2));
+      marchingAntsPaths.value = pixelPaths.map((p) => simplifyPath(p, PIXEL_TRACE_TOLERANCE));
     }
   }
 
@@ -672,7 +679,7 @@ export function useSelection() {
   /**
    * Brush a stroke into the selection mask directly.
    *
-   * Applies a soft capsule along the segment so a fast drag stays continuous.
+   * Applies a solid capsule along the segment so a fast drag stays continuous.
    * Coverage combines by maximum rather than normal alpha compositing, keeping
    * repeated passes uniform. `subtract` removes coverage idempotently; every
    * other mode lays selection down — a brush has no meaningful `intersect`.
@@ -683,37 +690,81 @@ export function useSelection() {
     from: Point | null,
     to: Point,
     radius: number,
-    mode: SelectionMode,
-    hardness: number = 0.6
+    mode: SelectionMode
   ): void {
     const ctx = selectionCtx.value;
-    if (!ctx || radius <= 0) return;
-
-    const start = from ?? to;
-    const minX = Math.max(0, Math.floor(Math.min(start.x, to.x) - radius));
-    const minY = Math.max(0, Math.floor(Math.min(start.y, to.y) - radius));
-    const maxX = Math.min(ctx.canvas.width, Math.ceil(Math.max(start.x, to.x) + radius));
-    const maxY = Math.min(ctx.canvas.height, Math.ceil(Math.max(start.y, to.y) + radius));
-    const width = maxX - minX;
-    const height = maxY - minY;
-    if (width <= 0 || height <= 0) return;
-
-    const region = ctx.getImageData(minX, minY, width, height);
-    applySelectionBrushSegment(
-      region.data,
-      width,
-      height,
-      from ? { x: from.x - minX, y: from.y - minY } : null,
-      { x: to.x - minX, y: to.y - minY },
-      radius,
-      hardness,
-      mode === 'subtract' ? 'subtract' : 'add',
-    );
-    ctx.putImageData(region, minX, minY);
+    if (!ctx) return;
+    paintSelectionBrushSegment(ctx, from, to, radius, mode === 'subtract' ? 'subtract' : 'add');
 
     selectionShapes.value = [{ type: 'pixels' }];
     isInverted.value = false;
     baseShapesBeforeInvert.value = [];
+  }
+
+  /**
+   * Close the slivers a finished stroke left between its passes, in the mask
+   * and in the stroke's own coverage, so both describe the same selection.
+   */
+  function closeBrushSlivers(
+    stroke: CanvasRenderingContext2D,
+    points: Point[],
+    radius: number,
+    mode: SelectionMode,
+    maxThickness: number
+  ): void {
+    const ctx = selectionCtx.value;
+    if (!ctx || !points.length) return;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const { x, y } of points) {
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+    const reach = radius + 2;
+    const left = Math.max(0, Math.floor(minX - reach));
+    const top = Math.max(0, Math.floor(minY - reach));
+    const right = Math.min(ctx.canvas.width, Math.ceil(maxX + reach));
+    const bottom = Math.min(ctx.canvas.height, Math.ceil(maxY + reach));
+    const width = right - left;
+    const height = bottom - top;
+    if (width <= 0 || height <= 0) return;
+
+    const maskPixels = ctx.getImageData(left, top, width, height);
+    const strokePixels = stroke.getImageData(left, top, width, height);
+    const brushMode = mode === 'subtract' ? 'subtract' : 'add';
+    const slivers = findSelectionBrushSlivers(
+      maskPixels.data, strokePixels.data, width, height, brushMode, maxThickness,
+      {
+        left: left > 0,
+        top: top > 0,
+        right: right < ctx.canvas.width,
+        bottom: bottom < ctx.canvas.height,
+      },
+    );
+    if (!slivers.length) return;
+    for (const index of slivers) strokePixels.data.fill(255, index * 4, index * 4 + 4);
+    combineSelectionBrushCoverage(maskPixels.data, strokePixels.data, brushMode);
+    stroke.putImageData(strokePixels, left, top);
+    ctx.putImageData(maskPixels, left, top);
+  }
+
+  /**
+   * Fold a finished stroke's feathered coverage into the mask the live stroke
+   * already painted. Feather only reaches outward from the stroke, so this
+   * adds the soft rim without needing the mask from before the gesture.
+   */
+  function applyBrushFeather(coverage: CanvasRenderingContext2D, mode: SelectionMode): void {
+    const ctx = selectionCtx.value;
+    if (!ctx) return;
+    const { width, height } = ctx.canvas;
+    const pixels = ctx.getImageData(0, 0, width, height);
+    combineSelectionBrushCoverage(
+      pixels.data,
+      coverage.getImageData(0, 0, width, height).data,
+      mode === 'subtract' ? 'subtract' : 'add',
+    );
+    ctx.putImageData(pixels, 0, 0);
   }
 
   /**
@@ -933,6 +984,8 @@ export function useSelection() {
     magicWandSelect,
     applyMaskCanvas,
     brushStroke,
+    closeBrushSlivers,
+    applyBrushFeather,
     feather,
     morph,
     invert,
