@@ -1,4 +1,5 @@
 import { computed, effectScope, reactive, unref, watch, type Ref } from 'vue'
+import { onEditorSaved } from '../imageEditor/stack/editorSaves'
 import { makeStorageKey } from '../utils/storageKeys'
 import { docKeyFor, isServerMode, syncedStorage } from '../utils/workspaceStore'
 
@@ -32,6 +33,18 @@ if (typeof window !== 'undefined') {
     }
   })
 }
+
+// An image attached while its edits were still open in the editor: a later save
+// replaces that picture, so the attachment moves on to the one that did.
+onEditorSaved(({ previousMediaId, mediaId, replaced }) => {
+  if (!replaced) return
+  for (const state of drafts.values()) {
+    if (!state.attachments.some(a => a.media_id === previousMediaId)) continue
+    state.attachments = state.attachments
+      .filter(a => a.media_id !== mediaId)
+      .map(a => a.media_id === previousMediaId ? { media_id: mediaId } : a)
+  }
+})
 
 export function getChatDraft(chatId: string | number): ChatDraft {
   const key = makeStorageKey('chat', chatId, 'draft')

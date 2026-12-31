@@ -178,6 +178,7 @@ import { appendProjectId } from '../../utils/projectScope'
 import { limitUpload } from '../../utils/uploadLimit'
 import { useAgentMentions } from '../../composables/useAgentMentions'
 import { useViewport } from '../../composables/useViewport'
+import { settleDroppedMedia } from '../../stores/dragStore'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -458,7 +459,8 @@ async function onDrop(event) {
   // Check for media_id from in-app drag
   const mediaId = event.dataTransfer?.getData('application/x-media-id')
   if (mediaId) {
-    addAttachmentFromMediaId(parseInt(mediaId))
+    const [settled] = await settleDroppedMedia([parseInt(mediaId)])
+    if (settled) addAttachmentFromMediaId(settled)
     nextTick(() => textareaRef.value?.focus())
     return
   }

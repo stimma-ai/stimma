@@ -15,6 +15,8 @@ import { dirtyEditorAssets, isEditorDirty } from './editorDirtyState.ts'
 export interface EditorSave {
   previousMediaId: number | null
   mediaId: number
+  /** The previous Media was itself an autosave, which this save replaced: it is gone. */
+  replaced?: boolean
 }
 
 type Save = () => Promise<EditorSave | null>

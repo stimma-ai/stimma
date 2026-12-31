@@ -77,11 +77,35 @@ export const isDraggingVideo = computed(() => {
   return videoFormats.includes(format) || draggedMedia.value.isVideo
 })
 
+/** A dragged picture whose edits are still being saved, and the Media it becomes. */
+let draggedSave: { mediaId: number; saved: Promise<number | null> } | null = null
+
+/**
+ * The dragged picture has edits that are still being saved: its drop takes the
+ * Media `saved` resolves to, or nothing when that is null.
+ * Call this after setDraggedMedia, which starts a new drag.
+ */
+export function setDraggedSave(mediaId: number, saved: Promise<number | null>) {
+  draggedSave = { mediaId, saved }
+}
+
+/**
+ * The Media a drop takes, once the dragged picture is saved. Call it while
+ * handling the drop event, and read the event before waiting on it.
+ */
+export async function settleDroppedMedia(mediaIds: number[]): Promise<number[]> {
+  const pending = draggedSave
+  if (!pending || !mediaIds.includes(pending.mediaId)) return mediaIds
+  const saved = await pending.saved
+  return mediaIds.flatMap(id => id !== pending.mediaId ? [id] : saved == null ? [] : [saved])
+}
+
 /**
  * Set the current dragged media.
  * Call this from dragstart handlers.
  */
 export function setDraggedMedia(info: DraggedMediaInfo) {
+  draggedSave = null
   const mediaIds = info.mediaIds?.length ? info.mediaIds : [info.mediaId]
   const first = {
     id: info.mediaId,
@@ -115,6 +139,7 @@ export function setDraggedMedia(info: DraggedMediaInfo) {
  * Call this from dragend handlers.
  */
 export function clearDraggedMedia() {
+  draggedSave = null
   draggedMedia.value = null
 }
 

@@ -432,6 +432,7 @@ import UpscaleResolutionPicker from '../generation/UpscaleResolutionPicker.vue'
 import { detectResolutionControls, paramsConsumedByResolutionPickers } from '../../utils/resolutionControls'
 import { defaultResolutionPolicy, policyWithDims, resolveResolution, type ResolutionPolicy, type ImageDims } from '../../utils/resolutionPolicy'
 import { getDroppedMediaIds } from '../../composables/useDragPreview'
+import { settleDroppedMedia } from '../../stores/dragStore'
 import { draggedMediaType } from '../../stores/dragStore'
 import { fieldAcceptsDraggedType } from '../../utils/flowMediaInputs'
 import { useMediaApi } from '../../composables/useMediaApi'
@@ -985,7 +986,8 @@ async function onDropMedia(name: string, e: DragEvent, multi: boolean) {
   dragHover[name] = false
   const ids = getDroppedMediaIds(e.dataTransfer)
   if (ids.length) {
-    applyMediaIds(name, ids, multi)
+    const settled = await settleDroppedMedia(ids)
+    if (settled.length) applyMediaIds(name, settled, multi)
     return
   }
 

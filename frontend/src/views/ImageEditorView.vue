@@ -51,7 +51,10 @@ import ImageCompareSlider from '../components/ImageCompareSlider.vue'
 import SlideshowInfoPanel from '../components/SlideshowInfoPanel.vue'
 import ExportModal from '../components/ExportModal.vue'
 import { useShareDialog } from '../composables/useShareDialog'
-import { MediaContextMenu } from '../components/media'
+import { MediaContextMenu, MediaImage } from '../components/media'
+import OverflowButton from '../components/ui/OverflowButton.vue'
+import { useMediaContextMenu } from '../composables/useMediaContextMenu'
+import { setDraggedSave } from '../stores/dragStore'
 import { AutoMarkPicker } from '../components/generation'
 import BaseRow from '../imageEditor/components/BaseRow.vue'
 import { DROP_LINE } from '../imageEditor/components/rowLayout'
@@ -255,7 +258,7 @@ import {
   publishEditorLivePreview,
 } from '../imageEditor/liveEditorPreview'
 import { openImageEditor } from '../imageEditor/stack/openImageEditor'
-import { registerEditor, trackEditorSave, type EditorSave } from '../imageEditor/stack/editorSaves'
+import { registerEditor, settleEditorEdits, trackEditorSave, type EditorSave } from '../imageEditor/stack/editorSaves'
 import { useWebSocket } from '../composables/useWebSocket'
 import { editorBarrelAction, heldButtonMask } from '../imageEditor/stack/tabletButtons'
 import { useViewport } from '../composables/useViewport'
@@ -638,6 +641,7 @@ const { availableMarkers, init: initMarkers } = useMarkers()
 const { getMediaFileUrl, getMediaFaces } = useMediaApi()
 const {
   getAssetBrowserItem,
+  getRevisions: getAssetRevisions,
   getProjects: getAssetProjects,
   getCollections: getAssetCollections,
   addMarker: addAssetMarker,
@@ -8161,8 +8165,10 @@ const savedCursor = ref(0)
 let adoptedBeforeHistory = 0
 const confirmingRevert = ref(false)
 
+// Dragging the image out or acting on it autosaves; those edits can still be reverted.
 const canRevert = computed(() =>
-  stack.dirtySinceSave.value && stack.cursor.value > savedCursor.value
+  (stack.dirtySinceSave.value || !!stack.doc.value?.last_commit?.autosave)
+  && stack.cursor.value > savedCursor.value
 )
 
 const revertCount = computed(() => stack.cursor.value - savedCursor.value)
@@ -8247,6 +8253,7 @@ async function runSave(asNew: boolean): Promise<EditorSave | null> {
     form.append('working_document_id', String(stack.documentId.value))
     form.append('stack_summary', JSON.stringify(stack.executedStackSummary()))
     form.append('stack_document', JSON.stringify(committedDoc))
+    const replaced = !!committedDoc.last_commit?.autosave
     if (asNew) {
       form.append('save_as_new', 'true')
       appendProjectId(form, saveProjectId.value)
@@ -8272,7 +8279,7 @@ async function runSave(asNew: boolean): Promise<EditorSave | null> {
     await stack.flush().catch((persistError) => {
       console.error('[imageStack] could not persist commit boundary', persistError)
     })
-    const saved = asNew ? null : { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
+    const saved = asNew ? null : { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id, replaced }
     if (editorDirty.value) return saved
     if (asNew) {
       // The editor stays on the original Asset, but the current state is now
@@ -8337,7 +8344,7 @@ async function discardEmptyAutosaveIfPossible(): Promise<EditorSave | null> {
     await stack.flush().catch((persistError) => {
       console.error('[imageStack] could not persist cleared autosave boundary', persistError)
     })
-    return { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
+    return { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id, replaced: true }
   })()
   try {
     return await emptyAutosaveDiscardPromise
@@ -8399,7 +8406,11 @@ async function runAutosave(force: boolean): Promise<EditorSave | null> {
     stack.markCommitted(data.asset_id, data.revision_id, true, committedDoc)
     if (sidebarTab.value === 'info') void loadEditorMediaInfo()
     await stack.flush().catch(() => {})
-    return { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
+    return {
+      previousMediaId: data.previous_media_id ?? null,
+      mediaId: data.media_id,
+      replaced: !!committedDoc.last_commit?.autosave,
+    }
   } catch (err) {
     // Declined (the Asset moved on) or failed: the composition is persisted and
     // the sidebar indicator stays lit; the next leave tries again.
@@ -8600,13 +8611,83 @@ async function refreshOnCurrentVersion() {
 }
 
 const stopWatchingVersions = useWebSocket().on('asset_current_revision_changed', (data: any) => {
-  if (Number(data?.asset_id) === Number(props.assetId)) void refreshOnCurrentVersion()
+  if (Number(data?.asset_id) !== Number(props.assetId)) return
+  void refreshOnCurrentVersion()
+  void loadShownItem().catch(() => {})
 })
 const unregisterEditor = registerEditor(props.assetId, async () => {
   const saved = await autosaveEdits()
   if (editorDirty.value && onCurrentVersion.value) throw new Error('The edits were not saved')
   return saved
 })
+
+// -- the image as a whole: its thumbnail and its menu -------------------------
+
+/** The Asset at the version this stack last saved: what the header drags and its menu acts on. */
+const shownItem = ref<any>(null)
+let shownItemToken = 0
+
+async function revisionMedia(assetId: number, revisionId: number | undefined): Promise<any> {
+  const { items } = await getAssetRevisions(assetId)
+  const media = items.find((revision: any) => revision.id === revisionId)?.media
+  if (!media) throw new Error('This version is gone')
+  return media
+}
+
+async function loadShownItem() {
+  const token = ++shownItemToken
+  const item: any = await getAssetBrowserItem(Number(props.assetId))
+  if (!onCurrentVersion.value) {
+    const commit = stack.doc.value?.last_commit
+    const revisionId = commit?.asset_id === Number(props.assetId) ? commit.revision_id : stack.doc.value?.base.revision_id
+    const media = await revisionMedia(Number(props.assetId), revisionId)
+    Object.assign(item, media, { id: item.id, media_id: media.id })
+  }
+  if (token === shownItemToken) shownItem.value = item
+  return item
+}
+watch(onCurrentVersion, () => { void loadShownItem().catch(() => {}) })
+
+/** The Media that is what the canvas shows, saving edits that aren't yet. Null when they can't be. */
+async function savedCanvas(): Promise<number | null> {
+  try {
+    await settleEditorEdits([props.assetId])
+    if (editorDirty.value) {
+      addToast('These edits are on an older version. Save them first.', 'warning')
+      return null
+    }
+    // Saved as a new asset, with nothing changed since: that copy is the canvas.
+    const commit = stack.doc.value?.last_commit
+    if (commit && commit.asset_id !== Number(props.assetId)) {
+      return (await revisionMedia(commit.asset_id, commit.revision_id)).id
+    }
+    return (await loadShownItem()).media_id
+  } catch (saveError) {
+    console.error('[imageEditor] could not save the canvas', saveError)
+    addToast('Your edits to this image couldn’t be saved. Try again.', 'error')
+    return null
+  }
+}
+
+function onThumbnailDragStart(event: DragEvent) {
+  // A drag of the file itself, out of the app.
+  if (event.defaultPrevented) return
+  setDraggedSave(shownItem.value.media_id, savedCanvas())
+}
+
+const assetMenu = useMediaContextMenu()
+
+function openAssetMenu(event: MouseEvent, at?: DOMRect) {
+  if (!shownItem.value) return
+  const target = { assetId: Number(props.assetId), mediaId: shownItem.value.media_id, settle: savedCanvas }
+  if (at) {
+    // The menu closes on any document click, and this one is still on its way up.
+    event.stopPropagation()
+    assetMenu.showAt({ x: at.right, y: at.bottom + 4, ...target })
+  } else {
+    assetMenu.show({ event, ...target })
+  }
+}
 
 const migrationNote = ref<string | null>(null)
 
@@ -8960,6 +9041,7 @@ onMounted(async () => {
     setOnCurrentVersion(opened.current)
     // A version landed while this one was being read.
     if (versionCheck) void refreshOnCurrentVersion()
+    void loadShownItem().catch(() => {})
     // Repair an older sticky autosave as soon as its empty document opens;
     // waiting to leave would keep the Asset badged Edited throughout the
     // session even though the sidebar contains only Original image.
@@ -9381,7 +9463,29 @@ watch(
         </div>
       </div>
       <PageHeader v-else tier="compact" class="@container min-w-0 overflow-x-clip">
-        <template #title>Edit</template>
+        <!-- The image itself, as it stands: drag it anywhere a library image goes. -->
+        <template #title>
+          <span class="sr-only">Edit</span>
+          <MediaImage
+            v-if="shownItem"
+            :media-id="shownItem.media_id"
+            :asset-id="Number(assetId)"
+            :file-hash="shownItem.file_hash"
+            :file-format="shownItem.file_format"
+            :file-path="editorDirty ? undefined : shownItem.file_path"
+            :has-alpha="shownItem.has_alpha"
+            :enable-context-menu="false"
+            loading="eager"
+            preserve-previous-on-src-change
+            alt="This image"
+            title="Drag to use this image elsewhere"
+            class="block h-9 w-9 overflow-hidden rounded-media cursor-grab active:cursor-grabbing"
+            data-testid="editor-thumbnail"
+            @dragstart="onThumbnailDragStart"
+            @contextmenu="openAssetMenu($event.event)"
+          />
+          <span v-else class="block h-9 w-9 rounded-media bg-matte" />
+        </template>
         <template #meta>
           <StatusDot
             v-if="editorDirty"
@@ -9475,6 +9579,15 @@ watch(
             </div>
           </div>
         </div>
+        </template>
+        <template #menu>
+          <OverflowButton
+            size="lg"
+            :disabled="!shownItem"
+            aria-haspopup="menu"
+            data-testid="editor-asset-menu"
+            @click="openAssetMenu($event, $event.currentTarget.getBoundingClientRect())"
+          />
         </template>
       </PageHeader>
 
@@ -10602,6 +10715,17 @@ watch(
           <ArrowUturnLeftIcon class="w-[18px] h-[18px] shrink-0" />
           <span class="flex-1 min-w-0 truncate">Revert to last save</span>
           <span v-if="canRevert" class="text-[11px] font-mono text-content-tertiary">{{ revertCount }} {{ revertCount === 1 ? 'edit' : 'edits' }}</span>
+        </button>
+        <div class="border-t border-edge-subtle my-1" />
+        <button
+          type="button"
+          role="menuitem"
+          class="w-full min-h-11 px-3 flex items-center gap-2.5 text-[13.5px] text-content text-left disabled:opacity-40"
+          :disabled="!shownItem"
+          @click="openAssetMenu($event, $event.currentTarget.getBoundingClientRect()); docSheetOpen = false"
+        >
+          <EllipsisHorizontalIcon class="w-[18px] h-[18px] text-content-tertiary shrink-0" />
+          <span class="flex-1 min-w-0 truncate">More for this image</span>
         </button>
       </div>
     </div>

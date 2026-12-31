@@ -1191,7 +1191,7 @@ import { useAgentActivity } from '../composables/useAgentActivity'
 import { useMediaApi } from '../composables/useMediaApi'
 import { useProvidersApi } from '../composables/useProvidersApi'
 import { useSendToTool } from '../composables/useSendToTool'
-import { useWorkspaceTabs, toolTabRoute, toolInstanceScopedId, editorTabRoute, editorRouteTabId, type WorkspaceTab } from '../composables/useWorkspaceTabs'
+import { useWorkspaceTabs, toolTabRoute, toolInstanceScopedId, editorAssetId, editorTabRoute, editorRouteTabId, type WorkspaceTab } from '../composables/useWorkspaceTabs'
 import { openImageEditor } from '../imageEditor/stack/openImageEditor'
 import { removeRecentEntity } from '../composables/useRecentEntities'
 import { useProjectRoute } from '../composables/useProjectRoute'
@@ -1211,7 +1211,7 @@ import { useFlowCounts } from '../composables/useFlowCounts'
 import { useFlowsApi } from '../composables/useFlowsApi'
 import { flowMediaInputFields, fieldAcceptsDraggedType, type FlowMediaInputField } from '../utils/flowMediaInputs'
 import FlowStatusPill from './flow/FlowStatusPill.vue'
-import { useDragStore } from '../stores/dragStore'
+import { settleDroppedMedia, useDragStore } from '../stores/dragStore'
 import { dragPeek } from '../composables/useSidebarFocus'
 import { useViewport } from '../composables/useViewport'
 import { getDroppedAssetRefs, getDroppedMediaIds } from '../composables/useDragPreview'
@@ -2065,9 +2065,9 @@ function handleTabDragLeave(tab: WorkspaceTab, e: DragEvent) {
 }
 
 async function handleTabMediaDrop(tab: WorkspaceTab, e: DragEvent) {
-  const mediaIds = getDroppedMediaIds(e.dataTransfer)
+  const droppedIds = getDroppedMediaIds(e.dataTransfer)
   const assetIds = getDroppedAssetRefs(e.dataTransfer).map((item) => item.asset_id)
-  if (mediaIds.length === 0) {
+  if (droppedIds.length === 0) {
     // Not a media drop, let it bubble up for tab reordering
     return
   }
@@ -2085,6 +2085,8 @@ async function handleTabMediaDrop(tab: WorkspaceTab, e: DragEvent) {
   // Lineage tabs don't accept media drops
   if (tab.type === 'lineage') return
 
+  const mediaIds = await settleDroppedMedia(droppedIds)
+  if (mediaIds.length === 0) return
   const mediaId = mediaIds[0]
 
   if (tab.type === 'tool') {
@@ -2123,12 +2125,13 @@ async function handleTabMediaDrop(tab: WorkspaceTab, e: DragEvent) {
  * another image can't be loaded into one — so a drop opens that image's own
  * editor, which puts a chip on the shelf.
  */
-function handleShelfMediaDrop(e: DragEvent) {
-  const mediaIds = getDroppedMediaIds(e.dataTransfer)
-  if (mediaIds.length === 0) return
+async function handleShelfMediaDrop(e: DragEvent) {
+  const droppedIds = getDroppedMediaIds(e.dataTransfer)
+  if (droppedIds.length === 0) return
   e.preventDefault()
   e.stopPropagation()
-  void openImageEditor(router, mediaIds[0])
+  const [mediaId] = await settleDroppedMedia(droppedIds)
+  if (mediaId) void openImageEditor(router, mediaId)
 }
 
 // ==================== Flow-tab drop targets ====================
@@ -2232,14 +2235,16 @@ function onFlowTargetsPanelDragLeave(e: DragEvent) {
 }
 
 async function onFlowTargetDrop(zone: FlowMediaInputField | null, e: DragEvent) {
-  const mediaIds = getDroppedMediaIds(e.dataTransfer)
+  const droppedIds = getDroppedMediaIds(e.dataTransfer)
   const targets = flowDropTargets.value
   resetFlowDropTargets()
   // The chip's .stop keeps this drop away from handleTabMediaDrop — do its
   // hover cleanup here instead.
   dragHoverTabId.value = null
   if (targets) tabDragCounters.value.delete(targets.tabId)
-  if (!targets || mediaIds.length === 0) return
+  if (!targets) return
+  const mediaIds = await settleDroppedMedia(droppedIds)
+  if (mediaIds.length === 0) return
 
   if (!zone) {
     // Same routing as dropping on the tab itself.
@@ -2371,7 +2376,7 @@ function showToolDropTargets(tab: WorkspaceTab, el: HTMLElement) {
 }
 
 async function onToolTargetDrop(zone: 'replace' | 'add' | { slot: number }, e: DragEvent) {
-  const mediaIds = getDroppedMediaIds(e.dataTransfer)
+  const droppedIds = getDroppedMediaIds(e.dataTransfer)
   const targets = toolDropTargets.value
   resetFlowDropTargets()
   // The zone's .stop keeps this drop away from handleTabMediaDrop — do its
@@ -2379,7 +2384,9 @@ async function onToolTargetDrop(zone: 'replace' | 'add' | { slot: number }, e: D
   dragHoverTabId.value = null
   dragAddModifier.value = false
   if (targets) tabDragCounters.value.delete(targets.tabId)
-  if (!targets || mediaIds.length === 0) return
+  if (!targets) return
+  const mediaIds = await settleDroppedMedia(droppedIds)
+  if (mediaIds.length === 0) return
   const filled = targets.filled
   if (zone === 'add') {
     const resultingCount = filled == null ? undefined : resultingSlotCount(filled, { add: mediaIds.length }, targets.max)
@@ -2429,8 +2436,8 @@ async function handleNewCollectionDrop(e: DragEvent) {
   dragHoverNewCollection.value = false
   newCollectionDragCounter.value = 0
 
-  const mediaIds = getDroppedMediaIds(e.dataTransfer)
   const assetIds = getDroppedAssetRefs(e.dataTransfer).map((item) => item.asset_id)
+  const mediaIds = await settleDroppedMedia(getDroppedMediaIds(e.dataTransfer))
   if (mediaIds.length > 0) {
     try {
       const newCollection = await apiCreateCollection('', activeProjectId.value)
@@ -2470,7 +2477,7 @@ async function handleNewChatDrop(e: DragEvent) {
   dragHoverNewChat.value = false
   newChatDragCounter.value = 0
 
-  const mediaIds = getDroppedMediaIds(e.dataTransfer)
+  const mediaIds = await settleDroppedMedia(getDroppedMediaIds(e.dataTransfer))
   if (mediaIds.length > 0) {
     try {
       const response = await fetch('/api/chats', {
@@ -2538,7 +2545,7 @@ async function handleNewFlowDrop(e: DragEvent) {
   dragHoverNewFlow.value = false
   newFlowDragCounter.value = 0
 
-  const mediaIds = getDroppedMediaIds(e.dataTransfer)
+  const mediaIds = await settleDroppedMedia(getDroppedMediaIds(e.dataTransfer))
   if (mediaIds.length > 0) {
     try {
       const response = await fetch('/api/flows', {
@@ -2575,12 +2582,12 @@ function handleStimmaHomeDragLeave(e: DragEvent) {
   }
 }
 
-function handleStimmaHomeDrop(e: DragEvent) {
+async function handleStimmaHomeDrop(e: DragEvent) {
   e.preventDefault()
   dragHoverStimmaHome.value = false
   stimmaHomeDragCounter.value = 0
 
-  const mediaIds = getDroppedMediaIds(e.dataTransfer)
+  const mediaIds = await settleDroppedMedia(getDroppedMediaIds(e.dataTransfer))
   if (mediaIds.length > 0) {
     setPendingMedia('home', [mediaIds[0]], null, activeProjectId.value)
     router.push(contextRoute('home', activeProjectId.value))
@@ -2959,6 +2966,15 @@ on('chat_updated', (data) => {
     followOpenEntity('chat', key, projectId)
   }
 })
+
+// An editor has nothing left to edit once its image is in the trash.
+function closeEditorTabs(assetIds: Array<number | string>) {
+  const gone = new Set(assetIds.map(String))
+  for (const tab of allTabs.value.filter(t => t.type === 'editor' && gone.has(String(editorAssetId(t))))) closeTab(tab.id)
+}
+on('asset_trashed', (data) => closeEditorTabs([data.asset_id]))
+on('assets_trashed', (data) => closeEditorTabs(data.asset_ids || []))
+on('assets_permanently_deleted', (data) => closeEditorTabs(data.asset_ids || []))
 
 on('chat_deleted', (data) => {
   const tabId = `chat:${data.chat_id}`

@@ -200,7 +200,7 @@ async function handleDragStart(event: DragEvent) {
   // Create a smaller drag preview image
   const identifier = props.mediaId ?? props.fileHash
   if (identifier) {
-    const thumbnailUrl = getThumbnailUrl(identifier, 128)
+    const thumbnailUrl = editorLivePreview(props.assetId) ?? getThumbnailUrl(identifier, 128)
     createDragPreview(event, thumbnailUrl, props.mediaId, props.fileFormat, props.isVideo)
     if (props.assetId && props.mediaId) {
       event.dataTransfer.setData('application/x-stimma-assets', JSON.stringify({

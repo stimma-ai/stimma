@@ -367,7 +367,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch,
 import { FilmIcon, MusicalNoteIcon, PlusIcon, SpeakerWaveIcon, SpeakerXMarkIcon, Square2StackIcon, Square3Stack3DIcon } from '@heroicons/vue/24/outline'
 import { useMediaApi } from '../composables/useMediaApi'
 import { getDroppedMediaIds } from '../composables/useDragPreview'
-import { draggedMediaType } from '../stores/dragStore'
+import { draggedMediaType, settleDroppedMedia } from '../stores/dragStore'
 import TextIcon from './TextIcon.vue'
 import DopeSheet from './DopeSheet.vue'
 import BlockWords from './BlockWords.vue'
@@ -930,15 +930,18 @@ function onDragOver(e: DragEvent) {
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
   dropAt.value = dropPlace(e.clientX)
 }
-function onDrop(e: DragEvent) {
-  const ids = getDroppedMediaIds(e.dataTransfer)
+async function onDrop(e: DragEvent) {
+  const dropped = getDroppedMediaIds(e.dataTransfer)
   const sound = draggedMediaType.value === 'audio'
   const place = dropPlace(e.clientX)
   dropAt.value = null
-  if (!ids.length) return
+  if (!dropped.length) return
   e.preventDefault()
   e.stopPropagation()
-  if (sound) { editor.goTo(Math.max(0, timeAt(e.clientX))); editor.addSound(ids[0]) }
+  const at = Math.max(0, timeAt(e.clientX))
+  const ids = await settleDroppedMedia(dropped)
+  if (!ids.length) return
+  if (sound) { editor.goTo(at); editor.addSound(ids[0]) }
   else editor.addClips(ids, place.after)
 }
 

@@ -1,5 +1,6 @@
 import { onBeforeUnmount, ref } from 'vue'
 import { getDroppedMediaIds } from './useDragPreview'
+import { settleDroppedMedia } from '../stores/dragStore'
 import { useMediaApi } from './useMediaApi'
 import { useWorkingContext } from './useWorkingContext'
 import { addToast } from './useToasts'
@@ -33,7 +34,7 @@ export function useProjectDrop() {
   async function onDrop(projectId: number, event: DragEvent) {
     event.preventDefault()
     dropTarget.value = null
-    const mediaIds = getDroppedMediaIds(event.dataTransfer)
+    const mediaIds = await settleDroppedMedia(getDroppedMediaIds(event.dataTransfer))
     if (!mediaIds.length) return
     const noun = mediaIds.length === 1 ? 'asset' : 'assets'
     try {
