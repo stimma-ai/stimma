@@ -38,8 +38,9 @@ import {
   fillEllipseSelection,
   fillLassoSelection,
   featherSelection,
+  featherBrushStroke,
 } from '../ported/selection'
-import { applySelectionBrushSegment } from '../stack/selectionBrush'
+import { paintSelectionBrushSegment } from '../stack/selectionBrush'
 import { combineFromModifiers } from '../stack/selectionLifecycle'
 import type { GradientMask } from '../stack/types'
 import { fittedBrushScale, overlayBackingSize, zoomedBrushSize } from '../stack/viewportRaster'
@@ -213,9 +214,9 @@ function pointFrom(event: PointerEvent): Point {
 }
 
 /**
- * Feather is skipped for brush gestures: the brush tip carries its own soft
- * edge, and a brush stroke publishes per gesture — re-feathering the whole
- * mask on each one would accumulate blur.
+ * Feather is skipped for brush gestures: a brush stroke publishes per gesture,
+ * so re-feathering the whole mask on each one would accumulate blur. The brush
+ * feathers each stroke by itself instead (see finishBrushGesture).
  */
 function publish(applyFeather = true) {
   if (applyFeather && props.featherPx > 0) selection.feather(props.featherPx)
@@ -249,38 +250,28 @@ function captureGesture(
 }
 
 /**
- * Replay this drag's brush path into a gesture-only coverage canvas — the
- * same per-segment compact regions the live stroke used, because the segment
- * shader scans whatever region it is given.
+ * Mean thickness, in screen pixels, below which a gap is a leftover speck: a
+ * strip under 2px wide or a spot under 4px across. The smallest brush is 8px.
  */
-function captureBrushGesture(points: Point[]) {
+const MAX_SLIVER_PX = 2
+
+/**
+ * Replay this drag's brush path into a gesture-only coverage canvas, then
+ * settle it and the live selection together: close the slivers nobody could
+ * see in the overlay, and add the feathered rim.
+ */
+function finishBrushGesture(points: Point[]) {
   if (!props.source || !points.length) return
   const radius = (props.brushSize * brushScale.value) / 2
   captureGesture(ctx => {
-    let from: Point | null = null
-    for (const to of points) {
-      const start = from ?? to
-      const minX = Math.max(0, Math.floor(Math.min(start.x, to.x) - radius))
-      const minY = Math.max(0, Math.floor(Math.min(start.y, to.y) - radius))
-      const maxX = Math.min(ctx.canvas.width, Math.ceil(Math.max(start.x, to.x) + radius))
-      const maxY = Math.min(ctx.canvas.height, Math.ceil(Math.max(start.y, to.y) + radius))
-      const width = maxX - minX
-      const height = maxY - minY
-      if (width > 0 && height > 0) {
-        const region = ctx.getImageData(minX, minY, width, height)
-        applySelectionBrushSegment(
-          region.data,
-          width,
-          height,
-          from ? { x: from.x - minX, y: from.y - minY } : null,
-          { x: to.x - minX, y: to.y - minY },
-          radius,
-          0.6,
-          'add',
-        )
-        ctx.putImageData(region, minX, minY)
-      }
-      from = to
+    points.forEach((to, index) =>
+      paintSelectionBrushSegment(ctx, points[index - 1] ?? null, to, radius, 'add'))
+    // Display pixels at the current zoom: zoomed in, a finer gap is visible.
+    selection.closeBrushSlivers(
+      ctx, points, radius, effectiveCombine(), MAX_SLIVER_PX * scale.value)
+    if (props.featherPx > 0) {
+      featherBrushStroke(ctx, points, radius, props.featherPx)
+      selection.applyBrushFeather(ctx, effectiveCombine())
     }
   }, false)
 }
@@ -427,7 +418,7 @@ function onPointerUp(event: PointerEvent) {
   }
   drawing = false
   if (props.armed === 'brush') {
-    captureBrushGesture(brushGesture)
+    finishBrushGesture(brushGesture)
     lastBrushPoint = null
     brushGesture = []
     gestureCombine = null
