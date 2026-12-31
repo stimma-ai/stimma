@@ -544,13 +544,20 @@ const {
   lastClickedAction,
   selectAll,
   selectNone,
-  removeFromSelection,
+  pruneSelection,
   selectedItems,
   activeMarkerIds,
   currentTagCounts,
   selectedItemSectionMap,
   createKeyboardHandler
 } = useCollectionMultiSelect({ collection, markers: markersData })
+
+// The pickers act on the selection; with it gone they have nothing to act on.
+watch(() => selectedItemIds.value.length, count => {
+  if (count > 0) return
+  showTagEditor.value = false
+  showCollectionPicker.value = false
+})
 
 const multiSelectKeyboardHandler = createKeyboardHandler()
 const slideSelect = useSlideSelect({
@@ -732,6 +739,7 @@ async function loadCollection() {
     for (const section of collection.value.sections || []) {
       sectionNames[section.id] = section.name || ''
     }
+    await pruneSelection(() => (next.sections || []).flatMap(section => (section.items || []).map(item => item.id)))
   } finally {
     if (sequence === collectionLoadSequence) loading.value = false
   }

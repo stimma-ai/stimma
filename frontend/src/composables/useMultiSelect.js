@@ -164,6 +164,22 @@ export function useMultiSelect(options = {}) {
   }
 
   /**
+   * Drop selected items that are no longer in the view, e.g. marked with a
+   * marker the view excludes. Items picked while the lookup runs are kept: it
+   * may predate them.
+   *
+   * @param {Function} fetchVisibleIds - Returns the IDs in the view, or null to leave the selection alone
+   */
+  async function pruneSelection(fetchVisibleIds) {
+    if (selectedItemIds.value.length === 0) return
+    const checked = [...selectedItemIds.value]
+    const ids = await fetchVisibleIds()
+    if (!ids) return
+    const visible = new Set(ids.map(Number))
+    removeFromSelection(checked.filter(id => !visible.has(Number(id))))
+  }
+
+  /**
    * Get selected items from grid by their IDs
    * Requires getItemsByIds function to be provided
    *
@@ -282,6 +298,7 @@ export function useMultiSelect(options = {}) {
     selectAll,
     selectNone,
     removeFromSelection,
+    pruneSelection,
 
     // Computed properties
     selectedItems,

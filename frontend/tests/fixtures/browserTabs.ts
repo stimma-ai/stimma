@@ -7,6 +7,7 @@ import { initApiConfig } from '../../src/apiConfig'
 import { setCurrentProfileId } from '../../src/composables/useProfile'
 import '../../src/style.css'
 
+const sockets: QuietSocket[] = []
 class QuietSocket {
   static CONNECTING = 0
   static OPEN = 1
@@ -17,7 +18,7 @@ class QuietSocket {
   onmessage: ((event: { data: string }) => void) | null = null
   onclose: (() => void) | null = null
   onerror: ((error: unknown) => void) | null = null
-  constructor() { setTimeout(() => { this.readyState = 1; this.onopen?.() }, 0) }
+  constructor() { sockets.push(this); setTimeout(() => { this.readyState = 1; this.onopen?.() }, 0) }
   send() {}
   close() { this.readyState = 3 }
 }
@@ -39,7 +40,9 @@ function key(route: any) {
   if (route.name === 'chat') return `chat-${route.params.id}`
   return route.name
 }
-;(window as any).browserTabsTest = { router }
+;(window as any).browserTabsTest = { router, broadcast(event: string, data: unknown) {
+  for (const socket of sockets) if (socket.readyState === 1) socket.onmessage?.({ data: JSON.stringify({ event, data }) })
+} }
 const app = createApp({ render: () => h('main', [h('div', { id: 'compact-header-title' }), h('div', { id: 'compact-header-actions' }), h(RouterView, null, {
   default: ({ Component, route }: any) => h(KeepAlive, null, { default: () => h(Component, { key: key(route) }) }),
 })]) })

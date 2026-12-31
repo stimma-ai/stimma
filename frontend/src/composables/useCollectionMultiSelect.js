@@ -35,7 +35,7 @@ export function useCollectionMultiSelect(options = {}) {
     handleShiftClickRange,
     selectAll,
     selectNone,
-    removeFromSelection,
+    pruneSelection,
     selectedItems,
     activeMarkerIds,
     currentTagCounts,
@@ -138,7 +138,7 @@ export function useCollectionMultiSelect(options = {}) {
     handleShiftClickRange,
     selectAll,
     selectNone,
-    removeFromSelection,
+    pruneSelection,
 
     // Computed
     selectedItems,

@@ -758,6 +758,14 @@ const gridStorageKey = computed(() => {
 
 const { isCoarsePointer } = useViewport()
 
+// Every asset ID the current filters show, loaded in the grid or not.
+async function fetchVisibleIds() {
+  const params = props.isTrashMode ? buildTrashFilterParams() : buildFilterParams()
+  params.state = props.isTrashMode ? 'trashed' : 'active'
+  const response = await fetchMediaIds(params)
+  return response.ids || []
+}
+
 // Multi-select composable
 const {
   multiSelectMode,
@@ -769,17 +777,13 @@ const {
   selectAll,
   selectNone,
   removeFromSelection,
+  pruneSelection,
   activeMarkerIds,
   selectedItems,
   currentTagCounts,
   createKeyboardHandler
 } = useMultiSelect({
-  fetchAllIds: async () => {
-    const params = props.isTrashMode ? buildTrashFilterParams() : buildFilterParams()
-    params.state = props.isTrashMode ? 'trashed' : 'active'
-    const response = await fetchMediaIds(params)
-    return response.ids || []
-  },
+  fetchAllIds: fetchVisibleIds,
   getItemsByIds: (ids) => virtualGridRef.value?.getItemsByIds(ids) || [],
   markers
 })
@@ -1047,6 +1051,41 @@ async function fetchPageItems(pageNumber, pageSize) {
   }
 }
 
+// Items that leave the view leave the selection, so bulk actions never touch
+// something off screen. Skipped if the filters changed since requestId.
+function pruneSelectionToView(requestId) {
+  return pruneSelection(async () => {
+    const ids = await fetchVisibleIds()
+    return requestId === loadRequestId.value ? ids : null
+  })
+}
+
+// Marking a selection sends one event per asset, so live updates share a
+// lookup: one runs at a time, and once more if anything changed meanwhile.
+let livePruneRunning = false
+let livePruneAgain = false
+async function pruneSelectionLive() {
+  livePruneAgain = true
+  if (livePruneRunning) return
+  livePruneRunning = true
+  while (livePruneAgain) {
+    livePruneAgain = false
+    try {
+      await pruneSelectionToView(loadRequestId.value)
+    } catch (error) {
+      console.error('Failed to update selection:', error)
+    }
+  }
+  livePruneRunning = false
+}
+
+// The pickers act on the selection; with it gone they have nothing to act on.
+watch(() => selectedItemIds.value.length, count => {
+  if (count > 0) return
+  showTagEditor.value = false
+  showCollectionPicker.value = false
+})
+
 async function loadMedia(options = {}) {
   const { force = false } = options
 
@@ -1075,16 +1114,8 @@ async function loadMedia(options = {}) {
     if (requestId !== loadRequestId.value) return
     totalCount.value = response.total
 
-    // In browse mode, filter selected items to only those visible with current filters
-    if (!props.isTrashMode && selectedItemIds.value.length > 0) {
-      const idsResponse = await fetchMediaIds(params)
-      if (requestId !== loadRequestId.value) return
-      const visibleIds = new Set(idsResponse.ids || [])
-      selectedItemIds.value = selectedItemIds.value.filter(id => visibleIds.has(id))
-      if (selectedItemIds.value.length === 0) {
-        multiSelectMode.value = false
-      }
-    }
+    await pruneSelectionToView(requestId)
+    if (requestId !== loadRequestId.value) return
 
     filterKey.value++
   } catch (error) {
@@ -1158,7 +1189,8 @@ async function softReloadMedia() {
   // invisible until a hard reload even though mediaList has the new total.
   const requestId = loadRequestId.value
   await Promise.all([
-    mediaList?.silentReload(),
+    // Once the grid is current, so anything picked from the old tiles is checked too.
+    mediaList?.silentReload().then(() => { void pruneSelectionLive() }),
     loadImplicitMarkers(),
   ])
   // A filter change (hard load) since this started owns the count now.
