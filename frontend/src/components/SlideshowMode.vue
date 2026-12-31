@@ -440,6 +440,7 @@
         :key="`grid-${displayItem?.id}-${refreshKey}`"
         :media-id="mediaIdOf(displayItem)"
         :multi-select-mode="gridMultiSelectMode"
+        :toggles-inset="gridTogglesInset"
         @back="close"
         @select-cell="handleGridCellSelect"
         @selection-change="handleGridSelectionChange"
@@ -3125,6 +3126,12 @@ const mediaMargins = computed(() => {
     marginRight: edge === 'right' ? `${DOCK_BAR_HEIGHT}px` : '0px',
     paddingTop: '0px',
   }
+})
+
+// Full screen has no top bar, but its drag region and title still sit up there.
+const gridTogglesInset = computed(() => {
+  if (slideshowCompact.value) return compactImmersive.value ? 'calc(var(--safe-top, 0px) + 56px)' : '0px'
+  return focusMode.value ? `${TOP_BAND_HEIGHT}px` : '0px'
 })
 
 // Video transport bar: centered over the media area (sidebar-aware) and lifted
