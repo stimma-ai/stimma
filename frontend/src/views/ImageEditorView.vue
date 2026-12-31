@@ -8627,15 +8627,20 @@ const unregisterEditor = registerEditor(props.assetId, async () => {
 const shownItem = ref<any>(null)
 let shownItemToken = 0
 
+async function revisionMedia(assetId: number, revisionId: number | undefined): Promise<any> {
+  const { items } = await getAssetRevisions(assetId)
+  const media = items.find((revision: any) => revision.id === revisionId)?.media
+  if (!media) throw new Error('This version is gone')
+  return media
+}
+
 async function loadShownItem() {
   const token = ++shownItemToken
   const item: any = await getAssetBrowserItem(Number(props.assetId))
   if (!onCurrentVersion.value) {
     const commit = stack.doc.value?.last_commit
     const revisionId = commit?.asset_id === Number(props.assetId) ? commit.revision_id : stack.doc.value?.base.revision_id
-    const { items } = await getAssetRevisions(Number(props.assetId))
-    const media = items.find((revision: any) => revision.id === revisionId)?.media
-    if (!media) throw new Error('This version is gone')
+    const media = await revisionMedia(Number(props.assetId), revisionId)
     Object.assign(item, media, { id: item.id, media_id: media.id })
   }
   if (token === shownItemToken) shownItem.value = item
@@ -8654,7 +8659,7 @@ async function savedCanvas(): Promise<number | null> {
     // Saved as a new asset, with nothing changed since: that copy is the canvas.
     const commit = stack.doc.value?.last_commit
     if (commit && commit.asset_id !== Number(props.assetId)) {
-      return Number((await getAssetBrowserItem(commit.asset_id)).media_id)
+      return (await revisionMedia(commit.asset_id, commit.revision_id)).id
     }
     return (await loadShownItem()).media_id
   } catch (saveError) {

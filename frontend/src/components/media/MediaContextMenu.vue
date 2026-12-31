@@ -2261,15 +2261,16 @@ watch(() => contextMenu.state.value.visible && isRenderer.value, (visible) => {
 
 // Action handlers
 /** Edits saved a moment ago can't be searched with until they are indexed. */
-async function searchable(mediaId: number, indexed: () => Promise<boolean>): Promise<boolean> {
+async function searchable(mediaId: number, indexed: () => Promise<boolean>, notYet: string): Promise<boolean> {
   if (mediaId === contextMenu.state.value.mediaId || await indexed().catch(() => false)) return true
-  addToast('Your edits are still being indexed. Try again in a moment.', 'info')
+  addToast(notYet, 'info')
   return false
 }
 
 async function handleFindSimilar() {
   const ids = await settledMediaIds()
-  if (ids.length === 1 && !await searchable(ids[0], async () => !!(await getMediaItem(ids[0])).has_clip_embedding)) return
+  if (ids.length === 1 && !await searchable(ids[0], async () => !!(await getMediaItem(ids[0])).has_clip_embedding,
+    'Your edits are still being indexed. Try again in a moment.')) return
   if (ids.length > 0) {
     trackTelemetry('find_similar_used')
     // Navigate to browse with similar filter (comma-separated for multiple)
@@ -2279,7 +2280,8 @@ async function handleFindSimilar() {
 
 async function handleFindSimilarFaces() {
   const [mediaId] = await settledMediaIds()
-  if (mediaId && await searchable(mediaId, async () => !!(await getMediaFaces(mediaId)).faces?.length)) {
+  if (mediaId && await searchable(mediaId, async () => !!(await getMediaFaces(mediaId)).faces?.length,
+    'No faces found in the edited image yet.')) {
     trackTelemetry('find_similar_faces_used')
     router.push(`/browse?fsim=${mediaId}`)
   }
