@@ -18,6 +18,11 @@ export function readLabels(raw: unknown, count: number): Labels | null {
   return raw.map(entry => Object.fromEntries(Object.entries(entry).map(([name, value]) => [name, String(value ?? '')])))
 }
 
+/** Changes when a grid's rows or columns do, and not when only its cells do. */
+export function gridLayout(content: Record<string, unknown>): string {
+  return JSON.stringify(['rows', 'cols', 'row_headers', 'col_headers', 'row_labels', 'col_labels'].map(key => content[key] ?? null))
+}
+
 /** One group for every name with more than one value. */
 export function toggleGroups(colLabels: Labels | null, rowLabels: Labels | null): ToggleGroup[] {
   const groups: ToggleGroup[] = []

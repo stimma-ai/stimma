@@ -1516,6 +1516,7 @@ import { useProgressiveImage, isRemoteBackend } from '../composables/useImageDel
 import { neededDevicePx, pickImageTier, tierServesOriginal } from '../utils/imageTiers'
 import { formatRemainingTime, getRemainingTimeColor } from '../utils/timeFormat'
 import { getMediaType, isVideo as isVideoType, isAudio as isAudioType, isStructured as isStructuredType, isLayout as isLayoutType, isVector as isVectorType, isSprite as isSpriteType, isPackage as isPackageType } from '../utils/mediaTypes'
+import { gridLayout } from '../utils/gridToggles'
 import { AudioPlayer, MarkdownViewer, GridViewer, SetOverview, LayoutViewer, SvgViewer, SpritePlayer, PackageViewer } from './viewers'
 import ContactSheetViewer from './sheets/ContactSheetViewer.vue'
 import ElementViewer from './elements/ElementViewer.vue'
@@ -4023,6 +4024,7 @@ function enterGridView(gridData, row, col, gridMediaId) {
     cellMap: gridData.cellMap,
     rowHeaders: gridData.rowHeaders,
     colHeaders: gridData.colHeaders,
+    layout: gridData.layout,
     // Where each showing row and column sits in the whole grid.
     shownRows: gridData.shownRows,
     shownCols: gridData.shownCols,
@@ -5499,6 +5501,11 @@ async function refreshContainerViews() {
       const index = gridViewStack.value.length - 1
       const gridView = gridViewStack.value[index]
       if (gridView?.gridMediaId !== gridMediaId) return
+      // Different rows or columns: the grid itself has to work out what shows.
+      if (gridLayout(data) !== gridView.layout) {
+        exitGridView()
+        return
+      }
       const cellMap = new Map()
       for (const cell of data.cells || []) {
         const row = gridView.shownRows.indexOf(cell.row)

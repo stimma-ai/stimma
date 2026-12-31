@@ -23,8 +23,11 @@ const grid = {
   title: 'Chard vs Dropstock', rows: 2, cols: 6, row_headers: ['Teapot', 'Fox'],
   col_headers: labels.map(l => `Steps ${l.Steps} · ${l.LoRA}`), cells,
 }
-// 2 is a later version of 1; 3 has no labels.
-const grids = { 1: { ...grid, col_labels: labels, view_id: 'v' }, 2: { ...grid, col_labels: labels, view_id: 'v' }, 3: grid }
+// 2 is a later version of 1, and 4 one with only Chard left; 3 has no labels.
+const chard = cells.filter(cell => cell.col % 2 === 0).map(cell => ({ ...cell, col: cell.col / 2 }))
+const grids = {
+  4: { ...grid, cols: 3, cells: chard, col_labels: labels.filter(l => l.LoRA === 'Chard'), view_id: 'v' },
+  1: { ...grid, col_labels: labels, view_id: 'v' }, 2: { ...grid, col_labels: labels, view_id: 'v' }, 3: grid }
 
 async function boot(t, id, context) {
   if (!context) {
@@ -48,7 +51,7 @@ async function boot(t, id, context) {
   await page.goto(`http://grid.test/?grid=${id}`)
   for (const asset of output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))) await page.addStyleTag({ content: String(asset.source) })
   await page.addScriptTag({ content: output.find(item => item.type === 'chunk').code })
-  await expect(page.locator('tbody tr')).toHaveCount(2)
+  await expect(page.locator('tbody tr').or(page.getByTestId('grid-empty')).first()).toBeVisible()
   const chip = name => page.getByTestId('grid-toggles').getByRole('button', { name, exact: true })
   const cols = count => expect(page.locator('tbody tr').first().locator('td:has(.group)')).toHaveCount(count)
   return { page, context, chip, cols }
@@ -99,6 +102,27 @@ test('a grid is as you left it, and so is its next version', { timeout: 30000 },
   await next.page.getByTestId('grid-toggles').getByRole('button', { name: 'Show all' }).click()
   await next.cols(6)
   assert.equal(await next.page.evaluate(() => Object.keys(localStorage).filter(key => key.includes('grid_toggles')).length), 0)
+})
+
+test('a version left with only what was switched off can still be shown', { timeout: 30000 }, async t => {
+  const { context, chip, cols } = await boot(t, 1)
+  await chip('Chard').click()
+  await cols(3)
+  const next = await boot(t, 4, context)
+  await next.page.getByTestId('grid-empty').getByRole('button', { name: 'Show all' }).click()
+  await next.cols(3)
+})
+
+test('a cell picked to compare is dropped when it is switched off', { timeout: 30000 }, async t => {
+  const { page, chip, cols } = await boot(t, 1)
+  await cols(6)
+  await page.evaluate(() => window.gridTest.compare())
+  await page.locator('tbody tr').first().locator('td .group').nth(0).click()
+  await page.locator('tbody tr').first().locator('td .group').nth(1).click()
+  assert.deepEqual(await page.evaluate(() => window.gridTest.picked()), [100, 101])
+  await chip('Chard').click()
+  await cols(3)
+  assert.deepEqual(await page.evaluate(() => window.gridTest.picked()), [101])
 })
 
 test('a grid without labels has no toggles', { timeout: 30000 }, async t => {

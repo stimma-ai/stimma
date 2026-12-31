@@ -29,7 +29,7 @@
         </button>
         <div v-if="menuKey === g.key && !isCompact" class="absolute left-0 top-full z-menu mt-1 max-h-80 min-w-[200px] max-w-xs overflow-y-auto rounded-lg border border-edge-subtle bg-surface py-1 shadow-lg custom-scrollbar">
           <div v-for="v in g.values" :key="v" class="group flex items-center hover:bg-overlay-subtle">
-            <button type="button" role="menuitemcheckbox" :aria-checked="isOn(g, v)" class="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left text-xs tabular-nums" :class="isOn(g, v) ? 'text-content' : 'text-content-muted'" @click="toggle(g, v)">
+            <button type="button" role="menuitemcheckbox" :aria-checked="isOn(g, v)" class="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left text-xs tabular-nums" :class="isOn(g, v) ? 'text-content' : 'text-content-muted'" @click="toggle(g, v)" @dblclick="only(g, v)">
               <CheckIcon class="h-icon-inline w-icon-inline flex-none" :class="isOn(g, v) ? '' : 'invisible'" /><span class="truncate" :title="v">{{ v }}</span>
             </button>
             <button type="button" class="px-3 py-1.5 text-[11px] text-content-tertiary opacity-0 hover:text-content focus-visible:opacity-100 group-hover:opacity-100" @click="only(g, v)">Only</button>

@@ -28,7 +28,7 @@
         {{ error }}
       </div>
 
-      <div v-else-if="groups.length && (!shownRows.length || !shownCols.length)" class="flex h-full" data-testid="grid-empty">
+      <div v-else-if="rows && cols && (!shownRows.length || !shownCols.length)" class="flex h-full" data-testid="grid-empty">
         <EmptyState icon="photo" title="Nothing to show" action-label="Show all" @action="setOff({})" />
       </div>
 
@@ -191,7 +191,7 @@ import { MediaImage } from '../media'
 import TileMarkerToggles from '../media/TileMarkerToggles.vue'
 import GridToggles from './GridToggles.vue'
 import EmptyState from '../EmptyState.vue'
-import { headingLevels, labelText, readLabels, toggleGroups, varyingNames, visibleIndices } from '../../utils/gridToggles'
+import { gridLayout, headingLevels, labelText, readLabels, toggleGroups, varyingNames, visibleIndices } from '../../utils/gridToggles'
 import { useGridToggles } from '../../composables/useGridToggles'
 import { useMarkers } from '../../composables/useMarkers'
 import axios from 'axios'
@@ -258,6 +258,7 @@ const cellMap = ref(new Map())
 // From here on, "row" and "col" in the template, the events and the exposed
 // methods count what's showing; shownRows/shownCols map back to the whole grid.
 const viewId = ref(null)
+const layout = ref('')
 const colLabels = ref(null)
 const rowLabels = ref(null)
 const { off, setOff } = useGridToggles(() => viewId.value)
@@ -274,6 +275,16 @@ const colLevels = computed(() => headingLevels(colLabels.value, shownCols.value)
 function startsGroup(at) {
   return at > 0 && colLevels.value.length > 1 && colLevels.value[0].runs.some(run => run.start === at)
 }
+// A cell picked for a comparison is dropped once it's switched off.
+watch([shownRows, shownCols], ([rowsNow, colsNow]) => {
+  const kept = [...selectedCells.value].filter(key => {
+    const [row, col] = key.split('-').map(Number)
+    return rowsNow.includes(row) && colsNow.includes(col)
+  })
+  if (kept.length === selectedCells.value.size) return
+  selectedCells.value = new Set(kept)
+  emitSelectionChange()
+})
 const cellKey = (row, col) => `${shownRows.value[row]}-${shownCols.value[col]}`
 
 // Adaptive sizing tiers: 'compact' | 'medium' | 'expanded'
@@ -379,6 +390,7 @@ async function loadContent() {
     colLabels.value = readLabels(data.col_labels, cols.value)
     rowLabels.value = readLabels(data.row_labels, rows.value)
     viewId.value = data.view_id || props.mediaId
+    layout.value = gridLayout(data)
 
     // Build cell lookup map
     cellMap.value.clear()
@@ -511,6 +523,7 @@ function getGridData() {
     cellMap: map,
     rowHeaders: shownRowHeaders.value,
     colHeaders: shownColHeaders.value,
+    layout: layout.value,
     shownRows: shownRows.value,
     shownCols: shownCols.value
   }
