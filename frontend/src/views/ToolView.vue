@@ -6168,7 +6168,11 @@ async function savePendingInputEdits() {
     const inputs = [...(globalPrefs.value.inputImages || []), ...(globalPrefs.value.inpaintRefImages || []), ...frameItems.value]
     const mediaIds = inputs.map((item: any) => item?.mediaId).filter(Boolean)
     const assetIds = await Promise.all(mediaIds.map(id =>
-      getMediaItem(id).then((media: any) => media?.asset_id).catch(() => null)))
+      getMediaItem(id).then((media: any) => media?.asset_id).catch((err: any) => {
+        // Gone from the library, so no editor has it open.
+        if (err?.response?.status === 404) return null
+        throw err
+      })))
     await settleEditorEdits(assetIds)
   }
   await followSavedEdits()

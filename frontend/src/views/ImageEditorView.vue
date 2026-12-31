@@ -8264,7 +8264,7 @@ async function runSave(asNew: boolean): Promise<EditorSave | null> {
     })
     savedRevisionId.value = data.revision_id
     stack.markCommitted(data.asset_id, data.revision_id, false, committedDoc)
-    if (!asNew) setOnCurrentVersion(true)
+    if (!asNew) void refreshOnCurrentVersion()
     if (sidebarTab.value === 'info') void loadEditorMediaInfo()
     savedCursor.value = stack.cursor.value
     // The version commit already succeeded. Persist its working-state boundary
