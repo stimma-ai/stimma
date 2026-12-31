@@ -246,15 +246,17 @@
     </div>
 
     <!-- Grid overview title indicator (when viewing grid overview, before entering) -->
+    <!-- Compact: starts at the left edge and stops short of Compare. -->
     <div
-      v-if="!focusMode && isGrid && !isViewingGrid"
+      v-if="!focusMode && isGrid && !isViewingGrid && !(slideshowCompact && gridMultiSelectMode)"
       ref="gridOverviewTitleContainer"
-      class="app-no-drag absolute top-1.5 compact:top-[calc(var(--safe-top,0px)+68px)] -translate-x-1/2 z-chrome bg-black/40 backdrop-blur-md px-4 h-9 compact:h-12 compact:px-5 rounded-md compact:rounded-full flex items-center justify-center"
+      class="app-no-drag absolute top-1.5 compact:top-[calc(var(--safe-top,0px)+68px)] -translate-x-1/2 compact:translate-x-0 z-chrome bg-black/40 backdrop-blur-md px-4 h-9 compact:h-12 compact:px-5 rounded-md compact:rounded-full flex items-center justify-center"
       :class="[
         !gridOverviewData?.title ? 'cursor-text' : (isEditingGridOverviewTitle ? 'cursor-text' : 'cursor-pointer')
       ]"
       :style="{
-        left: (showSidebar && !focusMode && !slideshowCompact) ? 'calc(50% - 192px)' : '50%',
+        left: slideshowCompact ? '16px' : (showSidebar && !focusMode) ? 'calc(50% - 192px)' : '50%',
+        maxWidth: slideshowCompact ? 'calc(100% - 124px)' : undefined,
         minWidth: gridOverviewTitleContainerWidth ? `${gridOverviewTitleContainerWidth}px` : undefined
       }"
       @dblclick.stop="startEditingGridOverviewTitle"
@@ -289,7 +291,7 @@
     <div
       v-if="!focusMode && isGrid && !isViewingGrid"
       class="app-no-drag absolute top-1.5 compact:top-[calc(var(--safe-top,0px)+68px)] h-9 compact:h-12 z-chrome flex items-center"
-      :style="{ right: (showSidebar && !focusMode && !slideshowCompact) ? '468px' : '84px' }"
+      :style="{ right: (showSidebar && !focusMode && !slideshowCompact) ? '468px' : slideshowCompact ? '16px' : '84px' }"
     >
       <!-- Initial compare button (not in compare mode) -->
       <button
@@ -438,6 +440,7 @@
         :key="`grid-${displayItem?.id}-${refreshKey}`"
         :media-id="mediaIdOf(displayItem)"
         :multi-select-mode="gridMultiSelectMode"
+        :toggles-inset="gridTogglesInset"
         @back="close"
         @select-cell="handleGridCellSelect"
         @selection-change="handleGridSelectionChange"
@@ -1514,6 +1517,7 @@ import { useProgressiveImage, isRemoteBackend } from '../composables/useImageDel
 import { neededDevicePx, pickImageTier, tierServesOriginal } from '../utils/imageTiers'
 import { formatRemainingTime, getRemainingTimeColor } from '../utils/timeFormat'
 import { getMediaType, isVideo as isVideoType, isAudio as isAudioType, isStructured as isStructuredType, isLayout as isLayoutType, isVector as isVectorType, isSprite as isSpriteType, isPackage as isPackageType } from '../utils/mediaTypes'
+import { gridLayout } from '../utils/gridToggles'
 import { AudioPlayer, MarkdownViewer, GridViewer, SetOverview, LayoutViewer, SvgViewer, SpritePlayer, PackageViewer } from './viewers'
 import ContactSheetViewer from './sheets/ContactSheetViewer.vue'
 import ElementViewer from './elements/ElementViewer.vue'
@@ -3124,6 +3128,19 @@ const mediaMargins = computed(() => {
   }
 })
 
+// Full screen reserves nothing for the title, the drag region or a docked band,
+// so the grid's toggles step aside for them.
+const gridTogglesInset = computed(() => {
+  if (slideshowCompact.value) return compactImmersive.value ? { marginTop: 'calc(var(--safe-top, 0px) + 56px)' } : undefined
+  if (!focusMode.value) return undefined
+  const edge = barDocked.value ? shownDock.value : null
+  return {
+    marginTop: `${TOP_BAND_HEIGHT}px`, // a band docked on top is as tall
+    marginLeft: edge === 'left' ? `${DOCK_BAR_HEIGHT}px` : '0px',
+    marginRight: edge === 'right' ? `${DOCK_BAR_HEIGHT}px` : '0px',
+  }
+})
+
 // Video transport bar: centered over the media area (sidebar-aware) and lifted
 // above the image strip and a bottom band (also in full screen, where the band
 // overlays the picture). A floating bar gets no reserved space.
@@ -4021,6 +4038,10 @@ function enterGridView(gridData, row, col, gridMediaId) {
     cellMap: gridData.cellMap,
     rowHeaders: gridData.rowHeaders,
     colHeaders: gridData.colHeaders,
+    layout: gridData.layout,
+    // Where each showing row and column sits in the whole grid.
+    shownRows: gridData.shownRows,
+    shownCols: gridData.shownCols,
     gridMediaId: gridMediaId,  // Store the grid's media ID for title editing
     gridAssetId: displayItem.value && hasAssetIdentity(displayItem.value) && itemPayloadId(displayItem.value) === gridMediaId
       ? itemIdentity(displayItem.value)
@@ -5494,9 +5515,19 @@ async function refreshContainerViews() {
       const index = gridViewStack.value.length - 1
       const gridView = gridViewStack.value[index]
       if (gridView?.gridMediaId !== gridMediaId) return
-      const cellMap = new Map((data.cells || []).map(cell => [`${cell.row}-${cell.col}`, cell]))
+      // Different rows or columns: the grid itself has to work out what shows.
+      if (gridLayout(data) !== gridView.layout) {
+        exitGridView()
+        return
+      }
+      const cellMap = new Map()
+      for (const cell of data.cells || []) {
+        const row = gridView.shownRows.indexOf(cell.row)
+        const col = gridView.shownCols.indexOf(cell.col)
+        if (row >= 0 && col >= 0) cellMap.set(`${row}-${col}`, { ...cell, row, col })
+      }
       const next = [...gridViewStack.value]
-      next[index] = { ...gridView, cells: data.cells || [], cellMap }
+      next[index] = { ...gridView, cells: [...cellMap.values()], cellMap }
       gridViewStack.value = next
       // The open cell may be the one that emptied: show the grid's hole instead.
       if (isViewingGrid.value && !getGridCellContent(gridViewRow.value, gridViewCol.value)?.resolved) exitGridView()

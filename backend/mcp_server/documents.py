@@ -22,6 +22,17 @@ def sdk_for(session, chat, folder):
     )
 
 
+async def _grid_view_id(caller, args, session):
+    """A new version of a grid keeps the toggles the current one is showing."""
+    if not args.get("target_asset_ref"):
+        return None
+    media = await media_row(caller, args["target_asset_ref"], session)
+    try:
+        return json.loads(media.raw_metadata or "{}").get("view_id")
+    except (ValueError, AttributeError):
+        return None
+
+
 async def build(caller, args, session, chat, folder):
     """Return an existing Media id or a workspace output to ingest."""
     kind = args["format"]
@@ -48,6 +59,7 @@ async def build(caller, args, session, chat, folder):
                 cols=len(args["col_headers"]),
                 row_headers=args["row_headers"],
                 col_headers=args["col_headers"],
+                view_id=await _grid_view_id(caller, args, session),
             )
         if result.startswith("Error:"):
             raise McpError("invalid_arguments", result)
@@ -328,7 +340,15 @@ async def inspect(caller, args, session):
     elif media.file_format in ("stimmaset.json", "stimmagrid.json"):
         from container_service import resolve_container_members
 
+        from grid_labels import join_headers
+
         content = json.loads(media.raw_metadata or "{}")
+        # Headers read back the way content_save takes them.
+        for side in ("row", "col"):
+            if f"{side}_labels" in content:
+                content[f"{side}_headers"] = join_headers(
+                    content.get(f"{side}_headers"), content[f"{side}_labels"]
+                )
         result.update(
             {
                 k: content[k]

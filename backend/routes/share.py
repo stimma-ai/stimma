@@ -338,6 +338,9 @@ async def _gather_composite_moderation_data(
     if media_type == "grid":
         texts.extend(str(h) for h in content.get("row_headers") or [])
         texts.extend(str(h) for h in content.get("col_headers") or [])
+        for entry in [*(content.get("row_labels") or []), *(content.get("col_labels") or [])]:
+            if isinstance(entry, dict):
+                texts.extend(str(text) for pair in entry.items() for text in pair)
     for entry in content.get("items" if media_type == "set" else "cells") or []:
         if not isinstance(entry, dict):
             continue

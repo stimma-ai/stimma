@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { computed, reactive, ref, unref } from 'vue'
+import { gridLayout } from '../src/utils/gridToggles.ts'
 
 // Exercise the component's real update and projection functions with Vue refs,
 // without mounting its media players or requiring a running backend.
@@ -125,15 +126,17 @@ test('refreshing the displayed payload publishes metadata without restarting its
 
 // Delete acts on the image, never on the layout: a set drops the member and
 // moves on, a grid keeps the empty cell.
-function containerHarness({ items = [], index = 0, cells = null, row = 0, col = 0, viewingGrid = false, content = null } = {}) {
+const layout = { rows: 2, cols: 2, row_headers: ['A', 'B'], col_headers: ['1', '2'] }
+
+function containerHarness({ items = [], index = 0, cells = null, row = 0, col = 0, viewingGrid = false, content = null, shownRows = [0, 1], shownCols = [0, 1] } = {}) {
   const setViewStack = ref(items.length ? [{ items, setMediaId: 1 }] : [])
   const setViewIndex = ref(index)
-  const gridViewStack = ref(cells ? [{ cellMap: new Map(cells), rows: 2, cols: 2, gridMediaId: 1 }] : [])
+  const gridViewStack = ref(cells ? [{ cellMap: new Map(cells), rows: 2, cols: 2, gridMediaId: 1, layout: gridLayout(layout), shownRows, shownCols }] : [])
   const gridViewRow = ref(row)
   const gridViewCol = ref(col)
   const exits = { set: 0, grid: 0 }
   const state = {
-    setViewStack, setViewIndex, gridViewStack, gridViewRow, gridViewCol,
+    gridLayout, setViewStack, setViewIndex, gridViewStack, gridViewRow, gridViewCol,
     currentSetView: computed(() => setViewStack.value[setViewStack.value.length - 1] || null),
     currentGridView: computed(() => gridViewStack.value[gridViewStack.value.length - 1] || null),
     isViewingGrid: computed(() => viewingGrid && gridViewStack.value.length > 0),
@@ -224,9 +227,23 @@ test('a refresh lands even after a head update replaced the set entry, keeping t
 
 test('a grid refresh that empties the open cell returns to the grid', async () => {
   const cells = [['0-0', { row: 0, col: 0, resolved: member(1) }], ['0-1', { row: 0, col: 1, resolved: member(2) }]]
-  const h = containerHarness({ cells, row: 0, col: 1, viewingGrid: true, content: { cells: [{ row: 0, col: 0, resolved: member(1) }] } })
+  const h = containerHarness({ cells, row: 0, col: 1, viewingGrid: true, content: { ...layout, cells: [{ row: 0, col: 0, resolved: member(1) }] } })
   await h.refresh()
   assert.equal(h.exits.grid, 1)
+})
+
+test('a grid refresh keeps to what was showing, and a new layout returns to the grid', async () => {
+  // Only the second column is showing, so it is column 0 here.
+  const cells = [['0-0', { row: 0, col: 0, resolved: member(2) }], ['1-0', { row: 1, col: 0, resolved: member(4) }]]
+  const all = [1, 2, 3, 4].map((id, i) => ({ row: Math.floor(i / 2), col: i % 2, resolved: member(id) }))
+  const open = content => containerHarness({ cells, shownCols: [1], row: 0, col: 0, viewingGrid: true, content })
+  const same = open({ ...layout, cells: all })
+  await same.refresh()
+  assert.equal(same.exits.grid, 0)
+  assert.deepEqual([...same.gridViewStack.value[0].cellMap].map(([key, cell]) => [key, cell.resolved.id]), [['0-0', 2], ['1-0', 4]])
+  const reordered = open({ ...layout, col_headers: ['2', '1'], cells: all })
+  await reordered.refresh()
+  assert.equal(reordered.exits.grid, 1)
 })
 
 test('trashing the last member of an open set does not count against a list that only holds the set', () => {

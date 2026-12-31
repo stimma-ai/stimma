@@ -1,14 +1,24 @@
 <template>
   <div
     ref="gridContainerRef"
-    class="w-full h-full bg-slideshow-matt flex flex-col overflow-hidden"
+    class="w-full h-full bg-slideshow-matt flex flex-col overflow-hidden outline-none"
     tabindex="0"
     @keydown="handleKeydown"
   >
+    <!-- Only a grid with labels has toggles. -->
+    <GridToggles
+      v-if="groups.length"
+      :groups="groups"
+      :off="off"
+      class="relative z-20 flex-none"
+      :style="togglesInset"
+      :class="inPanel ? 'px-3 pb-3' : 'px-4 pt-3 pb-3 compact:px-3 compact:pt-[68px]'"
+      @update:off="setOff"
+    />
     <!-- Main content area with explicit scroll -->
     <div
       ref="scrollContainerRef"
-      :class="inPanel ? 'p-3' : 'p-4 pt-20'"
+      :class="inPanel ? (groups.length ? 'px-3 pb-3' : 'p-3') : groups.length ? 'px-4 pb-4' : 'p-4 pt-20'"
       class="flex-1 overflow-x-auto overflow-y-auto min-h-0 custom-scrollbar"
     >
       <div v-if="loading" class="flex items-center justify-center h-full text-content-tertiary">
@@ -19,16 +29,44 @@
         {{ error }}
       </div>
 
+      <div v-else-if="rows && cols && (!shownRows.length || !shownCols.length)" class="flex h-full" data-testid="grid-empty">
+        <EmptyState icon="photo" title="Nothing to show" action-label="Show all" @action="setOff({})" />
+      </div>
+
       <div v-else>
         <!-- Grid display -->
         <div class="inline-block">
           <table class="border-collapse border-spacing-0">
             <!-- Column headers -->
-            <thead v-if="colHeaders.length > 0">
+            <!-- Labels nest: a header row for each one that still differs. -->
+            <thead v-if="colLevels.length">
+              <tr v-for="level in colLevels" :key="level.name">
+                <th
+                  v-if="rowHeaders.length > 0"
+                  class="sticky left-0 z-10 bg-slideshow-matt px-3 pr-4 text-right align-top text-xs leading-5 font-normal text-content-tertiary"
+                  :style="{ width: rowHeaderWidth + 'px', minWidth: rowHeaderWidth + 'px' }"
+                >{{ level.name }}</th>
+                <th v-else class="w-0"></th>
+                <th
+                  v-for="run in level.runs"
+                  :key="run.start"
+                  :colspan="run.span"
+                  class="px-1.5 pb-1.5 text-left align-top text-sm font-medium text-content-secondary"
+                  :class="startsGroup(run.start) ? 'pl-6' : ''"
+                >
+                  <!-- A heading over several columns stays put while they scroll. -->
+                  <div v-if="run.span > 1" class="border-b border-edge-subtle pb-1.5">
+                    <span class="sticky inline-block" :style="{ left: (rowHeaders.length ? rowHeaderWidth : 0) + 6 + 'px' }">{{ run.value }}</span>
+                  </div>
+                  <div v-else class="line-clamp-4 max-w-48" :title="run.value">{{ run.value }}</div>
+                </th>
+              </tr>
+            </thead>
+            <thead v-else-if="colHeaders.length > 0">
               <tr>
                 <th class="sticky left-0 z-10 bg-slideshow-matt" :style="{ width: rowHeaderWidth + 'px', minWidth: rowHeaderWidth + 'px' }"></th>
                 <th
-                  v-for="(header, idx) in colHeaders"
+                  v-for="(header, idx) in shownColHeaders"
                   :key="'col-' + idx"
                   class="font-medium text-content-secondary p-3 text-center align-bottom cursor-pointer hover:text-content transition-colors"
                   :class="colHeaderFontClass"
@@ -50,7 +88,7 @@
             </thead>
 
             <tbody>
-              <tr v-for="rowIdx in rows" :key="'row-' + rowIdx">
+              <tr v-for="rowIdx in shownRows.length" :key="'row-' + rowIdx">
                 <!-- Row header -->
                 <td
                   v-if="rowHeaders.length > 0"
@@ -66,16 +104,17 @@
                       rowHeadersExpanded ? 'whitespace-pre-wrap' : rowHeaderClampClass
                     ]"
                   >
-                    {{ rowHeaders[rowIdx - 1] || '' }}
+                    {{ shownRowHeaders[rowIdx - 1] || '' }}
                   </div>
                 </td>
                 <td v-else class="w-0"></td>
 
                 <!-- Cells -->
                 <td
-                  v-for="colIdx in cols"
+                  v-for="colIdx in shownCols.length"
                   :key="'cell-' + rowIdx + '-' + colIdx"
                   class="p-1.5 align-top"
+                  :class="startsGroup(colIdx - 1) ? 'pl-6' : ''"
                 >
                   <div
                     :class="[
@@ -151,6 +190,10 @@
 import { ref, watch, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { MediaImage } from '../media'
 import TileMarkerToggles from '../media/TileMarkerToggles.vue'
+import GridToggles from './GridToggles.vue'
+import EmptyState from '../EmptyState.vue'
+import { gridLayout, headingLevels, labelText, readLabels, toggleGroups, varyingNames, visibleIndices } from '../../utils/gridToggles'
+import { useGridToggles } from '../../composables/useGridToggles'
 import { useMarkers } from '../../composables/useMarkers'
 import axios from 'axios'
 import { useAssetApi } from '../../composables/useAssetApi'
@@ -175,6 +218,11 @@ const props = defineProps({
   multiSelectMode: {
     type: Boolean,
     default: false
+  },
+  // Margins that keep the toggles clear of slideshow controls floating over the grid.
+  togglesInset: {
+    type: Object,
+    default: undefined
   },
   // In the artifact panel there is no slideshow chrome to clear at the top.
   inPanel: {
@@ -209,8 +257,41 @@ const colHeadersExpanded = ref(false)
 // Multi-select state for compare feature
 const selectedCells = ref(new Set()) // Set of "row-col" keys
 
-// Build a lookup map for cells
+// Build a lookup map for cells, keyed by where each sits in the whole grid
 const cellMap = ref(new Map())
+
+// ---------- toggles ----------
+// From here on, "row" and "col" in the template, the events and the exposed
+// methods count what's showing; shownRows/shownCols map back to the whole grid.
+const viewId = ref(null)
+const layout = ref('')
+const colLabels = ref(null)
+const rowLabels = ref(null)
+const { off, setOff } = useGridToggles(() => viewId.value)
+const groups = computed(() => toggleGroups(colLabels.value, rowLabels.value))
+const shownCols = computed(() => visibleIndices(cols.value, 'col', colLabels.value, off.value))
+const shownRows = computed(() => visibleIndices(rows.value, 'row', rowLabels.value, off.value))
+const shownColHeaders = computed(() => shownCols.value.map(i => colHeaders.value[i]))
+const shownRowHeaders = computed(() => {
+  const names = varyingNames(rowLabels.value, shownRows.value)
+  return shownRows.value.map(i => (names.length && labelText(rowLabels.value[i], names)) || rowHeaders.value[i])
+})
+const colLevels = computed(() => headingLevels(colLabels.value, shownCols.value))
+// A little air before each new outer heading.
+function startsGroup(at) {
+  return at > 0 && colLevels.value.length > 1 && colLevels.value[0].runs.some(run => run.start === at)
+}
+// A cell picked for a comparison is dropped once it's switched off.
+watch([shownRows, shownCols], ([rowsNow, colsNow]) => {
+  const kept = [...selectedCells.value].filter(key => {
+    const [row, col] = key.split('-').map(Number)
+    return rowsNow.includes(row) && colsNow.includes(col)
+  })
+  if (kept.length === selectedCells.value.size) return
+  selectedCells.value = new Set(kept)
+  emitSelectionChange()
+})
+const cellKey = (row, col) => `${shownRows.value[row]}-${shownCols.value[col]}`
 
 // Adaptive sizing tiers: 'compact' | 'medium' | 'expanded'
 // Based on max header length across all headers in that dimension
@@ -312,6 +393,10 @@ async function loadContent() {
     rowHeaders.value = data.row_headers || []
     colHeaders.value = data.col_headers || []
     cells.value = data.cells || []
+    colLabels.value = readLabels(data.col_labels, cols.value)
+    rowLabels.value = readLabels(data.row_labels, rows.value)
+    viewId.value = data.view_id || props.mediaId
+    layout.value = gridLayout(data)
 
     // Build cell lookup map
     cellMap.value.clear()
@@ -331,8 +416,7 @@ async function loadContent() {
 }
 
 function getCellContent(row, col) {
-  const key = `${row}-${col}`
-  return cellMap.value.get(key) || null
+  return cellMap.value.get(cellKey(row, col)) || null
 }
 
 function mediaIdOf(media) {
@@ -366,12 +450,12 @@ function isSelectedCell(row, col) {
 
 // Check if a cell is selected for multi-select/compare
 function isCellSelected(row, col) {
-  return selectedCells.value.has(`${row}-${col}`)
+  return selectedCells.value.has(cellKey(row, col))
 }
 
 // Toggle cell selection in multi-select mode
 function toggleCellSelection(row, col) {
-  const key = `${row}-${col}`
+  const key = cellKey(row, col)
   const cell = getCellContent(row, col)
   if (!cell?.resolved) return
 
@@ -390,7 +474,7 @@ function emitSelectionChange() {
   const selectedList = []
   for (const key of selectedCells.value) {
     const [row, col] = key.split('-').map(Number)
-    const cell = getCellContent(row, col)
+    const cell = cellMap.value.get(key)
     if (cell?.resolved) {
       selectedList.push({
         row,
@@ -420,20 +504,8 @@ function selectCell(row, col) {
   }
 
   // Normal mode: emit event with cell info and grid data for the parent to handle
-  emit('select-cell', {
-    row,
-    col,
-    cell,
-    gridData: {
-      rows: rows.value,
-      cols: cols.value,
-      title: title.value,
-      cells: cells.value,
-      cellMap: cellMap.value,
-      rowHeaders: rowHeaders.value,
-      colHeaders: colHeaders.value
-    }
-  })
+  const gridData = getGridData()
+  emit('select-cell', { row, col, cell: gridData.cellMap.get(`${row}-${col}`), gridData })
 }
 
 // Handle keyboard navigation within the grid
@@ -442,14 +514,24 @@ function handleKeydown(event) {
   // This is just for focus management
 }
 
-// Expose methods for parent to get cell data
+// The grid as it's showing: stepping through it skips what's switched off.
 function getGridData() {
+  const map = new Map()
+  shownRows.value.forEach((_, row) => shownCols.value.forEach((_, col) => {
+    const cell = getCellContent(row, col)
+    if (cell) map.set(`${row}-${col}`, { ...cell, row, col })
+  }))
   return {
-    rows: rows.value,
-    cols: cols.value,
+    rows: shownRows.value.length,
+    cols: shownCols.value.length,
     title: title.value,
-    cells: cells.value,
-    cellMap: cellMap.value
+    cells: [...map.values()],
+    cellMap: map,
+    rowHeaders: shownRowHeaders.value,
+    colHeaders: shownColHeaders.value,
+    layout: layout.value,
+    shownRows: shownRows.value,
+    shownCols: shownCols.value
   }
 }
 

@@ -177,6 +177,9 @@ Grids display media in a table layout with optional row and column headers. Idea
 | `cols` | Yes | `integer` | Number of columns |
 | `row_headers` | No | `array` | Array of row header labels (length should match `rows`) |
 | `col_headers` | No | `array` | Array of column header labels (length should match `cols`) |
+| `row_labels` | No | `array` | Named values for each row (see [Labels](#labels); length should match `rows`) |
+| `col_labels` | No | `array` | Named values for each column (length should match `cols`) |
+| `view_id` | No | `string` | What the viewer remembers this grid's toggles under. Later versions of the same grid keep it |
 | `cells` | Yes | `array` | Array of cell definitions |
 | `cells[].row` | Yes | `integer` | Zero-indexed row number |
 | `cells[].col` | Yes | `integer` | Zero-indexed column number |
@@ -186,6 +189,31 @@ Grids display media in a table layout with optional row and column headers. Idea
 ### Path Resolution
 
 Same as Sets - relative paths resolve from the JSON file's directory.
+
+### Labels
+
+A grid has two sides, but a side can cover several parameters. Labels name the values
+each column or row holds:
+
+```json
+{
+  "cols": 4,
+  "col_headers": ["Steps 500 · Chard", "Steps 500 · Dropstock", "Steps 1000 · Chard", "Steps 1000 · Dropstock"],
+  "col_labels": [
+    { "Steps": "500", "LoRA": "Chard" },
+    { "Steps": "500", "LoRA": "Dropstock" },
+    { "Steps": "1000", "LoRA": "Chard" },
+    { "Steps": "1000", "LoRA": "Dropstock" }
+  ]
+}
+```
+
+Every entry has the same names, in the same order, with string values. Each name with
+more than one value becomes a group of toggles above the grid. Column headings nest in
+the order of the names, so the last name is the one compared side by side. Keep the
+headers too: they are what anything that doesn't read labels shows.
+
+What's switched off is the viewer's state, not part of the file.
 
 ### Sparse Grids
 

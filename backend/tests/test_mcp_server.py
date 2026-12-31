@@ -1442,6 +1442,11 @@ async def test_creative_containers_roundtrip_and_revision_guards(mcp_http):
                               expected_current_revision=revised["result"]["revision_ref"], revision_ref=refs["revision_ref"])
         current = body(await rpc(mcp_http, "content_get", {"ref": restored["result"]["asset_ref"]}))
         assert current["members"] == content["members"]
+    named = [{'Steps': 500, 'LoRA': 'Chard'}, {'Steps': 500, 'LoRA': 'Dropstock'}]
+    created = await save(format='grid', members=[image['asset_ref']] * 2, title='Named', row_headers=['A'], col_headers=named)
+    assert created['state'] == 'succeeded', created
+    content = body(await rpc(mcp_http, 'content_get', {'ref': created['result']['asset_ref']}))
+    assert content['col_headers'] == [{**h, 'Steps': '500'} for h in named], content
     invalid = await save(format='grid', members=[image['asset_ref']], title='Wrong size',
                          row_headers=['a', 'b'], col_headers=['1'])
     assert invalid['state'] == 'failed' and 'Expected 2' in invalid['result']['message'], invalid

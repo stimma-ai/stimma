@@ -611,6 +611,8 @@ async def _composite_fixture(session, root: Path, kind: str):
     else:
         content = {"version": 1, "title": "Matrix", "rows": 2, "cols": 2,
                    "row_headers": ["r0", "r1"], "col_headers": ["c0", str(root)],
+                   "col_labels": [{"Steps": "500", "LoRA": "Chard"}, {"Steps": "500", "LoRA": str(root)}],
+                   "view_id": "kept-private",
                    "cells": [
                        {"row": 0, "col": 0, "path": "a.png"},
                        {"row": 0, "col": 1, "path": str(root / "missing.png")},
@@ -648,6 +650,8 @@ async def test_grid_payload_cells_align_with_members(db_session, root):
     assert sc["cells"] == [{"row": 0, "col": 0, "member": 0}, {"row": 1, "col": 1, "member": 1, "caption": "best"}]
     assert len(payload.members) == 2
     assert payload.metadata["rowHeaders"] == ["r0", "r1"]
+    assert "view_id" not in sc and "row_labels" not in sc
+    assert sc["col_labels"] == [{"Steps": "500", "LoRA": "Chard"}, {"Steps": "500", "LoRA": ""}]
     assert_payload_private(payload, root)
 
 
