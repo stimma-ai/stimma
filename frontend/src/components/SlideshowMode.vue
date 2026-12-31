@@ -5743,7 +5743,7 @@ function isImageFormat(format) {
   return imageFormats.includes(format.toLowerCase())
 }
 
-function handleEditImage(mediaId = null) {
+function handleEditImage(mediaId = null, exactVersion = false) {
   if (slideshowCompact.value) showSidebar.value = false
   compactMoreOpen.value = false
   const targetMediaId = mediaId || currentPayloadId.value
@@ -5752,7 +5752,10 @@ function handleEditImage(mediaId = null) {
     void openVideoEditor(targetMediaId, videoEditHost)
     return
   }
-  void openImageEditor(router, targetMediaId, ownerProjectId.value)
+  // An older version on screen is the one to edit, not the item's current one.
+  void openImageEditor(router, targetMediaId, ownerProjectId.value, {
+    exactVersion: exactVersion || isViewingSource.value || currentItem.value?._exactPayload === true,
+  })
 }
 
 // Exporting a specific version routes through the same Export modal as the

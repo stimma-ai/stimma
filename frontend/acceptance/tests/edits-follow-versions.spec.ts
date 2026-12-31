@@ -1,0 +1,126 @@
+import { type Page } from '@playwright/test';
+import { expect, test } from '../helpers/testbed';
+import {
+  apiJSON,
+  generateMedia,
+  openToolWithPendingInput,
+  seedPendingToolInput,
+  toolRunButton,
+  TEST_UPSCALE_TOOL_ID,
+  waitForShell,
+} from '../helpers/app';
+
+test.use({ actionTimeout: 10000 });
+
+type Item = { asset_id: number; media_id: number; width: number; height: number; revision_count?: number };
+
+/** Move between screens inside the running app, so open editors stay open. */
+async function visit(page: Page, path: string) {
+  await page.evaluate((to) => {
+    history.pushState({}, '', to);
+    dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+  }, path);
+}
+
+const item = (page: Page, assetId: number) => apiJSON<Item>(page, `/api/assets/item/${assetId}/browser`);
+const ratio = (size: { width: number; height: number }) => Math.round((size.width / size.height) * 10) / 10;
+
+async function cropTo(page: Page, aspect: string) {
+  // The editor reopens on the tool used last, once it has loaded.
+  const preset = page.getByRole('button', { name: aspect, exact: true });
+  const remembered = await preset.waitFor({ timeout: 2000 }).then(() => true, () => false);
+  if (!remembered) await page.getByRole('button', { name: 'Crop', exact: true }).click();
+  await preset.click();
+  await expect(page.locator('[data-op-id]')).toHaveCount(1);
+}
+
+test('an upscale gets the crop still open in the editor, and editing starts fresh on it', async ({ page }) => {
+  await page.goto('/browse');
+  await waitForShell(page);
+  const source = await generateMedia(page, `acceptance crop then upscale ${Date.now()}`);
+  const assetId = (await apiJSON<Item>(page, `/api/media/${source.id}`)).asset_id;
+  const original = await item(page, assetId);
+  expect(ratio(original)).not.toBe(1.8);
+
+  // The tool holds the original before it is cropped.
+  await seedPendingToolInput(page, TEST_UPSCALE_TOOL_ID, [source.id]);
+  await openToolWithPendingInput(page, TEST_UPSCALE_TOOL_ID);
+  await expect(page.locator('[data-drop-zone="media-picker-image"]').getByText('1/1')).toBeVisible();
+  const toolPath = await page.evaluate(() => location.pathname + location.search);
+
+  await visit(page, `/edit-image/${assetId}`);
+  await cropTo(page, '16:9');
+  await visit(page, toolPath);
+  await toolRunButton(page).click();
+
+  await expect.poll(async () => (await item(page, assetId)).width, { timeout: 30000 }).toBeGreaterThan(original.width);
+  const upscaled = await item(page, assetId);
+  expect(ratio(upscaled)).toBe(1.8);
+
+  // Nothing is left of the editor's picture: the slideshow shows the file.
+  await visit(page, '/browse');
+  const tile = page.getByTestId(`media-grid-item-${assetId}`);
+  await expect(tile.locator('img').first()).not.toHaveAttribute('src', /^data:/);
+  await tile.click();
+  const picture = page.locator('[data-gallery-picture]');
+  await expect(picture.locator('img')).toBeVisible();
+  await expect(picture.locator('canvas')).toHaveCount(0);
+
+  // Edit starts over on the upscale; the crop waits with the version it made.
+  await page.getByTestId('media-info-panel').getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/edit-image/${assetId}`));
+  await expect(page.locator('canvas').first()).toBeVisible();
+  await expect(page.locator('[data-op-id]')).toHaveCount(0);
+  await expect(page.locator('[data-older-version]')).toHaveCount(0);
+  await cropTo(page, '1:1');
+  await visit(page, '/browse');
+  await expect.poll(async () => ratio(await item(page, assetId))).toBe(1);
+  expect((await item(page, assetId)).height).toBe(upscaled.height);
+});
+
+test('an upscale landing under an open crop shows everywhere, and says so in the editor', async ({ page }) => {
+  await page.goto('/browse');
+  await waitForShell(page);
+  const source = await generateMedia(page, `acceptance upscale under edit ${Date.now()}`);
+  const assetId = (await apiJSON<Item>(page, `/api/media/${source.id}`)).asset_id;
+  await visit(page, `/edit-image/${assetId}`);
+  await cropTo(page, '16:9');
+
+  // Something outside this window adds a version while the crop is unsaved.
+  await apiJSON(page, '/api/generate/submit', {
+    method: 'POST',
+    data: {
+      tool_id: TEST_UPSCALE_TOOL_ID,
+      task_type: 'upscale-image',
+      generator_instance_id: 'acceptance-elsewhere',
+      folder_path: '',
+      parameters: { input_images: [source.file_path], input_media_ids: [source.id], scale: 2 },
+      output_disposition: 'revision',
+      output_context_kind: 'asset',
+      output_context_id: String(assetId),
+    },
+  } as RequestInit);
+  await expect(page.locator('[data-older-version]')).toBeVisible({ timeout: 30000 });
+  const upscaled = await item(page, assetId);
+
+  await visit(page, '/browse');
+  const tile = page.getByTestId(`media-grid-item-${assetId}`);
+  await expect(tile.locator('img').first()).not.toHaveAttribute('src', /^data:/);
+  await tile.click();
+  const picture = page.locator('[data-gallery-picture]');
+  await expect(picture.locator('img')).toBeVisible();
+  await expect(picture.locator('canvas')).toHaveCount(0);
+  expect((await item(page, assetId)).media_id).toBe(upscaled.media_id);
+
+  // Back in the editor: the upscale, with nothing on it. The crop is under Versions.
+  await visit(page, `/edit-image/${assetId}`);
+  await expect(page.locator('[data-older-version]')).toHaveCount(0);
+  await expect(page.locator('[data-op-id]')).toHaveCount(0);
+  await visit(page, '/browse');
+  const panel = page.getByTestId('media-info-panel');
+  await panel.getByLabel('View version 1', { exact: true }).hover();
+  await panel.getByRole('button', { name: 'More actions' }).last().click();
+  await page.getByText('Edit from this version', { exact: true }).click();
+  await expect(page.locator('[data-older-version]')).toBeVisible();
+  await expect(page.locator('[data-op-id]')).toHaveCount(1);
+});

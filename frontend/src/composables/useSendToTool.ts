@@ -13,6 +13,7 @@ import { needsFullMediaRecord, planToolHandoff, ToolHandoffError } from '../util
 import { targetedCount } from '../utils/toolInputSlots'
 import { useWorkspaceTabs, toolInstanceScopedId, toolInstanceRoute } from './useWorkspaceTabs'
 import { useProvidersApi } from './useProvidersApi'
+import { settleEditorEdits } from '../imageEditor/stack/editorSaves'
 
 interface MediaEntry {
   mediaId?: number
@@ -89,7 +90,7 @@ export function useSendToTool() {
     // Use the target task type if provided, otherwise fall back to tool's primary task type
     let effectiveTaskType = targetTaskType || tool.task_type
     // Normalize to an array of full MediaItem records (fetching any bare IDs).
-    const fetchItem = async (v: number | MediaItem): Promise<MediaItem> => {
+    const readItem = async (v: number | MediaItem): Promise<MediaItem> => {
       const mediaId = typeof v === 'number' ? v : (v.media_id ?? v.id)
       if (needsFullMediaRecord(v)) {
         return (await axios.get(`/api/media/${mediaId}`)).data
@@ -98,6 +99,13 @@ export function useSendToTool() {
       // tool handoff is payload-level, so normalize id before any content or
       // reference operation.
       return { ...v, id: mediaId }
+    }
+    // The editor saves in the background after it's left. The tool gets the
+    // edited picture, not the one it is about to replace.
+    const fetchItem = async (v: number | MediaItem): Promise<MediaItem> => {
+      const item = await readItem(v)
+      const save = (await settleEditorEdits([item.asset_id])).find(s => s.previousMediaId === item.id)
+      return save ? readItem(save.mediaId) : item
     }
     let mediaItems: MediaItem[]
     if (Array.isArray(mediaIdOrItems)) {

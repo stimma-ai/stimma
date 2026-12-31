@@ -888,7 +888,7 @@ const versionMenuActions = computed(() => {
     actions.push({
       id: 'edit-from',
       label: 'Edit from this version',
-      action: () => emit('edit-image', version.media.id),
+      action: () => emit('edit-image', version.media.id, true),
     })
   }
   actions.push({

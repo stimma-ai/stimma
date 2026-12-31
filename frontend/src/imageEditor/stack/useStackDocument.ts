@@ -151,6 +151,8 @@ export function useStackDocument() {
       documentId: data.document_id,
       base: data.base,
       headRevisionId: data.head_revision_id,
+      // Whether the Asset's current version is the one this stack edits.
+      current: data.current !== false,
       // The opened version is this stack over a newer render of its print.
       printDocument: (data.print_document ?? null) as StackDocument | null,
     }

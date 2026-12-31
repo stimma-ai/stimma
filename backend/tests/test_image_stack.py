@@ -952,6 +952,7 @@ class TestAutosave:
             "asset_id": asset_id,
             "revision_id": base_revision_id,
             "media_id": media_id,
+            "previous_media_id": autosaved.json()["media_id"],
         }
         browser_item = (await client.get(
             f"/api/assets/item/{asset_id}/browser"
@@ -1095,6 +1096,168 @@ class TestAutosave:
         async with db_session() as session:
             asset = await session.get(Asset, asset_id)
             assert asset.current_revision_id == outside_head_id
+
+
+class TestStackPerVersion:
+    """A stack belongs to a version; one something else made starts fresh."""
+
+    async def _outside(self, db_session, tmp_path, asset_id, name):
+        """What an upscale does: commit new pixels as the Asset's next version."""
+        from asset_service import commit_revision
+
+        async with db_session() as session:
+            source = tmp_path / f"{name}.png"
+            file_hash = generate_test_image(source, width=512, height=256)
+            media = await create_media_item(
+                session, file_path=source, file_hash=file_hash, width=512, height=256
+            )
+            revision = await commit_revision(session, asset_id=asset_id, media_id=media.id)
+            await session.commit()
+            return revision.id, media.id
+
+    async def _open(self, client, asset_id, revision_id=None):
+        response = await client.post(
+            "/api/image-stack/open", json={"asset_id": asset_id, "revision_id": revision_id}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def _write(self, client, opened, op="crop"):
+        response = await client.put(
+            f"/api/image-stack/{opened['document_id']}/document",
+            json={"document": {
+                "format": "stimma-image-stack", "version": 1, "base": opened["base"],
+                "canvas": {"width": opened["base"]["width"], "height": opened["base"]["height"]},
+                "edits": [{"id": op, "enabled": True}],
+            }},
+        )
+        assert response.status_code == 200, response.text
+
+    async def _save(self, client, opened, *, autosave=False, color=(0, 128, 255)):
+        return await TestAutosave._save(
+            self, client, media_id=opened["base"]["media_id"],
+            asset_id=opened["base"]["asset_id"],
+            base_revision_id=opened["base"]["revision_id"],
+            document_id=opened["document_id"], autosave=autosave, color=color,
+        )
+
+    async def test_editing_an_upscale_starts_fresh_on_its_pixels(self, client, db_session, tmp_path):
+        asset_id, original_media_id, _ = await _asset(db_session, tmp_path, name="fresh")
+        crop = await self._open(client, asset_id)
+        await self._write(client, crop)
+        saved = (await self._save(client, crop)).json()
+        assert saved["previous_media_id"] == original_media_id
+        upscale_id, upscale_media_id = await self._outside(db_session, tmp_path, asset_id, "fresh-up")
+
+        standing = (await client.get(f"/api/image-stack/{crop['document_id']}/standing")).json()
+        assert standing == {"current": False, "head_revision_id": upscale_id}
+
+        fresh = await self._open(client, asset_id)
+        assert fresh["document_id"] != crop["document_id"]
+        assert fresh["document"] is None
+        assert fresh["current"] is True
+        assert fresh["base"]["media_id"] == upscale_media_id
+        assert (await self._open(client, asset_id))["document_id"] == fresh["document_id"]
+
+        # Edits on the upscale land on the upscale.
+        await self._write(client, fresh, op="paint")
+        edited = await self._save(client, fresh, autosave=True, color=(1, 2, 3))
+        assert edited.status_code == 200, edited.text
+        assert (await self._open(client, asset_id))["document_id"] == fresh["document_id"]
+
+        # The crop is still there, on the version it made.
+        again = await self._open(client, asset_id, saved["revision_id"])
+        assert again["document_id"] == crop["document_id"]
+        assert again["document"]["edits"][0]["id"] == "crop"
+        assert again["current"] is False
+
+    async def test_unsaved_edits_wait_with_the_version_they_were_made_on(
+        self, client, db_session, tmp_path
+    ):
+        asset_id, _, _ = await _asset(db_session, tmp_path, name="unsaved")
+        crop = await self._open(client, asset_id)
+        await self._write(client, crop)
+        await self._outside(db_session, tmp_path, asset_id, "unsaved-up")
+        assert (await self._save(client, crop, autosave=True)).status_code == 409
+        assert (await self._open(client, asset_id))["document"] is None
+        again = await self._open(client, asset_id, crop["base"]["revision_id"])
+        assert again["document"]["edits"][0]["id"] == "crop"
+
+    async def test_an_older_version_opens_on_its_own_pixels(self, client, db_session, tmp_path):
+        """The stack moved on since: these pixels are the version that was picked."""
+        asset_id, original_media_id, _ = await _asset(db_session, tmp_path, name="older")
+        opened = await self._open(client, asset_id)
+        await self._write(client, opened)
+        first = (await self._save(client, opened)).json()
+        second = (await self._save(client, opened, color=(9, 9, 9))).json()
+
+        older = await self._open(client, asset_id, first["revision_id"])
+        assert older["base"]["media_id"] == first["media_id"]
+        assert older["document"] is None
+        original = await self._open(client, asset_id, opened["base"]["revision_id"])
+        assert original["base"]["media_id"] == original_media_id
+        assert original["document"] is None
+
+        # Another stack's autosave neither takes the head nor replaces its save.
+        assert (await self._save(client, original, autosave=True)).status_code == 409
+        latest = await self._open(client, asset_id)
+        assert latest["document_id"] == opened["document_id"]
+        assert latest["head_revision_id"] == second["revision_id"]
+
+    async def test_a_restored_edit_stays_editable(self, client, db_session, tmp_path):
+        asset_id, _, _ = await _asset(db_session, tmp_path, name="restored")
+        crop = await self._open(client, asset_id)
+        await self._write(client, crop)
+        saved = (await self._save(client, crop)).json()
+        await self._outside(db_session, tmp_path, asset_id, "restored-up")
+        restored = await client.post(f"/api/assets/{asset_id}/revisions/{saved['revision_id']}/restore")
+        assert restored.status_code == 200, restored.text
+        opened = await self._open(client, asset_id)
+        assert opened["document_id"] == crop["document_id"]
+        assert opened["current"] is True
+
+    async def test_undoing_every_edit_on_an_upscale_returns_to_it(self, client, db_session, tmp_path):
+        asset_id, _, _ = await _asset(db_session, tmp_path, name="undone")
+        upscale_id, upscale_media_id = await self._outside(db_session, tmp_path, asset_id, "undone-up")
+        opened = await self._open(client, asset_id)
+        auto = (await self._save(client, opened, autosave=True)).json()
+        discarded = (await client.post("/api/media/discard-edit-autosave", json={
+            "asset_id": asset_id, "base_revision_id": upscale_id,
+            "working_document_id": opened["document_id"],
+        })).json()
+        assert discarded["discarded"] is True
+        assert discarded["media_id"] == upscale_media_id
+        assert discarded["previous_media_id"] == auto["media_id"]
+
+    async def test_migration_names_the_stack_of_existing_versions(self, tmp_path):
+        import importlib.util
+        from pathlib import Path
+
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+        from sqlalchemy import create_engine, text
+
+        path = Path(__file__).parents[1] / "alembic/versions/editstack01_revision_working_document.py"
+        spec = importlib.util.spec_from_file_location("editstack01", path)
+        migration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(migration)
+        engine = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+        with engine.begin() as connection:
+            for statement in (
+                "CREATE TABLE media_items (id INTEGER PRIMARY KEY, tool_id TEXT)",
+                "CREATE TABLE working_documents (id INTEGER PRIMARY KEY, asset_id INT, editor_type TEXT, base_revision_id INT, deleted_at TEXT)",
+                "CREATE TABLE asset_revisions (id INTEGER PRIMARY KEY, asset_id INT, parent_revision_id INT, primary_media_id INT, autosave INT)",
+                "INSERT INTO media_items VALUES (1, NULL), (2, 'builtin:stimma:image-editor'), (3, 'x:upscale')",
+                "INSERT INTO working_documents VALUES (7, 1, 'image-stack', 1, NULL)",
+                "INSERT INTO asset_revisions VALUES (1, 1, NULL, 1, 0), (2, 1, 1, 2, 0), (3, 1, 1, 3, 0)",
+            ):
+                connection.execute(text(statement))
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.upgrade()
+            rows = connection.execute(text(
+                "SELECT id, working_document_id FROM asset_revisions ORDER BY id"
+            )).all()
+        assert rows == [(1, None), (2, 7), (3, None)]
 
 
 class TestStepNaming:

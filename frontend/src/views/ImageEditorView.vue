@@ -255,6 +255,8 @@ import {
   publishEditorLivePreview,
 } from '../imageEditor/liveEditorPreview'
 import { openImageEditor } from '../imageEditor/stack/openImageEditor'
+import { registerEditor, trackEditorSave, type EditorSave } from '../imageEditor/stack/editorSaves'
+import { useWebSocket } from '../composables/useWebSocket'
 import { editorBarrelAction, heldButtonMask } from '../imageEditor/stack/tabletButtons'
 import { useViewport } from '../composables/useViewport'
 import { useCompactNav } from '../composables/useCompactNav'
@@ -614,6 +616,11 @@ watch(deckPanelRef, (root, _previous, onCleanup) => {
 }, { flush: 'post' })
 
 const props = defineProps<{ assetId: string; revisionId?: string }>()
+const emit = defineEmits<{
+  /** This stack's version is the Asset's current one again: a save landed. */
+  (e: 'current'): void
+  (e: 'edit-newest'): void
+}>()
 const router = useRouter()
 
 const stack = useStackDocument()
@@ -1563,6 +1570,25 @@ async function previewAdjustment(
 }
 
 /**
+ * Whether the Asset's current version is the one this stack edits. Something
+ * else can add a version while the editor is open (an upscale, the agent);
+ * then the Asset shows that version everywhere, not this canvas.
+ */
+const onCurrentVersion = ref(true)
+
+function publishLivePreview(canvas: HTMLCanvasElement) {
+  if (onCurrentVersion.value) publishEditorLivePreview(props.assetId, canvas)
+}
+
+function setOnCurrentVersion(current: boolean) {
+  if (current) emit('current')
+  if (current === onCurrentVersion.value) return
+  onCurrentVersion.value = current
+  if (!current) clearEditorLivePreview(props.assetId)
+  else if (composite.value) publishLivePreview(composite.value)
+}
+
+/**
  * Restore the exact materialized head on a cold open. The composition remains
  * authoritative; a missing hash-addressed PNG is simply a cache miss.
  */
@@ -1582,7 +1608,7 @@ async function restoreCachedHead(): Promise<boolean> {
     restored.getContext('2d')!.drawImage(image, 0, 0)
     compositor.prime(hash, restored, doc.edits.map(op => op.id))
     composite.value = restored
-    publishEditorLivePreview(props.assetId, restored)
+    publishLivePreview(restored)
     return true
   } catch {
     return false
@@ -1628,7 +1654,7 @@ const editorRenderer = createEditorRenderer({
   stepPreviews,
   rendering,
   maskDebtByOp,
-  publishLivePreview: canvas => publishEditorLivePreview(props.assetId, canvas),
+  publishLivePreview,
   scheduleHeadCache,
   syncSelectionGeometry,
   paint,
@@ -6904,7 +6930,7 @@ function scheduleAnnotationLivePreview() {
     try {
       const rendered = await compositor.render(JSON.parse(JSON.stringify(doc)))
       if (revision === annotationPreviewRevision) {
-        publishEditorLivePreview(props.assetId, rendered)
+        publishLivePreview(rendered)
       }
     } catch {
       // The normal render/save path remains authoritative; a live thumbnail is
@@ -8190,8 +8216,12 @@ const savingNote = ref<string | null>(null)
 // the source asset's project memberships.
 const saveProjectId = useOwnerProject()
 
-async function save(asNew = false) {
-  if (!composite.value || !stack.doc.value) return
+function save(asNew = false) {
+  return trackEditorSave(props.assetId, runSave(asNew))
+}
+
+async function runSave(asNew: boolean): Promise<EditorSave | null> {
+  if (!composite.value || !stack.doc.value) return null
   saving.value = true
   error.value = null
   savedNote.value = null
@@ -8241,7 +8271,9 @@ async function save(asNew = false) {
     void stack.flush().catch((persistError) => {
       console.error('[imageStack] could not persist commit boundary', persistError)
     })
-    if (editorDirty.value) return
+    if (!asNew) setOnCurrentVersion(true)
+    const saved = asNew ? null : { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
+    if (editorDirty.value) return saved
     if (asNew) {
       // The editor stays on the original Asset, but the current state is now
       // committed durably to the new one, so it is no longer "unsaved."
@@ -8249,8 +8281,10 @@ async function save(asNew = false) {
     } else {
       noteSaved('Saved')
     }
+    return saved
   } catch (err: any) {
     error.value = apiErrorMessage(err, 'Could not save.')
+    return null
   } finally {
     saving.value = false
     savingNote.value = null
@@ -8284,11 +8318,11 @@ function hasAppliedEditorState() {
  * server declines this when a saved version exists; in that case the normal
  * autosave below commits the now-empty stack as the current working state.
  */
-let emptyAutosaveDiscardPromise: Promise<boolean> | null = null
+let emptyAutosaveDiscardPromise: Promise<EditorSave | null> | null = null
 
-async function discardEmptyAutosaveIfPossible(): Promise<boolean> {
+async function discardEmptyAutosaveIfPossible(): Promise<EditorSave | null> {
   const doc = stack.doc.value
-  if (!doc?.last_commit?.autosave || hasAppliedEditorState()) return false
+  if (!doc?.last_commit?.autosave || hasAppliedEditorState()) return null
   if (emptyAutosaveDiscardPromise) return emptyAutosaveDiscardPromise
   emptyAutosaveDiscardPromise = (async () => {
     const { data } = await axios.post('/api/media/discard-edit-autosave', {
@@ -8296,14 +8330,14 @@ async function discardEmptyAutosaveIfPossible(): Promise<boolean> {
       base_revision_id: doc.base.revision_id,
       working_document_id: stack.documentId.value,
     })
-    if (!data.discarded) return false
+    if (!data.discarded) return null
 
     savedRevisionId.value = data.revision_id
     stack.markCommitted(data.asset_id, data.revision_id)
     void stack.flush().catch((persistError) => {
       console.error('[imageStack] could not persist cleared autosave boundary', persistError)
     })
-    return true
+    return { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
   })()
   try {
     return await emptyAutosaveDiscardPromise
@@ -8312,28 +8346,38 @@ async function discardEmptyAutosaveIfPossible(): Promise<boolean> {
   }
 }
 
-async function autosaveEdits(force = false) {
-  if (autosaving.value || saving.value) return
+let autosave: Promise<EditorSave | null> | null = null
+
+function autosaveEdits(force = false): Promise<EditorSave | null> {
+  autosave ??= trackEditorSave(props.assetId, runAutosave(force).finally(() => { autosave = null }))
+  return autosave
+}
+
+async function runAutosave(force: boolean): Promise<EditorSave | null> {
+  if (saving.value) return null
   try {
     // Leaving right after setting a print control still keeps it.
     await printControls.settle()
     await stack.flush()
   } catch (err) {
     if (printControls.unapplied.value) addToast(apiErrorMessage(err, 'Print changes were not saved.'), 'error')
-    return // The composition itself did not persist; the next leave retries.
+    return null // The composition itself did not persist; the next leave retries.
   }
-  if (!stack.doc.value || printControls.unapplied.value) return
+  if (!stack.doc.value || printControls.unapplied.value) return null
+  // Only Save puts edits of an older version in front of the current one.
+  if (!onCurrentVersion.value) return null
   try {
-    if (await discardEmptyAutosaveIfPossible()) return
+    const discarded = await discardEmptyAutosaveIfPossible()
+    if (discarded) return discarded
   } catch (discardError) {
     // Do not replace a removable autosave with another editor-authored copy of
     // the original just because the cleanup request failed. The next leave
     // retries the smaller, lossless operation.
     console.error('[imageEditor] could not clear empty autosave', discardError)
-    return
+    return null
   }
-  if (!composite.value) return
-  if (!force && !stack.dirtySinceSave.value) return
+  if (!composite.value) return null
+  if (!force && !stack.dirtySinceSave.value) return null
   autosaving.value = true
   try {
     const committedDoc = JSON.parse(JSON.stringify(stack.doc.value))
@@ -8355,10 +8399,12 @@ async function autosaveEdits(force = false) {
     stack.markCommitted(data.asset_id, data.revision_id, true, committedDoc)
     if (sidebarTab.value === 'info') void loadEditorMediaInfo()
     void stack.flush().catch(() => {})
+    return { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
   } catch (err) {
     // Declined (the Asset moved on) or failed: the composition is persisted and
     // the sidebar indicator stays lit; the next leave tries again.
     console.error('[imageEditor] autosave failed', err)
+    return null
   } finally {
     autosaving.value = false
   }
@@ -8510,18 +8556,53 @@ function adoptPrintRender(printDocument: any, revisionId: number | null | undefi
   else adoptedBeforeHistory = stack.cursor.value
 }
 
-/** Catch up with a version made elsewhere over a newer render of the print. */
-async function reconcilePrintRender() {
-  if (props.revisionId || !stack.doc.value) return
+/**
+ * Catch up with what happened to the Asset while this editor was away.
+ *
+ * A version something else made is edited from its own pixels, so the editor
+ * starts over on it; the edits here stay with their version. One made over a
+ * newer render of the print is this stack's own, and it moves onto it.
+ */
+async function reconcileVersion() {
+  if (!stack.doc.value) return
+  if (props.revisionId) return refreshOnCurrentVersion()
   try {
     const { data } = await axios.post('/api/image-stack/open', { asset_id: Number(props.assetId) })
-    if (data.document_id !== stack.documentId.value || !data.print_document) return
+    if (data.document_id !== stack.documentId.value) {
+      setOnCurrentVersion(false)
+      if (editorDirty.value) {
+        addToast('This image has a newer version. Your unsaved edits are kept with the older one, under Versions.', 'info', 8000)
+      }
+      emit('edit-newest')
+      return
+    }
+    setOnCurrentVersion(data.current !== false)
+    if (!data.print_document) return
     adoptPrintRender(data.print_document, data.head_revision_id)
     void render()
   } catch (reconcileError) {
-    console.warn('[imageEditor] could not check the print render', reconcileError)
+    console.warn('[imageEditor] could not check for a newer version', reconcileError)
   }
 }
+
+let versionCheck = 0
+
+async function refreshOnCurrentVersion() {
+  const id = stack.documentId.value
+  if (!id) return
+  const check = ++versionCheck
+  try {
+    const { data } = await axios.get(`/api/image-stack/${id}/standing`)
+    if (check === versionCheck) setOnCurrentVersion(data.current !== false)
+  } catch (standingError) {
+    console.warn('[imageEditor] could not check the current version', standingError)
+  }
+}
+
+const stopWatchingVersions = useWebSocket().on('asset_current_revision_changed', (data: any) => {
+  if (Number(data?.asset_id) === Number(props.assetId)) void refreshOnCurrentVersion()
+})
+const unregisterEditor = registerEditor(props.assetId, () => autosaveEdits())
 
 const migrationNote = ref<string | null>(null)
 
@@ -8868,9 +8949,11 @@ watch(stack.savedElsewhere, (saved) => {
 })
 
 onMounted(async () => {
+  activate()
   void initMarkers()
   try {
     const opened = await stack.open(Number(props.assetId), props.revisionId ? Number(props.revisionId) : undefined)
+    setOnCurrentVersion(opened.current)
     // Repair an older sticky autosave as soon as its empty document opens;
     // waiting to leave would keep the Asset badged Edited throughout the
     // session even though the sidebar contains only Original image.
@@ -8913,10 +8996,15 @@ onMounted(async () => {
 // The screen is KeepAlive'd per asset, so it stays mounted after you navigate
 // away: window-level keys must follow activation, not mount, or the editor's
 // shortcuts would keep firing on whatever screen you moved to.
-onActivated(() => {
+let activated = false
+
+function activate() {
+  // Mounting inside a screen that is already active brings no activation.
+  if (activated) return
+  activated = true
   editorActive.value = true
-  // Kept alive while away: the print's controls may have changed elsewhere.
-  if (editorReady) void reconcilePrintRender()
+  // Kept alive while away: the Asset may have moved on.
+  if (editorReady) void reconcileVersion()
   // Re-entering a KeepAlive'd editor is a fresh editing session. The previous
   // session may have ended on Info, but the useful landing surface is Edits.
   sidebarTab.value = 'edits'
@@ -8927,9 +9015,12 @@ onActivated(() => {
   window.addEventListener('blur', clearViewportGestureState)
   addViewportPanListeners()
   addBrushHudListeners()
-})
+}
+
+onActivated(activate)
 
 onDeactivated(() => {
+  activated = false
   editorActive.value = false
   candidates.pause()
   detachToolCatalogListener()
@@ -8979,6 +9070,8 @@ onBeforeUnmount(() => {
   removeViewportPanListeners()
   removeBrushHudListeners()
   detachToolCatalogListener()
+  stopWatchingVersions()
+  unregisterEditor()
   setEditorDirty(props.assetId, false)
   clearEditorLivePreview(props.assetId)
   resizeObserver?.disconnect()
@@ -9470,6 +9563,15 @@ watch(
       >
         <span class="block text-[15px] font-semibold font-mono tabular-nums">{{ scrubReadout.split('|')[0] }}</span>
         <span class="block text-[11px] text-white/70">{{ scrubReadout.split('|')[1] }}</span>
+      </div>
+      <div
+        v-if="!onCurrentVersion"
+        class="z-chrome shrink-0 flex items-center justify-center gap-3 px-3 py-1.5 border-b border-edge-subtle bg-surface text-xs text-content-secondary"
+        role="status"
+        data-older-version
+      >
+        You’re editing an older version.
+        <Button size="sm" variant="secondary" @click="emit('edit-newest')">Edit newest</Button>
       </div>
       <div v-if="loading" class="flex-1 grid place-items-center">
         <Spinner size="md" />

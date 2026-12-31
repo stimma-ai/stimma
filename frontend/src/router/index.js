@@ -10,7 +10,7 @@ import ChatView from '../views/ChatView.vue'
 import SavedViewPage from '../views/SavedViewPage.vue'
 import AllToolsView from '../views/AllToolsView.vue'
 import ToolView from '../views/ToolView.vue'
-import ImageEditorView from '../views/ImageEditorView.vue'
+import ImageEditorScreen from '../views/ImageEditorScreen.vue'
 import LineageView from '../views/LineageView.vue'
 import ChatsLandingView from '../views/ChatsLandingView.vue'
 import HomeView from '../views/HomeView.vue'
@@ -207,12 +207,12 @@ const routes = [
     component: AllToolsView
   },
   {
-    // One stack document per Asset. Reopening the same Asset resumes the same
-    // document rather than creating another editor instance.
+    // One editor per Asset. It edits the current version unless asked for an
+    // older one (editorRequests.ts).
     path: '/edit-image/:assetId',
     name: 'edit-image',
     meta: { surface: 'overlay' },
-    component: ImageEditorView,
+    component: ImageEditorScreen,
     props: true
   },
   {

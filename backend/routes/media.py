@@ -1861,6 +1861,8 @@ class SaveEditResponse(BaseModel):
     file_hash: str
     asset_id: int
     revision_id: int
+    # The picture this save edited, when the Asset showed it until now.
+    previous_media_id: Optional[int] = None
 
 
 class DiscardEditAutosaveRequest(BaseModel):
@@ -1875,6 +1877,7 @@ class DiscardEditAutosaveResponse(BaseModel):
     asset_id: int
     revision_id: int
     media_id: int
+    previous_media_id: Optional[int] = None
 
 
 async def _lock_editor_asset(session, asset_id):
@@ -1937,7 +1940,7 @@ async def discard_empty_edit_autosave(
     head = await session.get(AssetRevision, asset.current_revision_id)
     if head is None or head.deleted_at is not None:
         raise HTTPException(status_code=409, detail="The Asset head is unavailable")
-    if not head.autosave or head.parent_revision_id != base.id:
+    if not head.autosave or head.working_document_id != document.id:
         raise HTTPException(status_code=409, detail="The Asset has newer changes")
 
     # A print whose controls changed under an empty stack is still a change.
@@ -1956,7 +1959,7 @@ async def discard_empty_edit_autosave(
     saved_version_id = await session.scalar(
         select(AssetRevision.id).where(
             AssetRevision.asset_id == asset.id,
-            AssetRevision.id != base.id,
+            AssetRevision.working_document_id == document.id,
             AssetRevision.id != head.id,
             AssetRevision.autosave.is_(False),
             AssetRevision.deleted_at.is_(None),
@@ -1973,6 +1976,7 @@ async def discard_empty_edit_autosave(
 
     asset.current_revision_id = base.id
     asset.updated_at = datetime.utcnow()
+    previous_media_id = head.primary_media_id
     await retire_autosave_revision(session, head)
     await session.commit()
 
@@ -1982,6 +1986,7 @@ async def discard_empty_edit_autosave(
             "asset_id": asset.id,
             "revision_id": base.id,
             "media_id": base.primary_media_id,
+            "previous_media_id": previous_media_id,
         },
     )
     return DiscardEditAutosaveResponse(
@@ -1989,6 +1994,7 @@ async def discard_empty_edit_autosave(
         asset_id=asset.id,
         revision_id=base.id,
         media_id=base.primary_media_id,
+        previous_media_id=previous_media_id,
     )
 
 
@@ -2176,38 +2182,20 @@ async def save_edited_image(
         mutable_autosave = None
         if not save_as_new:
             head = source_revision
-            # Saves from a stack are authored from the stack's base, so an
-            # editor-made head that shares this commit's parent (or IS the
-            # parent) is this document's own lineage. Anything else got there
-            # some other way.
-            same_lineage = head.id == parent_revision.id
-            if not same_lineage and head.parent_revision_id == parent_revision.id:
-                if head.autosave:
-                    same_lineage = True
-                else:
-                    head_media = await session.get(MediaItem, head.primary_media_id)
-                    same_lineage = (
-                        head_media is not None
-                        and head_media.tool_id == IMAGE_EDITOR_TOOL_ID
-                    )
-            # A print's controls changed elsewhere: that head is this same
-            # stack replayed over a new render of the print, so it is this
-            # document's lineage too, though never a head to replace in place.
-            replaceable = same_lineage
-            if not same_lineage:
-                from core.profile_context import get_current_profile as _profile
-                from scalable_image_bundle import load_print_edits
-                head_edits = await load_print_edits(session, head.primary_media_id, _profile())
-                same_lineage = (
-                    head_edits is not None
-                    and head_edits.working_document_id == stack_document.id
-                )
+            from asset_service import revision_belongs_to_document
+
+            # The head is this stack's own when it's the version the stack was
+            # started on, or one the stack made. Anything else got there some
+            # other way.
+            same_lineage = await revision_belongs_to_document(
+                session, revision=head, document=stack_document
+            )
             if autosave and not same_lineage:
                 raise HTTPException(
                     status_code=409,
                     detail="The Asset has newer changes",
                 )
-            if head.autosave and replaceable:
+            if head.autosave and head.working_document_id == stack_document.id:
                 mutable_autosave = head
 
         await record_lineage(
@@ -2244,6 +2232,11 @@ async def save_edited_image(
             update_autosave_revision,
         )
         displaced_media = []
+        # The picture this save edited, when that's what the Asset showed until
+        # now. Inputs that hold it move on to the edited one.
+        previous_media_id = (
+            source_revision.primary_media_id if not save_as_new and same_lineage else None
+        )
         if save_as_new:
             target_asset = await create_asset_from_media(
                 session,
@@ -2289,6 +2282,7 @@ async def save_edited_image(
                     note="Edit autosave" if autosave else "Image editor save",
                     idempotency_key=f"editor-output:{db_media_item.id}:revision",
                     autosave=autosave,
+                    working_document_id=stack_document.id,
                 )
             target_asset = source_asset
 
@@ -2423,6 +2417,7 @@ async def save_edited_image(
             "asset_id": target_asset.id,
             "revision_id": committed_revision.id,
             "media_id": media_item.id,
+            "previous_media_id": previous_media_id,
         },
     )
     if save_as_new:
@@ -2440,6 +2435,7 @@ async def save_edited_image(
         file_hash=media_item.file_hash,
         asset_id=target_asset.id,
         revision_id=committed_revision.id,
+        previous_media_id=previous_media_id,
     )
 
 

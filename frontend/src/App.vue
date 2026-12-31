@@ -617,8 +617,7 @@ function getComponentKey(route) {
   if (route.name === 'saved-view') {
     return `saved-view-${route.params.id}`
   }
-  // One cached editor instance per Asset (a stack belongs to its
-  // asset). Without the asset in the key every asset shares one instance and
+  // One cached editor instance per Asset. Without the asset in the key every asset shares one instance and
   // the second one opened shows the first one's image.
   if (route.name === 'edit-image') {
     return `editor-${route.params.assetId}`

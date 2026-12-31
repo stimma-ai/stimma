@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { computed, inject, reactive, ref, watch, type InjectionKey, type Ref } from 'vue'
+import { computed, inject, nextTick, reactive, ref, watch, type InjectionKey, type Ref } from 'vue'
 import { getApiBase } from '../apiConfig'
 
 /**
@@ -77,7 +77,20 @@ export function useSaveAsVersion(
   }
 
   let resolveSeq = 0
-  async function resolveTarget(): Promise<void> {
+  let resolving: Promise<void> = Promise.resolve()
+  function resolveTarget(): Promise<void> {
+    resolving = findTarget()
+    return resolving
+  }
+
+  /** Resolves once the target matches the input, after the input changed. */
+  async function targetSettled(): Promise<void> {
+    await nextTick()
+    let seen: Promise<void>
+    do { seen = resolving; await seen } while (seen !== resolving)
+  }
+
+  async function findTarget(): Promise<void> {
     const seq = ++resolveSeq
     const mediaId = inputMediaId.value
     // A target belongs to one input; never let the last input's linger.
@@ -152,5 +165,6 @@ export function useSaveAsVersion(
     versionOf,
     splitIfVersion,
     assetChanged,
+    targetSettled,
   }
 }

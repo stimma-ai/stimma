@@ -5,6 +5,7 @@ small and additive so new producers can dual-write without changing legacy
 browse behavior during the migration.
 """
 
+import uuid
 from datetime import datetime
 from typing import Optional
 
@@ -263,6 +264,7 @@ async def commit_revision(
     idempotency_key: Optional[str] = None,
     allow_inactive: bool = False,
     autosave: bool = False,
+    working_document_id: Optional[int] = None,
 ) -> AssetRevision:
     """Save Media as a new immutable revision and make it current.
 
@@ -308,6 +310,7 @@ async def commit_revision(
         revision_number=(highest_number or 0) + 1,
         note=note,
         autosave=autosave,
+        working_document_id=working_document_id,
     )
     session.add(revision)
     await session.flush()
@@ -604,6 +607,14 @@ async def restore_revision_as_latest(
         media_id=restored_media.id,
         parent_revision_id=source_revision.id,
         note=f"Restored version {source_revision.revision_number}",
+        # The stack still stands where this version left it, so the restored
+        # version stays editable. A later save moved it on: then these pixels
+        # are all there is of it.
+        working_document_id=(
+            source_revision.working_document_id
+            if await _is_latest_output(session, source_revision)
+            else None
+        ),
     )
     # A container's members live on its revision rows, not in the payload, so
     # the restored revision carries the source revision's members (and
@@ -615,6 +626,108 @@ async def restore_revision_as_latest(
             session, asset_id=asset_id, source_revision_id=source_revision.id, revision_id=revision.id
         )
     return revision
+
+
+async def _is_latest_output(session: AsyncSession, revision: AssetRevision) -> bool:
+    """Whether ``revision`` is the last version its edit stack saved."""
+    if revision.working_document_id is None:
+        return False
+    latest = await session.scalar(
+        select(AssetRevision.id)
+        .where(
+            AssetRevision.asset_id == revision.asset_id,
+            AssetRevision.working_document_id == revision.working_document_id,
+            AssetRevision.deleted_at.is_(None),
+        )
+        .order_by(AssetRevision.revision_number.desc())
+        .limit(1)
+    )
+    return latest == revision.id
+
+
+async def _print_edits_document_id(session: AsyncSession, revision: AssetRevision) -> Optional[int]:
+    """The stack behind an edited print, including one replayed outside the editor."""
+    from core.profile_context import get_current_profile
+    from scalable_image_bundle import load_print_edits
+
+    edits = await load_print_edits(session, revision.primary_media_id, get_current_profile())
+    return edits.working_document_id if edits is not None else None
+
+
+async def revision_belongs_to_document(
+    session: AsyncSession, *, revision: Optional[AssetRevision], document: WorkingDocument
+) -> bool:
+    """Whether ``revision`` is what this edit stack was started on, or made.
+
+    False for a version something else made: a tool, the agent, another stack.
+    """
+    if revision is None or revision.asset_id != document.asset_id:
+        return False
+    return (
+        revision.id == document.base_revision_id
+        or revision.working_document_id == document.id
+        or await _print_edits_document_id(session, revision) == document.id
+    )
+
+
+async def working_document_for_revision(
+    session: AsyncSession, *, revision: AssetRevision, editor_type: str
+) -> WorkingDocument:
+    """The edit stack to open on a version, started fresh when it has none.
+
+    A stack belongs to the version it last saved, or, until it saves one, to
+    the version it was started on. A version anything else made has no stack,
+    so editing it starts a new one on its own pixels; older stacks stay with
+    their own versions.
+    """
+    document_id = (
+        revision.working_document_id
+        if await _is_latest_output(session, revision)
+        else await _print_edits_document_id(session, revision)
+    )
+    if document_id is not None:
+        document = await session.get(WorkingDocument, document_id)
+        if (
+            document is not None
+            and document.deleted_at is None
+            and document.asset_id == revision.asset_id
+            and document.editor_type == editor_type
+        ):
+            return document
+
+    live_output = select(AssetRevision.id).where(
+        AssetRevision.working_document_id == WorkingDocument.id,
+        AssetRevision.deleted_at.is_(None),
+    )
+    unsaved = await session.scalar(
+        select(WorkingDocument)
+        .where(
+            WorkingDocument.asset_id == revision.asset_id,
+            WorkingDocument.editor_type == editor_type,
+            WorkingDocument.base_revision_id == revision.id,
+            WorkingDocument.deleted_at.is_(None),
+            ~live_output.exists(),
+        )
+        .order_by(WorkingDocument.id.desc())
+        .limit(1)
+    )
+    if unsaved is not None:
+        return unsaved
+    has_main = await session.scalar(
+        select(WorkingDocument.id).where(
+            WorkingDocument.asset_id == revision.asset_id,
+            WorkingDocument.editor_type == editor_type,
+            WorkingDocument.branch_key == "main",
+            WorkingDocument.deleted_at.is_(None),
+        ).limit(1)
+    )
+    return await create_working_document(
+        session,
+        asset_id=revision.asset_id,
+        editor_type=editor_type,
+        base_revision_id=revision.id,
+        branch_key=f"version-{uuid.uuid4().hex}" if has_main else "main",
+    )
 
 
 async def ensure_working_document_artifact(

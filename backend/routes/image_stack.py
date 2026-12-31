@@ -50,10 +50,13 @@ class BaseInfo(BaseModel):
 class OpenStackResponse(BaseModel):
     document_id: int
     base: BaseInfo
-    # Null when this asset has never been opened in the op-stack editor.
+    # Null when this version has never been edited.
     document: Optional[dict] = None
     # The head at open time, so the client can tell when it has drifted.
     head_revision_id: Optional[int] = None
+    # Whether the Asset's current version is the one this stack edits. False
+    # for a stack on an older version: its edits show only once saved.
+    current: bool = True
     # Which save of the document this is; a later write names it to prove it
     # isn't overwriting a save it never saw.
     generation: int = 0
@@ -108,13 +111,17 @@ async def open_stack(
     request: OpenStackRequest,
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Create or resume the stack document for an Asset.
+    """Create or resume the stack document for a version of an Asset.
 
-    One document per (asset, branch): reopening the same asset resumes the same
-    stack rather than starting a second one, which is what makes the editor's
-    one-instance-per-asset rule hold across restarts.
+    The version decides the stack: reopening one the editor made resumes its
+    stack, and one that anything else made (an upscale, the agent) starts a
+    new stack on its pixels. See ``working_document_for_revision``.
     """
-    from asset_service import create_working_document, ensure_working_document_artifact
+    from asset_service import (
+        ensure_working_document_artifact,
+        revision_belongs_to_document,
+        working_document_for_revision,
+    )
 
     asset = await session.get(Asset, request.asset_id)
     if asset is None or asset.deleted_at is not None or asset.state != "active":
@@ -137,12 +144,14 @@ async def open_stack(
     from asset_association_service import clear_asset_expiration
     await clear_asset_expiration(session, asset.id)
 
-    document = await create_working_document(
-        session,
-        asset_id=asset.id,
-        editor_type=stack.EDITOR_TYPE,
-        base_revision_id=revision.id,
+    document = await working_document_for_revision(
+        session, revision=revision, editor_type=stack.EDITOR_TYPE
     )
+    head = (
+        revision if revision.id == asset.current_revision_id
+        else await session.get(AssetRevision, asset.current_revision_id)
+    )
+    current = await revision_belongs_to_document(session, revision=head, document=document)
     directory = stack.document_dir(document, get_current_profile())
     stack.ensure_layout(directory)
     if document.state_locator != str(directory):
@@ -206,6 +215,7 @@ async def open_stack(
         base=base_info,
         document=stored,
         head_revision_id=asset.current_revision_id,
+        current=current,
         generation=document.generation or 0,
         print_document=print_document,
     )
@@ -223,6 +233,24 @@ async def get_stack(
         "base_revision_id": document.base_revision_id,
         "document": await stack.read_document(directory),
         "journal_length": await stack.journal_length(directory),
+    }
+
+
+@router.get("/{document_id}/standing")
+async def get_stack_standing(
+    document_id: int,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Whether the Asset's current version is still the one this stack edits."""
+    from asset_service import revision_belongs_to_document
+
+    document, _ = await _load_document(session, document_id)
+    asset = await session.get(Asset, document.asset_id)
+    head_id = asset.current_revision_id if asset is not None else None
+    head = await session.get(AssetRevision, head_id) if head_id else None
+    return {
+        "current": await revision_belongs_to_document(session, revision=head, document=document),
+        "head_revision_id": head_id,
     }
 
 

@@ -1509,6 +1509,8 @@ import {
 } from '../utils/resolutionPolicy'
 import AutoOutputRow from '../components/generation/AutoOutputRow.vue'
 import { RESULT_TRASH_TARGET, useSaveAsVersion } from '../composables/useSaveAsVersion'
+import { hasPendingEditorSaves, settleEditorEdits, type EditorSave } from '../imageEditor/stack/editorSaves'
+import { followEditorSaves } from '../imageEditor/stack/followEditorSaves'
 import ForeverModeButton from '../components/ForeverModeButton.vue'
 import BatchRunButton from '../components/BatchRunButton.vue'
 import ConnectionError from '../components/ConnectionError.vue'
@@ -6113,8 +6115,32 @@ function unknownSmartNames(prompt: string): string[] {
   return [...new Set(names.filter(n => n && !known.has(n.toLowerCase())))]
 }
 
+/** Inputs holding a picture that was just edited move on to the edited one. */
+async function followSavedEdits(saves: EditorSave[]) {
+  // A mask was drawn on the picture that's there.
+  if (!saves.length || maskDataUrl.value) return
+  const inputs = await followEditorSaves(() => globalPrefs.value.inputImages || [], saves, getMediaItem)
+  if (inputs) globalPrefs.value.inputImages = inputs
+  const frames = await followEditorSaves(() => frameItems.value, saves, getMediaItem)
+  if (frames) updateFrameItems(frames)
+}
+
+/** Save what open editors still hold of this run's inputs, so it runs on the edited pictures. */
+async function savePendingInputEdits() {
+  if (!hasPendingEditorSaves()) return
+  const mediaIds = [...(globalPrefs.value.inputImages || []), ...frameItems.value]
+    .map((item: any) => item?.mediaId).filter(Boolean)
+  const assetIds = await Promise.all(mediaIds.map(id =>
+    getMediaItem(id).then((media: any) => media?.asset_id).catch(() => null)))
+  await followSavedEdits(await settleEditorEdits(assetIds))
+  await saveAsVersion.targetSettled()
+}
+
 async function submitJob(options: ForeverSubmitOptions = {}): Promise<SubmitJobResult> {
   if (!tool.value || !canSubmit.value) return noSubmit(options)
+  if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
+
+  await savePendingInputEdits()
   if (!isForeverSubmissionCurrent(options)) return noSubmit(options, false)
 
   // A dropped video becomes an image only after an async frame grab. If the user
@@ -8577,6 +8603,9 @@ onMounted(async () => {
     onWebSocketEvent('asset_current_revision_changed', (data: any) => {
       const id = Number(data?.asset_id)
       if (id) saveAsVersion.assetChanged(id)
+      if (data?.previous_media_id && data.media_id) {
+        void followSavedEdits([{ previousMediaId: data.previous_media_id, mediaId: data.media_id }])
+      }
     }),
     onWebSocketEvent('generation_request_work', handleWorkRequest),
     onWebSocketEvent('generation_job_completed', handleForeverModeJobCompleted),

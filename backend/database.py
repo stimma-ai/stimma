@@ -354,6 +354,8 @@ class AssetRevision(Base):
     # Committed automatically while editing. At most one lives at the head of
     # a chain: later autosaves replace it and Save promotes it in place.
     autosave = Column(Boolean, nullable=False, default=False, server_default='0')
+    # The editor's WorkingDocument this version was saved from, if any.
+    working_document_id = Column(Integer, nullable=True)
     missing_parent = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     deleted_at = Column(DateTime, nullable=True, index=True)
