@@ -9,7 +9,10 @@ import { useMediaContextMenu } from '../../src/composables/useMediaContextMenu'
 import '../../src/style.css'
 import { evictDecodedImageHashes, decodedImageUrls } from '../../src/utils/decodedImageCache'
 
-const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { render: () => null } }] })
+const router = createRouter({ history: createMemoryHistory(), routes: [
+  { path: '/', component: { render: () => null } },
+  { path: '/edit-image/:assetId', name: 'edit-image', component: { render: () => null } },
+] })
 const params = new URLSearchParams(location.search)
 const kind = params.get('kind') || 'png'
 const count = Number(params.get('count') || 3)
@@ -34,7 +37,7 @@ createApp({
     const rows = Array.from({ length: count }, (_, i) => ({ id: i + 1, output: { status: i >= count - running ? 'generating' : 'complete', media_id: 101 + i, asset_id: mixed && i === 1 ? null : 201 + i, file_format: 'png' } }))
     const showStage = ref(params.get('surface') !== 'collection')
     const viewedRevision = computed(() => revisions.find(rev => rev.id === viewed.value) || null)
-    Object.assign(window, { chatMenus: { menu: useMediaContextMenu(), events, collections, viewed, printed: [] as string[], evictDecodedImageHashes, decodedImageUrls } })
+    Object.assign(window, { chatMenus: { route: router.currentRoute, menu: useMediaContextMenu(), events, collections, viewed, printed: [] as string[], evictDecodedImageHashes, decodedImageUrls } })
     window.print = () => { (window as any).chatMenus.printed.push(document.getElementById('stimma-print-overlay')?.innerHTML || '') }
     return () => h('div', { style: 'display:flex; height: 900px' }, [
       h('div', { 'data-chat-scroller': '', style: `height: 800px; width: ${params.has('phone') ? '100%' : '700px'}; overflow:auto` }, [

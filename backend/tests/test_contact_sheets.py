@@ -295,6 +295,32 @@ async def test_publish_open_revise_and_review(client, db_session, tmp_path, no_a
         assert any("round-2-media-1" in w and "hasn't been sent" in w for w in fourth["warnings"])
 
 
+async def test_a_sheet_picture_can_be_kept_and_opened_in_the_editor(client, db_session, tmp_path, no_agent):
+    """What Edit does with a picture that is on a sheet but not in the library."""
+    from agent.v2.contact_sheet_sdk import StimmaContactSheetsAPI
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    async with db_session() as session:
+        chat = Chat(name="Edit from a sheet")
+        session.add(chat)
+        await session.commit()
+        picture = await _image(session, tmp_path, "edit-me.png", (90, 40, 160))
+        sheet = StimmaContactSheetsAPI(_sdk(session, workspace, chat.id)).new("Picks")
+        sheet.set_html(f'<stimma-media id="hero" ref="{picture.id}"></stimma-media>')
+        await sheet.publish("Round 1")
+        media_id = picture.id
+
+    assert (await client.get(f"/api/media/{media_id}")).json()["asset_id"] is None
+    kept = await client.post(f"/api/assets/contextual-media/{media_id}/promote", json={})
+    assert kept.status_code == 200, kept.text
+    asset_id = kept.json()["asset"]["asset_id"]
+    assert (await client.get(f"/api/media/{media_id}")).json()["asset_id"] == asset_id
+    opened = await client.post("/api/image-stack/open", json={"asset_id": asset_id})
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["base"]["media_id"] == media_id
+
+
 async def test_review_routes_reject_non_sheets(client, db_session, tmp_path):
     async with db_session() as session:
         media = await _image(session, tmp_path, "plain.png", (10, 10, 10))

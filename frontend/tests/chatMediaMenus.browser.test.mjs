@@ -137,6 +137,21 @@ test('a pick without an asset keeps the menu on every pick, not the clicked one\
   await expect(menu(page).getByRole('button', { name: 'Move 2 to trash' })).toBeVisible()
 })
 
+test('Edit keeps a chat picture that has no asset yet, then opens it', async t => {
+  const page = await fixture(t, '?surface=collection&mixed')
+  const kept = []
+  await page.route('**/contextual-media/*/promote*', route => {
+    kept.push([new URL(route.request().url()).pathname, route.request().postDataJSON()])
+    return route.fulfill({ json: { asset: browserItem(902, 102) } })
+  })
+  await page.getByTestId('media-collection').locator('[data-tile="1"]').first().click({ button: 'right' })
+  await menu(page).getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => window.chatMenus.route.value.fullPath)).toBe('/edit-image/902')
+  assert.equal(kept.length, 1)
+  assert.match(kept[0][0], /contextual-media\/102\/promote$/)
+  assert.deepEqual(kept[0][1], { project_id: 7 })
+})
+
 test('a picked hero opens the picks\' menu', async t => {
   const page = await fixture(t, '?surface=collection&view=preview')
   const hero = page.getByTestId('media-collection-hero')

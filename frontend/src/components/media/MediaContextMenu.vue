@@ -2300,7 +2300,7 @@ function handleEditImage() {
     return
   }
   trackTelemetry('edit_image_used')
-  void openImageEditor(router, mediaId)
+  void openImageEditor(router, mediaId, currentProjectId.value)
 }
 
 

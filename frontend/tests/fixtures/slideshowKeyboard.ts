@@ -3,6 +3,7 @@ import { createRouter, createMemoryHistory } from 'vue-router'
 import SlideshowMode from '../../src/components/SlideshowMode.vue'
 import Modal from '../../src/components/ui/Modal.vue'
 import { useGlobalKeyboardShortcuts } from '../../src/composables/useGlobalKeyboardShortcuts'
+import { provideOwnerProject } from '../../src/composables/useProjectScope'
 import { useMediaContextMenu } from '../../src/composables/useMediaContextMenu'
 import '../../src/style.css'
 
@@ -28,7 +29,7 @@ const pageProvider = async () => {
   return [{ ...video, _slideshowItemKey: liveIds.value[0] }]
 }
 Object.assign(window, { slideshowKeys: {
-  grid, menu: useMediaContextMenu(), modal: () => { show.value = true },
+  grid, route: () => router.currentRoute.value.fullPath, menu: useMediaContextMenu(), modal: () => { show.value = true },
   refreshChat: () => {
     pendingPage = new Promise(resolve => { releasePage = resolve })
     liveIds.value = navMode ? ['output:31', 'output:32'] : ['output:22']
@@ -37,6 +38,9 @@ Object.assign(window, { slideshowKeys: {
 } })
 const app = createApp({
   setup() {
+    // The chat that opened the slideshow, when a test gives one a project.
+    const owner: number | undefined = (window as any).slideshowOwnerProject
+    if (owner != null) provideOwnerProject(ref(owner))
     useGlobalKeyboardShortcuts({ onKeydown: (event: KeyboardEvent) => { grid.push(event.key) } })
     return () => h('div', [
       h('output', { 'data-current-index': '' }, String(index.value)),
@@ -49,6 +53,9 @@ const app = createApp({
     ])
   },
 })
-const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { render: () => null } }] })
+const router = createRouter({ history: createMemoryHistory(), routes: [
+  { path: '/', component: { render: () => null } },
+  { path: '/edit-image/:assetId', name: 'edit-image', component: { render: () => null } },
+] })
 app.use(router)
 router.push('/').then(() => app.mount('#app'))

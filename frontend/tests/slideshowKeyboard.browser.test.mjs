@@ -366,3 +366,21 @@ test('grid arrows step over empty cells to the next filled one', async t => {
   await page.keyboard.press('ArrowLeft')
   await expect(page.locator('img[src*="cell-a"]').first()).toBeVisible()
 })
+
+test('editing a picture that is only in a chat files it under the chat\'s project', async t => {
+  const kept = []
+  const page = await fixture(t, { routes: async page => {
+    await page.evaluate(() => { window.slideshowOwnerProject = 5 })
+    await page.route('**/api/media/1', route => route.fulfill({ json: { id: 1, asset_id: null, file_format: 'png' } }))
+    await page.route('**/contextual-media/1/promote*', route => {
+      kept.push(route.request().postDataJSON())
+      return route.fulfill({ json: { asset: { asset_id: 901, media_id: 1 } } })
+    })
+  } })
+  await page.locator('img[src*="image-1"]').first().click({ button: 'right' })
+  assert.equal(await page.evaluate(() => window.slideshowKeys.menu.state.value.projectId), 5)
+  await page.keyboard.press('Escape')
+  await page.getByTestId('media-info-panel').getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => window.slideshowKeys.route())).toBe('/edit-image/901')
+  assert.deepEqual(kept, [{ project_id: 5 }])
+})

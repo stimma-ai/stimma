@@ -1524,6 +1524,7 @@ import { playbackPartUrl, startupRendition } from '../utils/segmentedLoopPlaybac
 import { useVideoTransport } from '../composables/useVideoTransport'
 import VideoTransportBar from './media/VideoTransportBar.vue'
 import { useWorkingContext } from '../composables/useWorkingContext'
+import { useOwnerProject } from '../composables/useProjectScope'
 import { useWorkspaceTabs, toolInstanceScopedId, toolInstanceRoute } from '../composables/useWorkspaceTabs'
 import { openImageEditor } from '../imageEditor/stack/openImageEditor'
 import { editorLiveFrame } from '../imageEditor/liveEditorPreview'
@@ -1629,6 +1630,9 @@ const props = defineProps({
     default: true
   }
 })
+
+// Where a picture kept from here is filed: the chat's own project when a chat opened it.
+const ownerProjectId = useOwnerProject()
 
 const emit = defineEmits(['close', 'findSimilar', 'update:index', 'update:currentMediaId', 'update:randomized', 'update:randomSeed', 'navigate-to-media', 'compare-with-source'])
 
@@ -5748,7 +5752,7 @@ function handleEditImage(mediaId = null) {
     void openVideoEditor(targetMediaId, videoEditHost)
     return
   }
-  void openImageEditor(router, targetMediaId)
+  void openImageEditor(router, targetMediaId, ownerProjectId.value)
 }
 
 // Exporting a specific version routes through the same Export modal as the
@@ -7113,6 +7117,7 @@ function handleContextMenu(event, item) {
     assetIds: assetId ? [assetId] : [],
     selectedItems: item ? [item] : [],
     fileHash: item?.file_hash,
+    projectId: ownerProjectId.value,
     memberOf: containerMemberMenu(item),
   })
 }

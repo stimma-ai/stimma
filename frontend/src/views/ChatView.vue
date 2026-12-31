@@ -1615,6 +1615,7 @@ import { useMediaDetailsModal } from '../composables/useMediaDetailsModal'
 import ChatModelPicker from '../components/chat/ChatModelPicker.vue'
 import { getApiBase, isDesktop } from '../apiConfig'
 import { useCloudAccount } from '../composables/useCloudAccount'
+import { provideOwnerProject } from '../composables/useProjectScope'
 import { usePrivacyLockdown } from '../composables/usePrivacyLockdown'
 import { getCachedPin } from '../composables/usePinLock'
 import { textClass, bgClass } from '../utils/statusColors'
@@ -1821,6 +1822,9 @@ const brokenMediaIds = ref(new Set<number>()) // Track media that failed to load
 const hasMore = ref(false)
 // Keep draft reads inside ChatInputBox's render effect, away from history.
 const { draft: composerDraft, text: messageInput, attachments: inputAttachments } = useChatDraft(chatId)
+const chatProjectId = computed(() => (chat.value ? (chat.value.project_id ?? null) : undefined))
+// A picture kept from this chat's slideshow goes to the chat's project, not the active one.
+provideOwnerProject(chatProjectId)
 const mediaCollections = useChatMediaCollections({
   attachments: inputAttachments,
   canAttach: () => !noUsableChatModels.value,
@@ -1829,7 +1833,7 @@ const mediaCollections = useChatMediaCollections({
   panelItemId: artifactStage.collectionItemId,
   openPanel: artifactStage.openCollection,
   closePanel: artifactStage.closeCollection,
-  projectId: () => (chat.value ? (chat.value.project_id ?? null) : undefined),
+  projectId: () => chatProjectId.value,
 })
 provide(CHAT_MEDIA_COLLECTIONS, mediaCollections)
 watch(chatId, () => mediaCollections.selection.clear())
