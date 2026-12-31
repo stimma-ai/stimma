@@ -50,7 +50,13 @@ async function dragTo(page: Page, name: string) {
   await page.mouse.down();
   await page.mouse.move(from.x + 40, from.y + 60, { steps: 5 });
   const target = page.locator('.navigation-sidebar').getByText(name, { exact: true }).first();
-  await expect(target).toBeInViewport();
+  // It slides in: aim once it has stopped.
+  let x = NaN;
+  await expect.poll(async () => {
+    const before = x;
+    x = (await target.boundingBox())?.x ?? NaN;
+    return x > 0 && x === before;
+  }).toBe(true);
   const to = (await target.boundingBox())!;
   await page.mouse.move(to.x + 20, to.y + to.height / 2, { steps: 8 });
   await page.mouse.move(to.x + 24, to.y + to.height / 2, { steps: 2 });
