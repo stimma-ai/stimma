@@ -171,7 +171,9 @@ reported against the requested action or format, before accepting any work.
 - `format: "set"`: `members` is the complete ordered list of asset/media refs.
 - `format: "grid"`: add `title`, `row_headers` and `col_headers`; members are row-major
   and their count must equal the product of the header counts. To extend or reorder,
-  inspect with `content_get`, then submit the replacement list and headers.
+  inspect with `content_get`, then submit the replacement list and headers. When one
+  side covers several parameters, its headers name the values, such as
+  `{"Steps": 500, "LoRA": "Chard"}`, and the viewer offers toggles for each name.
 - `format: "package"`: provide an authored `cover` HTML string, `members` with `ref`
   and optional `id`/`role`, `files`, and `runs`. Recipe inputs map declared roles to
   member IDs. `content_get` with `action: "recipes"` supplies schemas and guidance.

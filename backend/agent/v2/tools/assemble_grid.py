@@ -19,6 +19,7 @@ from core.logging import get_logger
 from core.profile_context import get_current_profile
 from database import MediaItem
 from generation_metadata import dump_generation_metadata
+from grid_labels import split_headers
 from utils.lineage import record_lineage, propagate_tool_lineage
 from utils.websocket import ws_manager
 
@@ -45,7 +46,9 @@ def _slugify(text: str) -> str:
         "This is a deliberate comparison artifact the user explicitly "
         "asks for ('grid', 'sweep', 'compare X across Y'); the parameter-grid skill owns the "
         "workflow and confirms the sweep axes with the user before generating, so invoke that "
-        "skill first and let it drive. To present several ordinary results instead, use show()."
+        "skill first and let it drive. To compare across more than two axes, call "
+        "stimma.create_parameter_sweep in run_code, whose headers can name several values each. "
+        "To present several ordinary results instead, use show()."
     ),
     parameters=[
         ToolParameter(
@@ -93,8 +96,8 @@ async def create_parameter_sweep(
     media_ids: List,
     rows: int,
     cols: int,
-    row_headers: List[str],
-    col_headers: List[str],
+    row_headers: List[str | Dict[str, Any]],
+    col_headers: List[str | Dict[str, Any]],
     title: str,
     description: str = "",
     **kwargs,
@@ -122,6 +125,11 @@ async def create_parameter_sweep(
         return f"Error: Expected {rows} row_headers, got {len(row_headers)}"
     if len(col_headers) != cols:
         return f"Error: Expected {cols} col_headers, got {len(col_headers)}"
+    try:
+        row_texts, row_labels = split_headers(row_headers, "row_headers")
+        col_texts, col_labels = split_headers(col_headers, "col_headers")
+    except ValueError as exc:
+        return f"Error: {exc}"
 
     log.info(f"[create_parameter_sweep_v2] Assembling {rows}x{cols} grid '{title}' from {len(media_ids)} media items")
 
@@ -151,10 +159,18 @@ async def create_parameter_sweep(
         "description": description,
         "rows": rows,
         "cols": cols,
-        "row_headers": list(row_headers),
-        "col_headers": list(col_headers),
+        "row_headers": row_texts,
+        "col_headers": col_texts,
         "cells": [],
     }
+    if row_labels:
+        grid_content["row_labels"] = row_labels
+    if col_labels:
+        grid_content["col_labels"] = col_labels
+    if row_labels or col_labels:
+        # What the toggles are remembered under. Later versions of the grid
+        # keep it, so they open the way this one was left.
+        grid_content["view_id"] = kwargs.get("view_id") or uuid.uuid4().hex
 
     for idx, mid in enumerate(media_ids):
         row_idx = idx // cols

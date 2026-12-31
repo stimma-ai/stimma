@@ -69,6 +69,7 @@ export const STATE_REGISTRY = {
     'generate-more', 'onboarding_completed', 'providerManager', 'dismissed_warning',
     'mask_editor:brush_size', 'mask_editor:expand_percent', 'folder_picker_recents', 'sprite-player', 'recent', 'ui', 'contact-sheet',
     'chat_dock', 'quick_ask', 'folders_coachmark', 'scalable:controls_draft', 'scalable:palettes_kept',
+    'grid_toggles',
   ],
   /** Stays with this client. */
   device: [

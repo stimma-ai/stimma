@@ -356,8 +356,15 @@ for kind in ("set", "grid"):
              "members": {**array(REF, 2000), "minItems": 1, "description": "Complete ordered member list. For grids, row-major. To add/remove/reorder or extend, inspect content_get and submit the new list with a revision guard."}}
     required = ["format", "members", "request_key"]
     if kind == "grid":
-        props.update(row_headers={**array(string(maxLength=500), 200), "minItems": 1},
-                     col_headers={**array(string(maxLength=500), 200), "minItems": 1})
+        header = {"oneOf": [string(maxLength=500), {
+            "type": "object", "minProperties": 1, "maxProperties": 8,
+            "additionalProperties": {"oneOf": [string(maxLength=500), {"type": "number"}]},
+        }]}
+        named = (" Text, or named values when this side covers several parameters: {\"Steps\": 500, \"LoRA\": \"Chard\"}. "
+                 "Each name with more than one value becomes toggles above the grid. Use the same names on every header; "
+                 "the last one changes from line to line.")
+        props.update(row_headers={**array(header, 200), "minItems": 1, "description": "One per row." + named},
+                     col_headers={**array(header, 200), "minItems": 1, "description": "One per column." + named})
         required += ["row_headers", "col_headers", "title"]
     content_variants.append(obj(props, required))
 content_variants.append(obj({**content_common, "format": {"const": "package"},

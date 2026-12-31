@@ -1057,6 +1057,18 @@ async def _build_composite(session: AsyncSession, media: MediaItem, media_type: 
             if headers:
                 structured[key] = headers
                 metadata[meta_key] = headers
+        for key, count in (("row_labels", structured["rows"]), ("col_labels", structured["cols"])):
+            labels = content.get(key)
+            if not isinstance(labels, list) or len(labels) != count:
+                continue
+            structured[key] = [
+                {
+                    name: _clean_label(value, 100) or ""
+                    for name, value in ((_clean_label(k, 60), v) for k, v in entry.items())
+                    if name
+                } if isinstance(entry, dict) else {}
+                for entry in labels
+            ]
         structured["cells"] = public_entries
     return SharePayload(
         media_type=media_type,
