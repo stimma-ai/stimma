@@ -8651,6 +8651,11 @@ async function savedCanvas(): Promise<number | null> {
       addToast('These edits are on an older version. Save them first.', 'warning')
       return null
     }
+    // Saved as a new asset, with nothing changed since: that copy is the canvas.
+    const commit = stack.doc.value?.last_commit
+    if (commit && commit.asset_id !== Number(props.assetId)) {
+      return Number((await getAssetBrowserItem(commit.asset_id)).media_id)
+    }
     return (await loadShownItem()).media_id
   } catch (saveError) {
     console.error('[imageEditor] could not save the canvas', saveError)

@@ -139,3 +139,20 @@ test('moving the image to the trash from its editor closes the editor', async ({
   await expect(page).not.toHaveURL(/edit-image/);
   await expect(page.locator(`.navigation-sidebar [data-asset-id="${assetId}"]`)).toHaveCount(0);
 });
+
+test('after Save as new asset, a drag still takes what the canvas shows', async ({ page }) => {
+  await page.goto('/browse');
+  await waitForShell(page);
+  const chat = await createChat(page, 'Copy target');
+  const { assetId, original } = await openEditor(page, 'save as new', `/chat/${chat.id}`);
+  await cropTo(page, '16:9');
+  await page.getByRole('button', { name: 'More save options' }).click();
+  await page.getByRole('button', { name: 'Save as new asset', exact: true }).click();
+  await expect(page.getByLabel('Unsaved edits')).toHaveCount(0);
+  await dragTo(page, 'Copy target');
+
+  await expect(attached(page)).toHaveCount(1);
+  expect(await ratio(page, (await attachedMedia(page))[0])).toBe(1.8);
+  // The image being edited stays as it was.
+  expect((await current(page, assetId)).media_id).toBe(original);
+});

@@ -179,7 +179,6 @@ import { limitUpload } from '../../utils/uploadLimit'
 import { useAgentMentions } from '../../composables/useAgentMentions'
 import { useViewport } from '../../composables/useViewport'
 import { settleDroppedMedia } from '../../stores/dragStore'
-import { onEditorSaved } from '../../imageEditor/stack/editorSaves'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -343,14 +342,6 @@ function addAttachmentFromMediaId(mediaId) {
   if (currentAttachments().some(a => a.media_id === mediaId)) return
   updateAttachments([...currentAttachments(), { media_id: mediaId }])
 }
-
-// An image attached while its edits were still open in the editor: a later save
-// replaces that picture, so the attachment moves on to the one that did.
-onUnmounted(onEditorSaved(({ previousMediaId, mediaId, replaced }) => {
-  if (!replaced || !currentAttachments().some(a => a.media_id === previousMediaId)) return
-  const others = currentAttachments().filter(a => a.media_id !== mediaId)
-  updateAttachments(others.map(a => a.media_id === previousMediaId ? { media_id: mediaId } : a))
-}))
 
 function openUploadPicker() {
   if (props.agentUnavailable) return
