@@ -374,7 +374,7 @@ test.describe('project world', () => {
       await page.goto('/home');
       await waitForShell(page);
       await chooseContext(page, scope);
-      if (scope !== 'Everything') await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+      if (scope !== 'Everything') await sidebar(page).getByTestId('sidebar-home').click();
       const posts: string[] = [];
       const onRequest = (req: any) => {
         if (req.method() === 'POST' && /\/api\/chats\/\d+\/items$/.test(new URL(req.url()).pathname)) posts.push(req.url());

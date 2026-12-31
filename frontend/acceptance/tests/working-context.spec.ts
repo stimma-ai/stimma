@@ -93,7 +93,7 @@ test.describe('working context', () => {
     await composer.press('Enter');
     expect((await created).postDataJSON().project_id).toBe(project.id);
     await expect(page).toHaveURL(/\/chat\/\d+/);
-    await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+    await sidebar(page).getByTestId('sidebar-home').click();
     await expect(composer).toHaveValue('');
     await choose(page, 'Everything');
     await expect(composer).toHaveValue('Library draft');
