@@ -6119,11 +6119,13 @@ function unknownSmartNames(prompt: string): string[] {
 let landedSaves: EditorSave[] = []
 let following: Promise<void> | null = null
 
-function followSavedEdits(save: EditorSave): Promise<void> {
+/** Without a save: finish following the ones that landed. */
+function followSavedEdits(save?: EditorSave): Promise<void> {
   // The same save is heard from this window's editor and from the server.
-  if (!landedSaves.some(s => s.previousMediaId === save.previousMediaId && s.mediaId === save.mediaId)) {
+  if (save && !landedSaves.some(s => s.previousMediaId === save.previousMediaId && s.mediaId === save.mediaId)) {
     landedSaves.push(save)
   }
+  if (!landedSaves.length) return Promise.resolve()
   following ??= (async () => {
     try {
       for (let seen = 0; seen < landedSaves.length;) {
@@ -6135,8 +6137,9 @@ function followSavedEdits(save: EditorSave): Promise<void> {
           if (seen === landedSaves.length) throw err
         }
       }
-    } finally {
       landedSaves = []
+    } finally {
+      // After a failure the saves are kept, for the next Run to try again.
       following = null
     }
   })()
@@ -6168,8 +6171,7 @@ async function savePendingInputEdits() {
       getMediaItem(id).then((media: any) => media?.asset_id).catch(() => null)))
     await settleEditorEdits(assetIds)
   }
-  if (!following) return
-  await following
+  await followSavedEdits()
   await saveAsVersion.targetSettled()
 }
 

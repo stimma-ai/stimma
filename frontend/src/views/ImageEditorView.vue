@@ -8264,6 +8264,7 @@ async function runSave(asNew: boolean): Promise<EditorSave | null> {
     })
     savedRevisionId.value = data.revision_id
     stack.markCommitted(data.asset_id, data.revision_id, false, committedDoc)
+    if (!asNew) setOnCurrentVersion(true)
     if (sidebarTab.value === 'info') void loadEditorMediaInfo()
     savedCursor.value = stack.cursor.value
     // The version commit already succeeded. Persist its working-state boundary
@@ -8271,7 +8272,6 @@ async function runSave(asNew: boolean): Promise<EditorSave | null> {
     await stack.flush().catch((persistError) => {
       console.error('[imageStack] could not persist commit boundary', persistError)
     })
-    if (!asNew) setOnCurrentVersion(true)
     const saved = asNew ? null : { previousMediaId: data.previous_media_id ?? null, mediaId: data.media_id }
     if (editorDirty.value) return saved
     if (asNew) {

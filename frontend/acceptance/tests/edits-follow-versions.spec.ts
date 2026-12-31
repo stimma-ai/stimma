@@ -10,8 +10,6 @@ import {
   waitForShell,
 } from '../helpers/app';
 
-test.use({ actionTimeout: 10000 });
-
 type Item = { asset_id: number; media_id: number; width: number; height: number; revision_count?: number };
 
 /** Move between screens inside the running app, so open editors stay open. */
@@ -152,8 +150,19 @@ test('a run waits when the open edits cannot be saved', async ({ page }) => {
   await expect(page.getByText(/edits to this image couldn’t be saved/).first()).toBeVisible();
   expect(runs).toEqual([]);
 
-  // Once saving works again, the same Run upscales the crop.
+  // Saved, but the edited picture can't be read: still not the old one.
   await page.unroute('**/api/media/save-edit');
+  const otherMedia = new RegExp(`/api/media/(?!${source.id}(?:\\?|$))\\d+(?:\\?|$)`);
+  await page.route(otherMedia, route => route.fulfill({ status: 500, json: { detail: 'busy' } }));
+  const refused = page.waitForResponse(response => otherMedia.test(response.url()) && response.status() === 500);
+  await toolRunButton(page).click();
+  await refused;
+  await page.waitForTimeout(1000);
+  expect(runs).toEqual([]);
+  expect((await item(page, assetId)).revision_count).toBe(2);
+
+  // Once that works again, the same Run upscales the crop.
+  await page.unroute(otherMedia);
   await toolRunButton(page).click();
   await expect.poll(async () => (await item(page, assetId)).revision_count, { timeout: 30000 }).toBe(3);
   expect(ratio(await item(page, assetId))).toBe(1.8);
