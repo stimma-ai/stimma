@@ -114,7 +114,9 @@
             </div>
           </template>
 
-          <button @click="handleNavClick('home')" @dragover="handleDragOver" @dragenter="handleStimmaHomeDragEnter" @dragleave="handleStimmaHomeDragLeave" @drop="handleStimmaHomeDrop" class="flex w-full items-center gap-2 rounded px-3 py-1.5 text-sm text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content coarse:min-h-11 [&>:first-child]:mx-1" :class="activeTab === 'home' ? '!bg-selection/15 !text-content [&>:first-child]:text-selection' : ''"><HomeIcon class="h-icon-nav w-icon-nav flex-shrink-0" />Home</button>
+          <!-- Inside a project this row is the project's own home, so it carries
+               the project's name and icon rather than "Home". -->
+          <button data-testid="sidebar-home" :title="activeProjectId == null ? undefined : activeProject?.name || 'Untitled project'" @click="handleNavClick('home')" @dragover="handleDragOver" @dragenter="handleStimmaHomeDragEnter" @dragleave="handleStimmaHomeDragLeave" @drop="handleStimmaHomeDrop" class="flex w-full items-center gap-2 rounded px-3 py-1.5 text-sm text-content-secondary transition-colors hover:bg-overlay-subtle hover:text-content coarse:min-h-11 [&>:first-child]:mx-1" :class="activeTab === 'home' ? '!bg-selection/15 !text-content [&>:first-child]:text-selection' : ''"><component :is="activeProjectId == null ? HomeIcon : ArchiveBoxIcon" class="h-icon-nav w-icon-nav flex-shrink-0" /><span class="truncate">{{ activeProjectId == null ? 'Home' : activeProject?.name || 'Untitled project' }}</span></button>
 
           <div class="h-3.5 flex-shrink-0 coarse:h-2" aria-hidden="true"></div>
 

@@ -45,7 +45,7 @@ test('saved views show inside Assets, and pinned ones everywhere', async ({ page
   await apiJSON<any>(page, '/api/saved-views', { method: 'POST', data: { name: 'Keepers', filters: {}, sort_by: 'created_desc' } } as any);
   const row = sidebar(page).getByRole('button', { name: 'Keepers', exact: true });
   await expect(row).toBeVisible();
-  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+  await sidebar(page).getByTestId('sidebar-home').click();
   await expect(row).toHaveCount(0);
   await sidebar(page).getByRole('button', { name: 'Assets', exact: true }).click();
   await expect(row).toBeVisible();
@@ -53,7 +53,7 @@ test('saved views show inside Assets, and pinned ones everywhere', async ({ page
   await row.hover();
   await sidebar(page).getByTestId('sidebar-saved-view').filter({ hasText: 'Keepers' }).getByRole('button', { name: 'Pin', exact: true }).click();
   expect((await (await pinned).json()).pinned).toBe(true);
-  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+  await sidebar(page).getByTestId('sidebar-home').click();
   await expect(row).toBeVisible();
   await sidebar(page).getByRole('button', { name: 'Assets', exact: true }).click();
   await page.reload();
@@ -63,7 +63,7 @@ test('saved views show inside Assets, and pinned ones everywhere', async ({ page
   await row.click({ button: 'right' });
   await page.getByText('Unpin', { exact: true }).click();
   await expect(row).toBeVisible();
-  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+  await sidebar(page).getByTestId('sidebar-home').click();
   await expect(row).toHaveCount(0);
 });
 
@@ -75,7 +75,7 @@ test('hovering Assets or any pinned saved view unfolds every saved view', async 
   await apiJSON<any>(page, '/api/saved-views', { method: 'POST', data: { name: 'Unpinned archive', filters: {}, sort_by: 'created_desc' } } as any);
   await page.reload();
   await waitForShell(page);
-  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+  await sidebar(page).getByTestId('sidebar-home').click();
 
   const pinnedRow = sidebar(page).getByRole('button', { name: 'Pinned picks', exact: true });
   const unpinnedRow = sidebar(page).getByRole('button', { name: 'Unpinned archive', exact: true });
@@ -102,7 +102,7 @@ test('hovering Assets or any pinned saved view unfolds every saved view', async 
   await expect(unpinnedRow).toBeVisible();
   await unpinnedRow.click();
   await expect(page).toHaveURL(/\/saved-view\/\d+/);
-  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
+  await sidebar(page).getByTestId('sidebar-home').click();
   await expect(unpinnedRow).toHaveCount(0);
 });
 
