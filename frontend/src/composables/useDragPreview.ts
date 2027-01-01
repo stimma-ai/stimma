@@ -14,6 +14,8 @@ let cleanupTimeout: ReturnType<typeof setTimeout> | null = null
 
 // Cache of preloaded images for faster drag preview
 const preloadedImages = new Map<string, HTMLImageElement>()
+// The one preload still wanted: only the latest item can be dragged next.
+let preloading: string | null = null
 
 const PREVIEW_SIZE = 100
 
@@ -22,6 +24,16 @@ const PREVIEW_SIZE = 100
  * Call this on mouseenter/hover to have the image ready before drag starts.
  */
 export function preloadDragPreview(thumbnailUrl: string): void {
+  if (preloading && preloading !== thumbnailUrl) {
+    // Moved on before it arrived. Drop it, or stepping quickly through videos
+    // leaves one request per step holding the app's few connections.
+    const stale = preloadedImages.get(preloading)
+    if (stale && !stale.complete) {
+      stale.src = ''
+      preloadedImages.delete(preloading)
+    }
+  }
+  preloading = thumbnailUrl
   if (preloadedImages.has(thumbnailUrl)) return
 
   const img = new Image()

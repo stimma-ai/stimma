@@ -16,6 +16,8 @@
  * Extra rules:
  * - While a hero/full-res load is in flight (slideshow), thumbnail admissions
  *   drop to a trickle so the hero owns the connection pool.
+ * - A lazy load only competes for a slot while its tile is near the viewport,
+ *   so a page with hundreds of tiles never loads the ones nobody scrolls to.
  * - During a fast scroll fling, admissions pause entirely until the scroll
  *   settles — tiles that merely transit the viewport never load.
  */
@@ -34,16 +36,22 @@ interface Entry {
   resolve: () => void
   state: 'pending' | 'inflight' | 'settled'
   safetyTimer: ReturnType<typeof setTimeout> | null
+  /** Lazy entries wait here until their tile is near the viewport. */
+  near: boolean
+  observed: HTMLElement | null
 }
 
 // Keep thumbnail concurrency strictly below Chromium's 6-connection HTTP/1.1
 // limit so hero images, video playback, and API calls always have headroom.
-// While a hero is actively loading, pause new thumbnail admissions entirely.
+// While a hero is actively loading, let only a trickle through: none at all
+// would leave the filmstrip blank for as long as someone keeps stepping.
 const MAX_INFLIGHT = 4
-const HERO_INFLIGHT = 0
+const HERO_INFLIGHT = 2
 const FAST_SCROLL_SETTLE_MS = 150
 // A slot held longer than this is assumed wedged (lost load event) and freed.
 const SLOT_SAFETY_MS = 30000
+// How far outside the viewport (or its scroll container) a lazy tile may load.
+const LAZY_MARGIN = '1000px'
 
 const pending = new Set<Entry>()
 let inflight = 0
@@ -51,6 +59,39 @@ let heroCount = 0
 let fastScrollUntil = 0
 let pumpScheduled = false
 let gateTimer: ReturnType<typeof setTimeout> | null = null
+
+const observedEntries = new WeakMap<Element, Entry>()
+let observer: IntersectionObserver | null = null
+
+/** Start watching a lazy entry's tile; its element exists only after mount. */
+function observe(entry: Entry) {
+  const el = entry.getEl()
+  if (!el || typeof IntersectionObserver === 'undefined') {
+    entry.near = true
+    return
+  }
+  // scrollMargin is what reaches past the edge of a nested scroll container.
+  observer ??= new IntersectionObserver(records => {
+    for (const record of records) {
+      const watched = observedEntries.get(record.target)
+      if (watched) watched.near = record.isIntersecting
+    }
+    schedulePump()
+  }, { rootMargin: LAZY_MARGIN, scrollMargin: LAZY_MARGIN } as IntersectionObserverInit)
+  entry.observed = el
+  observedEntries.set(el, entry)
+  observer.observe(el)
+}
+
+function unobserve(entry: Entry) {
+  if (!entry.observed) return
+  // The same tile may already be waiting on its next source.
+  if (observedEntries.get(entry.observed) === entry) {
+    observedEntries.delete(entry.observed)
+    observer?.unobserve(entry.observed)
+  }
+  entry.observed = null
+}
 
 function distanceScore(entry: Entry): number {
   const el = entry.getEl()
@@ -64,6 +105,7 @@ function distanceScore(entry: Entry): number {
 }
 
 function settleEntry(entry: Entry) {
+  unobserve(entry)
   if (entry.safetyTimer !== null) {
     clearTimeout(entry.safetyTimer)
     entry.safetyTimer = null
@@ -75,6 +117,9 @@ function settleEntry(entry: Entry) {
 
 function pump() {
   pumpScheduled = false
+  for (const entry of pending) {
+    if (!entry.near && !entry.observed) observe(entry)
+  }
   const now = performance.now()
   if (now < fastScrollUntil) {
     if (gateTimer === null) {
@@ -90,6 +135,7 @@ function pump() {
     let best: Entry | null = null
     let bestScore = Number.POSITIVE_INFINITY
     for (const entry of pending) {
+      if (!entry.near) continue
       const score = distanceScore(entry)
       if (best === null || score < bestScore) {
         best = entry
@@ -98,6 +144,7 @@ function pump() {
     }
     if (!best) return
     pending.delete(best)
+    unobserve(best)
     best.state = 'inflight'
     inflight++
     const admitted = best
@@ -119,12 +166,15 @@ function schedulePump() {
 }
 
 /** Register a thumbnail load; resolves when it may start. */
-export function enqueueThumbnail(getEl: () => HTMLElement | null | undefined): ThumbnailQueueHandle {
+export function enqueueThumbnail(
+  getEl: () => HTMLElement | null | undefined,
+  { lazy = false }: { lazy?: boolean } = {},
+): ThumbnailQueueHandle {
   let resolveAdmitted!: () => void
   const admitted = new Promise<void>((resolve) => {
     resolveAdmitted = resolve
   })
-  const entry: Entry = { getEl, resolve: resolveAdmitted, state: 'pending', safetyTimer: null }
+  const entry: Entry = { getEl, resolve: resolveAdmitted, state: 'pending', safetyTimer: null, near: !lazy, observed: null }
   pending.add(entry)
   schedulePump()
   return {

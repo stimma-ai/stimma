@@ -195,11 +195,13 @@ function isAudible(el: HTMLMediaElement): boolean {
 /**
  * Stop an element for good. pause() alone isn't enough on WebKit: a detached
  * element still holding a src can keep its media pipeline alive, so clear the
- * source and force a load to release it.
+ * source and force a load to release it. A poster still loading would likewise
+ * keep its connection after the element is gone.
  */
 export function teardownMediaElement(el: HTMLMediaElement) {
   try {
     el.pause()
+    el.removeAttribute('poster')
     el.removeAttribute('src')
     el.load()
   } catch { /* element may already be defunct */ }

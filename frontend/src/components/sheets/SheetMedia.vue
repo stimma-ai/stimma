@@ -29,6 +29,7 @@
         :is-video="isVideoMember"
         :has-alpha="member.has_alpha"
         :thumbnail="true"
+        queued
         :thumbnail-size="thumbnailSize"
         thumbnail-mode="fit"
         :contain="!!rect?.letterbox"

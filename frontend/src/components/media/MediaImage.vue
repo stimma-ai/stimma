@@ -22,7 +22,7 @@
     :draggable="draggable"
     :data-touch-drag="mediaId && draggable !== false && draggable !== 'false' ? '' : undefined"
     :retry-on-error="thumbnail || isAudio"
-    :queued="effectiveQueued"
+    :queued="queued"
     :preserve-previous-on-src-change="preservePreviousOnSrcChange"
     @click="$emit('click', $event)"
     @load="$emit('load', $event)"
@@ -101,8 +101,8 @@ interface Props {
   isAudio?: boolean
   /**
    * Route the load through the app-level thumbnail admission queue (bounded
-   * concurrency, nearest-to-viewport first). Defaults to on for thumbnail
-   * loads; full-file loads stay unqueued.
+   * concurrency, nearest-to-viewport first). Off unless asked for: use it where
+   * one page can hold hundreds of thumbnails.
    */
   queued?: boolean
   /**
@@ -148,12 +148,6 @@ const emit = defineEmits<{
 }>()
 
 const { getThumbnailUrl, getMediaFileUrl, getImageTierUrl } = useMediaApi()
-
-// Thumbnail loads go through the admission queue unless explicitly opted out;
-// full-file loads (fit mode heroes etc.) are never queued behind thumbnails.
-const effectiveQueued = computed(() =>
-  props.queued !== undefined ? props.queued : (props.thumbnail || props.isAudio === true)
-)
 
 // Compute image source URL
 // Prefer fileHash for URLs (hash-based URLs are the standard, more cache-friendly)

@@ -164,7 +164,8 @@ interface Props {
    * Route this load through the app-level thumbnail admission queue: the
    * request doesn't start until a slot frees up, nearest-to-viewport first.
    * Keeps big scroll bursts from flooding the connection pool and the
-   * backend's generation workers. Takes precedence over
+   * backend's generation workers. With loading="lazy" the tile joins the queue
+   * only while it is near the viewport. Takes precedence over
    * preservePreviousOnSrcChange.
    */
   queued?: boolean
@@ -296,7 +297,15 @@ onMounted(() => {
   resizeObserver.observe(containerRef.value)
 })
 
+// Chromium keeps downloading an <img> that has left the document. Dropping its
+// src is what ends the request and lets the backend skip the work.
+function abortLoad() {
+  const img = imgRef.value
+  if (img && !img.complete) img.removeAttribute('src')
+}
+
 onBeforeUnmount(() => {
+  abortLoad()
   stopEviction()
   stopRecovery?.()
   clearRetryTimer()
@@ -328,19 +337,20 @@ watch(sourceForLoad, (nextSrc) => {
   retryCount = 0
 
   // The previous source's queue slot is stale either way: pending entries
-  // dequeue without ever issuing a request; an in-flight one frees its slot
-  // (the img unrenders when displaySrc clears, aborting the network request).
+  // dequeue without ever issuing a request; an in-flight one is aborted below
+  // and frees its slot.
   queueHandle?.cancel()
   queueHandle = null
 
   if (props.queued) {
+    abortLoad()
     displaySrc.value = ''
     loaded.value = false
     error.value = false
     naturalWidth.value = 0
     naturalHeight.value = 0
     if (!normalizedSrc) return
-    const handle = enqueueThumbnail(() => containerRef.value)
+    const handle = enqueueThumbnail(() => containerRef.value, { lazy: props.loading === 'lazy' })
     queueHandle = handle
     handle.admitted.then(() => {
       // Bail if the src moved on (or the component unmounted) while queued.

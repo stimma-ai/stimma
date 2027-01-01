@@ -941,6 +941,7 @@
                 @dragstart="handleStripDragStart($event, item)"
                 @dragend="handleDragEnd"
                 thumbnail
+                queued
                 :thumbnail-size="256"
                 :enable-context-menu="false"
                 :has-alpha="item.has_alpha"
