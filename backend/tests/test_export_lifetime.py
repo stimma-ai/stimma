@@ -81,7 +81,7 @@ async def test_converted_exports_survive_send_and_cleanup(client, db_session, tm
         before = set(Path(tempfile.gettempdir()).glob("stimma-export-*"))
         audio.write_bytes(b"invalid audio")
         with pytest.raises(RuntimeError, match="ffmpeg failed"):
-            await export_media(ExportRequest(media_ids=[items[1].id]), session)
+            await export_media(ExportRequest(media_ids=[items[1].id], options=ExportOptions(format="mp3")), session)
         assert set(Path(tempfile.gettempdir()).glob("stimma-export-*")) == before
 
 
@@ -108,7 +108,8 @@ async def test_temporary_responses_cleanup_after_interrupted_send(db_session, tm
             response = await bulk_download_media(BulkDownloadRequest(media_ids=[item.id for item in items]), session)
         else:
             ids = [item.id for item in items] if kind == "export_zip" else [items[kind == "audio"].id]
-            response = await export_media(ExportRequest(media_ids=ids), session)
+            options = ExportOptions(format="mp3" if kind == "audio" else "mp4")
+            response = await export_media(ExportRequest(media_ids=ids, options=options), session)
         output = Path(response.path)
 
         async def send(message):

@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 from queue import LifoQueue
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy import select, update, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -4000,7 +4000,11 @@ async def get_thumbnail_path_by_media_id(
 # Bulk Download
 # ============================================================================
 
+import mimetypes
 import zipfile
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 
 
@@ -4008,6 +4012,44 @@ from typing import Optional, Dict, Any
 import subprocess
 import tempfile
 import shutil
+
+
+# Shared by every export, so several requests at once stay within the same bounds.
+_EXPORT_IMAGE_WORKERS = 4
+_export_image_pool = ThreadPoolExecutor(_EXPORT_IMAGE_WORKERS, thread_name_prefix="export-image")
+_export_ffmpeg_pool = ThreadPoolExecutor(2, thread_name_prefix="export-ffmpeg")
+
+# Deflating these again costs seconds and saves nothing.
+_COMPRESSED_SUFFIXES = frozenset({
+    '.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.heif', '.avif',
+    '.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi',
+    '.mp3', '.aac', '.m4a', '.ogg', '.opus', '.flac', '.zip', '.pdf',
+})
+
+
+def _zip_compression(name: str) -> int:
+    return zipfile.ZIP_STORED if Path(name).suffix.lower() in _COMPRESSED_SUFFIXES else zipfile.ZIP_DEFLATED
+
+
+def _zip_path(zf: zipfile.ZipFile, path: Path, name: str) -> None:
+    """Add a file, or a directory with everything in it, as ``name``."""
+    if path.is_dir():
+        for child in sorted(path.rglob('*')):
+            if child.is_file():
+                _zip_path(zf, child, f"{name}/{child.relative_to(path).as_posix()}")
+    else:
+        zf.write(path, name, compress_type=_zip_compression(name))
+
+
+async def _media_in_order(session: AsyncSession, media_ids: List[int]) -> List[MediaItem]:
+    """The requested items that exist, in the order asked for."""
+    from utils.sql_chunks import sql_in_chunks
+
+    found = {}
+    for chunk in sql_in_chunks(dict.fromkeys(media_ids)):
+        for item in await session.scalars(select(MediaItem).where(MediaItem.id.in_(chunk))):
+            found[item.id] = item
+    return [found[media_id] for media_id in dict.fromkeys(media_ids) if media_id in found]
 
 
 class BulkDownloadRequest(BaseModel):
@@ -4066,13 +4108,7 @@ async def bulk_download_media(
         raise HTTPException(status_code=400, detail="No media IDs provided")
 
     # Fetch all requested media items (including trashed items so we can download from trash)
-    from utils.sql_chunks import sql_in_chunks
-
-    items = []
-    for chunk in sql_in_chunks(dict.fromkeys(request.media_ids)):
-        items.extend(
-            await session.scalars(select(MediaItem).where(MediaItem.id.in_(chunk)))
-        )
+    items = await _media_in_order(session, request.media_ids)
 
     if not items:
         raise HTTPException(status_code=404, detail="No media items found")
@@ -4141,13 +4177,7 @@ async def bulk_download_media(
                 # Handle duplicate filenames by adding a suffix
                 base_name = _unique_zip_name(file_path.name, used_names)
 
-                # Write file or directory to zip
-                if file_path.is_dir():
-                    for child in file_path.rglob('*'):
-                        if child.is_file():
-                            zf.write(child, f"{base_name}/{child.relative_to(file_path)}")
-                else:
-                    zf.write(file_path, base_name)
+                _zip_path(zf, file_path, base_name)
 
     try:
         await asyncio.to_thread(generate_zip)
@@ -4259,10 +4289,17 @@ async def _resolve_input_hash_lookup(
                 needed.add(mid)
     if not needed:
         return {}
-    rows = await session.execute(
-        select(MediaItem.id, MediaItem.file_hash).where(MediaItem.id.in_(needed))
-    )
-    return {row.id: row.file_hash for row in rows if row.file_hash}
+    from utils.sql_chunks import sql_in_chunks
+
+    hashes: dict[int, str] = {}
+    for chunk in sql_in_chunks(needed):
+        rows = await session.execute(
+            select(MediaItem.id, MediaItem.file_hash).where(MediaItem.id.in_(chunk))
+        )
+        for row in rows:
+            if row.file_hash:
+                hashes[row.id] = row.file_hash
+    return hashes
 
 
 def _convert_image(
@@ -4440,6 +4477,164 @@ VIDEO_EXPORT_FORMATS = {'mp4', 'webm', 'mov', 'avi', 'mkv', 'ogg'}
 AUDIO_EXPORT_FORMATS = {'mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg'}
 
 
+@dataclass
+class PreparedExport:
+    """One item ready to send: its bytes, or a path to them (a folder for directory-based media)."""
+    filename: str
+    media_type: str
+    data: Optional[bytes] = None
+    path: Optional[Path] = None
+    cleanup_dir: Optional[str] = None  # Holds a converted file; the caller removes it.
+
+
+def _keeps_original(options: ExportOptions) -> bool:
+    return not (
+        options.format or options.resize or options.strip_metadata
+        or options.video_resolution not in (None, 'original')
+    )
+
+
+def _as_is(file_path: Path) -> PreparedExport:
+    media_type = mimetypes.guess_type(file_path.name)[0] or 'application/octet-stream'
+    return PreparedExport(file_path.name, media_type, path=file_path)
+
+
+def _copy_image(item: MediaItem, container: str, options: ExportOptions, input_hashes: dict) -> PreparedExport:
+    """A PNG or JPEG with its metadata changed and its pixels untouched."""
+    file_path = Path(item.file_path)
+    filename = file_path.name
+    if options.format:
+        filename = file_path.stem + ('.png' if container == 'png' else '.jpg')
+    prepared = PreparedExport(filename, f'image/{container}')
+    gen_metadata = metadata_embed.load_generation_metadata(item.generation_metadata)
+    if options.strip_metadata:
+        prepared.data = metadata_embed.strip_image_bytes(file_path.read_bytes(), container)
+    elif gen_metadata:
+        prepared.data = metadata_embed.embed_in_image_bytes(
+            file_path.read_bytes(), container,
+            metadata_embed.build_a1111_string(gen_metadata),
+            metadata_embed.build_stimma_sidecar(gen_metadata, input_hashes),
+        )
+    else:
+        prepared.path = file_path
+    return prepared
+
+
+def _changes_pixels(file_path: Path, options: ExportOptions) -> bool:
+    """Whether a conversion to the same format would resize the picture, or turn it to match its EXIF orientation."""
+    with Image.open(file_path) as img:
+        r = options.resize
+        same_size = (
+            not r
+            # A longest side only ever shrinks, so smaller pictures in a batch stay as they are.
+            or (r.mode == 'max_dimension' and max(img.size) <= (r.max_dimension or 0))
+            or (r.mode == 'exact' and img.size == (r.width, r.height))
+            or (r.mode == 'scale' and r.scale == 1)
+        )
+        return not same_size or img.getexif().get(0x0112, 1) != 1
+
+
+def prepare_export(item: MediaItem, options: ExportOptions, input_hashes: dict) -> PreparedExport:
+    """Produce one exported item, re-encoding only when its pixels have to change."""
+    file_path = Path(item.file_path)
+    if file_path.is_dir():
+        return PreparedExport(file_path.name, 'application/zip', path=file_path)
+
+    fmt = (item.file_format or '').lower()
+    container = metadata_embed.image_container(file_path)
+    if container == 'jpeg' and options.quality and not options.format:
+        options = options.model_copy(update={'format': 'jpeg'})
+
+    if _keeps_original(options):
+        if container:
+            try:
+                return _copy_image(item, container, options, input_hashes)
+            except Exception as e:
+                log.warning(f"Exporting {file_path.name} without metadata: {e}")
+        return _as_is(file_path)
+
+    if fmt in IMAGE_EXPORT_FORMATS:
+        target = {'jpg': 'jpeg'}.get(options.format, options.format) or container
+        # A JPEG quality asks for a new encode.
+        if container and target == container and not (container == 'jpeg' and options.quality):
+            try:
+                if not _changes_pixels(file_path, options):
+                    return _copy_image(item, container, options, input_hashes)
+            except Exception as e:
+                log.warning(f"Re-encoding {file_path.name}: {e}")
+        buf, filename, media_type = _convert_image(file_path, options, item.generation_metadata, input_hashes)
+        return PreparedExport(filename, media_type, data=buf.getvalue())
+
+    convert = _ffmpeg_converter(item, options)
+    if not convert:
+        return _as_is(file_path)
+    tmp_dir = tempfile.mkdtemp(prefix='stimma-export-')
+    try:
+        output_path, filename, media_type = convert(file_path, options, tmp_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return PreparedExport(filename, media_type, path=output_path, cleanup_dir=tmp_dir)
+
+
+def _ffmpeg_converter(item: MediaItem, options: ExportOptions):
+    """The function that converts this video or audio, or None when nothing about it changes."""
+    fmt = (item.file_format or '').lower()
+    if fmt in VIDEO_EXPORT_FORMATS and (options.format or options.video_resolution not in (None, 'original')):
+        return _convert_video
+    if fmt in AUDIO_EXPORT_FORMATS and options.format:
+        return _convert_audio
+    return None
+
+
+def _submit_export(item: MediaItem, options: ExportOptions, input_hashes: dict) -> "Future[PreparedExport]":
+    pool = _export_ffmpeg_pool if _ffmpeg_converter(item, options) else _export_image_pool
+    return pool.submit(prepare_export, item, options, input_hashes)
+
+
+def _write_export_zip(zip_path: Path, items: List[MediaItem], options: ExportOptions, input_hashes: dict) -> List[int]:
+    """Zip the items in order, preparing a few ahead. Returns the ids that made it in."""
+    exported_ids = []
+    used_names: dict[str, int] = {}
+    waiting = deque(items)
+    ahead: deque = deque()  # Bounded, so only a few pictures are ever in memory.
+    try:
+        with zipfile.ZipFile(zip_path, 'w') as zf:
+            while waiting or ahead:
+                while waiting and len(ahead) < _EXPORT_IMAGE_WORKERS:
+                    item = waiting.popleft()
+                    ahead.append((item, _submit_export(item, options, input_hashes)))
+                item, future = ahead.popleft()
+                file_path = Path(item.file_path)
+                try:
+                    prepared = future.result()
+                except Exception as e:
+                    if not file_path.exists():
+                        continue
+                    log.warning(f"Failed to convert {file_path.name}: {e}")
+                    prepared = _as_is(file_path)
+                try:
+                    name = _unique_zip_name(prepared.filename, used_names)
+                    if prepared.data is not None:
+                        zf.writestr(name, prepared.data, compress_type=_zip_compression(name))
+                    else:
+                        _zip_path(zf, prepared.path, name)
+                finally:
+                    if prepared.cleanup_dir:
+                        shutil.rmtree(prepared.cleanup_dir, ignore_errors=True)
+                exported_ids.append(item.id)
+    finally:
+        for _, future in ahead:
+            future.add_done_callback(_discard_export)
+            future.cancel()
+    return exported_ids
+
+
+def _discard_export(future: Future) -> None:
+    if not future.cancelled() and not future.exception() and future.result().cleanup_dir:
+        shutil.rmtree(future.result().cleanup_dir, ignore_errors=True)
+
+
 @router.post("/media/export")
 async def export_media(
     request: ExportRequest,
@@ -4447,22 +4642,19 @@ async def export_media(
 ):
     """
     Export media with optional format conversion, resize, and metadata stripping.
+
+    One file comes back as itself. Several, or one directory-based item, come back as a zip.
     """
     if not request.media_ids:
         raise HTTPException(status_code=400, detail="No media IDs provided")
 
-    result = await session.execute(
-        select(MediaItem).where(MediaItem.id.in_(request.media_ids))
-    )
-    items = result.scalars().all()
-
+    items = await _media_in_order(session, request.media_ids)
     if not items:
         raise HTTPException(status_code=404, detail="No media items found")
 
     valid_items = []
     for item in items:
-        file_path = Path(item.file_path)
-        if file_path.exists():
+        if Path(item.file_path).exists():
             valid_items.append(item)
         else:
             log.warning(f"File not found for export: {item.file_path}")
@@ -4475,114 +4667,42 @@ async def export_media(
     from media_actions import EXPORTED, record_and_commit
 
     opts = request.options
-    tmp_dir = None
     input_hashes = await _resolve_input_hash_lookup(session, valid_items)
+    single_directory = len(valid_items) == 1 and Path(valid_items[0].file_path).is_dir()
 
+    if len(valid_items) == 1 and not single_directory:
+        future = _submit_export(valid_items[0], opts, input_hashes)
+        try:
+            prepared = await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            future.add_done_callback(_discard_export)
+            raise
+        try:
+            await record_and_commit(session, EXPORTED, [valid_items[0].id])
+            headers = {
+                'Content-Disposition': content_disposition('attachment', prepared.filename),
+                'Access-Control-Allow-Origin': '*',
+            }
+            if prepared.data is not None:
+                return Response(prepared.data, media_type=prepared.media_type, headers=headers)
+            if prepared.cleanup_dir:
+                return TemporaryFileResponse(
+                    prepared.path, media_type=prepared.media_type, headers=headers, cleanup_dir=prepared.cleanup_dir,
+                )
+            return FileResponse(prepared.path, media_type=prepared.media_type, headers=headers)
+        except BaseException:
+            if prepared.cleanup_dir:
+                shutil.rmtree(prepared.cleanup_dir, ignore_errors=True)
+            raise
+
+    tmp_dir = tempfile.mkdtemp(prefix='stimma-export-')
+    zip_path = Path(tmp_dir) / 'export.zip'
     try:
-        # Single file export
-        if len(valid_items) == 1:
-            item = valid_items[0]
-            file_path = Path(item.file_path)
-            fmt = (item.file_format or '').lower()
-
-            if fmt in IMAGE_EXPORT_FORMATS:
-                buf, filename, media_type = await asyncio.to_thread(
-                    _convert_image, file_path, opts, item.generation_metadata, input_hashes
-                )
-                await record_and_commit(session, EXPORTED, [item.id])
-                return StreamingResponse(
-                    buf,
-                    media_type=media_type,
-                    headers={
-                        'Content-Disposition': content_disposition('attachment', filename),
-                        'Access-Control-Allow-Origin': '*',
-                    }
-                )
-            elif fmt in VIDEO_EXPORT_FORMATS:
-                tmp_dir = tempfile.mkdtemp(prefix='stimma-export-')
-                output_path, filename, media_type = await asyncio.to_thread(_convert_video, file_path, opts, tmp_dir)
-                await record_and_commit(session, EXPORTED, [item.id])
-                return TemporaryFileResponse(
-                    output_path,
-                    media_type=media_type,
-                    headers={
-                        'Content-Disposition': content_disposition('attachment', filename),
-                        'Access-Control-Allow-Origin': '*',
-                    },
-                    cleanup_dir=tmp_dir
-                )
-            elif fmt in AUDIO_EXPORT_FORMATS:
-                tmp_dir = tempfile.mkdtemp(prefix='stimma-export-')
-                output_path, filename, media_type = await asyncio.to_thread(_convert_audio, file_path, opts, tmp_dir)
-                await record_and_commit(session, EXPORTED, [item.id])
-                return TemporaryFileResponse(
-                    output_path,
-                    media_type=media_type,
-                    headers={
-                        'Content-Disposition': content_disposition('attachment', filename),
-                        'Access-Control-Allow-Origin': '*',
-                    },
-                    cleanup_dir=tmp_dir
-                )
-
-        # Multiple files: export to zip
-        tmp_dir = tempfile.mkdtemp(prefix='stimma-export-')
-        zip_path = Path(tmp_dir) / 'export.zip'
-        exported_ids = []
-
-        def generate_zip():
-            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                used_names: dict[str, int] = {}
-
-                for item in valid_items:
-                    file_path = Path(item.file_path)
-                    if not file_path.exists():
-                        continue
-
-                    fmt = (item.file_format or '').lower()
-
-                    try:
-                        if fmt in IMAGE_EXPORT_FORMATS:
-                            buf, filename, _ = _convert_image(
-                                file_path, opts, item.generation_metadata, input_hashes
-                            )
-                            data = buf.read()
-                        elif fmt in VIDEO_EXPORT_FORMATS:
-                            output_path, filename, _ = _convert_video(file_path, opts, tmp_dir)
-                            data = None
-                            file_path = output_path
-                        elif fmt in AUDIO_EXPORT_FORMATS:
-                            output_path, filename, _ = _convert_audio(file_path, opts, tmp_dir)
-                            data = None
-                            file_path = output_path
-                        else:
-                            filename = file_path.name
-                            data = None
-                    except Exception as e:
-                        log.warning(f"Failed to convert {file_path.name}: {e}")
-                        # Fall back to original file
-                        filename = file_path.name
-                        data = None
-
-                    # Handle duplicate filenames
-                    filename = _unique_zip_name(filename, used_names)
-
-                    if data is None and file_path.is_dir():
-                        # Directory-based media: add all files under the directory name
-                        for child in file_path.rglob('*'):
-                            if child.is_file():
-                                zf.write(child, f"{filename}/{child.relative_to(file_path)}")
-                    elif data is None:
-                        zf.write(file_path, filename)
-                    else:
-                        zf.writestr(filename, data)
-                    exported_ids.append(item.id)
-
-        await asyncio.to_thread(generate_zip)
+        exported_ids = await asyncio.to_thread(_write_export_zip, zip_path, valid_items, opts, input_hashes)
         await record_and_commit(session, EXPORTED, exported_ids)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        zip_filename = f"stimma-export-{timestamp}.zip"
-
+        zip_filename = (f"{Path(valid_items[0].file_path).name}.zip" if single_directory
+                        else f"stimma-export-{timestamp}.zip")
         return TemporaryFileResponse(
             zip_path,
             media_type="application/zip",
@@ -4593,11 +4713,7 @@ async def export_media(
             cleanup_dir=tmp_dir,
         )
     except BaseException:
-        if tmp_dir:
-            try:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            except Exception:
-                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
 
