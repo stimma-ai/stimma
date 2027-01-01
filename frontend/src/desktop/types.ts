@@ -213,9 +213,12 @@ export interface DesktopBridge {
   pickSaveFile(options?: SaveFilePickerOptions): Promise<PickedSaveFile | null>
   /**
    * Native folder picker for export output. Resolves null when cancelled or
-   * unsupported. The shell grants write access inside the chosen folder.
+   * unsupported. The shell grants write access inside the chosen folder, and
+   * remembers it after a restart.
    */
   pickExportFolder(options?: DirectoryPickerOptions): Promise<string | null>
+  /** Whether a folder picked earlier still exists and can be written to. */
+  canUseExportFolder(folder: string): Promise<boolean>
   /** Write bytes to a path returned by pickSaveFile, replacing any file there. */
   writeExportFile(path: string, data: Uint8Array): Promise<void>
   /**

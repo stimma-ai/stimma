@@ -28,6 +28,7 @@
               {{ toast.action.label }}
             </button>
           </div>
+          <ProgressBar v-if="toast.progress != null" class="mt-2" :value="toast.progress" />
           <div v-if="toast.media?.mediaIds.length" class="mt-2 flex items-center gap-1.5">
             <button
               v-for="(mediaId, index) in toast.media.mediaIds.slice(0, MEDIA_MAX)"
@@ -64,6 +65,7 @@ import { useToasts, type ToastType } from '../composables/useToasts'
 import { useChatDock } from '../composables/useChatDock'
 import { useViewport } from '../composables/useViewport'
 import { MediaImage } from './media'
+import ProgressBar from './ui/ProgressBar.vue'
 
 const MEDIA_MAX = 6
 const { entries: dockEntries } = useChatDock()

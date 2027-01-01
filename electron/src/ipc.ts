@@ -61,12 +61,14 @@ import {
 } from './helper'
 import { getLegacyStorageDump, markLegacyStorageImported } from './legacyStorage'
 import {
+  canUseFolder,
   exportPathSegments,
-  firstFreePath,
   grantFile,
   grantFolder,
+  makeNewFolder,
   requireGrantedFile,
   requireGrantedFolder,
+  writeNewFile,
 } from './exportDestinations'
 import { log } from './log'
 import {
@@ -382,6 +384,9 @@ export function registerIpcHandlers(): void {
     return folder
   })
 
+  handle('stimma:can-use-export-folder', (_event, folder: unknown) =>
+    canUseFolder(requireString(folder, 'folder')))
+
   handle('stimma:write-export-file', async (_event, target: unknown, data: unknown) => {
     if (!(data instanceof Uint8Array)) throw new Error('Invalid file data')
     const resolved = requireGrantedFile(requireString(target, 'path'))
@@ -396,8 +401,7 @@ export function registerIpcHandlers(): void {
     const parent = path.join(base, ...segments.slice(0, -1))
     requireGrantedFolder(parent)
     await fs.promises.mkdir(parent, { recursive: true })
-    const target = await firstFreePath(parent, segments[segments.length - 1], false)
-    await fs.promises.writeFile(target, data)
+    const target = await writeNewFile(parent, segments[segments.length - 1], data)
     log.info('stimma', `Exported: ${target}`)
     return target
   })
@@ -405,9 +409,7 @@ export function registerIpcHandlers(): void {
   handle('stimma:make-export-folder', async (_event, parent: unknown, name: unknown) => {
     const base = requireGrantedFolder(requireString(parent, 'parent'))
     const [folderName] = exportPathSegments(requireString(name, 'name'))
-    const target = await firstFreePath(base, folderName, true)
-    await fs.promises.mkdir(target)
-    return target
+    return makeNewFolder(base, folderName)
   })
 
   handle('stimma:known-folder', (_event, kind: unknown) => {

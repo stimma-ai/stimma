@@ -326,15 +326,17 @@
         <SegmentedControl v-model="bundleAs" :options="BUNDLE_CHOICES" aria-label="Save as" />
       </div>
 
-      <div v-if="showCombineChoice" :class="ROW">
-        <span :class="LABEL">Files</span>
-        <label :class="SWITCH_ROW">
-          <span class="relative inline-flex shrink-0 items-center">
-            <input v-model="combineZip" type="checkbox" role="switch" class="peer sr-only">
-            <span :class="SWITCH" />
-          </span>
-          Combine into one zip
-        </label>
+      <div v-if="showSaveTo" :class="ROW">
+        <span :class="LABEL">Save to</span>
+        <div class="min-w-0">
+          <SegmentedControl v-model="saveTo" :options="SAVE_TO_CHOICES" aria-label="Save to" />
+          <div v-if="saveTo === 'folder'" class="mt-2 flex h-7 min-w-0 items-center gap-3 text-xs">
+            <span v-if="exportFolder" class="min-w-0 truncate text-content" :title="exportFolder.title">{{ exportFolder.label }}</span>
+            <Button variant="link" class="shrink-0" :class="exportFolder ? 'ml-auto' : ''" :disabled="exporting" @click="changeFolder">
+              {{ exportFolder ? 'Change…' : 'Choose folder…' }}
+            </Button>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -342,7 +344,7 @@
 
     <template #footer>
       <Button
-        v-if="canChooseLocation && !isClipboardExport"
+        v-if="canChooseLocation && !isMulti && !isClipboardExport"
         variant="ghost"
         class="mr-auto"
         :disabled="exportDisabled"
@@ -368,7 +370,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, shallowRef, computed, watch, onBeforeUnmount } from 'vue'
 import Modal from './ui/Modal.vue'
 import IconButton from './ui/IconButton.vue'
 import Button from './ui/Button.vue'
@@ -383,6 +385,10 @@ import {
   exportToDownloads,
   isZipExport,
 } from '../composables/useExportDestination'
+import {
+  canExportToFolder, chooseExportFolder, lastExportFolder, startFolderExport,
+} from '../composables/useExportFolder'
+import { filenameFromDisposition } from '../utils/folderExport'
 import { desktop } from '../desktop'
 import { phoneSavesFiles } from '../desktop/mobileBridge'
 import axios from 'axios'
@@ -453,11 +459,12 @@ const exportError = ref('')
 const copied = ref(false)
 
 // Destination choices persist across exports.
-const COMBINE_KEY = 'stimma:export-combine-zip'
+const SAVE_TO_KEY = 'stimma:export-save-to'
 const BUNDLE_KEY = 'stimma:export-bundle-as'
-const combineZip = ref(localStorage.getItem(COMBINE_KEY) === 'true')
+const saveTo = ref(localStorage.getItem(SAVE_TO_KEY) === 'zip' ? 'zip' : 'folder')
+const exportFolder = shallowRef(null)
 const bundleAs = ref(localStorage.getItem(BUNDLE_KEY) === 'zip' ? 'zip' : 'folder')
-watch(combineZip, value => localStorage.setItem(COMBINE_KEY, String(value)))
+watch(saveTo, value => localStorage.setItem(SAVE_TO_KEY, value))
 watch(bundleAs, value => localStorage.setItem(BUNDLE_KEY, value))
 
 // Layout-specific state
@@ -495,6 +502,12 @@ const BUNDLE_CHOICES = [
   { label: 'Zip', value: 'zip' },
 ]
 
+// Several items go to a folder one by one, or together in one zip.
+const SAVE_TO_CHOICES = [
+  { label: 'Folder', value: 'folder' },
+  { label: 'Zip file', value: 'zip' },
+]
+
 // --- Media ----------------------------------------------------------------------
 
 const IMAGE_FORMATS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tiff', 'heic', 'heif']
@@ -516,8 +529,10 @@ function categoryOf(item) {
 const mediaCategory = computed(() => {
   if (props.mediaItems.length === 0) return 'mixed'
   const categories = new Set(props.mediaItems.map(categoryOf))
-  if (categories.size === 1) return [...categories][0]
-  return 'mixed'
+  const only = categories.size === 1 ? [...categories][0] : 'mixed'
+  // The other kinds convert one at a time; several export as they are.
+  if (props.mediaIds.length > 1 && !['image', 'video', 'audio'].includes(only)) return 'mixed'
+  return only
 })
 
 const itemCount = computed(() => props.mediaIds.length)
@@ -950,15 +965,6 @@ const videoResolutions = [
 // the wrong shape.
 const isClipboardExport = computed(() => mediaCategory.value === 'vector' && format.value === 'html')
 
-const isOriginalExport = computed(() => {
-  if (isSingleScalable.value) return false
-  if (!['image', 'video', 'audio', 'mixed', 'other'].includes(mediaCategory.value)) return false
-  return format.value === 'original'
-    && resizeMode.value === 'none'
-    && includeMetadata.value
-    && videoResolution.value === 'original'
-})
-
 // Formats that come back as several files. Several items always do.
 const producesBundle = computed(() => {
   if (mediaCategory.value === 'sprite') return !SPRITE_SINGLE_FILE_TARGETS.includes(format.value)
@@ -967,15 +973,17 @@ const producesBundle = computed(() => {
 })
 
 const showBundleChoice = computed(() => canChooseLocation && !isMulti.value && producesBundle.value)
-const showCombineChoice = computed(() => canChooseLocation && isMulti.value)
+const showSaveTo = computed(() => isMulti.value && canExportToFolder())
+const savesToFolder = computed(() => showSaveTo.value && saveTo.value === 'folder')
 
 const hasOptions = computed(() => (
-  !['mixed', 'other'].includes(mediaCategory.value) || showCombineChoice.value
+  !['mixed', 'other'].includes(mediaCategory.value) || showSaveTo.value
 ))
 
 const primaryLabel = computed(() => {
   if (exportingTo.value === 'choose') return 'Exporting…'
   const count = itemCount.value
+  if (savesToFolder.value) return exportFolder.value ? `Export ${count}` : `Export ${count}…`
   if (canChooseLocation) return count > 1 ? `Export ${count}…` : 'Export…'
   if (phoneSavesFiles()) return 'Save to phone'
   if (desktop.kind === 'ios' || desktop.kind === 'android') return 'Share…'
@@ -1045,6 +1053,7 @@ watch(() => props.show, (newVal) => {
     layoutFetchedHeight.value = 0
     copied.value = false
     exportError.value = ''
+    void loadFolder()
     if (mediaCategory.value === 'sprite') {
       format.value = 'atlas-hash'
       spriteScale.value = 1
@@ -1110,12 +1119,7 @@ onBeforeUnmount(() => {
 // --- Export -------------------------------------------------------------------
 
 function filenameFrom(response, fallback) {
-  const contentDisposition = response.headers['content-disposition'] || response.headers.get?.('content-disposition')
-  if (contentDisposition) {
-    const match = contentDisposition.match(/filename="([^"]+)"/)
-    if (match) return match[1]
-  }
-  return fallback
+  return filenameFromDisposition(response.headers['content-disposition'], fallback)
 }
 
 // Blob error bodies hide the backend's explanation until read back as text.
@@ -1155,10 +1159,12 @@ async function produceExport() {
   if (category === 'layout') return produceLayoutExport()
   if (isSingleScalable.value) return produceScalableExport()
 
-  if (isOriginalExport.value) {
-    return postForFile(`${getApiBase()}/media/download`, { media_ids: ids }, 'download')
-  }
+  return postForFile(`${getApiBase()}/media/export`, { media_ids: ids, options: mediaOptions() }, 'export')
+}
 
+/** What the backend should change about each file; nothing for an original. */
+function mediaOptions() {
+  const category = mediaCategory.value
   const options = {}
   if (format.value !== 'original') options.format = format.value
   if (showQuality.value) options.quality = quality.value
@@ -1177,8 +1183,42 @@ async function produceExport() {
     options.video_resolution = videoResolution.value
   }
   if (!includeMetadata.value) options.strip_metadata = true
+  return options
+}
 
-  return postForFile(`${getApiBase()}/media/export`, { media_ids: ids, options }, 'export')
+async function loadFolder() {
+  exportFolder.value = null
+  if (!showSaveTo.value) return
+  try {
+    const folder = await lastExportFolder()
+    exportFolder.value ??= folder
+  } catch (error) {
+    console.warn('[ExportModal] Could not read the last export folder:', error)
+  }
+}
+
+async function changeFolder() {
+  exportError.value = ''
+  try {
+    exportFolder.value = await chooseExportFolder(mediaCategory.value) ?? exportFolder.value
+  } catch (error) {
+    console.error('[ExportModal] Could not choose a folder:', error)
+    exportError.value = "Couldn't open that folder. Choose another one."
+  }
+}
+
+/** Resolves false when no folder was chosen, which keeps the dialog open. */
+async function exportToFolder() {
+  if (!exportFolder.value) await changeFolder()
+  const folder = await exportFolder.value?.open()
+  if (!folder) return false
+  const formats = new Map(props.mediaItems.map(item => [Number(item.id), item.file_format]))
+  void startFolderExport({
+    items: props.mediaIds.map(id => ({ id: Number(id), file_format: formats.get(Number(id)) })),
+    options: mediaOptions(),
+    folder,
+  })
+  return true
 }
 
 const EXPORT_TYPES = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp' }
@@ -1369,14 +1409,9 @@ async function deliver(file, destination) {
   }
   const category = mediaCategory.value
   if (isZipExport(file) && category !== 'package') {
-    if (isMulti.value) {
-      return combineZip.value
-        ? exportToChosenFile(file, category)
-        : exportToChosenFolder(file, category, { ownFolder: false })
-    }
-    return bundleAs.value === 'zip'
+    return isMulti.value || bundleAs.value === 'zip'
       ? exportToChosenFile(file, category)
-      : exportToChosenFolder(file, category, { ownFolder: true })
+      : exportToChosenFolder(file, category)
   }
   return exportToChosenFile(file, category)
 }
@@ -1387,6 +1422,12 @@ async function handleExport(destination) {
   exportingTo.value = destination
 
   try {
+    if (savesToFolder.value) {
+      if (!(await exportToFolder())) return
+      emit('exported')
+      emit('close')
+      return
+    }
     const file = await produceExport()
     if (!file) {
       emit('exported')

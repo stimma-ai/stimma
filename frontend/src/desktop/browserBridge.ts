@@ -161,6 +161,9 @@ export const browserBridge: DesktopBridge = {
   async pickExportFolder() {
     return null
   },
+  async canUseExportFolder() {
+    return false
+  },
   async writeExportFile() {
     throw new Error('Saving to a chosen folder is only available in the desktop app')
   },

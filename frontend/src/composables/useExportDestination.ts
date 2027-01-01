@@ -2,9 +2,9 @@
  * Where exports land.
  *
  * Desktop shells write through native pickers: a Save panel for one file, a
- * folder picker for several files or a multi-file format. The panel opens in
- * the folder the profile last exported to. "Save to Downloads" skips the
- * picker. Phones save into their own Photos, Downloads or Files (older phone
+ * folder picker for a multi-file format. The panel opens in the folder the
+ * profile last exported to. "Save to Downloads" skips the picker. Several
+ * items go to a folder one by one instead (see useExportFolder.ts). Phones save into their own Photos, Downloads or Files (older phone
  * apps hand the file to the share sheet); browsers download.
  */
 
@@ -12,7 +12,7 @@ import { unzipSync } from 'fflate'
 import { desktop } from '../desktop'
 import type { KnownFolder } from '../desktop/types'
 import { getCurrentProfileId } from './useProfile'
-import { addToast } from './useToasts'
+import { addToast, type ToastAction } from './useToasts'
 import { useDesktopDownload } from './useDesktopDownload'
 import { phoneSavesFiles } from '../desktop/mobileBridge'
 import { checkMobileDownloadSize } from '../utils/mobileDownload'
@@ -34,7 +34,7 @@ export function isZipExport(file: ExportFile): boolean {
   return file.filename.toLowerCase().endsWith('.zip')
 }
 
-const FIRST_FOLDER: Record<ExportMediaCategory, KnownFolder> = {
+export const FIRST_FOLDER: Record<ExportMediaCategory, KnownFolder> = {
   image: 'pictures',
   vector: 'pictures',
   sprite: 'pictures',
@@ -72,11 +72,14 @@ export function revealLabel(): string {
   return 'Show in folder'
 }
 
-function announce(message: string, revealPath: string | null): void {
-  const action = revealPath
-    ? { label: revealLabel(), opens: true, onClick: () => { void desktop.revealItemInDir(revealPath) } }
+export function revealAction(path: string | null): ToastAction | undefined {
+  return path
+    ? { label: revealLabel(), opens: true, onClick: () => { void desktop.revealItemInDir(path) } }
     : undefined
-  addToast(message, 'success', 6000, action)
+}
+
+function announce(message: string, revealPath: string | null): void {
+  addToast(message, 'success', 6000, revealAction(revealPath))
 }
 
 async function bytesOf(blob: Blob): Promise<Uint8Array> {
@@ -106,38 +109,21 @@ export async function exportToChosenFile(file: ExportFile, category: ExportMedia
 }
 
 /**
- * Unpack an export archive into a folder the user picks. With `ownFolder`, the
- * files go into a new folder named after the archive (a multi-file format such
- * as a sprite sheet with its atlas); otherwise they land loose (several
- * exported items). Resolves false when the user cancels.
+ * Unpack a multi-file format (such as a sprite sheet with its atlas) into a
+ * new folder, named after the archive, inside a folder the user picks.
+ * Resolves false when the user cancels.
  */
-export async function exportToChosenFolder(
-  file: ExportFile,
-  category: ExportMediaCategory,
-  { ownFolder }: { ownFolder: boolean },
-): Promise<boolean> {
+export async function exportToChosenFolder(file: ExportFile, category: ExportMediaCategory): Promise<boolean> {
   const entries = archiveEntries(await bytesOf(file.blob))
   if (entries.length === 0) throw new Error('The export was empty')
 
   const picked = await desktop.pickExportFolder({ defaultPath: await startFolder(category) })
   if (!picked) return false
 
-  const target = ownFolder
-    ? await desktop.makeExportFolder(picked, file.filename.replace(/\.zip$/i, ''))
-    : picked
-  let firstWritten: string | null = null
-  for (const [name, data] of entries) {
-    const written = await desktop.writeExportFileIn(target, name, data)
-    firstWritten ??= written
-  }
+  const target = await desktop.makeExportFolder(picked, file.filename.replace(/\.zip$/i, ''))
+  for (const [name, data] of entries) await desktop.writeExportFileIn(target, name, data)
   rememberFolder(picked)
-
-  if (ownFolder) {
-    announce(`Exported ${folderLabel(target)} to ${folderLabel(picked)}`, target)
-  } else {
-    const what = entries.length === 1 ? folderLabel(firstWritten ?? '') : `${entries.length} files`
-    announce(`Exported ${what} to ${folderLabel(picked)}`, firstWritten)
-  }
+  announce(`Exported ${folderLabel(target)} to ${folderLabel(picked)}`, target)
   return true
 }
 

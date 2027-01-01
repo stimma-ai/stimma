@@ -129,6 +129,8 @@ const stimmaDesktop = {
     invoke<{ path: string; folder: string } | null>('stimma:pick-save-file', options ?? {}),
   pickExportFolder: (options?: { title?: string; defaultPath?: string }) =>
     invoke<string | null>('stimma:pick-export-folder', options ?? {}),
+  canUseExportFolder: (folder: string) =>
+    invoke<boolean>('stimma:can-use-export-folder', folder),
   writeExportFile: (path: string, data: Uint8Array) =>
     invoke<void>('stimma:write-export-file', path, data),
   writeExportFileIn: (folder: string, relativePath: string, data: Uint8Array) =>

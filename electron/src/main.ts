@@ -15,6 +15,7 @@ import { shutdownBackend, startBackend } from './backend'
 import { initHelper, shutdownHelper } from './helper'
 import { prepareLegacyStorageImport } from './legacyStorage'
 import { readPackagedMetadata, resolveIdentity } from './identity'
+import { loadGrantedFolders } from './exportDestinations'
 import { registerIpcHandlers } from './ipc'
 import { initDevices, startCachedDeviceConnection, setConnectionStateListener } from './devices'
 import { clearDragCacheSync } from './dragCache'
@@ -113,6 +114,7 @@ if (process.argv.includes('--prepare-python-runtime')) {
   setWindowRegistry(new WindowRegistry(identity.dataDir))
   installAppLifecycle()
   initHelper(identity)
+  loadGrantedFolders(identity.dataDir)
   registerIpcHandlers()
 
   // Independent: setProxyTarget only records where to forward, so the

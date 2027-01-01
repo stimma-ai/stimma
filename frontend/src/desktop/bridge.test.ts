@@ -48,6 +48,7 @@ const CONTRACT_METHODS = [
   // export destinations
   'pickSaveFile',
   'pickExportFolder',
+  'canUseExportFolder',
   'writeExportFile',
   'writeExportFileIn',
   'makeExportFolder',
