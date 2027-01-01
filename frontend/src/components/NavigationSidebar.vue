@@ -369,7 +369,8 @@
                           :style="getCollectionPreviewTileStyle(item)"
                         >
                           <MediaImage
-                            :media-id="item.id"
+                            :media-id="mediaIdOf(item) ?? undefined"
+                            :asset-id="assetIdOf(item) ?? undefined"
                             :file-hash="item.file_hash"
                             :file-path="item.file_path"
                             :file-format="item.file_format"
@@ -424,7 +425,8 @@
                           :style="getCollectionPreviewTileStyle(item)"
                         >
                           <MediaImage
-                            :media-id="item.id"
+                            :media-id="mediaIdOf(item) ?? undefined"
+                            :asset-id="assetIdOf(item) ?? undefined"
                             :file-hash="item.file_hash"
                             :file-path="item.file_path"
                             :file-format="item.file_format"
@@ -699,7 +701,8 @@
                           :style="getCollectionPreviewTileStyle(item)"
                         >
                           <MediaImage
-                            :media-id="item.id"
+                            :media-id="mediaIdOf(item) ?? undefined"
+                            :asset-id="assetIdOf(item) ?? undefined"
                             :file-hash="item.file_hash"
                             :file-path="item.file_path"
                             :file-format="item.file_format"
@@ -754,7 +757,8 @@
                           :style="getCollectionPreviewTileStyle(item)"
                         >
                           <MediaImage
-                            :media-id="item.id"
+                            :media-id="mediaIdOf(item) ?? undefined"
+                            :asset-id="assetIdOf(item) ?? undefined"
                             :file-hash="item.file_hash"
                             :file-path="item.file_path"
                             :file-format="item.file_format"
@@ -1173,6 +1177,7 @@ import { ArchiveBoxIcon, ArrowsRightLeftIcon, BoltIcon, BookmarkIcon, ChatBubble
 import { useMarkers } from '../composables/useMarkers'
 import { EXPIRING_MARKER_ID } from '../constants/implicitMarkers'
 import { useRouter, useRoute } from 'vue-router'
+import { assetIdOf, mediaIdOf } from '../utils/assetIdentity'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useAuth } from '../composables/useAuth'
 import { useCloudAccount } from '../composables/useCloudAccount'
@@ -1407,6 +1412,8 @@ watch(allToolsMap, (map) => {
 }, { deep: false })
 type CollectionPreviewItem = {
   id: number
+  asset_id?: number | null
+  media_id?: number | null
   file_hash?: string | null
   file_path?: string | null
   file_format?: string | null
@@ -1758,10 +1765,32 @@ function applyCollectionUpdate(collection: any) {
   }
 }
 
-async function loadCollectionMetadata(collectionId: string) {
-  try {
+function loadEditorTabMedia(tabId: string, assetId: string) {
+  fetch(`/api/assets/${assetId}`).then(r => r.ok ? r.json() : null).then(data => {
+    if (!data) return
+    if (data.media?.id != null) updateEditorMedia(tabId, String(data.media.id))
+    if (data.asset?.title) updateTabName(tabId, data.asset.title)
+  }).catch(() => {})
+}
+
+// A version that lands during a read may be missing from it: read again.
+let revisionsSeen = 0
+async function readCollection(collectionId: string) {
+  for (;;) {
+    const before = revisionsSeen
     const collection = await getCollection(parseInt(collectionId, 10))
-    if (collection) {
+    if (before === revisionsSeen) return collection
+  }
+}
+
+// Only the latest read of a collection may land.
+const collectionReads = new Map<string, number>()
+async function loadCollectionMetadata(collectionId: string) {
+  const read = (collectionReads.get(collectionId) || 0) + 1
+  collectionReads.set(collectionId, read)
+  try {
+    const collection = await readCollection(collectionId)
+    if (collection && collectionReads.get(collectionId) === read) {
       applyCollectionUpdate(collection)
     }
   } catch (error) {
@@ -3036,6 +3065,17 @@ on('collection_items_changed', (data) => {
   }
 })
 
+// Sidebar pictures follow their asset to a new version or saved edits: the
+// collections holding it, and its open editor.
+on('asset_current_revision_changed', (data) => {
+  revisionsSeen++
+  for (const [id, metadata] of collectionMetadata.value) {
+    if (metadata.preview_items.some(item => assetIdOf(item) === Number(data?.asset_id))) void loadCollectionMetadata(id)
+  }
+  const editor = allTabs.value.find(tab => tab.type === 'editor' && editorAssetId(tab) === String(data?.asset_id))
+  if (editor) loadEditorTabMedia(editor.id, String(data.asset_id))
+})
+
 on('collection_deleted', (data) => {
   const tabId = `collection:${data.collection_id}`
   const closingTab = allTabs.value.find(t => t.id === tabId)
@@ -3151,7 +3191,7 @@ watch(
       setTabContext(tab.id, route.meta.workingProjectId ?? null)
       // Fetch collection data for name and metadata
       if (!tab.displayName || tab.displayName === colId || !getCollectionMetadata(colId)) {
-        getCollection(parseInt(colId, 10)).then(col => {
+        readCollection(colId).then(col => {
           if (col) {
             updateTabName(tab.id, col.name || '')
             collectionMetadata.value.set(colId, {
@@ -3176,11 +3216,7 @@ watch(
       setTabContext(tab.id, activeProjectId.value, true)
       // The shelf ranks by recency, so every visit counts as a touch.
       markTabActivated(tab.id)
-      fetch(`/api/assets/${assetId}`).then(r => r.ok ? r.json() : null).then(data => {
-        if (!data) return
-        if (data.media?.id != null) updateEditorMedia(tab.id, String(data.media.id))
-        if (data.asset?.title) updateTabName(tab.id, data.asset.title)
-      }).catch(() => {})
+      loadEditorTabMedia(tab.id, assetId)
     } else if (name === 'lineage' && params.mediaId) {
       const tab = addTab('lineage', String(params.mediaId), 'Lineage')
       setTabContext(tab.id, activeProjectId.value, true)

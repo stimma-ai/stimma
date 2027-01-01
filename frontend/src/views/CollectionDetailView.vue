@@ -211,6 +211,7 @@
                   >
                     <MediaImage
                       :media-id="mediaIdOf(item)"
+                      :asset-id="item.__placeholder ? undefined : assetIdOf(item)"
                       :file-hash="item.file_hash"
                       :file-path="item.file_path"
                       :file-format="item.file_format"
@@ -733,11 +734,13 @@ async function loadCollection() {
   try {
     const next = await getCollection(ownCollectionId)
     if (sequence !== collectionLoadSequence) return
+    // A name being typed survives a refresh.
+    const typingName = document.activeElement === collectionNameInputRef.value
+      && editedName.value !== (collection.value?.name || '')
     collection.value = next
-    editedName.value = collection.value.name || ''
-    isEditingCollectionName.value = false
+    if (!typingName) editedName.value = collection.value.name || ''
     for (const section of collection.value.sections || []) {
-      sectionNames[section.id] = section.name || ''
+      if (sectionEditingId.value !== section.id) sectionNames[section.id] = section.name || ''
     }
     await pruneSelection(() => (next.sections || []).flatMap(section => (section.items || []).map(item => item.id)))
   } finally {
@@ -2021,6 +2024,17 @@ const assetLifecycleUnsubscribers = ['assets_trashed', 'asset_trashed', 'assets_
   if (!collectionVisible) { collectionStale = true; return }
   void loadCollection().catch(() => {})
 }))
+// A new version, or edits saved on leaving the editor: the item keeps its place
+// but shows another picture.
+const unsubRevisionChanged = on('asset_current_revision_changed', (data) => {
+  const assetId = Number(data?.asset_id)
+  slideshowItemCache.delete(assetId)
+  const shown = collection.value?.sections?.some(section => section.items?.some(item => assetIdOf(item) === assetId))
+  // A first read under way may have started before the change.
+  if (!shown && !loading.value) return
+  if (!collectionVisible) { collectionStale = true; return }
+  void loadCollection().catch(() => {})
+})
 onActivated(() => {
   collectionVisible = true
   if (collectionStale) { collectionStale = false; void loadCollection().catch(() => {}) }
@@ -2045,6 +2059,7 @@ onUnmounted(() => {
   unsubCollectionUpdated()
   unsubMediaUpdated()
   unsubReconnected()
+  unsubRevisionChanged()
   assetLifecycleUnsubscribers.forEach(unsubscribe => unsubscribe())
   stopAutoScroll()
   if (pendingSectionFallbackCommit) {

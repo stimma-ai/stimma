@@ -88,6 +88,7 @@
             >
               <MediaImage
                 :media-id="item.data.media_id || item.data.id"
+                :asset-id="item.data.asset_id ?? undefined"
                 :file-hash="item.data.file_hash"
                 :thumbnail="true"
                 :thumbnail-size="128"
@@ -134,6 +135,7 @@
                 <div v-else-if="item.kind === 'asset'" class="w-6 h-6 rounded-md overflow-hidden bg-matte border border-edge-subtle">
                   <MediaImage
                     :media-id="item.data.media_id || item.data.id"
+                    :asset-id="item.data.asset_id ?? undefined"
                     :file-hash="item.data.file_hash"
                     :thumbnail="true"
                     :thumbnail-size="64"
@@ -149,6 +151,7 @@
                       v-for="preview in item.data.preview_items.slice(0, 4)"
                       :key="`${item.key}-${preview.media_id}`"
                       :media-id="preview.media_id"
+                      :asset-id="preview.asset_id ?? undefined"
                       :file-hash="preview.file_hash || undefined"
                       :thumbnail="true"
                       :thumbnail-size="64"
@@ -243,6 +246,7 @@
 
 <script setup lang="ts">
 import { flowsEnabled } from '../../composables/useExperimentalFlows'
+import { useWebSocket } from '../../composables/useWebSocket'
 import { useSearchTasks } from '../../composables/useSearchTasks'
 import { withReadDeadline } from '../../utils/readDeadline'
 import Button from '../ui/Button.vue'
@@ -590,7 +594,13 @@ watch([query, flowsEnabled], () => {
   debounceTimer = setTimeout(runSearch, DEBOUNCE_MS)
 })
 
+// The results outlive the dropdown. A picture changed since they were read, so
+// the next opening reads them again.
+let picturesChanged = false
+onBeforeUnmount(useWebSocket().on('asset_current_revision_changed', () => { picturesChanged = true }))
+
 async function runSearch() {
+  picturesChanged = false
   const q = query.value.trim()
   const seq = ++searchSeq
   entityResults.value = null
@@ -689,6 +699,7 @@ function openDropdown() {
     }
     track('search_opened', { scoped: !!scopeProject.value }, 'feature')
   }
+  if (!isOpen.value && picturesChanged) void runSearch()
   recents.value = recentEntities(30)
   isOpen.value = true
   selectedIndex.value = 0

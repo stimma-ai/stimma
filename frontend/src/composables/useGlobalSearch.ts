@@ -19,6 +19,7 @@ import { getMediaType, type MediaType } from '../utils/mediaTypes'
  */
 
 export interface SearchMediaRef {
+  asset_id?: number | null // collection previews only
   media_id: number
   file_hash: string | null
 }

@@ -5,6 +5,8 @@ Tests for the global search endpoint (/api/search).
 import pytest
 from httpx import AsyncClient
 
+from tests.helpers.media import create_test_media
+
 
 async def _create_chat(client: AsyncClient, name: str) -> int:
     response = await client.post("/api/chats", json={"name": name})
@@ -169,3 +171,18 @@ class TestGlobalSearch:
         response = await client.get("/api/search", params={"q": "limitcase", "limit": 3})
         assert response.status_code == 200
         assert len(response.json()["chats"]) == 3
+
+    @pytest.mark.asyncio
+    async def test_collection_previews_name_their_asset(self, client: AsyncClient, db_session):
+        """A preview follows its Asset to a new version, so it says which one it shows."""
+        async with db_session() as session:
+            media = (await create_test_media(session, count=1))[0]
+        collection_id = await _create_collection(client, "Zephyr previews")
+        added = await client.post(f"/api/collections/{collection_id}/items", json={"media_ids": [media.id]})
+        assert added.status_code == 200, added.text
+        asset_id = (await client.get(f"/api/media/{media.id}")).json()["asset_id"]
+
+        response = await client.get("/api/search", params={"q": "zephyr previews"})
+        (preview,) = response.json()["collections"][0]["preview_items"]
+        assert preview["asset_id"] == asset_id
+        assert preview["media_id"] == media.id

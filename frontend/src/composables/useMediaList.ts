@@ -123,11 +123,15 @@ export function useMediaList(options: UseMediaListOptions) {
     const loadPromise = (async () => {
       try {
         const params = filterParams.value || buildFilterParams()
-        const response = await fetchMedia({
+        const read = () => fetchMedia({
           ...params,
           page: pageNumber + 1, // API uses 1-indexed pages
           page_size: pageSize
         })
+        const reload = latestReload
+        let response = await read()
+        // Something changed during the read, so it may predate a new version.
+        if (reload !== latestReload) response = await read()
 
         const items = response.items
 
@@ -377,6 +381,8 @@ export function useMediaList(options: UseMediaListOptions) {
 
   // Bumped by reset(), so a silent reload started under old filters is dropped.
   let resetGeneration = 0
+  // The silent reload started last; only its answer may land.
+  let latestReload = 0
 
   /**
    * Update a cached item in place
@@ -413,6 +419,7 @@ export function useMediaList(options: UseMediaListOptions) {
    */
   async function silentReload(): Promise<boolean> {
     const generation = resetGeneration
+    const reload = ++latestReload
     try {
       const params = filterParams.value || buildFilterParams()
       // Refresh one fixed-size grid page, not the whole library. Updating only
@@ -426,6 +433,8 @@ export function useMediaList(options: UseMediaListOptions) {
 
       // The filters changed while this was in flight; its answer is stale.
       if (generation !== resetGeneration) return false
+      // A newer reload answers for this one, which may predate a new version.
+      if (reload !== latestReload) return false
 
       const newTotal = response.total
       const oldTotal = totalCount.value
@@ -454,7 +463,22 @@ export function useMediaList(options: UseMediaListOptions) {
         return true
       }
 
-      return false
+      // Same items in the same places, but one may show a new picture: an edit
+      // or a new version keeps the asset's identity and position.
+      const fresh = new Map(response.items.map(item => [browserIdentity(item), item]))
+      const newCache = new Map(itemsCache.value)
+      let revised = false
+      for (const [index, item] of itemsCache.value) {
+        const next = fresh.get(browserIdentity(item))
+        if (!next || next.file_hash === item.file_hash) continue
+        newCache.set(index, next)
+        revised = true
+      }
+      if (revised) {
+        itemsCache.value = newCache
+        notifyCacheChanged()
+      }
+      return revised
     } catch (error) {
       console.error('[useMediaList] Silent reload failed:', error)
       return false

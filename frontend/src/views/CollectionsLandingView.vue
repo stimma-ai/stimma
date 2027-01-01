@@ -77,7 +77,8 @@
                 class="min-h-0 min-w-0 overflow-hidden rounded-media bg-matte"
               >
                 <MediaImage
-                  :media-id="item.id"
+                  :media-id="mediaIdOf(item)"
+                  :asset-id="assetIdOf(item)"
                   :file-hash="item.file_hash"
                   :file-path="item.file_path"
                   :file-format="item.file_format"
@@ -144,6 +145,7 @@ import { useEntityContextMenu } from '../composables/useEntityContextMenu'
 import { useMediaApi } from '../composables/useMediaApi'
 import { useToasts } from '../composables/useToasts'
 import { useWebSocket } from '../composables/useWebSocket'
+import { assetIdOf, mediaIdOf } from '../utils/assetIdentity'
 
 const props = defineProps({
   projectId: {
@@ -208,11 +210,16 @@ const filteredCollections = computed(() => {
   return filtered
 })
 
+let revisedWhileLoading = false
 async function loadCollections() {
   loading.value = true
   try {
     collections.value = await getCollections(props.projectId)
-    await loadCollectionPreviews()
+    // A version that lands during the read may be missing from it: read again.
+    do {
+      revisedWhileLoading = false
+      await loadCollectionPreviews()
+    } while (revisedWhileLoading)
   } finally {
     loading.value = false
   }
@@ -412,6 +419,23 @@ unsubscribers.push(on('collection_updated', (data) => {
 
 unsubscribers.push(on('collection_items_changed', (data) => {
   if (data.collection) applyCollectionPayload(data.collection)
+}))
+
+// A cover follows its asset to a new version or saved edits. Only the latest
+// read of a collection may land.
+const coverReads = new Map()
+unsubscribers.push(on('asset_current_revision_changed', (data) => {
+  const assetId = Number(data?.asset_id)
+  if (loading.value) revisedWhileLoading = true
+  for (const id of collectionDetails.value.keys()) {
+    if (!getCollectionCover({ id }).some(item => assetIdOf(item) === assetId)) continue
+    const read = (coverReads.get(id) || 0) + 1
+    coverReads.set(id, read)
+    getCollection(id).then((next) => {
+      if (coverReads.get(id) !== read || !collectionDetails.value.has(id)) return
+      collectionDetails.value = new Map(collectionDetails.value).set(id, next)
+    }).catch(error => console.error('Failed to refresh a collection cover:', error))
+  }
 }))
 
 unsubscribers.push(on('collection_deleted', (data) => {

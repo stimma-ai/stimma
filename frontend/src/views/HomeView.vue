@@ -209,6 +209,7 @@
                       >
                         <MediaImage
                           :media-id="mediaIdOf(previewItem)"
+                          :asset-id="assetIdOf(previewItem) ?? undefined"
                           :file-hash="previewItem.file_hash"
                           :file-path="previewItem.file_path"
                           :file-format="previewItem.file_format"
@@ -326,6 +327,7 @@
               >
                 <MediaImage
                   :media-id="mediaIdOf(media)"
+                  :asset-id="assetIdOf(media)"
                   :file-hash="media.file_hash"
                   :thumbnail="true"
                   :thumbnail-size="256"
@@ -392,7 +394,7 @@ import { settleDroppedMedia } from '../stores/dragStore'
 import { pendingMedia, consumePendingMedia } from '../composables/usePendingMedia'
 import { useAgentModelAvailability } from '../composables/useAgentModelAvailability'
 import { useAvailableModels } from '../composables/useAvailableModels'
-import { mediaIdOf } from '../utils/assetIdentity'
+import { assetIdOf, mediaIdOf } from '../utils/assetIdentity'
 import { useFaceFocalPoints } from '../composables/useFaceFocalPoints'
 import { contextRoute } from '../utils/workingContext'
 import { makeStorageKey } from '../utils/storageKeys'
@@ -1310,7 +1312,9 @@ watch(pendingMedia, () => checkPendingMedia(), { flush: 'post' })
 // Mount, reactivation, retry and scope changes all go through refreshHome.
 // One scope is read at most once at a time and is reused while fresh; server
 // change events mark it stale so the next visit reloads. Home does not
-// reload live while it is on screen.
+// reload live while it is on screen, except when a picture it shows gets a new
+// version: leaving the editor saves in the background, so that often lands
+// just after Home was read.
 const HOME_FRESH_MS = 30_000
 const homeLoads = createScopedLoad({ freshMs: HOME_FRESH_MS })
 // Every server broadcast that can change a chat preview (name, count,
@@ -1322,7 +1326,7 @@ const HOME_CHANGE_EVENTS = [
   'collection_section_created', 'collection_section_updated', 'collection_section_deleted',
   'flow_created', 'flow_updated', 'flow_deleted', 'flow_restored', 'flow_equation_updated',
   'asset_created', 'asset_deleted', 'asset_trashed', 'assets_trashed', 'assets_restored',
-  'assets_permanently_deleted', 'asset_identities_deleted', 'asset_current_revision_changed', 'assets_updated',
+  'assets_permanently_deleted', 'asset_identities_deleted', 'assets_updated',
   'media_added', 'media_updated', 'media_restored', 'media_bulk_restored', 'media_permanently_deleted',
   'project_assets_changed', 'trash_emptied',
 ]
@@ -1412,6 +1416,11 @@ function handleProfileChanged() {
   void checkModels()
 }
 
+function showsAsset(assetId) {
+  return [...recentMedia.value, ...recentCollections.value.flatMap(getCollectionPreviewItems)]
+    .some(item => assetIdOf(item) === assetId)
+}
+
 function invalidateHome() {
   homeLoads.invalidate()
 }
@@ -1449,6 +1458,10 @@ onMounted(() => {
     socketWasDown = false
     if (active && (missedEvents || recentsState.value === 'error')) return refreshHome()
     return undefined
+  }))
+  unsubscribeFromServerEvents.push(onServerEvent('asset_current_revision_changed', (data) => {
+    invalidateHome()
+    if (active && (recentsState.value === 'loading' || showsAsset(Number(data?.asset_id)))) void refreshHome()
   }))
   for (const event of HOME_LOCAL_CHANGE_EVENTS) window.addEventListener(event, invalidateHome)
   window.addEventListener('stimma:transport-resumed', invalidateHome)

@@ -41,6 +41,8 @@ FETCH_CAP = 10000
 
 
 class MediaRef(BaseModel):
+    # Collection previews only: the Asset whose current picture this is.
+    asset_id: Optional[int] = None
     media_id: int
     file_hash: Optional[str] = None
 
@@ -130,7 +132,7 @@ async def _collection_previews(session: AsyncSession, collection_ids: List[int])
     if not collection_ids:
         return {}
     query = (
-        select(CollectionSection.collection_id, MediaItem.id, MediaItem.file_hash)
+        select(CollectionSection.collection_id, Asset.id, MediaItem.id, MediaItem.file_hash)
         .join(CollectionAssetItem, CollectionAssetItem.collection_section_id == CollectionSection.id)
         .join(Asset, Asset.id == CollectionAssetItem.asset_id)
         .join(AssetRevision, AssetRevision.id == Asset.current_revision_id)
@@ -147,10 +149,10 @@ async def _collection_previews(session: AsyncSession, collection_ids: List[int])
         .order_by(CollectionSection.collection_id, CollectionAssetItem.display_order)
     )
     previews: dict = {}
-    for collection_id, media_id, file_hash in (await session.execute(query)).all():
+    for collection_id, asset_id, media_id, file_hash in (await session.execute(query)).all():
         items = previews.setdefault(collection_id, [])
         if len(items) < 4:
-            items.append(MediaRef(media_id=media_id, file_hash=file_hash))
+            items.append(MediaRef(asset_id=asset_id, media_id=media_id, file_hash=file_hash))
     return previews
 
 

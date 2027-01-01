@@ -166,6 +166,7 @@
                       v-for="item in hit.preview_items.slice(0, 4)"
                       :key="`${hit.id}-${item.media_id}`"
                       :media-id="item.media_id"
+                      :asset-id="item.asset_id ?? undefined"
                       :file-hash="item.file_hash || undefined"
                       :thumbnail="true"
                       :thumbnail-size="64"
@@ -220,6 +221,7 @@
                 <div class="flex-shrink-0 w-10 h-10 rounded-media overflow-hidden bg-matte border border-edge-subtle">
                   <MediaImage
                     :media-id="mediaIdOf(media)"
+                    :asset-id="assetIdOf(media) ?? undefined"
                     :file-hash="media.file_hash"
                     :thumbnail="true"
                     :thumbnail-size="128"
@@ -246,6 +248,7 @@
               >
                 <MediaImage
                   :media-id="mediaIdOf(media)"
+                  :asset-id="assetIdOf(media) ?? undefined"
                   :file-hash="media.file_hash"
                   :thumbnail="true"
                   :thumbnail-size="256"
@@ -351,7 +354,8 @@ import { useTelemetry } from '../composables/useTelemetry'
 import { isStimmaCloudTool, toolProviderDisplayName } from '../utils/stimmaCloud'
 import { formatRelativeTime } from '../utils/timeFormat'
 import { encodeMediaType } from '../composables/useUrlState'
-import { mediaIdOf } from '../utils/assetIdentity'
+import { assetIdOf, mediaIdOf } from '../utils/assetIdentity'
+import { useWebSocket } from '../composables/useWebSocket'
 
 const PAGE_ENTITY_LIMIT = 24
 const PAGE_TOOL_LIMIT = 12
@@ -648,6 +652,19 @@ watch([q, scopeProjectId, flowsEnabled], () => {
   void loadScopeProjectName()
 }, { immediate: true })
 onActivated(runSearch) // KeepAlive: refresh when returning to a cached instance
+
+// A shown picture got a new version. Leaving the editor saves in the
+// background, so that often lands while the results are read, or just after.
+let onScreen = true
+onActivated(() => { onScreen = true })
+onDeactivated(() => { onScreen = false })
+function showsAsset(assetId: number) {
+  return [...promptResults.value, ...visualResults.value].some(media => assetIdOf(media) === assetId)
+    || !!entityResults.value?.collections.some(hit => hit.preview_items?.some(item => item.asset_id === assetId))
+}
+onBeforeUnmount(useWebSocket().on('asset_current_revision_changed', (data: any) => {
+  if (onScreen && (loading.value || showsAsset(Number(data?.asset_id)))) void runSearch()
+}))
 
 async function loadScopeProjectName() {
   const id = scopeProjectId.value

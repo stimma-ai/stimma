@@ -780,7 +780,7 @@ export function useWorkspaceTabs() {
    */
   function updateEditorMedia(tabId: string, mediaId: string) {
     const tab = tabs.value.find(t => t.id === tabId)
-    if (!tab || tab.type !== 'editor') return
+    if (!tab || tab.type !== 'editor' || tab.editorMediaId === mediaId) return
     tab.editorMediaId = mediaId
     tabs.value = [...tabs.value]
   }

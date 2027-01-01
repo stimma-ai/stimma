@@ -1,7 +1,9 @@
 import { type Page } from '@playwright/test';
 import { expect, test } from '../helpers/testbed';
 import {
+  addMediaToCollection,
   apiJSON,
+  createCollection,
   generateMedia,
   openToolWithPendingInput,
   seedPendingToolInput,
@@ -166,4 +168,116 @@ test('a run waits when the open edits cannot be saved', async ({ page }) => {
   await toolRunButton(page).click();
   await expect.poll(async () => (await item(page, assetId)).revision_count, { timeout: 30000 }).toBe(3);
   expect(ratio(await item(page, assetId))).toBe(1.8);
+});
+
+// The first search in a fresh library loads the visual model, and pictures wait behind it.
+const timeout = 30000;
+
+const currentHash = async (page: Page, assetId: number) =>
+  (await apiJSON<{ file_hash: string }>(page, `/api/assets/item/${assetId}/browser`)).file_hash;
+
+/** How many visible pictures show this file, in the whole window or only in the page beside the sidebar. */
+const showing = (target: Page, fileHash: string, { besideSidebar = false } = {}) =>
+  target.locator('img:visible').evaluateAll((images, [wanted, beside]) => images.filter(image =>
+    !(beside && image.closest('nav')) && (image as HTMLImageElement).src.includes(wanted as string)).length, [fileHash, besideSidebar]);
+
+test('an edited picture is never stale where it was picked from', async ({ page, context }) => {
+  test.setTimeout(180000);
+  await page.goto('/browse');
+  await waitForShell(page);
+  const name = `acceptance stale ${Date.now()}`;
+  const source = await generateMedia(page, name);
+  const assetId = (await apiJSON<Item>(page, `/api/media/${source.id}`)).asset_id;
+  const collection = await createCollection(page, name);
+  await addMediaToCollection(page, collection.id, [source.id]);
+  const hash = () => currentHash(page, assetId);
+
+  // A second window has no editor lending it live pixels.
+  const places = ['/browse', `/collections/${collection.id}`, '/collections', '/home', `/search?q=${encodeURIComponent(name)}`];
+  const windows: Page[] = [];
+  let previous = await hash();
+  for (const place of places) {
+    const other = await context.newPage();
+    await other.goto(place);
+    await expect.poll(() => showing(other, previous), { message: `${place} shows the original`, timeout }).toBeGreaterThan(0);
+    windows.push(other);
+  }
+
+  const aspects = ['16:9', '4:3', '3:2', '16:9', '4:3'];
+  for (const [index, place] of places.entries()) {
+    await visit(page, place);
+    await expect(page.locator('img:visible').first()).toBeVisible();
+    await visit(page, `/edit-image/${assetId}`);
+    await cropTo(page, aspects[index]);
+    // Back at once, while leaving the editor is still saving.
+    await visit(page, place);
+    await expect.poll(hash, { timeout }).not.toBe(previous);
+    const current = await hash();
+    await expect.poll(() => showing(page, previous), { message: `${place} dropped the old picture`, timeout }).toBe(0);
+    for (const [other, target] of windows.entries()) {
+      await expect.poll(() => showing(target, current), { message: `${places[other]} in another window`, timeout }).toBeGreaterThan(0);
+      await expect.poll(() => showing(target, previous), { message: `${places[other]} in another window`, timeout }).toBe(0);
+    }
+    previous = current;
+  }
+
+  // The open editor's own picture, in a window that isn't editing it.
+  const { media_id } = await item(page, assetId);
+  await expect(windows[0].locator(`img[src*="/media/${media_id}/thumbnail"]`)).toBeVisible({ timeout });
+});
+
+test('a screen still reading when an edit is saved ends up on the edit', async ({ page, context }) => {
+  test.setTimeout(120000);
+  await page.goto('/browse');
+  await waitForShell(page);
+  const name = `acceptance read across save ${Date.now()}`;
+  const source = await generateMedia(page, name);
+  const assetId = (await apiJSON<Item>(page, `/api/media/${source.id}`)).asset_id;
+  const collection = await createCollection(page, name);
+  await addMediaToCollection(page, collection.id, [source.id]);
+  const places = ['/browse', `/collections/${collection.id}`, '/collections', '/home', `/search?q=${encodeURIComponent(name)}`];
+
+  // Screens still reading when the save lands: everything they read is from before it.
+  // The edit waits in the editor, so the reads are held only briefly and don't time out.
+  await visit(page, `/edit-image/${assetId}`);
+  await cropTo(page, '3:2');
+  const before = await currentHash(page, assetId);
+  let release = () => {};
+  const saved = new Promise<void>((resolve) => { release = resolve; });
+  const reading = await Promise.all(places.map(async (place) => {
+    const other = await context.newPage();
+    const held = new Set<string>();
+    await other.route('**/api/**', async (route) => {
+      const url = new URL(route.request().url());
+      // The grid counts first (one item) and only then reads its tiles.
+      const counting = url.searchParams.get('page_size') === '1';
+      if (route.request().method() !== 'GET' || url.pathname.includes('/thumbnail') || counting) return route.continue();
+      const response = await route.fetch();
+      const json = (response.headers()['content-type'] || '').includes('json');
+      if (json && (await response.text()).includes(before)) {
+        held.add(url.pathname);
+        await saved;
+      }
+      await route.fulfill({ response });
+    });
+    await other.goto(place);
+    const own = { '/browse': '/api/assets/browse', '/home': '/api/assets/browse', '/collections': `/api/collections/${collection.id}` }[place]
+      ?? (place.startsWith('/search') ? '/api/assets/search-groups' : `/api/collections/${collection.id}`);
+    await expect.poll(() => [...held], { message: `${place} is reading`, timeout }).toContain(own);
+    return other;
+  }));
+  await visit(page, '/browse');
+  await expect.poll(() => currentHash(page, assetId), { timeout }).not.toBe(before);
+  const landed = await currentHash(page, assetId);
+  await page.waitForTimeout(500); // the announcement reaches every window first
+  release();
+  try {
+    for (const [index, other] of reading.entries()) {
+      await expect.poll(() => showing(other, landed, { besideSidebar: true }), { message: `${places[index]} read across the save`, timeout }).toBeGreaterThan(0);
+      await expect.poll(() => showing(other, before), { message: `${places[index]} read across the save`, timeout }).toBe(0);
+    }
+  } finally {
+    // A visual search may still be in flight.
+    await Promise.all(reading.map(other => other.unrouteAll({ behavior: 'ignoreErrors' })));
+  }
 });
