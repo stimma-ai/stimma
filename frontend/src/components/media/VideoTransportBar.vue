@@ -26,6 +26,7 @@
     >
       <img
         v-if="stripUrl && !stripFailed"
+        ref="stripImg"
         :src="stripUrl"
         @load="stripReady = true"
         @error="stripFailed = true"
@@ -68,6 +69,8 @@
 
 <script setup lang="ts">
 import { PlayIcon, PauseIcon } from '@heroicons/vue/24/solid'
+import { onBeforeUnmount, ref, watch } from 'vue'
+import { stopImageLoad } from '../../utils/stopImageLoad'
 import type { VideoTransport } from '../../composables/useVideoTransport'
 
 const props = defineProps<{
@@ -82,4 +85,10 @@ const {
   paused, stripUrl, stripReady, stripFailed, percent, label, displayMode,
   togglePlayback, toggleDisplayMode, onPointerDown, onPointerMove, onPointerUp, onPointerCancel,
 } = props.transport
+
+// A strip takes the server seconds to draw the first time; don't wait for one
+// whose video has been left.
+const stripImg = ref<HTMLImageElement | null>(null)
+watch(stripUrl, () => stopImageLoad(stripImg.value))
+onBeforeUnmount(() => stopImageLoad(stripImg.value))
 </script>

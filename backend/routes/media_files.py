@@ -345,6 +345,9 @@ class ThumbnailWorkerPool:
 _light_thumbnail_pool = ThumbnailWorkerPool(max_workers=12, thread_name_prefix="thumbnail")
 _heavy_thumbnail_pool = ThumbnailWorkerPool(max_workers=4, thread_name_prefix="thumbnail-heavy")
 
+# Frame strips decode a dozen frames each, so they get their own small pool.
+frame_strip_pool = ThumbnailWorkerPool(max_workers=2, thread_name_prefix="frame-strip")
+
 _HEAVY_THUMBNAIL_FORMATS = {
     'mp4', 'webm', 'mov', 'avi', 'mkv',          # ffmpeg frame extraction
     'mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg',   # ffmpeg waveform decode

@@ -40,39 +40,85 @@ async function open(t, onThumbnail) {
   return page
 }
 
+const tilesOnScreen = page => page.evaluate(() => {
+  const tiles = [...document.querySelectorAll('figure[data-kid]')].filter(tile => {
+    const r = tile.getBoundingClientRect()
+    return r.width && r.bottom > 0 && r.top < innerHeight
+  })
+  return { tiles: tiles.length, missing: tiles.filter(tile => !tile.querySelector('img')?.naturalWidth).length }
+})
+const scrollToEnd = (page, steps) => page.evaluate(async steps => {
+  const scroller = [...document.querySelectorAll('.overflow-y-auto')].find(el => el.scrollHeight > el.clientHeight + 1000)
+  for (let step = 1; step <= steps; step++) {
+    scroller.scrollTop = scroller.scrollHeight * step / steps
+    await new Promise(requestAnimationFrame)
+  }
+}, steps)
+
 test('scrolling a sheet of hundreds of videos loads what is on screen, not everything passed on the way', { timeout: 30000 }, async t => {
   const requested = []
-  let waiting = 0
-  let most = 0
   // A video's first thumbnail takes the server a moment.
   const page = await open(t, async (route, name) => {
     requested.push(name)
-    most = Math.max(most, ++waiting)
     await new Promise(resolve => setTimeout(resolve, 60))
-    waiting--
     await route.fulfill({ contentType: 'image/svg+xml', body: picture }).catch(() => {})
   })
-  await page.evaluate(() => window.thumbs.show('sheet'))
-  const onScreen = () => page.evaluate(() => {
-    const tiles = [...document.querySelectorAll('figure[data-kid]')].filter(tile => {
-      const r = tile.getBoundingClientRect()
-      return r.width && r.bottom > 0 && r.top < innerHeight
-    })
-    return { tiles: tiles.length, missing: tiles.filter(tile => !tile.querySelector('img')?.naturalWidth).length }
+  const loading = new Set()
+  let most = 0
+  page.on('request', request => {
+    if (!request.url().includes('thumbnail')) return
+    loading.add(request)
+    most = Math.max(most, loading.size)
   })
+  page.on('requestfinished', request => loading.delete(request))
+  page.on('requestfailed', request => loading.delete(request))
+  await page.evaluate(() => window.thumbs.show('sheet'))
+  const onScreen = () => tilesOnScreen(page)
   await expect.poll(async () => (await onScreen()).tiles).toBeGreaterThan(5)
   await expect.poll(async () => (await onScreen()).missing).toBe(0)
 
-  await page.evaluate(async () => {
-    const scroller = [...document.querySelectorAll('.overflow-y-auto')].find(el => el.scrollHeight > el.clientHeight + 1000)
-    for (let step = 1; step <= 30; step++) {
-      scroller.scrollTop = scroller.scrollHeight * step / 30
-      await new Promise(requestAnimationFrame)
-    }
-  })
+  await scrollToEnd(page, 30)
   await expect.poll(async () => (await onScreen()).missing, { timeout: 2500 }).toBe(0)
-  assert.ok(most <= 4, `${most} thumbnails loading at once`)
+  // Four, plus any whose cancellation is still being reported; 60+ when nothing holds them back.
+  assert.ok(most < 20, `${most} thumbnails loading at once`)
   assert.ok(requested.length < CLIPS / 2, `${requested.length} of ${CLIPS} thumbnails requested`)
+})
+
+test('slow thumbnails scrolled past give up their place, and load again on the way back', { timeout: 30000 }, async t => {
+  const held = []
+  let holding = true
+  const page = await open(t, (route, name) => {
+    if (holding) { held.push(name); return }
+    return route.fulfill({ contentType: 'image/svg+xml', body: picture }).catch(() => {})
+  })
+  await page.evaluate(() => window.thumbs.show('sheet'))
+  await expect.poll(() => held.length).toBe(4)
+  holding = false
+  await scrollToEnd(page, 1)
+  await expect.poll(async () => (await tilesOnScreen(page)).missing, { timeout: 2500 }).toBe(0)
+  await page.evaluate(() => document.querySelector('figure[data-kid="t1"]').scrollIntoView())
+  await expect.poll(async () => (await tilesOnScreen(page)).missing, { timeout: 2500 }).toBe(0)
+})
+
+test('the slideshow loads its thumbnails before the page it covers', { timeout: 30000 }, async t => {
+  const page = await open(t, () => {})
+  const first = await page.evaluate(async () => {
+    const order = []
+    const add = (name, top, parent) => {
+      const el = document.createElement('div')
+      el.style.cssText = `position: fixed; left: 480px; top: ${top}px; width: 40px; height: 40px`
+      parent.append(el)
+      window.thumbs.enqueueThumbnail(() => el).admitted.then(() => order.push(name))
+    }
+    for (let i = 0; i < 6; i++) add(`page${i}`, 380, document.body)
+    const slideshow = document.body.appendChild(document.createElement('div'))
+    slideshow.dataset.slideshow = ''
+    add('strip', 750, slideshow)
+    await new Promise(resolve => setTimeout(resolve, 200))
+    return order
+  })
+  assert.equal(first[0], 'strip')
+  assert.equal(first.length, 4)
 })
 
 test('a thumbnail nobody is waiting for any more stops loading', { timeout: 30000 }, async t => {
@@ -86,6 +132,15 @@ test('a thumbnail nobody is waiting for any more stops loading', { timeout: 3000
   await start
   let drop = dropped('/left')
   await page.evaluate(() => window.thumbs.show(''))
+  await drop
+
+  // The scrubber strip of a video already left.
+  await page.evaluate(() => window.thumbs.show('scrubber'))
+  start = started('/strip1')
+  await page.evaluate(() => window.thumbs.strip('/thumbnail/strip1'))
+  await start
+  drop = dropped('/strip1')
+  await page.evaluate(() => window.thumbs.strip(''))
   await drop
 
   // The drag picture of an item already stepped past.

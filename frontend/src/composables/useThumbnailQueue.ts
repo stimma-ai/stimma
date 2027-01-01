@@ -16,8 +16,10 @@
  * Extra rules:
  * - While a hero/full-res load is in flight (slideshow), thumbnail admissions
  *   drop to a trickle so the hero owns the connection pool.
- * - A lazy load only competes for a slot while its tile is near the viewport,
- *   so a page with hundreds of tiles never loads the ones nobody scrolls to.
+ * - A lazy load only holds or competes for a slot while its tile is near the
+ *   viewport, so a page with hundreds of tiles never loads the ones nobody
+ *   scrolls to, and slow ones scrolled past don't block what is on screen.
+ * - The slideshow covers everything else, so its thumbnails go first.
  * - During a fast scroll fling, admissions pause entirely until the scroll
  *   settles — tiles that merely transit the viewport never load.
  */
@@ -36,8 +38,9 @@ interface Entry {
   resolve: () => void
   state: 'pending' | 'inflight' | 'settled'
   safetyTimer: ReturnType<typeof setTimeout> | null
-  /** Lazy entries wait here until their tile is near the viewport. */
+  /** Lazy entries wait until their tile is near the viewport. */
   near: boolean
+  onLeave?: () => void
   observed: HTMLElement | null
 }
 
@@ -52,6 +55,8 @@ const FAST_SCROLL_SETTLE_MS = 150
 const SLOT_SAFETY_MS = 30000
 // How far outside the viewport (or its scroll container) a lazy tile may load.
 const LAZY_MARGIN = '1000px'
+// Ranks any tile after every slideshow tile; below the score of hidden ones.
+const BEHIND_SLIDESHOW = 1e12
 
 const pending = new Set<Entry>()
 let inflight = 0
@@ -74,7 +79,12 @@ function observe(entry: Entry) {
   observer ??= new IntersectionObserver(records => {
     for (const record of records) {
       const watched = observedEntries.get(record.target)
-      if (watched) watched.near = record.isIntersecting
+      if (!watched) continue
+      watched.near = record.isIntersecting
+      if (!watched.near && watched.state === 'inflight') {
+        settleEntry(watched)
+        watched.onLeave?.()
+      }
     }
     schedulePump()
   }, { rootMargin: LAZY_MARGIN, scrollMargin: LAZY_MARGIN } as IntersectionObserverInit)
@@ -101,7 +111,8 @@ function distanceScore(entry: Entry): number {
   if (rect.width === 0 && rect.height === 0) return Number.MAX_SAFE_INTEGER
   const dx = rect.left + rect.width / 2 - window.innerWidth / 2
   const dy = rect.top + rect.height / 2 - window.innerHeight / 2
-  return dx * dx + dy * dy
+  const covered = el.closest('[data-slideshow]') ? 0 : BEHIND_SLIDESHOW
+  return covered + dx * dx + dy * dy
 }
 
 function settleEntry(entry: Entry) {
@@ -144,7 +155,6 @@ function pump() {
     }
     if (!best) return
     pending.delete(best)
-    unobserve(best)
     best.state = 'inflight'
     inflight++
     const admitted = best
@@ -168,13 +178,14 @@ function schedulePump() {
 /** Register a thumbnail load; resolves when it may start. */
 export function enqueueThumbnail(
   getEl: () => HTMLElement | null | undefined,
-  { lazy = false }: { lazy?: boolean } = {},
+  /** `onLeave`: a lazy load lost its slot because its tile left the viewport. */
+  { lazy = false, onLeave }: { lazy?: boolean; onLeave?: () => void } = {},
 ): ThumbnailQueueHandle {
   let resolveAdmitted!: () => void
   const admitted = new Promise<void>((resolve) => {
     resolveAdmitted = resolve
   })
-  const entry: Entry = { getEl, resolve: resolveAdmitted, state: 'pending', safetyTimer: null, near: !lazy, observed: null }
+  const entry: Entry = { getEl, resolve: resolveAdmitted, state: 'pending', safetyTimer: null, near: !lazy, observed: null, onLeave }
   pending.add(entry)
   schedulePump()
   return {

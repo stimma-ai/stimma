@@ -9,7 +9,7 @@ from weakref import WeakValueDictionary
 from pathlib import Path
 from typing import Any, Awaitable, Callable, List, Optional, Dict, Tuple
 from datetime import datetime
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, File, Form
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, UploadFile, File, Form
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -2121,7 +2121,7 @@ async def frame_preview(source_path: str, t: float = 0.0, w: int = 512):
 
 
 @router.get("/frame-strip")
-async def frame_strip(source_path: str, count: int = 12, w: int = 96):
+async def frame_strip(request: Request, source_path: str, count: int = 12, w: int = 96):
     """
     A cached horizontal montage of ~`count` frames sampled across a video, used as
     the frame-picker timeline. Generated once per (video, count, w) and reused.
@@ -2129,6 +2129,7 @@ async def frame_strip(source_path: str, count: int = 12, w: int = 96):
     import hashlib
     import app_dirs
     from fastapi.responses import FileResponse
+    from routes.media_files import ThumbnailRequestAbandoned, _run_pooled_job, frame_strip_pool
     from utils.video_frames import build_filmstrip
 
     video_path = _validate_media_source_path(source_path)
@@ -2144,9 +2145,15 @@ async def frame_strip(source_path: str, count: int = 12, w: int = 96):
     if not out_path.exists():
         # Off the event loop: building the montage shells out to ffmpeg ~count
         # times and takes seconds — inline it and every other request (including
-        # the video file itself) stalls behind it.
+        # the video file itself) stalls behind it. The pool skips strips whose
+        # viewer has already moved to another video.
         try:
-            strip = await asyncio.to_thread(build_filmstrip, video_path, count, w)
+            strip = await _run_pooled_job(
+                request, f"frame-strip:{key}", frame_strip_pool,
+                build_filmstrip, (video_path, count, w), str(video_path),
+            )
+        except ThumbnailRequestAbandoned:
+            raise HTTPException(status_code=503, detail="Frame strip request abandoned", headers={"Retry-After": "1"})
         except (RuntimeError, ValueError) as e:
             raise HTTPException(status_code=422, detail=str(e))
         strip.save(out_path, "JPEG", quality=78)

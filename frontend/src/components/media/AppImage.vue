@@ -111,6 +111,7 @@
 import { ref, watch, computed, onMounted, onBeforeUnmount } from 'vue'
 import { enqueueThumbnail, type ThumbnailQueueHandle } from '../../composables/useThumbnailQueue'
 import { subscribeImageRecovery, recoveredImageUrl } from '../../utils/imageRecovery'
+import { stopImageLoad } from '../../utils/stopImageLoad'
 import { onDecodedImageEviction } from '../../utils/decodedImageCache'
 
 interface Props {
@@ -297,15 +298,26 @@ onMounted(() => {
   resizeObserver.observe(containerRef.value)
 })
 
-// Chromium keeps downloading an <img> that has left the document. Dropping its
-// src is what ends the request and lets the backend skip the work.
-function abortLoad() {
-  const img = imgRef.value
-  if (img && !img.complete) img.removeAttribute('src')
+function joinQueue(src: string) {
+  const handle = enqueueThumbnail(() => containerRef.value, {
+    lazy: props.loading === 'lazy',
+    onLeave: () => {
+      if (queueHandle !== handle) return
+      stopImageLoad(imgRef.value)
+      displaySrc.value = ''
+      joinQueue(src)
+    },
+  })
+  queueHandle = handle
+  handle.admitted.then(() => {
+    // Bail if the src moved on (or the component unmounted) while queued.
+    if (queueHandle !== handle) return
+    displaySrc.value = src
+  })
 }
 
 onBeforeUnmount(() => {
-  abortLoad()
+  stopImageLoad(imgRef.value)
   stopEviction()
   stopRecovery?.()
   clearRetryTimer()
@@ -343,20 +355,14 @@ watch(sourceForLoad, (nextSrc) => {
   queueHandle = null
 
   if (props.queued) {
-    abortLoad()
+    stopImageLoad(imgRef.value)
     displaySrc.value = ''
     loaded.value = false
     error.value = false
     naturalWidth.value = 0
     naturalHeight.value = 0
     if (!normalizedSrc) return
-    const handle = enqueueThumbnail(() => containerRef.value, { lazy: props.loading === 'lazy' })
-    queueHandle = handle
-    handle.admitted.then(() => {
-      // Bail if the src moved on (or the component unmounted) while queued.
-      if (queueHandle !== handle) return
-      displaySrc.value = normalizedSrc
-    })
+    joinQueue(normalizedSrc)
     return
   }
 

@@ -2,6 +2,7 @@
   <div
     ref="overlay"
     data-escape-layer
+    data-slideshow
     tabindex="-1"
     class="outline-none [&_img]:[-webkit-touch-callout:none] [&_video]:[-webkit-touch-callout:none]"
     data-drop-zone
