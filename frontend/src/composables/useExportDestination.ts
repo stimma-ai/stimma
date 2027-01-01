@@ -74,7 +74,7 @@ export function revealLabel(): string {
 
 function announce(message: string, revealPath: string | null): void {
   const action = revealPath
-    ? { label: revealLabel(), onClick: () => { void desktop.revealItemInDir(revealPath) } }
+    ? { label: revealLabel(), opens: true, onClick: () => { void desktop.revealItemInDir(revealPath) } }
     : undefined
   addToast(message, 'success', 6000, action)
 }

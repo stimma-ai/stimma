@@ -1762,7 +1762,7 @@ const artifactStage = useArtifactStage(chatId, items, {
   publishPin: !narrow.value,
   hold: (assetId) => {
     if (narrow.value || !videoEditorOnScreen.value) return false
-    if (transcriptLoaded) addToast('There is something new to look at', 'info', 8000, { label: 'Open', onClick: () => void artifactStage.openOnAsset(assetId) })
+    if (transcriptLoaded) addToast('There is something new to look at', 'info', 8000, { label: 'Open', opens: true, onClick: () => void artifactStage.openOnAsset(assetId) })
     return true
   },
 })
@@ -5055,7 +5055,7 @@ watch(dockNeedsYou, (needs, was) => {
 /** Its window opens by itself, except over a video being edited: there it says so and waits to be opened. */
 function openInDock(id, tone = 'success') {
   if (!videoEditorOnScreen.value) return chatDock.open(id)
-  addToast(`${chat.value?.name || 'A chat'} · ${dockPresence.value.status}`, tone, 8000, { label: 'Open', onClick: () => chatDock.open(id) })
+  addToast(`${chat.value?.name || 'A chat'} · ${dockPresence.value.status}`, tone, 8000, { label: 'Open', opens: true, onClick: () => chatDock.open(id) })
 }
 watch(dockBusy, (busy, wasBusy) => {
   if (!props.docked || busy || !wasBusy || chatId.value == null) return
@@ -5064,7 +5064,7 @@ watch(dockBusy, (busy, wasBusy) => {
   const made = turnMediaIds.value
   if (made.length) {
     if (dockWindowSeen()) return
-    addToast(chat.value?.name || 'Chat finished', 'success', 8000, { label: 'Open', onClick: () => chatDock.open(id) }, {
+    addToast(chat.value?.name || 'Chat finished', 'success', 8000, { label: 'Open', opens: true, onClick: () => chatDock.open(id) }, {
       mediaIds: made,
       onMedia: (mediaId) => mediaDetailsModal.open(mediaId),
     })

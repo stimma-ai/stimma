@@ -5,7 +5,11 @@
       <div
         v-for="toast in toasts"
         :key="toast.id"
-        class="pointer-events-auto max-w-sm px-4 py-3 rounded-lg shadow-lg border border-edge bg-surface text-content flex items-start gap-3 backdrop-blur-sm"
+        class="pointer-events-auto max-w-[min(24rem,calc(100vw-2rem))] px-4 py-3 rounded-lg shadow-lg border border-edge bg-surface text-content flex items-start gap-3 backdrop-blur-sm"
+        :class="toast.action?.opens ? 'cursor-pointer' : ''"
+        @pointerenter="holdToast(toast.id)"
+        @pointerleave="releaseToast(toast.id)"
+        @click="toast.action?.opens && handleAction(toast)"
       >
         <!-- Icon (only colored element) -->
         <div class="flex-shrink-0 mt-0.5" :class="iconColor(toast.type)">
@@ -14,11 +18,11 @@
 
         <!-- Message + Action, and any pictures it carries -->
         <div class="flex-1 min-w-0">
-          <div class="flex items-center gap-3">
-            <p class="text-sm min-w-0 truncate">{{ toast.message }}</p>
+          <div class="flex items-start gap-3">
+            <p class="text-sm min-w-0 break-words max-h-40 overflow-y-auto">{{ toast.message }}</p>
             <button
               v-if="toast.action"
-              @click="handleAction(toast)"
+              @click.stop="handleAction(toast)"
               class="text-sm font-medium underline underline-offset-2 hover:opacity-80 transition-opacity whitespace-nowrap"
             >
               {{ toast.action.label }}
@@ -31,7 +35,7 @@
               type="button"
               class="w-10 h-10 flex-none rounded-media overflow-hidden bg-matte hover:ring-2 hover:ring-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
               :aria-label="`View result ${index + 1}`"
-              @click="toast.media.onMedia(mediaId, index)"
+              @click.stop="toast.media.onMedia(mediaId, index)"
             >
               <MediaImage :media-id="mediaId" :thumbnail="true" :thumbnail-size="128" container-class="w-full h-full" img-class="w-full h-full object-cover" />
             </button>
@@ -41,7 +45,8 @@
 
         <!-- Close button -->
         <button
-          @click="removeToast(toast.id)"
+          aria-label="Dismiss"
+          @click.stop="removeToast(toast.id)"
           class="flex-shrink-0 p-0.5 rounded hover:bg-overlay-light transition-colors"
         >
           <svg class="w-4 h-4 opacity-60" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -67,7 +72,7 @@ const lifted = computed(() => videoEditorOnScreen.value || (!isCompact.value && 
 import { videoEditorOnScreen } from '../production/session'
 import { textClass, type StatusBucket } from '../utils/statusColors'
 
-const { toasts, removeToast } = useToasts()
+const { toasts, removeToast, holdToast, releaseToast } = useToasts()
 
 function handleAction(toast: any) {
   if (toast.action?.onClick) {

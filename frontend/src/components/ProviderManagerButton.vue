@@ -80,16 +80,19 @@
         <ComfyUIIcon v-if="isComfy(p)" class="w-6 h-6 text-content-muted" />
         <div class="text-sm text-content">{{ p.provider_name }} · {{ p.status === 'connecting' ? 'connecting' : 'not connected' }}</div>
       </div>
+      <div v-else class="relative flex-1 min-h-0">
+      <!-- The provider serves this page itself, so a busy one takes a while to answer. -->
+      <div v-if="!frameReady" class="absolute inset-0 flex items-center justify-center" role="status" :aria-label="`Loading ${shortName(p)}`"><Spinner size="sm" /></div>
       <iframe
-        v-else
         :ref="setFrame"
         :src="frameSrc(p)"
-        class="flex-1 min-h-0 w-full border-0 bg-surface transition-opacity duration-150"
+        class="block h-full w-full border-0 bg-surface transition-opacity duration-150"
         :class="frameReady ? 'opacity-100' : 'opacity-0'"
         :title="`${p.provider_name} manager`"
         referrerpolicy="no-referrer"
         @load="onFrameLoad"
       ></iframe>
+      </div>
     </component>
   </div>
   </div>
@@ -219,7 +222,12 @@ async function refresh({ fresh = false } = {}) {
   } catch { /* keep last */ }
 }
 function toggle(id: string, tab?: string) {
-  if (openId.value === id && !tab) { openId.value = null; return }
+  if (openId.value === id) {
+    // Another tab of the page already showing: only the #anchor changes, so no load follows.
+    if (tab) anchor.value = tab
+    else openId.value = null
+    return
+  }
   anchor.value = tab || ''
   wantedHeight.value = lastHeights.get(id) ?? null
   frameReady.value = false
@@ -266,7 +274,7 @@ function handleNotification(data: { provider_id: string; provider_name?: string;
   const type = data.level === 'error' ? 'error' : data.level === 'warning' ? 'warning' : 'info'
   const message = data.body ? `${data.title} — ${data.body}` : data.title
   const action = data.action === 'manage'
-    ? { label: 'Open', onClick: () => toggle(data.provider_id, data.anchor || '') }
+    ? { label: 'Open', opens: true, onClick: () => { if (openId.value !== data.provider_id || data.anchor) toggle(data.provider_id, data.anchor || '') } }
     : undefined
   addToast(message, type, type === 'error' ? 8000 : 5000, action)
 }

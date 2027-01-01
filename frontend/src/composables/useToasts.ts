@@ -13,6 +13,8 @@ export type ToastType = 'success' | 'error' | 'warning' | 'info'
 export interface ToastAction {
   label: string
   onClick: () => void
+  /** The action only opens what the toast is about, so pressing the toast anywhere does it. */
+  opens?: boolean
 }
 
 /** Pictures a toast carries (a chat's results): tap one to view it. */
@@ -33,6 +35,7 @@ export interface Toast {
 // Global reactive state (shared across all components using this composable)
 const toasts = ref<Toast[]>([])
 let nextId = 1
+const timers = new Map<number, ReturnType<typeof setTimeout>>()
 
 /**
  * Add a toast notification
@@ -51,14 +54,27 @@ function addToast(message: string, type: ToastType = 'info', duration: number = 
 
   toasts.value.push(toast)
 
-  // Auto-remove after duration (if duration > 0)
-  if (duration > 0) {
-    setTimeout(() => {
-      removeToast(id)
-    }, duration)
-  }
+  startTimer(toast)
 
   return id
+}
+
+/** Auto-remove after the toast's duration (0 = stays until dismissed). */
+function startTimer(toast: Toast): void {
+  if (toast.duration <= 0) return
+  clearTimeout(timers.get(toast.id))
+  timers.set(toast.id, setTimeout(() => removeToast(toast.id), toast.duration))
+}
+
+/** Keep a toast up while the pointer is on it. */
+function holdToast(id: number): void {
+  clearTimeout(timers.get(id))
+}
+
+/** The pointer left: the toast gets its full time again. */
+function releaseToast(id: number): void {
+  const toast = toasts.value.find(t => t.id === id)
+  if (toast) startTimer(toast)
 }
 
 /** Log a failed user action and show its concise failure message. */
@@ -71,6 +87,8 @@ export function reportActionError(message: string, error: unknown): void {
  * Remove a toast by id
  */
 function removeToast(id: number): void {
+  clearTimeout(timers.get(id))
+  timers.delete(id)
   const index = toasts.value.findIndex(t => t.id === id)
   if (index !== -1) {
     toasts.value.splice(index, 1)
@@ -81,6 +99,8 @@ function removeToast(id: number): void {
  * Clear all toasts
  */
 function clearToasts(): void {
+  timers.forEach(timer => clearTimeout(timer))
+  timers.clear()
   toasts.value = []
 }
 
@@ -96,6 +116,8 @@ export function useToasts() {
     // Methods
     addToast,
     removeToast,
+    holdToast,
+    releaseToast,
     clearToasts
   }
 }

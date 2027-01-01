@@ -175,7 +175,7 @@ export const mobileBridge: DesktopBridge = {
     if (!saved) return false
     // The point of a download is usually to look at it or print it next.
     const open = hasMobileFeature('openFile') && systemCanView(filename)
-      ? { label: 'Open', onClick: () => { void native('openFile', { filename, base64: bytesToBase64(data) }).catch((error) => addToast(error?.message || `Couldn't open ${filename}.`, 'error')) } }
+      ? { label: 'Open', opens: true, onClick: () => { void native('openFile', { filename, base64: bytesToBase64(data) }).catch((error) => addToast(error?.message || `Couldn't open ${filename}.`, 'error')) } }
       : undefined
     addToast(SAVED_MESSAGE[saved.location] ?? 'Saved', 'success', open ? 8000 : 4000, open)
     return true

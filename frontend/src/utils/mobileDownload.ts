@@ -21,7 +21,7 @@ export async function saveDownloadBlob(blob: Blob, filename: string, bridge: {
   // A computer saves without a word otherwise; say where, and open it in one tap.
   if (typeof saved === 'string' && bridge.openPath && systemCanView(filename)) {
     const openPath = bridge.openPath
-    addToast(`Saved ${filename} to Downloads`, 'success', 8000, { label: 'Open', onClick: () => { openPath(saved).catch(error => reportActionError(`Couldn't open ${filename}.`, error)) } })
+    addToast(`Saved ${filename} to Downloads`, 'success', 8000, { label: 'Open', opens: true, onClick: () => { openPath(saved).catch(error => reportActionError(`Couldn't open ${filename}.`, error)) } })
   }
   return true
 }
